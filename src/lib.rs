@@ -13,3 +13,4 @@ pub mod session_host;
 pub mod sessions;
 pub mod store;
 pub mod ui;
+pub mod workspace;

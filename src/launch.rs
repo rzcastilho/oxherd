@@ -25,6 +25,7 @@ use crate::sessions::stop::SessionTiming;
 use crate::sessions::{SessionList, SessionStatus};
 use crate::store::{self, FileSink, InstanceGuard, SavedState, StateLocation, StateSink};
 use crate::ui::{App, Notice, Services};
+use crate::workspace::GitWorkspaces;
 
 /// Snapshot of the process environment, captured once in `main` and passed down.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -320,6 +321,8 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         host,
         signals: (deps.signals)(),
         tools: ToolLookup::for_sessions(env.path.clone()),
+        // git is not looked up here: a missing git never blocks launch (FR-002).
+        workspaces: Box::new(GitWorkspaces::system(env.path.clone(), &env.agent_env)),
         timer: (deps.timer)(),
         clock: Box::new(SystemClock),
         timing: deps.timing,
@@ -439,6 +442,21 @@ mod tests {
 
     fn both_tools() -> Machine {
         Machine::new(&["claude", "antigravity"])
+    }
+
+    #[test]
+    fn a_launch_with_no_git_on_the_path_succeeds_and_isolation_is_unavailable() {
+        use crate::workspace::{Availability, Unavailable};
+        let machine = both_tools();
+        let launched = run_launch(&machine.env, &interactive()).unwrap();
+        assert!(launched.app.notices.is_empty());
+        assert_eq!(
+            launched
+                .services
+                .workspaces
+                .availability(machine.tmp.path()),
+            Availability::Unavailable(Unavailable::GitMissing)
+        );
     }
 
     #[test]
@@ -997,7 +1015,7 @@ mod tests {
         let state = fs::read_to_string(launched.location.state_file).unwrap();
         assert_eq!(
             state,
-            "{\n  \"version\": 3,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": []\n}\n"
+            "{\n  \"version\": 4,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": []\n}\n"
         );
     }
 
@@ -1024,7 +1042,7 @@ mod tests {
     #[test]
     fn a_state_from_a_newer_version_stops_launch_at_step_5() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":4}");
+        write_state(&machine, b"{\"version\":5}");
 
         let err = run_launch(&machine.env, &interactive()).unwrap_err();
 
@@ -1032,8 +1050,8 @@ mod tests {
             matches!(
                 err,
                 LaunchError::StateFromNewerVersion {
-                    found: 4,
-                    supported: 3,
+                    found: 5,
+                    supported: 4,
                     ..
                 }
             ),

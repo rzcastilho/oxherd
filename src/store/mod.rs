@@ -16,6 +16,7 @@ use crate::projects::{PathKey, Project, ProjectId, ProjectList};
 use crate::session_host::Handle;
 use crate::sessions::name::validate_session_name;
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
+use crate::workspace::{ObjectId, Workspace, workspace_path};
 
 mod atomic;
 mod guard;
@@ -26,14 +27,15 @@ pub use guard::InstanceGuard;
 pub use sink::{FileSink, SaveError, StateSink};
 
 /// The saved-state format this build reads and writes.
-pub const CURRENT_VERSION: u32 = 3;
+pub const CURRENT_VERSION: u32 = 4;
 
 /// The contents of `state.json`. Fields this build does not know are ignored when loading.
 ///
 /// A version-1 file carries no project fields and a version-2 file no session fields: they load
 /// as no projects (version 1) or their projects (version 2), with no sessions and
-/// `next_session_id = 1` (contracts/state-store.md "Load classification"). `version` holds the
-/// number of the file that was read; every write is version [`CURRENT_VERSION`].
+/// `next_session_id = 1`; a version-3 file loads with every session non-isolated
+/// (contracts/state-store.md "Load classification"). `version` holds the number of the file that
+/// was read; every write is version [`CURRENT_VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedState {
     pub version: u32,
@@ -71,9 +73,32 @@ pub struct StoredSession {
     pub name: String,
     pub tool: String,
     pub isolated: bool,
+    /// Required in version 4 (`null` for a non-isolated session); a version-3 file has none.
+    #[serde(deserialize_with = "present_or_null")]
+    pub workspace: Option<StoredWorkspace>,
     pub handle: String,
     pub status: String,
     pub created_at: u64,
+}
+
+/// The workspace of an isolated session as `state.json` holds it (data-model.md `Workspace`).
+/// Strings stay strings so that a bad value is reported by [`SavedState::validate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredWorkspace {
+    pub path: String,
+    pub branch: String,
+    pub base: String,
+    pub removed: bool,
+}
+
+/// Makes a field an error when it is absent, while its value may be `null`: serde would read an
+/// absent `Option` as `None`.
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
 }
 
 /// One project as `state.json` holds it.
@@ -125,6 +150,12 @@ impl From<(&ProjectList, &SessionList)> for SavedState {
                     name: session.name.clone(),
                     tool: session.tool.as_str().to_string(),
                     isolated: session.isolated,
+                    workspace: session.workspace.as_ref().map(|workspace| StoredWorkspace {
+                        path: workspace.path.to_string_lossy().into_owned(),
+                        branch: workspace.branch.clone(),
+                        base: workspace.base.as_str().to_string(),
+                        removed: workspace.removed,
+                    }),
                     handle: session.handle.as_str().to_string(),
                     status: session.status.as_str().to_string(),
                     created_at: session.created_at,
@@ -162,12 +193,22 @@ impl From<&SavedState> for SessionList {
                 .sessions
                 .iter()
                 .filter_map(|stored| {
+                    let workspace = match &stored.workspace {
+                        Some(workspace) => Some(Workspace {
+                            path: PathBuf::from(&workspace.path),
+                            branch: workspace.branch.clone(),
+                            base: ObjectId::parse(&workspace.base)?,
+                            removed: workspace.removed,
+                        }),
+                        None => None,
+                    };
                     Some(Session {
                         id: SessionId(stored.id),
                         project: ProjectId(stored.project_id),
                         name: stored.name.clone(),
                         tool: ToolId::parse(&stored.tool)?,
                         isolated: stored.isolated,
+                        workspace,
                         handle: Handle::of(SessionId(stored.id)),
                         status: SessionStatus::parse(&stored.status)?,
                         created_at: stored.created_at,
@@ -247,7 +288,7 @@ impl SavedState {
         Ok(())
     }
 
-    /// The first broken rule of the session fields (version 3).
+    /// The first broken rule of the session fields (versions 3 and 4).
     fn validate_sessions(&self) -> Result<(), String> {
         let next = self.next_session_id;
         if next == 0 {
@@ -301,11 +342,7 @@ impl SavedState {
                     session.tool
                 ));
             }
-            if session.isolated {
-                return Err(format!(
-                    "sessions[{i}]: \"isolated\" is true, which this version does not support"
-                ));
-            }
+            self.validate_isolation(i, session)?;
             if session.handle != Handle::of(SessionId(id)).as_str() {
                 return Err(format!(
                     "sessions[{i}]: \"handle\" \"{}\" is not \"oxherd-{id}\"",
@@ -318,6 +355,59 @@ impl SavedState {
                     session.status
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// The `isolated` and `workspace` rules of session `i`. Before version 4 a session cannot be
+    /// isolated at all (the 003 reason); from version 4 on the two fields must agree and the
+    /// workspace must be exactly what its project and name derive (contracts/state-store.md).
+    fn validate_isolation(&self, i: usize, session: &StoredSession) -> Result<(), String> {
+        if self.version < 4 {
+            return match session.isolated {
+                true => Err(format!(
+                    "sessions[{i}]: \"isolated\" is true, which this version does not support"
+                )),
+                false => Ok(()),
+            };
+        }
+        let Some(workspace) = &session.workspace else {
+            return match session.isolated {
+                true => Err(format!(
+                    "sessions[{i}]: \"isolated\" is true but \"workspace\" is null"
+                )),
+                false => Ok(()),
+            };
+        };
+        if !session.isolated {
+            return Err(format!(
+                "sessions[{i}]: \"isolated\" is false but \"workspace\" is set"
+            ));
+        }
+        let expected = self
+            .projects
+            .iter()
+            .find(|project| project.id == session.project_id)
+            .and_then(|project| workspace_path(Path::new(&project.path), &session.name))
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if workspace.path != expected {
+            return Err(format!(
+                "sessions[{i}]: \"workspace.path\" \"{}\" is not \"{expected}\"",
+                workspace.path
+            ));
+        }
+        if workspace.branch != format!("oxherd/{}", session.name) {
+            return Err(format!(
+                "sessions[{i}]: \"workspace.branch\" \"{}\" is not \"oxherd/{}\"",
+                workspace.branch, session.name
+            ));
+        }
+        if ObjectId::parse(&workspace.base).is_none() {
+            return Err(format!(
+                "sessions[{i}]: \"workspace.base\" \"{}\" is not a full hexadecimal commit id",
+                workspace.base
+            ));
         }
         Ok(())
     }
@@ -401,6 +491,23 @@ pub fn load(state_file: &Path) -> LoadOutcome {
             }
             Err(err) => damaged(err.to_string()),
         },
+        // Version 3 predates workspaces: every session loads without one, and the file stays as it
+        // is until the first change writes the current version.
+        3 => {
+            let mut value = value;
+            if let Some(sessions) = value.get_mut("sessions").and_then(|v| v.as_array_mut()) {
+                for session in sessions.iter_mut().filter_map(|v| v.as_object_mut()) {
+                    session.insert("workspace".to_string(), serde_json::Value::Null);
+                }
+            }
+            match serde_json::from_value::<SavedState>(value) {
+                Ok(state) => match state.validate() {
+                    Ok(()) => LoadOutcome::Valid(state),
+                    Err(reason) => damaged(reason),
+                },
+                Err(err) => damaged(err.to_string()),
+            }
+        }
         _ => match serde_json::from_value::<SavedState>(value) {
             Ok(state) => match state.validate() {
                 Ok(()) => LoadOutcome::Valid(state),
@@ -693,8 +800,8 @@ mod tests {
     #[test]
     fn a_newer_version_is_newer_whatever_else_the_file_holds() {
         assert_eq!(
-            load_bytes(b"{\"version\":4}"),
-            LoadOutcome::Newer { found: 4 }
+            load_bytes(b"{\"version\":5}"),
+            LoadOutcome::Newer { found: 5 }
         );
         assert_eq!(
             load_bytes(b"{\"version\":99,\"x\":1}"),
@@ -761,7 +868,7 @@ mod tests {
     const FIXED_TIMESTAMP: &str = "20261214T090807Z";
 
     /// contracts/state-store.md "Default".
-    const DEFAULT_TEXT: &str = "{\n  \"version\": 3,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": []\n}\n";
+    const DEFAULT_TEXT: &str = "{\n  \"version\": 4,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": []\n}\n";
 
     fn clock() -> FixedClock {
         FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_287))
@@ -884,7 +991,7 @@ mod tests {
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found: 7, supported: 3 }
+                LaunchError::StateFromNewerVersion { path, found: 7, supported: 4 }
                     if *path == location.state_file
             ),
             "{err:?}"
@@ -1132,7 +1239,7 @@ mod tests {
     #[test]
     fn saved_state_and_project_list_convert_both_ways_without_loss() {
         let state = SavedState {
-            version: 3,
+            version: 4,
             next_project_id: 7,
             projects: two_projects(),
             next_session_id: 5,
@@ -1174,7 +1281,7 @@ mod tests {
             ..SavedState::default()
         };
         let written = SavedState::from((&ProjectList::from(&loaded), &SessionList::from(&loaded)));
-        assert_eq!(written.version, 3);
+        assert_eq!(written.version, 4);
     }
 
     // ---- version 3 ----
@@ -1186,22 +1293,28 @@ mod tests {
             name: name.to_string(),
             tool: "claude".to_string(),
             isolated: false,
+            workspace: None,
             handle: format!("oxherd-{id}"),
             status: "working".to_string(),
             created_at: 1_797_239_287,
         }
     }
 
-    /// A version-3 file over the two projects of `two_projects`.
+    /// A version-3 file over the two projects of `two_projects`: its sessions have no `workspace`
+    /// field.
     fn state_text_v3(next_session_id: u64, sessions: Vec<StoredSession>) -> String {
-        serde_json::to_string_pretty(&SavedState {
+        let mut value = serde_json::to_value(SavedState {
             version: 3,
             next_project_id: 3,
             projects: two_projects(),
             next_session_id,
             sessions,
         })
-        .unwrap()
+        .unwrap();
+        for session in value["sessions"].as_array_mut().unwrap() {
+            session.as_object_mut().unwrap().remove("workspace");
+        }
+        serde_json::to_string_pretty(&value).unwrap()
     }
 
     #[test]
@@ -1474,5 +1587,285 @@ mod tests {
             b"{\"version\":1,\"projects\":[1,2]}"
         );
         assert_eq!(SessionList::from(&loaded.state), SessionList::default());
+    }
+
+    // ---- version 4 ----
+
+    const BASE: &str = "55100d24a492c8a038d7c2018ce0d40b09876d31";
+
+    /// An isolated session of project 1 (`/home/dev/code/api`) with its derived workspace.
+    fn isolated_session(id: u64, name: &str) -> StoredSession {
+        StoredSession {
+            isolated: true,
+            workspace: Some(StoredWorkspace {
+                path: format!("/home/dev/code/api-oxherd/{name}"),
+                branch: format!("oxherd/{name}"),
+                base: BASE.to_string(),
+                removed: false,
+            }),
+            ..stored_session(id, 1, name)
+        }
+    }
+
+    fn state_v4(next_session_id: u64, sessions: Vec<StoredSession>) -> SavedState {
+        SavedState {
+            version: 4,
+            next_project_id: 3,
+            projects: two_projects(),
+            next_session_id,
+            sessions,
+        }
+    }
+
+    fn state_text_v4(next_session_id: u64, sessions: Vec<StoredSession>) -> String {
+        serde_json::to_string_pretty(&state_v4(next_session_id, sessions)).unwrap()
+    }
+
+    #[test]
+    fn a_valid_version_4_file_with_an_isolated_session_loads_and_round_trips() {
+        let sessions = vec![
+            stored_session(1, 2, "notes"),
+            isolated_session(2, "fix-login"),
+        ];
+        let text = state_text_v4(3, sessions);
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+        assert_eq!(state, state_v4(3, state.sessions.clone()));
+        let list = SessionList::from(&state);
+        let workspace = list.sessions[1].workspace.clone().unwrap();
+        assert!(list.sessions[1].isolated);
+        assert_eq!(
+            workspace.path,
+            PathBuf::from("/home/dev/code/api-oxherd/fix-login")
+        );
+        assert_eq!(workspace.branch, "oxherd/fix-login");
+        assert_eq!(workspace.base.as_str(), BASE);
+        assert!(!workspace.removed);
+        assert_eq!(list.sessions[0].workspace, None);
+        let written = SavedState::from((&ProjectList::from(&state), &list));
+        assert_eq!(written, state);
+    }
+
+    #[test]
+    fn a_removed_workspace_is_valid_and_keeps_its_flag() {
+        let mut session = isolated_session(1, "fix");
+        session.workspace.as_mut().unwrap().removed = true;
+        let text = state_text_v4(2, vec![session]);
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+        assert!(
+            SessionList::from(&state).sessions[0]
+                .workspace
+                .as_ref()
+                .unwrap()
+                .removed
+        );
+    }
+
+    #[test]
+    fn a_sha_256_base_is_valid() {
+        let mut session = isolated_session(1, "fix");
+        session.workspace.as_mut().unwrap().base = "ab".repeat(32);
+        let text = state_text_v4(2, vec![session]);
+        assert!(matches!(load_bytes(text.as_bytes()), LoadOutcome::Valid(_)));
+    }
+
+    #[test]
+    fn every_workspace_rule_is_damaged_with_its_exact_reason() {
+        let with = |change: &dyn Fn(&mut StoredSession)| {
+            let mut session = isolated_session(1, "fix");
+            change(&mut session);
+            state_text_v4(2, vec![session])
+        };
+        let cases: Vec<(String, String)> = vec![
+            (
+                with(&|s| s.workspace = None),
+                "sessions[0]: \"isolated\" is true but \"workspace\" is null".to_string(),
+            ),
+            (
+                with(&|s| s.isolated = false),
+                "sessions[0]: \"isolated\" is false but \"workspace\" is set".to_string(),
+            ),
+            (
+                with(&|s| s.workspace.as_mut().unwrap().path = "/elsewhere/fix".to_string()),
+                "sessions[0]: \"workspace.path\" \"/elsewhere/fix\" is not \"/home/dev/code/api-oxherd/fix\""
+                    .to_string(),
+            ),
+            (
+                with(&|s| s.workspace.as_mut().unwrap().branch = "oxherd/Fix".to_string()),
+                "sessions[0]: \"workspace.branch\" \"oxherd/Fix\" is not \"oxherd/fix\"".to_string(),
+            ),
+            (
+                with(&|s| s.workspace.as_mut().unwrap().base = "ABCDEF".to_string()),
+                "sessions[0]: \"workspace.base\" \"ABCDEF\" is not a full hexadecimal commit id"
+                    .to_string(),
+            ),
+        ];
+        for (text, reason) in cases {
+            assert_eq!(damaged_error(text.as_bytes()), reason);
+        }
+    }
+
+    #[test]
+    fn the_workspace_path_is_derived_from_the_project_of_the_session_and_the_typed_name() {
+        let mut session = isolated_session(1, "Fix");
+        session.project_id = 2;
+        let text = state_text_v4(2, vec![session]);
+        assert_eq!(
+            damaged_error(text.as_bytes()),
+            "sessions[0]: \"workspace.path\" \"/home/dev/code/api-oxherd/Fix\" is not \"/home/dev/notes-oxherd/Fix\""
+        );
+    }
+
+    #[test]
+    fn the_workspace_rules_come_after_tool_and_before_handle() {
+        let mut bad_tool = isolated_session(1, "fix");
+        bad_tool.tool = "vim".to_string();
+        bad_tool.workspace = None;
+        assert_eq!(
+            damaged_error(state_text_v4(2, vec![bad_tool]).as_bytes()),
+            "sessions[0]: \"tool\" \"vim\" is not a supported tool"
+        );
+        let mut bad_handle = isolated_session(1, "fix");
+        bad_handle.handle = "x".to_string();
+        bad_handle.workspace = None;
+        assert_eq!(
+            damaged_error(state_text_v4(2, vec![bad_handle]).as_bytes()),
+            "sessions[0]: \"isolated\" is true but \"workspace\" is null"
+        );
+    }
+
+    #[test]
+    fn a_version_4_session_without_the_workspace_field_does_not_deserialize() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&state_text_v4(2, vec![stored_session(1, 1, "a")])).unwrap();
+        value["sessions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("workspace");
+        assert_eq!(
+            damaged_error(value.to_string().as_bytes()),
+            "missing field `workspace`"
+        );
+    }
+
+    #[test]
+    fn a_workspace_with_a_missing_field_is_damaged_with_the_serde_error() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&state_text_v4(2, vec![isolated_session(1, "fix")])).unwrap();
+        value["sessions"][0]["workspace"]
+            .as_object_mut()
+            .unwrap()
+            .remove("removed");
+        assert_eq!(
+            damaged_error(value.to_string().as_bytes()),
+            "missing field `removed`"
+        );
+    }
+
+    #[test]
+    fn a_valid_version_3_file_loads_with_no_workspaces_and_keeps_its_version() {
+        let text = state_text_v3(
+            3,
+            vec![stored_session(1, 1, "a"), stored_session(2, 2, "b")],
+        );
+        assert!(!text.contains("workspace"));
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+        assert_eq!(state.version, 3);
+        assert!(
+            state
+                .sessions
+                .iter()
+                .all(|s| !s.isolated && s.workspace.is_none())
+        );
+        assert!(
+            SessionList::from(&state)
+                .sessions
+                .iter()
+                .all(|s| s.workspace.is_none())
+        );
+    }
+
+    #[test]
+    fn a_version_3_file_ignores_a_workspace_field_and_still_refuses_an_isolated_session() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&state_text_v3(2, vec![stored_session(1, 1, "a")])).unwrap();
+        value["sessions"][0]["workspace"] = serde_json::json!({"path": "/x"});
+        let LoadOutcome::Valid(state) = load_bytes(value.to_string().as_bytes()) else {
+            panic!("expected Valid");
+        };
+        assert_eq!(state.sessions[0].workspace, None);
+
+        let isolated = StoredSession {
+            isolated: true,
+            ..stored_session(1, 1, "a")
+        };
+        assert_eq!(
+            damaged_error(state_text_v3(2, vec![isolated]).as_bytes()),
+            "sessions[0]: \"isolated\" is true, which this version does not support"
+        );
+    }
+
+    #[test]
+    fn unknown_fields_of_a_session_and_a_workspace_are_ignored_and_not_written_back() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&state_text_v4(2, vec![isolated_session(1, "fix")])).unwrap();
+        value["sessions"][0]["future"] = serde_json::json!(1);
+        value["sessions"][0]["workspace"]["future"] = serde_json::json!(2);
+        let LoadOutcome::Valid(state) = load_bytes(value.to_string().as_bytes()) else {
+            panic!("expected Valid");
+        };
+        let written = serde_json::to_string(&SavedState::from((
+            &ProjectList::from(&state),
+            &SessionList::from(&state),
+        )))
+        .unwrap();
+        assert!(!written.contains("future"));
+    }
+
+    #[test]
+    fn the_written_form_has_the_workspace_after_isolated_and_no_counts() {
+        let text = state_text_v4(2, vec![isolated_session(1, "fix")]);
+        let isolated = text.find("\"isolated\"").unwrap();
+        let workspace = text.find("\"workspace\"").unwrap();
+        let handle = text.find("\"handle\"").unwrap();
+        assert!(isolated < workspace && workspace < handle);
+        for never in ["changed", "unmerged", "available", "uncommitted"] {
+            assert!(!text.contains(never), "{never}");
+        }
+    }
+
+    #[test]
+    fn a_version_5_file_is_newer() {
+        assert_eq!(
+            load_bytes(b"{\"version\":5,\"x\":1}"),
+            LoadOutcome::Newer { found: 5 }
+        );
+    }
+
+    #[test]
+    fn the_base_must_be_a_full_lower_case_hexadecimal_id() {
+        for base in [
+            "a".repeat(39),
+            "a".repeat(41),
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(40),
+            "g".repeat(40),
+            String::new(),
+        ] {
+            let mut session = isolated_session(1, "fix");
+            session.workspace.as_mut().unwrap().base = base.clone();
+            assert_eq!(
+                damaged_error(state_text_v4(2, vec![session]).as_bytes()),
+                format!(
+                    "sessions[0]: \"workspace.base\" \"{base}\" is not a full hexadecimal commit id"
+                )
+            );
+        }
     }
 }

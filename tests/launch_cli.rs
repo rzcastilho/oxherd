@@ -7,7 +7,7 @@ mod common;
 use std::fs::{self, File};
 use std::path::PathBuf;
 
-use common::{BinaryRun, TempEnv, snapshot_dir};
+use common::{BinaryRun, TempEnv, launch_in_process, snapshot_dir};
 
 #[test]
 fn without_an_interactive_terminal_launch_stops_with_the_three_part_message() {
@@ -389,4 +389,22 @@ fn an_unset_home_is_an_undetermined_state_directory() {
     assert_eq!(detail, ["HOME is not set"]);
     // Nothing was created in the temp home either.
     assert_eq!(snapshot_dir(&env.home()).len(), 0);
+}
+
+// ---- 004: git is only needed when a workspace is asked for ----
+
+#[test]
+fn missing_git_does_not_block_launch() {
+    // The temp `PATH` of the rig holds a fake tmux and the fake agent tools, and no git.
+    let env = TempEnv::new();
+    let launch_dir = env.root().to_path_buf();
+
+    let launched = launch_in_process(&env, &launch_dir);
+
+    assert!(
+        launched.app.notices.is_empty(),
+        "{:?}",
+        launched.app.notices
+    );
+    assert!(!launched.app.should_quit);
 }

@@ -372,8 +372,8 @@ pub fn canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap()
 }
 
-/// Runs git on `dir` with the host configuration switched off.
-fn git(dir: &Path, args: &[&str]) {
+/// Runs git on `dir` with the host configuration switched off; returns its standard output.
+pub fn git_output(dir: &Path, args: &[&str]) -> String {
     let output = serialized(|| {
         Command::new("git")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -396,6 +396,12 @@ fn git(dir: &Path, args: &[&str]) {
         "git {args:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Like [`git_output`], for a command whose output does not matter.
+fn git(dir: &Path, args: &[&str]) {
+    git_output(dir, args);
 }
 
 /// `git init` in `dir` followed by an empty initial commit.
@@ -458,10 +464,10 @@ pub fn state_json_v2(next_project_id: u64, projects: &[(u64, &str, &str, bool, b
     text
 }
 
-/// A version-3 `state.json` with no sessions, as this build writes it for projects alone.
+/// A version-4 `state.json` with no sessions, as this build writes it for projects alone.
 /// Each project is `(id, name, path, repository, folded)`.
 pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
-    state_json_v3(next_project_id, projects, 1, &[])
+    state_json_v4(next_project_id, projects, 1, &[])
 }
 
 /// The state directory the binary resolves for `env`; the launch environment sets no `XDG_STATE_HOME`.
@@ -647,6 +653,7 @@ pub fn working_sessions(project: u64, working: u64) -> SessionList {
             name: format!("session-{id}"),
             tool: ToolId::ClaudeCode,
             isolated: false,
+            workspace: None,
             handle: Handle::of(SessionId(id)),
             status: SessionStatus::Working,
             created_at: 1_797_239_287,
@@ -1091,4 +1098,614 @@ pub fn seed_sessions(
         env,
         &state_json_v3(next_project, projects, next_session, sessions),
     );
+}
+
+// ---- isolated-workspace helpers (004): real git repositories, the recording git shim, saved state v4 ----
+
+/// A repository `<parent>/<name>` with `commits` commits (none when 0), each changing `file.txt`.
+/// Pass the `TempDir` that is the project's parent, so `<name>-oxherd` is removed with it.
+/// The commits take their identity from `-c` options, never from the host configuration.
+pub fn git_repo(parent: &TempDir, name: &str, commits: usize) -> PathBuf {
+    let dir = parent.path().join(name);
+    fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q"]);
+    for number in 1..=commits {
+        fs::write(dir.join("file.txt"), format!("commit {number}\n")).unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", &format!("commit {number}")]);
+    }
+    dir
+}
+
+/// The full object id `HEAD` of `dir` resolves to.
+pub fn git_head(dir: &Path) -> String {
+    git_output(dir, &["rev-parse", "HEAD"]).trim().to_string()
+}
+
+/// A lightweight tag `name` on the `HEAD` of `dir`.
+pub fn git_tag(dir: &Path, name: &str) {
+    git(dir, &["tag", name]);
+}
+
+/// A remote-tracking ref `refs/remotes/origin/<name>` on the `HEAD` of `dir`, without a remote.
+pub fn git_remote_ref(dir: &Path, name: &str) {
+    git(
+        dir,
+        &["update-ref", &format!("refs/remotes/origin/{name}"), "HEAD"],
+    );
+}
+
+/// Detaches `HEAD` in `dir`, makes one empty commit there, and returns its object id.
+pub fn git_detached_commit(dir: &Path) -> String {
+    git(dir, &["checkout", "-q", "--detach"]);
+    git(dir, &["commit", "-q", "--allow-empty", "-m", "detached"]);
+    git_head(dir)
+}
+
+/// A second worktree of `repo` at `dir` with the existing `branch` checked out, even when a
+/// worktree already has it (`--force`), so a test can make a branch "checked out elsewhere".
+pub fn git_second_worktree(repo: &Path, dir: &Path, branch: &str) {
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--force",
+            dir.to_str().unwrap(),
+            branch,
+        ],
+    );
+}
+
+/// What a test compares before and after a refused or rolled-back operation: every ref, the
+/// registered worktrees, and every file under the project's parent folder. The commands run
+/// without the git shim, so they leave no trace in its log.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RepoSnapshot {
+    refs: String,
+    worktrees: String,
+    parent: DirSnapshot,
+}
+
+pub fn repo_snapshot(project: &Path) -> RepoSnapshot {
+    let mut parent = snapshot_dir(project.parent().unwrap());
+    // Deleting a branch makes git write `packed-refs` with its header line only. It holds no ref,
+    // so a repository that has one is the repository that has none: `refs` above is what counts.
+    let packed = PathBuf::from(project.file_name().unwrap()).join(".git/packed-refs");
+    let header_only = matches!(
+        parent.get(&packed),
+        Some(EntrySnapshot::File { bytes, .. })
+            if String::from_utf8_lossy(bytes).lines().all(|line| line.starts_with('#'))
+    );
+    if header_only {
+        parent.remove(&packed);
+    }
+    RepoSnapshot {
+        refs: git_output(project, &["for-each-ref"]),
+        worktrees: git_output(project, &["worktree", "list", "--porcelain"]),
+        parent,
+    }
+}
+
+/// The shim written by [`install_git_shim`]; `@LOG@` and `@REAL_GIT@` are filled in. It logs one
+/// line per call: every argument followed by a tab. The subcommand is the first argument that is
+/// not an option and not the value of `-C` / `-c`; `OXHERD_TEST_GIT_FAIL` names a subcommand
+/// (`branch`) or a subcommand and its first argument (`worktree add`).
+const GIT_SHIM: &str = r#"#!/bin/sh
+LOG=@LOG@
+tab=$(printf '\t')
+line=
+for arg in "$@"; do line="$line$arg$tab"; done
+printf '%s\n' "$line" >> "$LOG"
+sub=
+next=
+skip=0
+for arg in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  case "$arg" in
+    -C|-c) skip=1 ;;
+    -*) ;;
+    *) if [ -z "$sub" ]; then sub=$arg; elif [ -z "$next" ]; then next=$arg; fi ;;
+  esac
+done
+if [ -n "$OXHERD_TEST_GIT_FAIL" ]; then
+  if [ "$OXHERD_TEST_GIT_FAIL" = "$sub" ] || [ "$OXHERD_TEST_GIT_FAIL" = "$sub $next" ]; then
+    echo 'fatal: could not write: No space left on device' >&2
+    exit 128
+  fi
+fi
+exec @REAL_GIT@ "$@"
+"#;
+
+/// Writes a recording `git` into `dir` and returns the path of its log, `<dir>/git.log`. Put `dir`
+/// first on the `PATH` the binary runs with. The real git is the first `git` on this process's
+/// `PATH` that is not in `dir`.
+pub fn install_git_shim(dir: &Path) -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let real = std::env::split_paths(&path)
+        .filter(|candidate| candidate != dir)
+        .map(|candidate| candidate.join("git"))
+        .find(|candidate| {
+            fs::metadata(candidate)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+        .expect("a real git on PATH");
+    let log = dir.join("git.log");
+    let script = GIT_SHIM
+        .replace("@LOG@", &sh_quote(&log.to_string_lossy()))
+        .replace("@REAL_GIT@", &sh_quote(&real.to_string_lossy()));
+    let shim = dir.join("git");
+    serialized(|| {
+        fs::write(&shim, script).unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    });
+    log
+}
+
+/// Every call the shim logged, as its arguments. A missing log means no call.
+pub fn git_log_calls(log: &Path) -> Vec<Vec<String>> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            line.split('\t')
+                .filter(|arg| !arg.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .collect()
+}
+
+/// The subcommand of a logged call and the argument after it, found as the shim does.
+fn git_subcommand(args: &[String]) -> (String, String) {
+    let mut words = Vec::new();
+    let mut skip = false;
+    for arg in args {
+        if skip {
+            skip = false;
+        } else if arg == "-C" || arg == "-c" {
+            skip = true;
+        } else if !arg.starts_with('-') {
+            words.push(arg.clone());
+        }
+    }
+    let mut words = words.into_iter();
+    (
+        words.next().unwrap_or_default(),
+        words.next().unwrap_or_default(),
+    )
+}
+
+/// Panics unless every logged call is one of the ten `GitOp` rows of contracts/git-gateway.md
+/// (SC-007): `rev-parse`, `for-each-ref`, `worktree list|add|remove`, `status`, `rev-list`, `branch`.
+pub fn assert_git_log_allowed(log: &Path) {
+    for args in git_log_calls(log) {
+        let (subcommand, next) = git_subcommand(&args);
+        let allowed = match subcommand.as_str() {
+            "rev-parse" | "for-each-ref" | "status" | "rev-list" | "branch" => true,
+            "worktree" => matches!(next.as_str(), "list" | "add" | "remove"),
+            _ => false,
+        };
+        assert!(allowed, "git call outside the allowed set: {args:?}");
+    }
+}
+
+#[derive(Serialize)]
+struct StateFileV4<'a> {
+    version: u32,
+    next_project_id: u64,
+    projects: Vec<StateProject<'a>>,
+    next_session_id: u64,
+    sessions: Vec<StateSessionV4<'a>>,
+}
+
+#[derive(Serialize)]
+struct StateSessionV4<'a> {
+    id: u64,
+    project_id: u64,
+    name: &'a str,
+    tool: &'a str,
+    isolated: bool,
+    workspace: Option<&'a WorkspaceRow>,
+    handle: String,
+    status: &'a str,
+    created_at: u64,
+}
+
+/// The `workspace` object of a session in `state.json` version 4.
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceRow {
+    pub path: String,
+    pub branch: String,
+    pub base: String,
+    pub removed: bool,
+}
+
+/// A version-4 `state.json` in the format of contracts/state-store.md: pretty, trailing newline.
+/// Each project is `(id, name, path, repository, folded)`; each session is
+/// `(id, project_id, name, status, workspace)` with tool `claude`, `isolated` true exactly when
+/// `workspace` is set, handle `oxherd-<id>` and `created_at` `1797239287 + id`.
+pub fn state_json_v4(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[(u64, u64, &str, &str, Option<WorkspaceRow>)],
+) -> String {
+    let file = StateFileV4 {
+        version: 4,
+        next_project_id,
+        projects: projects
+            .iter()
+            .map(|&(id, name, path, repository, folded)| StateProject {
+                id,
+                name,
+                path,
+                repository,
+                folded,
+            })
+            .collect(),
+        next_session_id,
+        sessions: sessions
+            .iter()
+            .map(|(id, project_id, name, status, workspace)| StateSessionV4 {
+                id: *id,
+                project_id: *project_id,
+                name,
+                tool: "claude",
+                isolated: workspace.is_some(),
+                workspace: workspace.as_ref(),
+                handle: format!("oxherd-{id}"),
+                status,
+                created_at: 1_797_239_287 + id,
+            })
+            .collect(),
+    };
+    let mut text = serde_json::to_string_pretty(&file).unwrap();
+    text.push('\n');
+    text
+}
+
+/// Seeds a version-4 state holding project 1 (`project`, a repository) and isolated session 1
+/// named `name` with `status`, and creates its workspace with git: the branch `oxherd/<name>` at
+/// `HEAD` and the worktree `<parent>/<project folder>-oxherd/<name>`. Returns the saved row.
+/// A test that needs the folder gone removes it afterwards.
+pub fn seed_isolated_session(
+    env: &TempEnv,
+    project: &Path,
+    name: &str,
+    status: &str,
+) -> WorkspaceRow {
+    let folder = project.file_name().unwrap().to_string_lossy().into_owned();
+    let root = project.parent().unwrap().join(format!("{folder}-oxherd"));
+    let row = WorkspaceRow {
+        path: root.join(name).to_string_lossy().into_owned(),
+        branch: format!("oxherd/{name}"),
+        base: git_head(project),
+        removed: false,
+    };
+    fs::create_dir_all(&root).unwrap();
+    git(project, &["branch", "--no-track", &row.branch, &row.base]);
+    git(project, &["worktree", "add", "-q", &row.path, &row.branch]);
+    let path = project.to_string_lossy();
+    seed_state(
+        env,
+        &state_json_v4(
+            2,
+            &[(1, &folder, &path, true, false)],
+            2,
+            &[(1, 1, name, status, Some(row.clone()))],
+        ),
+    );
+    row
+}
+
+// ---- the isolated-workspace rig (004): one real repository, a real throwaway host, fake agents ----
+
+/// The kind of project folder an [`IsolatedRig`] registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectKind {
+    /// The top folder of a repository with one commit.
+    Repository,
+    /// A repository with no commits yet.
+    NoCommits,
+    /// A folder that is not in a repository.
+    PlainDir,
+    /// A folder inside a repository, not its top folder.
+    Subdirectory,
+}
+
+/// Whether the launch `PATH` of an [`IsolatedRig`] holds git.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitOnPath {
+    Yes,
+    No,
+}
+
+/// Links to the only tools a launch without git needs into `dir`: tmux for the host and `sleep`
+/// for the fake agents. Every other system directory is left off that `PATH`.
+fn install_tools_without_git(dir: &Path) {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for tool in ["tmux", "sleep"] {
+        let real = std::env::split_paths(&path)
+            .map(|candidate| candidate.join(tool))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| panic!("{tool} is not installed on PATH"));
+        symlink(real, dir.join(tool)).unwrap();
+    }
+}
+
+/// One project `api` that is a real git repository whose parent is a temp folder, a real throwaway
+/// tmux host on its own socket, a recording `git` shim first on the launch `PATH`, fake agents,
+/// and a launched main screen. Fields drop in order: the launch first, then the host guard (which
+/// kills every agent), then the directories.
+pub struct IsolatedRig {
+    pub launched: Launched,
+    pub guard: HostGuard,
+    pub agents: FakeAgentDir,
+    pub env: TempEnv,
+    pub shim: TempDir,
+    pub parent: TempDir,
+    pub project: PathBuf,
+    pub git_log: PathBuf,
+}
+
+impl IsolatedRig {
+    /// A repository with one commit and the default timing.
+    pub fn new() -> Self {
+        Self::build(&[], &[], oxherd::sessions::stop::SessionTiming::default())
+    }
+
+    /// `extra_files` are committed too (`(relative path, content)`); `agent_env` is added to the
+    /// launch environment snapshot, so it reaches both the agents and (minus the names git
+    /// scrubs) git.
+    pub fn build(
+        extra_files: &[(&str, &str)],
+        agent_env: &[(OsString, OsString)],
+        timing: oxherd::sessions::stop::SessionTiming,
+    ) -> Self {
+        Self::assemble(
+            ProjectKind::Repository,
+            GitOnPath::Yes,
+            extra_files,
+            agent_env,
+            timing,
+        )
+    }
+
+    /// A project of `kind`, with git on the launch `PATH` or not, and the default timing.
+    pub fn with_project(kind: ProjectKind, on_path: GitOnPath) -> Self {
+        Self::assemble(
+            kind,
+            on_path,
+            &[],
+            &[],
+            oxherd::sessions::stop::SessionTiming::default(),
+        )
+    }
+
+    fn assemble(
+        kind: ProjectKind,
+        on_path: GitOnPath,
+        extra_files: &[(&str, &str)],
+        agent_env: &[(OsString, OsString)],
+        timing: oxherd::sessions::stop::SessionTiming,
+    ) -> Self {
+        let env = TempEnv::new();
+        let agents = FakeAgentDir::new();
+        let guard = HostGuard::new();
+        let parent = tempfile::tempdir().unwrap();
+        let project = match kind {
+            ProjectKind::Repository => canonical(&git_repo(&parent, "api", 1)),
+            ProjectKind::NoCommits => canonical(&git_repo(&parent, "api", 0)),
+            ProjectKind::PlainDir => {
+                let dir = parent.path().join("api");
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("file.txt"), "plain\n").unwrap();
+                canonical(&dir)
+            }
+            ProjectKind::Subdirectory => {
+                let top = git_repo(&parent, "api", 1);
+                let dir = top.join("service");
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("file.txt"), "service\n").unwrap();
+                git(&top, &["add", "-A"]);
+                git(&top, &["commit", "-q", "-m", "service"]);
+                canonical(&dir)
+            }
+        };
+        for (relative, content) in extra_files {
+            fs::write(project.join(relative), content).unwrap();
+        }
+        if !extra_files.is_empty() {
+            git(&project, &["add", "-A"]);
+            git(&project, &["commit", "-q", "-m", "extra"]);
+        }
+        let shim = tempfile::Builder::new()
+            .prefix("oxherd-git-shim-")
+            .tempdir()
+            .unwrap();
+        let git_log = match on_path {
+            GitOnPath::Yes => install_git_shim(shim.path()),
+            GitOnPath::No => {
+                install_tools_without_git(shim.path());
+                shim.path().join("git.log")
+            }
+        };
+        let repository = kind != ProjectKind::PlainDir;
+        seed_sessions(
+            &env,
+            &[(1, "api", project.to_str().unwrap(), repository, false)],
+            &[],
+        );
+        let launched = Self::launch(&env, &guard, &agents, &shim, on_path, agent_env, timing);
+        Self {
+            launched,
+            guard,
+            agents,
+            env,
+            shim,
+            parent,
+            project,
+            git_log,
+        }
+    }
+
+    /// `PATH` of the launch and of the agents: the git shim, the fake agents, the directory holding
+    /// tmux, then the system directories. Without git: the fake agents and the shim directory,
+    /// which then holds only links to tmux and `sleep` (see [`install_tools_without_git`]).
+    fn path(agents: &FakeAgentDir, shim: &TempDir, on_path: GitOnPath) -> OsString {
+        let mut dirs = vec![shim.path().to_path_buf(), agents.path().to_path_buf()];
+        if on_path == GitOnPath::Yes {
+            dirs.extend(real_tmux().parent().map(Path::to_path_buf));
+            dirs.extend([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+        }
+        std::env::join_paths(dirs).unwrap()
+    }
+
+    fn launch(
+        env: &TempEnv,
+        guard: &HostGuard,
+        agents: &FakeAgentDir,
+        shim: &TempDir,
+        on_path: GitOnPath,
+        agent_env: &[(OsString, OsString)],
+        timing: oxherd::sessions::stop::SessionTiming,
+    ) -> Launched {
+        let path = Self::path(agents, shim, on_path);
+        let mut launch = launch_env(env, &env.home());
+        launch.path = Some(path.clone());
+        launch.agent_env = vec![
+            (OsString::from("PATH"), path),
+            (OsString::from("HOME"), env.home_value()),
+            // tmux prints the tabs of its listing as `_` to a client with no UTF-8 locale.
+            (OsString::from("LANG"), OsString::from("C.UTF-8")),
+        ];
+        launch.agent_env.extend(agent_env.iter().cloned());
+        let deps = LaunchDeps {
+            terminal: Box::new(FixedTerminalProbe::INTERACTIVE),
+            socket_name: guard.socket().to_string(),
+            timing,
+            ..LaunchDeps::default()
+        };
+        serialized(|| run_launch(&launch, &deps)).unwrap()
+    }
+
+    /// `<parent>/api-oxherd/<name>`.
+    pub fn workspace_path(&self, name: &str) -> PathBuf {
+        self.parent.path().join("api-oxherd").join(name)
+    }
+
+    /// A key press, with process spawns (git, tmux) serialized against script writes in other
+    /// test threads.
+    pub fn press_char(&mut self, c: char) {
+        serialized(|| {
+            self.launched
+                .app
+                .handle_event(&key(c), &mut self.launched.services);
+        });
+    }
+
+    pub fn press_code(&mut self, code: KeyCode) {
+        serialized(|| {
+            self.launched.app.handle_event(
+                &press(code, KeyModifiers::NONE),
+                &mut self.launched.services,
+            );
+        });
+    }
+
+    pub fn confirm(&mut self) {
+        self.press_code(KeyCode::Enter);
+    }
+
+    /// `n`, then Enter: a session with the proposed name and the switch as the form offers it.
+    pub fn create_default(&mut self) {
+        self.press_char('n');
+        self.confirm();
+    }
+
+    pub fn screen(&mut self, width: u16, height: u16) -> Vec<String> {
+        render_lines(
+            &mut self.launched.app,
+            &self.launched.services,
+            width,
+            height,
+        )
+    }
+
+    /// The saved state as JSON.
+    pub fn state(&self) -> serde_json::Value {
+        serde_json::from_slice(&read_state(&self.env)).unwrap()
+    }
+
+    /// Replaces the fake `claude` with `body` (a shell script body).
+    pub fn write_agent(&self, body: &str) {
+        let path = self.agents.claude();
+        serialized(|| {
+            fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        });
+    }
+
+    /// Runs the loop's ticks until `done` holds: each pass moves the app on by the real timer.
+    pub fn tick_until(&mut self, what: &str, mut done: impl FnMut(&App) -> bool) {
+        wait_until(what, || {
+            let now = self.launched.services.timer.now();
+            serialized(|| self.launched.app.tick(now, &mut self.launched.services));
+            done(&self.launched.app)
+        });
+    }
+}
+
+impl IsolatedRig {
+    /// Panics on residue (SC-008): a `*-oxherd` folder outside the project's temp parent, an entry
+    /// in that parent beyond the project and its workspaces folder, or a shim log outside the shim's
+    /// own `TempDir`.
+    pub fn assert_no_residue(&self) {
+        let parent = self.parent.path();
+        if let Some(outside) = parent.parent() {
+            assert!(
+                !outside.join("api-oxherd").exists(),
+                "a workspaces folder was left outside the project's temp parent: {:?}",
+                outside.join("api-oxherd")
+            );
+        }
+        let mut entries: Vec<String> = fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert!(
+            entries
+                .iter()
+                .all(|name| name == "api" || name.to_lowercase() == "api-oxherd"),
+            "the project's temp parent holds more than the project and its workspaces: {entries:?}"
+        );
+        assert!(
+            self.git_log.starts_with(self.shim.path()),
+            "the git shim logs outside its own TempDir: {:?}",
+            self.git_log
+        );
+        assert!(
+            !self.project.join("git.log").exists() && !parent.join("git.log").exists(),
+            "the git shim wrote its log next to the project"
+        );
+    }
+}
+
+impl Drop for IsolatedRig {
+    /// Runs before the fields drop, so the folders are still there to look at. A check while
+    /// unwinding would hide the first failure.
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            self.assert_no_residue();
+        }
+    }
+}
+
+impl Default for IsolatedRig {
+    fn default() -> Self {
+        Self::new()
+    }
 }

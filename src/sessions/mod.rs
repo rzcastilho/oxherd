@@ -6,6 +6,7 @@ pub mod stop;
 use crate::projects::ProjectId;
 use crate::session_counts::{SessionCounts, StatusCounts};
 use crate::session_host::{AgentState, Handle, Liveness};
+use crate::workspace::Workspace;
 
 /// Stable identifier of a session (data-model.md `Session.id`). Allocated from
 /// [`SessionList::next_id`], never 0, never reused.
@@ -78,14 +79,38 @@ pub struct Session {
     pub name: String,
     /// `Session.tool`.
     pub tool: ToolId,
-    /// `Session.isolated`: always `false` in this version.
+    /// `Session.isolated`: `true` iff `workspace` is set (data-model.md `Session.isolated`).
     pub isolated: bool,
+    /// `Session.workspace`: the isolated copy of the project, when the session has one
+    /// (data-model.md `Session.workspace`).
+    pub workspace: Option<Workspace>,
     /// `Session.handle`: always `oxherd-<id>`.
     pub handle: Handle,
     /// `Session.status`.
     pub status: SessionStatus,
     /// `Session.created_at`: seconds since the Unix epoch, from the injected clock.
     pub created_at: u64,
+}
+
+/// Where a session runs, as its row shows it (data-model.md "Display location").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Location<'a> {
+    /// The project directory (no workspace).
+    ProjectDir,
+    /// The branch of a workspace that is still there.
+    Branch(&'a str),
+    /// A workspace that was removed automatically.
+    Removed,
+}
+
+impl Session {
+    pub fn location(&self) -> Location<'_> {
+        match &self.workspace {
+            None => Location::ProjectDir,
+            Some(workspace) if workspace.removed => Location::Removed,
+            Some(workspace) => Location::Branch(&workspace.branch),
+        }
+    }
 }
 
 /// The sessions in order of creation (all projects mixed). Every operation returns a new list;
@@ -130,6 +155,21 @@ impl SessionList {
         next
     }
 
+    /// The list with the workspace of session `id` marked removed (FR-012); any other id, and a
+    /// session without a workspace, is left as it is.
+    pub fn with_workspace_removed(&self, id: SessionId) -> Self {
+        let mut next = self.clone();
+        if let Some(workspace) = next
+            .sessions
+            .iter_mut()
+            .filter(|session| session.id == id)
+            .find_map(|session| session.workspace.as_mut())
+        {
+            workspace.removed = true;
+        }
+        next
+    }
+
     /// The list without session `id`; the others keep their order and `next_id` stays.
     pub fn without(&self, id: SessionId) -> Self {
         let mut next = self.clone();
@@ -160,6 +200,13 @@ impl SessionList {
     pub fn has_live_in(&self, project: ProjectId) -> bool {
         self.in_project(project)
             .any(|session| session.status != SessionStatus::Exited)
+    }
+
+    /// Whether `project` has a session that is not Exited and runs in the project directory (the
+    /// shared-files warning, FR-004): isolated sessions do not share files with a new one.
+    pub fn shares_project_dir(&self, project: ProjectId) -> bool {
+        self.in_project(project)
+            .any(|session| session.status != SessionStatus::Exited && session.workspace.is_none())
     }
 
     /// Every session of `project`, Exited included (the remove gate of 002).
@@ -207,6 +254,7 @@ impl SessionCounts for SessionList {
 mod tests {
     use super::*;
     use crate::session_host::{HostFailure, PaneInfo};
+    use crate::workspace::ObjectId;
     use std::collections::BTreeMap;
 
     const API: ProjectId = ProjectId(1);
@@ -219,10 +267,28 @@ mod tests {
             name: format!("s{id}"),
             tool: ToolId::ClaudeCode,
             isolated: false,
+            workspace: None,
             handle: Handle::of(SessionId(id)),
             status,
             created_at: 1_797_239_287,
         }
+    }
+
+    fn workspace(name: &str, removed: bool) -> Workspace {
+        Workspace {
+            path: format!("/w/api-oxherd/{name}").into(),
+            branch: format!("oxherd/{name}"),
+            base: ObjectId::parse(&"a".repeat(40)).unwrap(),
+            removed,
+        }
+    }
+
+    /// `session(..)` with a workspace named after it.
+    fn isolated(id: u64, project: ProjectId, status: SessionStatus) -> Session {
+        let mut session = session(id, project, status);
+        session.isolated = true;
+        session.workspace = Some(workspace(&session.name, false));
+        session
     }
 
     fn list(sessions: &[(u64, ProjectId, SessionStatus)]) -> SessionList {
@@ -461,5 +527,59 @@ mod tests {
             list.first_free_id(|id| matches!(id.0, 3 | 4 | 6)),
             SessionId(5)
         );
+    }
+
+    #[test]
+    fn location_is_the_project_dir_a_branch_or_removed() {
+        let plain = session(1, API, SessionStatus::Working);
+        assert_eq!(plain.location(), Location::ProjectDir);
+        let mut with = isolated(2, API, SessionStatus::Working);
+        assert_eq!(with.location(), Location::Branch("oxherd/s2"));
+        with.workspace = Some(workspace("s2", true));
+        assert_eq!(with.location(), Location::Removed);
+    }
+
+    #[test]
+    fn with_workspace_removed_touches_only_the_named_session_and_keeps_every_other_field() {
+        let list = SessionList::default()
+            .with_added(isolated(1, API, SessionStatus::Working))
+            .with_added(isolated(2, API, SessionStatus::Exited))
+            .with_added(session(3, API, SessionStatus::Working));
+        let next = list.with_workspace_removed(SessionId(2));
+        assert_eq!(next.sessions[0], list.sessions[0]);
+        assert_eq!(next.sessions[2], list.sessions[2]);
+        let mut expected = list.sessions[1].clone();
+        if let Some(workspace) = expected.workspace.as_mut() {
+            workspace.removed = true;
+        }
+        assert_eq!(next.sessions[1], expected);
+        assert_eq!(next.next_id, list.next_id);
+        assert_eq!(list.with_workspace_removed(SessionId(9)), list);
+        // A session without a workspace has nothing to mark.
+        assert_eq!(list.with_workspace_removed(SessionId(3)), list);
+    }
+
+    #[test]
+    fn shares_project_dir_ignores_isolated_and_exited_sessions() {
+        let list = SessionList::default()
+            .with_added(isolated(1, API, SessionStatus::Working))
+            .with_added(session(2, API, SessionStatus::Exited))
+            .with_added(session(3, NOTES, SessionStatus::Working));
+        assert!(!list.shares_project_dir(API));
+        assert!(list.shares_project_dir(NOTES));
+        assert!(!list.shares_project_dir(ProjectId(9)));
+        assert!(
+            list.with_added(session(4, API, SessionStatus::Working))
+                .shares_project_dir(API)
+        );
+    }
+
+    #[test]
+    fn live_count_counts_isolated_sessions() {
+        let list = SessionList::default()
+            .with_added(isolated(1, API, SessionStatus::Working))
+            .with_added(session(2, API, SessionStatus::Working))
+            .with_added(isolated(3, API, SessionStatus::Exited));
+        assert_eq!(list.live_count(), 2);
     }
 }

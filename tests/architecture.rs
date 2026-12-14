@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-//! Source-level architecture guards (R-13, R-18). They read `src/` and `Cargo.toml` as text and
+//! Source-level architecture guards (R-13, R-18, W-01, W-14, W-17). They read `src/` and `Cargo.toml` as text and
 //! ignore `//` comments, so a doc line may name a forbidden item without tripping a guard.
 
 use std::fs;
@@ -115,6 +115,43 @@ fn tmux_is_named_only_under_session_host() {
 }
 
 #[test]
+fn git_is_named_only_under_workspace() {
+    assert_only_under("\"git\"", "workspace");
+}
+
+/// Git subcommands that no flow may run (FR-019, git-gateway.md "Forbidden in every flow").
+const FORBIDDEN_GIT_OPS: [&str; 12] = [
+    "commit",
+    "merge",
+    "rebase",
+    "push",
+    "pull",
+    "fetch",
+    "stash",
+    "reset",
+    "prune",
+    "clean",
+    "checkout",
+    "submodule",
+];
+
+#[test]
+fn workspace_never_names_forbidden_git_ops() {
+    for (rel, code) in production_sources() {
+        if !is_under(&rel, "workspace") {
+            continue;
+        }
+        for op in FORBIDDEN_GIT_OPS {
+            let literal = format!("\"{op}\"");
+            assert!(
+                !code.contains(&literal),
+                "`{literal}` must not appear in src/{rel}"
+            );
+        }
+    }
+}
+
+#[test]
 fn no_network_code_in_src() {
     for forbidden in ["std::net", "TcpListener", "UdpSocket", "UnixListener"] {
         let found = files_containing(forbidden);
@@ -155,17 +192,17 @@ fn no_unsafe_in_src() {
 }
 
 #[test]
-fn files_are_deleted_only_under_src_store() {
+fn files_are_deleted_only_under_src_store_and_workspace_fs() {
     for call in ["remove_file", "remove_dir_all", "remove_dir"] {
         let found: Vec<String> = production_sources()
             .into_iter()
             .filter(|(_, code)| contains_word(code, call))
             .map(|(rel, _)| rel)
-            .filter(|rel| !rel.starts_with("store/"))
+            .filter(|rel| !rel.starts_with("store/") && rel != "workspace/fs.rs")
             .collect();
         assert!(
             found.is_empty(),
-            "`{call}` may appear only under src/store/, found in: {found:?}"
+            "`{call}` may appear only under src/store/ and in src/workspace/fs.rs, found in: {found:?}"
         );
     }
 }

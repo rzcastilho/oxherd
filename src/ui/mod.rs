@@ -8,7 +8,7 @@ pub mod terminal;
 #[cfg(test)]
 pub(crate) mod testing;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -35,8 +35,12 @@ use crate::sessions::name::{propose_name, validate_session_name};
 use crate::sessions::stop::{SessionTiming, StopStep, StopThen, Stopping, step};
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::store::{DamagedCopy, SaveError, SavedState, StateLocation, StateSink};
+use crate::workspace::{
+    Availability, CreateError, CreatePlan, Inspection, Remaining, RemovalReport, RollbackReport,
+    Workspace, WorkspaceGateway,
+};
 
-use self::form::{SessionForm, ToolChoice};
+use self::form::{FormFocus, FormIsolation, SessionForm, ToolChoice};
 use self::input::TextInput;
 use self::keys::{Action, KeyBindings, is_force_quit};
 use self::terminal::{CrosstermControl, NoScreen, Screen, TerminalSession};
@@ -237,6 +241,61 @@ impl Notice {
         Self::state_write(with_os_lines(summary, source))
     }
 
+    /// M-W-AUTO-REMAINS: the agent ended before it changed anything, but removing its workspace
+    /// failed in part. `report` holds what is still on disk and git's or the OS's text for each.
+    pub fn workspace_auto_remains(name: &str, report: &RemovalReport) -> Self {
+        let summary = format!(
+            "The agent in \"{name}\" ended before it changed anything, but its workspace could not be removed. Still on disk: {}. The session is Exited; press X to delete it.",
+            remaining_items(&report.remaining),
+        );
+        let mut lines = vec![summary];
+        lines.extend(remaining_detail_lines(&report.remaining));
+        Self::session(lines)
+    }
+
+    /// M-W-REMAINS, M-W-GONE-BRANCH, or M-W-GONE-ALL: what a Delete found or left of the
+    /// workspace of `name`. `None` when everything was present and removed, which says nothing.
+    pub fn workspace_deleted(
+        name: &str,
+        workspace: &Workspace,
+        report: &RemovalReport,
+    ) -> Option<Self> {
+        let target = workspace.path.display();
+        let branch = &workspace.branch;
+        let registration = if report.stale_registration_removed {
+            "the stale registration and "
+        } else {
+            ""
+        };
+        if !report.remaining.is_empty() {
+            let summary = format!(
+                "Deleted \"{name}\", but part of its workspace could not be removed. Still on disk: {}. Nothing else was changed. Remove them yourself when you no longer need them.",
+                remaining_items(&report.remaining),
+            );
+            let mut lines = vec![summary];
+            lines.extend(remaining_detail_lines(&report.remaining));
+            return Some(Self::session(lines));
+        }
+        if !report.folder_already_gone {
+            return None;
+        }
+        let summary = if report.branch_already_gone {
+            let registration = if report.stale_registration_removed {
+                "; removed the stale registration"
+            } else {
+                ""
+            };
+            format!(
+                "Deleted \"{name}\". Its workspace folder {target} and branch {branch} were already gone{registration}."
+            )
+        } else {
+            format!(
+                "Deleted \"{name}\". Its workspace folder {target} was already gone; removed {registration}the leftover branch {branch}."
+            )
+        };
+        Some(Self::session(vec![summary]))
+    }
+
     /// M-S-HOST-QUERY: the host could not say which agents run, so no status changed.
     pub fn host_query(failure: &HostFailure) -> Self {
         Self {
@@ -375,6 +434,107 @@ fn rollback_lines(
     lines
 }
 
+/// The items of M-W-REMAINS, comma-separated: `folder <path>` and `branch oxherd/<name>`, with
+/// `(checked out at <path>)` when git named the worktree that holds the branch.
+fn remaining_items(remaining: &[Remaining]) -> String {
+    remaining
+        .iter()
+        .map(|item| match item {
+            Remaining::Folder { path, .. } => format!("folder {}", path.display()),
+            Remaining::Branch {
+                name,
+                checked_out_at: Some(path),
+                ..
+            } => format!("branch {name} (checked out at {})", path.display()),
+            Remaining::Branch { name, .. } => format!("branch {name}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The verbatim text of each failed step, one line per line of it, in the order of `remaining`.
+fn remaining_detail_lines(remaining: &[Remaining]) -> Vec<String> {
+    remaining
+        .iter()
+        .flat_map(|item| match item {
+            Remaining::Folder { detail, .. } | Remaining::Branch { detail, .. } => detail.lines(),
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// A workspace that could not be created (data-model.md "Creation failure"): the form it came
+/// from, and what the dialog of FR-009 says. Transient; never saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateFailure {
+    /// The form as it was confirmed, so `n` can reopen it with the same tool, name, and switch.
+    pub form: SessionForm,
+    /// The session name the workspace was for.
+    pub name: String,
+    /// The `<what failed>` clause.
+    pub what: String,
+    /// The verbatim git or OS text; `None` for a pre-check collision.
+    pub detail: Option<String>,
+    /// What undoing the attempt could not remove; empty means the repository is unchanged.
+    pub leftovers: RollbackReport,
+}
+
+impl CreateFailure {
+    fn new(form: &SessionForm, name: &str, error: CreateError) -> Self {
+        let mut form = form.clone();
+        form.errors.clear();
+        Self {
+            form,
+            name: name.to_string(),
+            what: error.what,
+            detail: error.detail,
+            leftovers: error.rollback,
+        }
+    }
+
+    /// M-W-CREATE-FAILED followed by the verbatim text, or M-W-ROLLBACK followed by the verbatim
+    /// text of each undo step that failed.
+    pub fn lines(&self) -> Vec<String> {
+        let name = &self.name;
+        let what = &self.what;
+        if self.leftovers.is_clean() {
+            let summary = format!(
+                "Could not create an isolated workspace for \"{name}\": {what}. Nothing was created and the repository is unchanged."
+            );
+            return match &self.detail {
+                Some(detail) => with_detail_lines(summary, detail),
+                None => vec![summary],
+            };
+        }
+        let mut lines = vec![format!(
+            "Could not create an isolated workspace for \"{name}\": {what}. Undoing the attempt also failed; these remain: {}. Remove them yourself, or press n or p to continue without them.",
+            remaining_items(&self.leftovers.remaining),
+        )];
+        lines.extend(remaining_detail_lines(&self.leftovers.remaining));
+        lines
+    }
+}
+
+/// The sentence that ends the summary line of a start that failed after its workspace existed.
+const WORKSPACE_REMOVED_AGAIN: &str = " The isolated workspace was removed again.";
+
+/// `lines` (a 003 start failure) told that its workspace is gone again, or what could not be
+/// undone: the sentence goes at the end of the summary line, the failed steps' text at the end.
+fn with_rollback_outcome(mut lines: Vec<String>, rollback: &RollbackReport) -> Vec<String> {
+    if let Some(summary) = lines.first_mut() {
+        if rollback.is_clean() {
+            summary.push_str(WORKSPACE_REMOVED_AGAIN);
+        } else {
+            summary.push_str(&format!(
+                " The isolated workspace could not be removed again; these remain: {}. Remove them yourself.",
+                remaining_items(&rollback.remaining),
+            ));
+        }
+    }
+    lines.extend(remaining_detail_lines(&rollback.remaining));
+    lines
+}
+
 /// M-NAME-*: why a new display name was refused, naming the name that was kept. Shown inline
 /// under the rename input.
 pub fn name_error_lines(error: NameError, old: &str) -> Vec<String> {
@@ -415,6 +575,55 @@ pub fn confirm_delete_line(name: &str, running: bool) -> String {
     } else {
         format!("Delete \"{name}\"? Files are not touched.")
     }
+}
+
+/// M-W-CONFIRM-CLEAN, or M-W-CONFIRM-CLEAN-RUNNING while the agent still runs: the question shown
+/// when the workspace holds nothing that exists nowhere else.
+pub fn confirm_clean_line(name: &str, running: bool) -> String {
+    let ended_first = if running {
+        " Its agent is still running and will be ended first."
+    } else {
+        ""
+    };
+    format!(
+        "Delete \"{name}\"?{ended_first} Its workspace and branch oxherd/{name} will be removed."
+    )
+}
+
+/// M-W-DIRTY: what would be lost, with the clause of a zero count left out, and the note that
+/// the agent is ended first while it runs.
+pub fn dirty_line(name: &str, changed: u64, unmerged: u64, running: bool) -> String {
+    let counted = |count: u64, one: &str, many: &str| {
+        format!("{count} {}", if count == 1 { one } else { many })
+    };
+    let mut parts = Vec::new();
+    if changed > 0 {
+        parts.push(counted(changed, "changed file", "changed files"));
+    }
+    if unmerged > 0 {
+        parts.push(counted(unmerged, "unmerged commit", "unmerged commits"));
+    }
+    let mut line = format!(
+        "\"{name}\" has {} that exist nowhere else.",
+        parts.join(" and ")
+    );
+    if running {
+        line.push_str(" Its agent is still running and will be ended first.");
+    }
+    line
+}
+
+/// M-W-UNVERIFIED: the workspace could not be checked, so Delete only offers to keep it. `detail`
+/// follows verbatim, one line per line of it.
+pub fn unverified_lines(name: &str, workspace: &Workspace, detail: &str) -> Vec<String> {
+    with_detail_lines(
+        format!(
+            "Could not verify the workspace of \"{name}\", so it will not be deleted. Its folder {} and branch {} are left as they are.",
+            workspace.path.display(),
+            workspace.branch,
+        ),
+        detail,
+    )
 }
 
 /// What an open text input is for.
@@ -479,8 +688,128 @@ pub enum Mode {
     NewSession(SessionForm),
     /// Waiting for `y` to stop the agent of the session; any other key cancels.
     ConfirmStop(SessionId),
-    /// Waiting for `y` to delete the session; any other key cancels.
-    ConfirmDelete(SessionId),
+    /// Waiting for the answer to the delete question of this decision; any key that is not one of
+    /// its answers cancels.
+    ConfirmDelete(DeleteDecision),
+    /// A workspace could not be created: `n` asks for another name, `p` runs in the project
+    /// directory, any other key cancels.
+    CreateFailed(CreateFailure),
+}
+
+/// What Delete asks about one session, from what its workspace holds (data-model.md "Delete
+/// decision"). Transient: never saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteDecision {
+    /// No workspace, or one already removed: the 003 question, no git.
+    Plain { id: SessionId },
+    /// The workspace holds nothing that exists nowhere else (both counts 0).
+    Clean { id: SessionId },
+    /// The workspace holds changed files or commits that exist nowhere else.
+    Dirty {
+        id: SessionId,
+        changed: u64,
+        unmerged: u64,
+    },
+    /// The workspace could not be checked; `detail` is the verbatim text.
+    Unverified { id: SessionId, detail: String },
+}
+
+impl DeleteDecision {
+    pub fn id(&self) -> SessionId {
+        match self {
+            Self::Plain { id }
+            | Self::Clean { id }
+            | Self::Dirty { id, .. }
+            | Self::Unverified { id, .. } => *id,
+        }
+    }
+
+    /// The decision for what `inspection` found; `FolderGone` counts only its commits.
+    fn from_inspection(id: SessionId, inspection: Inspection) -> Self {
+        match inspection {
+            Inspection::Present {
+                changed, unmerged, ..
+            } => Self::counted(id, changed, unmerged),
+            Inspection::FolderGone { unmerged, .. } => Self::counted(id, 0, unmerged),
+            Inspection::Unverified { detail } => Self::Unverified { id, detail },
+        }
+    }
+
+    fn counted(id: SessionId, changed: u64, unmerged: u64) -> Self {
+        if changed == 0 && unmerged == 0 {
+            Self::Clean { id }
+        } else {
+            Self::Dirty {
+                id,
+                changed,
+                unmerged,
+            }
+        }
+    }
+
+    /// What a key answers: `y` for a plain or clean question, `k` and `d` for a dirty one, `k`
+    /// for an unverified one. No modifier acts; every other key cancels.
+    fn intent_for(&self, key: &KeyEvent) -> Option<DeleteIntent> {
+        if !key.modifiers.is_empty() {
+            return None;
+        }
+        let KeyCode::Char(pressed) = key.code else {
+            return None;
+        };
+        let (choice, told_changed, told_unmerged) = match (self, pressed) {
+            (Self::Plain { .. } | Self::Clean { .. }, 'y') => (DeleteChoice::Delete, 0, 0),
+            (
+                Self::Dirty {
+                    changed, unmerged, ..
+                },
+                'd',
+            ) => (DeleteChoice::DeleteEverything, *changed, *unmerged),
+            (
+                Self::Dirty {
+                    changed, unmerged, ..
+                },
+                'k',
+            ) => (DeleteChoice::Keep, *changed, *unmerged),
+            (Self::Unverified { .. }, 'k') => (DeleteChoice::Keep, 0, 0),
+            _ => return None,
+        };
+        Some(DeleteIntent {
+            choice,
+            told_changed,
+            told_unmerged,
+        })
+    }
+
+    /// Whether a new check found more to lose than the user was told, or could not check at all
+    /// (FR-018).
+    fn exceeds(&self, told: &DeleteIntent) -> bool {
+        match self {
+            Self::Plain { .. } | Self::Clean { .. } => false,
+            Self::Dirty {
+                changed, unmerged, ..
+            } => *changed > told.told_changed || *unmerged > told.told_unmerged,
+            Self::Unverified { .. } => true,
+        }
+    }
+}
+
+/// What the user chose in a delete decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteChoice {
+    /// `y`: remove the workspace and branch only when git agrees nothing is lost.
+    Delete,
+    /// `d`: remove them even though work is lost.
+    DeleteEverything,
+    /// `k`: remove the session only; the workspace and branch stay.
+    Keep,
+}
+
+/// A delete choice waiting for the agent to end, with the counts the user was shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteIntent {
+    pub choice: DeleteChoice,
+    pub told_changed: u64,
+    pub told_unmerged: u64,
 }
 
 /// Work the run loop does for the screen, because only it owns the terminal (research S-13).
@@ -518,6 +847,12 @@ pub struct App {
     pub next_poll: Option<Duration>,
     /// What the run loop must do next; taken by the loop.
     pub effect: Option<Effect>,
+    /// Isolated sessions created in this run that no listing has shown alive yet (research W-12).
+    /// Only these can be removed automatically; never saved, so a restart removes nothing.
+    pub unobserved: BTreeSet<SessionId>,
+    /// The delete choices waiting for their agent to end, by session. Dropped, never finished, on
+    /// quit.
+    pub pending_delete: BTreeMap<SessionId, DeleteIntent>,
 }
 
 /// The collaborators the main screen acts through, injected so tests can fake each of them
@@ -537,6 +872,8 @@ pub struct Services {
     pub signals: Box<dyn GroupSignals>,
     /// Looks the session tools up on `PATH` on every call.
     pub tools: ToolLookup,
+    /// The git gateway of isolated workspaces: the only way to create, inspect, and remove them.
+    pub workspaces: Box<dyn WorkspaceGateway>,
     /// Monotonic time of polls and stop deadlines.
     pub timer: Box<dyn PollTimer>,
     /// The time `created_at` is taken from.
@@ -659,18 +996,83 @@ impl App {
 
     /// One liveness query: every stop in progress takes its next step, and every Working session
     /// whose agent ended becomes Exited, all in one write, with no notice (the user is in the list
-    /// and sees the row change). A failed query changes no status and raises the host-query
-    /// notice; a stop counts the agent as still running (research S-11).
+    /// and sees the row change). An isolated session that ended before any listing showed it
+    /// alive and left its workspace untouched has the workspace removed, in the same write
+    /// (research W-12). A failed query changes no status and raises the host-query notice; a stop
+    /// counts the agent as still running (research S-11).
     fn poll_host(&mut self, now: Duration, services: &mut Services) {
         let liveness = services.host.liveness();
         if let Liveness::Unknown(failure) = &liveness {
             self.raise_host_query(failure);
         }
+        let candidates = self.first_observations(&liveness);
         self.advance_stops(now, &liveness, services);
         let ended = self.sessions.ended_by(&liveness);
+        let removed = self.remove_untouched_workspaces(&candidates, &ended, services);
         if !ended.is_empty() {
-            self.mark_exited(&ended, services);
+            self.mark_ended(&ended, &removed, services);
         }
+    }
+
+    /// Settles `unobserved` against one listing: a session shown alive, a session that is being
+    /// stopped (the user saw it run), and a session no longer Working are not unobserved any
+    /// more. What is left and is shown ended is the set whose workspace may be removed; one the
+    /// listing could not speak for stays in `unobserved` for the next listing.
+    fn first_observations(&mut self, liveness: &Liveness) -> Vec<SessionId> {
+        let mut ended = Vec::new();
+        for id in self.unobserved.clone() {
+            let state = self.sessions.get(id).and_then(|session| {
+                (session.status == SessionStatus::Working && !self.stopping.contains_key(&id))
+                    .then(|| liveness.state_of(&session.handle))
+            });
+            match state {
+                Some(AgentState::Unknown) => {}
+                Some(AgentState::Ended) => {
+                    self.unobserved.remove(&id);
+                    ended.push(id);
+                }
+                Some(AgentState::Alive(_)) | None => {
+                    self.unobserved.remove(&id);
+                }
+            }
+        }
+        ended
+    }
+
+    /// FR-012: of `candidates` (isolated sessions whose agent ended before it was seen running),
+    /// the ones in `ended` whose workspace is untouched lose it: worktree, then branch, without
+    /// `--force`. Returns the sessions whose workspace was removed completely; a step that failed
+    /// raises M-W-AUTO-REMAINS and the session keeps its branch on its row.
+    fn remove_untouched_workspaces(
+        &mut self,
+        candidates: &[SessionId],
+        ended: &[SessionId],
+        services: &mut Services,
+    ) -> Vec<SessionId> {
+        let mut removed = Vec::new();
+        for id in candidates.iter().filter(|id| ended.contains(id)) {
+            let Some(session) = self.sessions.get(*id) else {
+                continue;
+            };
+            let Some(workspace) = session.workspace.as_ref().filter(|w| !w.removed) else {
+                continue;
+            };
+            let Some(project) = self.project_path_of(session) else {
+                continue;
+            };
+            let inspection = services.workspaces.inspect(&project, workspace);
+            if !inspection.is_untouched(&workspace.base) {
+                continue;
+            }
+            let report = services.workspaces.remove(&project, workspace, false);
+            if report.remaining.is_empty() {
+                removed.push(*id);
+            } else {
+                self.notices
+                    .push(Notice::workspace_auto_remains(&session.name, &report));
+            }
+        }
+        removed
     }
 
     /// Takes the next step of every stop in progress (research S-11). An ended agent finishes its
@@ -681,6 +1083,7 @@ impl App {
         for stopping in stops {
             let Some(session) = self.sessions.get(stopping.id) else {
                 self.stopping.remove(&stopping.id);
+                self.pending_delete.remove(&stopping.id);
                 continue;
             };
             let name = session.name.clone();
@@ -701,6 +1104,7 @@ impl App {
                         }
                         Err(error) => {
                             self.stopping.remove(&stopping.id);
+                            self.pending_delete.remove(&stopping.id);
                             self.notices
                                 .push(Notice::kill_failed(&name, Some(&error.to_string())));
                         }
@@ -708,6 +1112,7 @@ impl App {
                 }
                 StopStep::Failed => {
                     self.stopping.remove(&stopping.id);
+                    self.pending_delete.remove(&stopping.id);
                     self.notices.push(Notice::kill_failed(&name, None));
                 }
             }
@@ -750,7 +1155,7 @@ impl App {
                     Some(Action::Attach) => self.request_attach(),
                     Some(Action::Stop) => self.request_stop(),
                     Some(Action::Rename) => self.open_rename(),
-                    Some(Action::Remove) => self.request_delete_or_remove(),
+                    Some(Action::Remove) => self.request_delete_or_remove(services),
                     Some(Action::SelectUp) => self.select_previous(),
                     Some(Action::SelectDown) => self.select_next(),
                     Some(Action::Fold) => self.toggle_fold(services),
@@ -783,13 +1188,25 @@ impl App {
                     self.mode = Mode::Browse;
                 }
             }
-            Mode::ConfirmDelete(id) => {
-                let id = *id;
+            Mode::ConfirmDelete(decision) => {
+                let decision = decision.clone();
                 self.dismiss_notices();
-                if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
-                    self.delete_confirmed(id, services);
-                } else {
-                    self.mode = Mode::Browse;
+                match decision.intent_for(key) {
+                    Some(intent) => self.delete_confirmed(decision.id(), intent, services),
+                    None => self.mode = Mode::Browse,
+                }
+            }
+            Mode::CreateFailed(failure) => {
+                let failure = failure.clone();
+                self.dismiss_notices();
+                match key.code {
+                    KeyCode::Char('n') if key.modifiers.is_empty() => {
+                        self.reopen_form(failure.form, services);
+                    }
+                    KeyCode::Char('p') if key.modifiers.is_empty() => {
+                        self.run_in_project_dir(failure.form, services);
+                    }
+                    _ => self.mode = Mode::Browse,
                 }
             }
         }
@@ -799,6 +1216,7 @@ impl App {
     /// is not undone, and nothing more is sent or written (research S-11).
     fn quit(&mut self) {
         self.stopping.clear();
+        self.pending_delete.clear();
         self.should_quit = true;
     }
 
@@ -1075,7 +1493,10 @@ impl App {
     /// `n`: opens the form for the project of the selected row, or says why not: no tool is
     /// installed (FR-002), or the limit is reached (FR-006). With no projects nothing happens.
     fn open_new_session(&mut self, services: &Services) {
-        let Some(project) = self.selected_project().map(|project| project.id) else {
+        let Some((project, path)) = self
+            .selected_project()
+            .map(|project| (project.id, PathBuf::from(&project.path)))
+        else {
             return;
         };
         let tools = tool_choices(services);
@@ -1095,8 +1516,11 @@ impl App {
                 .in_project(project)
                 .map(|session| session.name.as_str()),
         );
-        let shared = self.sessions.has_live_in(project);
-        self.mode = Mode::NewSession(SessionForm::new(project, tools, proposal, shared));
+        let shared = self.sessions.shares_project_dir(project);
+        let isolation = form_isolation(services, &path);
+        self.mode = Mode::NewSession(
+            SessionForm::new(project, tools, proposal, shared).with_isolation(isolation),
+        );
     }
 
     /// A key press while the new-session form is open: `Esc` closes it and writes nothing,
@@ -1147,21 +1571,55 @@ impl App {
                 .push(Notice::session_limit(live, services.limit));
             return;
         }
-        if let Err(lines) = self.start_session(&form, &project, &name, services) {
-            self.show_form_errors(lines);
+        match self.start_session(&form, &project, &name, services) {
+            Ok(()) => {}
+            Err(StartError::Inline(lines)) => self.show_form_errors(lines),
+            Err(StartError::Workspace(error)) => {
+                self.mode = Mode::CreateFailed(CreateFailure::new(&form, &name, error));
+            }
         }
     }
 
-    /// Steps 3 to 8 of S-03: the tool and the directory are checked, the host is asked for a free
-    /// id, the agent is started, and the record is saved. A save that did not commit ends the
-    /// agent again. `Err` carries the inline lines; the form stays open.
+    /// `n` in the creation-failure dialog: the form again with the same tool, name, and switch
+    /// state, focus on the name, and the live check of the project run anew. Nothing is created.
+    fn reopen_form(&mut self, form: SessionForm, services: &Services) {
+        let Some(path) = self
+            .projects
+            .index_of(form.project)
+            .map(|index| PathBuf::from(&self.projects.projects[index].path))
+        else {
+            self.mode = Mode::Browse;
+            return;
+        };
+        let switch = form.isolated;
+        let mut form = form.with_isolation(form_isolation(services, &path));
+        form.isolated = switch && form.isolation_enabled();
+        form.focus = FormFocus::Name;
+        form.errors.clear();
+        form.shared_warning = self.sessions.shares_project_dir(form.project);
+        self.mode = Mode::NewSession(form);
+    }
+
+    /// `p` in the creation-failure dialog: the 003 creation in the project directory with the
+    /// same name and tool. A failure leaves the form open with the switch off and the 003 lines.
+    fn run_in_project_dir(&mut self, mut form: SessionForm, services: &mut Services) {
+        form.isolated = false;
+        form.errors.clear();
+        self.mode = Mode::NewSession(form);
+        self.confirm_session(services);
+    }
+
+    /// Steps 3 to 8 of S-03: the tool and the directory are checked, a workspace is made when the
+    /// switch is on, the host is asked for a free id, the agent is started, and the record is
+    /// saved. A failure after the workspace exists ends the agent again and rolls the workspace
+    /// back. `Err` carries the inline lines; the form stays open.
     fn start_session(
         &mut self,
         form: &SessionForm,
         project: &Project,
         name: &str,
         services: &mut Services,
-    ) -> Result<(), Vec<String>> {
+    ) -> Result<(), StartError> {
         let tool = form.chosen_tool().ok_or_else(|| start_tool_lines(name))?;
         let program = services
             .tools
@@ -1173,11 +1631,65 @@ impl App {
         let dir = Path::new(&project.path);
         match services.dirs.metadata_is_dir(dir) {
             Ok(true) => {}
-            Ok(false) => return Err(no_dir_lines(&project.path, None)),
-            Err(error) => return Err(no_dir_lines(&project.path, Some(&error))),
+            Ok(false) => return Err(no_dir_lines(&project.path, None).into()),
+            Err(error) => return Err(no_dir_lines(&project.path, Some(&error)).into()),
         }
+        // The switch is only ever on while isolation was available when the form opened; the
+        // gateway checks again, so a project that stopped qualifying fails here (FR-002).
+        let made = if form.isolated {
+            let plan = CreatePlan {
+                project: PathBuf::from(&project.path),
+                name: name.to_string(),
+            };
+            let made = services
+                .workspaces
+                .create(&plan)
+                .map_err(StartError::Workspace)?;
+            Some(made)
+        } else {
+            None
+        };
+        let workspace = made.as_ref().map(|(workspace, _)| workspace);
+        match self.start_agent(&tool, program, project, name, workspace, services) {
+            Ok(()) => Ok(()),
+            Err(failure) => Err(StartError::Inline(match made {
+                None => failure.lines,
+                Some((workspace, ledger)) => {
+                    if failure.agent_may_run {
+                        // The agent may still be using the folder: leave it, and say so.
+                        let mut lines = failure.lines;
+                        if let Some(summary) = lines.first_mut() {
+                            summary.push_str(&format!(
+                                " Its isolated workspace {} was left in place.",
+                                workspace.path.display()
+                            ));
+                        }
+                        lines
+                    } else {
+                        let rollback = services.workspaces.rollback(&ledger);
+                        with_rollback_outcome(failure.lines, &rollback)
+                    }
+                }
+            })),
+        }
+    }
+
+    /// Steps 5 to 8 of S-03: the host is asked for a free id, the agent is started in the
+    /// workspace folder (or the project directory), and the record is saved. A save that did not
+    /// commit ends the agent again.
+    fn start_agent(
+        &mut self,
+        tool: &ToolChoice,
+        program: PathBuf,
+        project: &Project,
+        name: &str,
+        workspace: Option<&Workspace>,
+        services: &mut Services,
+    ) -> Result<(), StartFailure> {
         let id = match services.host.liveness() {
-            Liveness::Unknown(failure) => return Err(start_query_lines(name, &failure)),
+            Liveness::Unknown(failure) => {
+                return Err(StartFailure::ended(start_query_lines(name, &failure)));
+            }
             Liveness::NoServer => self.sessions.first_free_id(|_| false),
             Liveness::Listing(panes) => self
                 .sessions
@@ -1187,7 +1699,7 @@ impl App {
         let request = CreateRequest {
             handle: handle.clone(),
             program,
-            dir: PathBuf::from(&project.path),
+            dir: workspace.map_or_else(|| PathBuf::from(&project.path), |w| w.path.clone()),
             size: (services.terminal_size)(),
             hint: hint_text(name, &project.name),
             env_names: services.agent_env_names.clone(),
@@ -1195,13 +1707,14 @@ impl App {
         let created = services
             .host
             .create(&request)
-            .map_err(|failure| start_host_lines(name, &failure))?;
+            .map_err(|failure| StartFailure::ended(start_host_lines(name, &failure)))?;
         let session = Session {
             id,
             project: project.id,
             name: name.to_string(),
             tool: tool.id,
-            isolated: false,
+            isolated: workspace.is_some(),
+            workspace: workspace.cloned(),
             handle: handle.clone(),
             status: SessionStatus::Working,
             created_at: services
@@ -1232,14 +1745,24 @@ impl App {
                         // A host entry that cannot be removed is dead and unrecorded: the next
                         // creation skips its handle (S-02).
                         let _ = services.host.remove(&handle);
-                        start_save_lines(name, &services.location, &error.source)
+                        StartFailure::ended(start_save_lines(
+                            name,
+                            &services.location,
+                            &error.source,
+                        ))
                     }
-                    Err(kill) => rollback_lines(name, &services.location, &kill, &error.source),
+                    Err(kill) => StartFailure {
+                        lines: rollback_lines(name, &services.location, &kill, &error.source),
+                        agent_may_run: true,
+                    },
                 });
             }
         }
         self.projects = projects;
         self.sessions = sessions;
+        if workspace.is_some() {
+            self.unobserved.insert(id);
+        }
         self.selected = Some(Selected::Session(id));
         self.mode = Mode::Browse;
         Ok(())
@@ -1297,29 +1820,49 @@ impl App {
     }
 
     /// `X`: on a session row asks to delete it; on a header it is the project removal of 002.
-    fn request_delete_or_remove(&mut self) {
+    fn request_delete_or_remove(&mut self, services: &mut Services) {
         match self.selected {
-            Some(Selected::Session(id)) => self.request_delete(id),
+            Some(Selected::Session(id)) => self.request_delete(id, services),
             _ => self.request_remove(),
         }
     }
 
-    /// `X` on a session row: asks for confirmation, with the text that says whether the agent
-    /// still runs; a session that is being stopped says so instead.
-    fn request_delete(&mut self, id: SessionId) {
+    /// The directory of the project `session` belongs to.
+    fn project_path_of(&self, session: &Session) -> Option<PathBuf> {
+        self.projects
+            .index_of(session.project)
+            .map(|index| PathBuf::from(&self.projects.projects[index].path))
+    }
+
+    /// `X` on a session row: a session with a workspace is inspected, and the question says what
+    /// would be lost (FR-014, FR-015, FR-023); one without, or whose workspace was removed, asks
+    /// the 003 question without touching git. A session that is being stopped says so instead.
+    fn request_delete(&mut self, id: SessionId, services: &mut Services) {
         if self.refuse_if_stopping() {
             return;
         }
-        if self.sessions.get(id).is_some() {
-            self.mode = Mode::ConfirmDelete(id);
-        }
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let decision = match (
+            session.workspace.as_ref().filter(|w| !w.removed),
+            self.project_path_of(session),
+        ) {
+            (Some(workspace), Some(project)) => DeleteDecision::from_inspection(
+                id,
+                services.workspaces.inspect(&project, workspace),
+            ),
+            _ => DeleteDecision::Plain { id },
+        };
+        self.mode = Mode::ConfirmDelete(decision);
     }
 
-    /// `y` in the delete confirmation: the host is asked first, because the agent may have ended
+    /// An answer in the delete question: the host is asked first, because the agent may have ended
     /// (or, for an Exited row, a leftover may still run). An agent that is gone has its record
-    /// removed at once; a live one gets the hang-up and a stop that ends in the removal; a failed
-    /// query changes nothing. The key leaves the confirmation either way.
-    fn delete_confirmed(&mut self, id: SessionId, services: &mut Services) {
+    /// removed at once; a live one gets the hang-up and a stop that ends in the removal, with
+    /// `intent` kept until then; a failed query changes nothing. The key leaves the question
+    /// either way.
+    fn delete_confirmed(&mut self, id: SessionId, intent: DeleteIntent, services: &mut Services) {
         self.mode = Mode::Browse;
         let Some(session) = self.sessions.get(id) else {
             return;
@@ -1331,7 +1874,10 @@ impl App {
         }
         let liveness = services.host.liveness();
         match liveness.state_of(&session.handle) {
-            AgentState::Ended => self.finish_delete(id, &liveness, services),
+            AgentState::Ended => {
+                self.pending_delete.insert(id, intent);
+                self.finish_delete(id, &liveness, services);
+            }
             AgentState::Unknown => {
                 if let Liveness::Unknown(failure) = &liveness {
                     self.raise_host_query(failure);
@@ -1347,6 +1893,7 @@ impl App {
                         &services.timing,
                         StopThen::Delete,
                     );
+                    self.pending_delete.insert(id, intent);
                     self.stopping.insert(id, stopping);
                 }
                 Err(error) => self
@@ -1356,16 +1903,42 @@ impl App {
         }
     }
 
-    /// The agent of session `id` is gone: its host entry is removed if the listing still shows
-    /// one, then the record is removed with one write, and the next visible row (else the previous
-    /// one) is selected when this row was. A write that fails keeps the record, shown as Exited
-    /// since its agent has ended, and says so.
+    /// The agent of session `id` is gone. A session with a workspace that is being deleted is
+    /// checked again first, and when more would be lost than the user was told (or the check
+    /// fails) the question is asked again and nothing is removed (FR-018). Then the host entry is
+    /// removed if the listing still shows one, the record is removed with one write, and only
+    /// after that the workspace is removed (`force` only for "delete everything"); the next
+    /// visible row (else the previous one) is selected when this row was. A write that fails
+    /// keeps the record, shown as Exited since its agent has ended, says so, and removes nothing.
     fn finish_delete(&mut self, id: SessionId, liveness: &Liveness, services: &mut Services) {
+        let intent = self.pending_delete.remove(&id);
         let Some(session) = self.sessions.get(id) else {
             return;
         };
         let name = session.name.clone();
         let handle = session.handle.clone();
+        let tracked = session
+            .workspace
+            .clone()
+            .filter(|workspace| !workspace.removed)
+            .zip(self.project_path_of(session));
+        // Without a recorded choice nothing is removed from disk.
+        let choice = intent.map_or(DeleteChoice::Keep, |intent| intent.choice);
+        if let (Some((workspace, project)), Some(told)) = (&tracked, intent)
+            && told.choice != DeleteChoice::Keep
+        {
+            let now = DeleteDecision::from_inspection(
+                id,
+                services.workspaces.inspect(project, workspace),
+            );
+            if now.exceeds(&told) {
+                // A form or input the user has open is not replaced; they ask again with X.
+                if self.mode == Mode::Browse {
+                    self.mode = Mode::ConfirmDelete(now);
+                }
+                return;
+            }
+        }
         let shown =
             matches!(liveness, Liveness::Listing(panes) if panes.contains_key(handle.as_str()));
         if shown {
@@ -1394,6 +1967,19 @@ impl App {
                     .or_else(|| index.checked_sub(1).and_then(|before| rows.get(before)))
                     .copied()
             });
+        }
+        if let Some((workspace, project)) = tracked
+            && choice != DeleteChoice::Keep
+        {
+            let report = services.workspaces.remove(
+                &project,
+                &workspace,
+                choice == DeleteChoice::DeleteEverything,
+            );
+            // The session has left the list whatever the report says; nothing is retried
+            // (FR-021, FR-022).
+            self.notices
+                .extend(Notice::workspace_deleted(&name, &workspace, &report));
         }
     }
 
@@ -1452,6 +2038,8 @@ impl App {
         let Some(session) = self.sessions.get(id) else {
             return;
         };
+        // The user was in the agent's terminal: it has been seen running.
+        self.unobserved.remove(&id);
         if session.status != SessionStatus::Working {
             return;
         }
@@ -1473,8 +2061,17 @@ impl App {
     /// Shows `ids` as Exited and writes the lists once. A write that fails leaves the statuses
     /// shown and says so; they are written with the next change.
     fn mark_exited(&mut self, ids: &[SessionId], services: &mut Services) {
+        self.mark_ended(ids, &[], services);
+    }
+
+    /// [`App::mark_exited`] that also records the workspaces of `removed` as removed, in the same
+    /// write.
+    fn mark_ended(&mut self, ids: &[SessionId], removed: &[SessionId], services: &mut Services) {
         let changes: Vec<_> = ids.iter().map(|id| (*id, SessionStatus::Exited)).collect();
         self.sessions = self.sessions.with_status(&changes);
+        for id in removed {
+            self.sessions = self.sessions.with_workspace_removed(*id);
+        }
         let state = SavedState::from((&self.projects, &self.sessions));
         if let Err(error) = services.sink.save(&state) {
             self.notices.push(Notice::save_status_failed(
@@ -1519,6 +2116,48 @@ fn send_signal(signals: &dyn GroupSignals, pid: u32, kill: bool) -> io::Result<S
 /// The size of the real terminal, as a new agent starts with; 80 by 24 when it cannot be read.
 pub fn terminal_size() -> (u16, u16) {
     ratatui::crossterm::terminal::size().unwrap_or((80, 24))
+}
+
+/// Why `start_session` did not start the agent.
+enum StartError {
+    /// The form stays open and shows these lines.
+    Inline(Vec<String>),
+    /// The workspace could not be created: the creation-failure dialog takes over.
+    Workspace(CreateError),
+}
+
+impl From<Vec<String>> for StartError {
+    fn from(lines: Vec<String>) -> Self {
+        Self::Inline(lines)
+    }
+}
+
+/// A start that failed after the first host query: the inline lines, and whether the agent that
+/// was started could not be ended (so nothing it may be using can be removed).
+struct StartFailure {
+    lines: Vec<String>,
+    agent_may_run: bool,
+}
+
+impl StartFailure {
+    /// No agent runs any more.
+    fn ended(lines: Vec<String>) -> Self {
+        Self {
+            lines,
+            agent_may_run: false,
+        }
+    }
+}
+
+/// What the live check says about isolation for the project at `path`: availability, and, only
+/// when it is available, the one uncommitted-changes check (a failed check shows no note).
+fn form_isolation(services: &Services, path: &Path) -> FormIsolation {
+    let availability = services.workspaces.availability(path);
+    let uncommitted = match availability {
+        Availability::Available { .. } => services.workspaces.has_uncommitted(path).ok(),
+        Availability::Unavailable(_) => None,
+    };
+    FormIsolation::from_checks(availability, uncommitted)
 }
 
 /// The session tools that are installed now, as the form offers them.
@@ -3075,7 +3714,10 @@ mod tests {
         app.selected = sess(1);
         press_keys(&mut app, &mut services, "X");
         assert!(!matches!(app.mode, Mode::ConfirmRemove(_)));
-        assert_eq!(app.mode, Mode::ConfirmDelete(SessionId(1)));
+        assert_eq!(
+            app.mode,
+            Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) })
+        );
     }
 
     #[test]
@@ -4385,6 +5027,1141 @@ mod tests {
         }
     }
 
+    /// Isolated workspaces in the new-session form, the confirm sequence, and the automatic
+    /// removal of an untouched workspace (004, US1).
+    mod isolation {
+        use super::*;
+
+        use crate::process::{GroupSignal, RecordingSignals};
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::{DEFAULT_PID, HostCall, ScriptedHost, listing, unknown};
+        use crate::sessions::{Location, ToolId};
+        use crate::ui::testing::{FakeTimer, services_full, sessions};
+        use crate::workspace::fake::{ScriptedWorkspaces, WorkspaceCall};
+        use crate::workspace::{
+            CreateStep, Inspection, Ledger, ObjectId, Remaining, RemovalReport, RollbackReport,
+            Unavailable,
+        };
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        const SECOND: Duration = Duration::from_secs(1);
+
+        fn base() -> ObjectId {
+            ObjectId::parse(&"a".repeat(40)).unwrap()
+        }
+
+        fn moved() -> ObjectId {
+            ObjectId::parse(&"b".repeat(40)).unwrap()
+        }
+
+        fn available() -> Availability {
+            Availability::Available { base: base() }
+        }
+
+        fn plan(name: &str) -> CreatePlan {
+            CreatePlan {
+                project: PathBuf::from("/work/api"),
+                name: name.to_string(),
+            }
+        }
+
+        /// What `create` answers for `name`: the workspace and its ledger.
+        fn made(name: &str) -> (Workspace, Ledger) {
+            let mut ledger = Ledger::for_plan(&plan(name));
+            ledger.root_created = true;
+            ledger.target_existed = false;
+            ledger.branch_created = true;
+            ledger.worktree_added = true;
+            let workspace = Workspace {
+                path: PathBuf::from(format!("/work/api-oxherd/{name}")),
+                branch: format!("oxherd/{name}"),
+                base: base(),
+                removed: false,
+            };
+            (workspace, ledger)
+        }
+
+        fn create_error(what: &str, detail: Option<&str>, rollback: RollbackReport) -> CreateError {
+            CreateError {
+                step: CreateStep::Worktree,
+                what: what.to_string(),
+                detail: detail.map(str::to_string),
+                ledger: Box::new(Ledger::for_plan(&plan("session-1"))),
+                rollback,
+            }
+        }
+
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+            signals: RecordingSignals,
+            workspaces: ScriptedWorkspaces,
+            _bin: tempfile::TempDir,
+        }
+
+        impl Rig {
+            /// Project `/work/api` with isolation available and a workspace to create.
+            fn new() -> Self {
+                Self::over(MemorySink::default())
+            }
+
+            fn over(sink: MemorySink) -> Self {
+                let bin = tempfile::tempdir().unwrap();
+                let claude = bin.path().join("claude");
+                fs::write(&claude, "#!/bin/sh\n").unwrap();
+                fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+                let host = ScriptedHost::new();
+                let signals = RecordingSignals::new();
+                let workspaces = ScriptedWorkspaces::new()
+                    .with_availability(vec![available()])
+                    .with_create(vec![Ok(made("session-1"))]);
+                let mut services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    signals.clone(),
+                    FakeTimer::default(),
+                );
+                services.tools = ToolLookup::for_sessions(Some(bin.path().as_os_str().to_owned()));
+                services.workspaces = Box::new(workspaces.clone());
+                Self {
+                    app: app_over(&["/work/api"]),
+                    services,
+                    sink,
+                    host,
+                    signals,
+                    workspaces,
+                    _bin: bin,
+                }
+            }
+
+            fn press(&mut self, code: KeyCode) {
+                self.app
+                    .handle_event(&key(code, KeyModifiers::NONE), &mut self.services);
+            }
+
+            fn open_form(&mut self) {
+                self.press(KeyCode::Char('n'));
+                assert!(matches!(self.app.mode, Mode::NewSession(_)));
+            }
+
+            fn form(&self) -> &SessionForm {
+                match &self.app.mode {
+                    Mode::NewSession(form) => form,
+                    other => panic!("not the form: {other:?}"),
+                }
+            }
+
+            fn form_mut(&mut self) -> &mut SessionForm {
+                match &mut self.app.mode {
+                    Mode::NewSession(form) => form,
+                    other => panic!("not the form: {other:?}"),
+                }
+            }
+
+            fn creates(&self) -> usize {
+                self.workspaces
+                    .calls()
+                    .iter()
+                    .filter(|call| matches!(call, WorkspaceCall::Create(_)))
+                    .count()
+            }
+
+            fn rollbacks(&self) -> Vec<Ledger> {
+                self.workspaces
+                    .calls()
+                    .into_iter()
+                    .filter_map(|call| match call {
+                        WorkspaceCall::Rollback(ledger) => Some(ledger),
+                        _ => None,
+                    })
+                    .collect()
+            }
+        }
+
+        const REMOVED_AGAIN: &str = " The isolated workspace was removed again.";
+
+        // ---- the form ----
+
+        #[test]
+        fn n_runs_the_live_check_once_and_opens_the_form_with_the_switch_on() {
+            let mut rig = Rig::new();
+            rig.workspaces = rig.workspaces.clone().with_has_uncommitted(vec![Ok(true)]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.open_form();
+            let form = rig.form();
+            assert!(form.isolated);
+            assert_eq!(
+                form.isolation,
+                FormIsolation::Available {
+                    base: base(),
+                    uncommitted: Some(true)
+                }
+            );
+            assert_eq!(
+                rig.workspaces.calls(),
+                [
+                    WorkspaceCall::Availability(PathBuf::from("/work/api")),
+                    WorkspaceCall::HasUncommitted(PathBuf::from("/work/api")),
+                ]
+            );
+        }
+
+        #[test]
+        fn an_unavailable_project_opens_the_form_with_the_switch_off_and_no_change_check() {
+            let mut rig = Rig::new();
+            rig.workspaces = ScriptedWorkspaces::new()
+                .with_availability(vec![Availability::Unavailable(Unavailable::NoCommits)]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.open_form();
+            assert!(!rig.form().isolated);
+            assert_eq!(
+                rig.form().isolation,
+                FormIsolation::Unavailable(Unavailable::NoCommits)
+            );
+            assert_eq!(
+                rig.workspaces.calls(),
+                [WorkspaceCall::Availability(PathBuf::from("/work/api"))]
+            );
+        }
+
+        #[test]
+        fn a_failed_change_check_shows_no_note_and_does_not_block_the_form() {
+            let mut rig = Rig::new();
+            rig.workspaces = rig
+                .workspaces
+                .clone()
+                .with_has_uncommitted(vec![Err("fatal: index file corrupt".to_string())]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.open_form();
+            assert!(rig.form().isolated);
+            assert_eq!(
+                rig.form().isolation,
+                FormIsolation::Available {
+                    base: base(),
+                    uncommitted: None
+                }
+            );
+        }
+
+        // ---- the confirm sequence ----
+
+        #[test]
+        fn confirm_with_the_switch_on_creates_the_workspace_once_and_starts_the_agent_in_it() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.creates(), 1);
+            assert!(
+                rig.workspaces
+                    .calls()
+                    .contains(&WorkspaceCall::Create(plan("session-1")))
+            );
+            let requests = rig.host.create_requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].dir, PathBuf::from("/work/api-oxherd/session-1"));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert!(rig.app.unobserved.contains(&SessionId(1)));
+            assert!(rig.rollbacks().is_empty());
+        }
+
+        #[test]
+        fn the_record_is_saved_isolated_with_its_workspace_before_the_session_is_shown() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            let session = &saved[0].sessions[0];
+            assert!(session.isolated);
+            let stored = session.workspace.as_ref().unwrap();
+            let (workspace, _) = made("session-1");
+            assert_eq!(stored.path, workspace.path.to_string_lossy());
+            assert_eq!(stored.branch, "oxherd/session-1");
+            assert_eq!(stored.base, base().as_str());
+            assert!(!stored.removed);
+            assert_eq!(session.tool, ToolId::ClaudeCode.as_str());
+            let shown = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(shown.location(), Location::Branch("oxherd/session-1"));
+        }
+
+        #[test]
+        fn the_project_directory_is_never_touched_by_the_confirm() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            // Only the gateway sees the project: no probe-side change, no host start there.
+            assert!(
+                rig.host
+                    .create_requests()
+                    .iter()
+                    .all(|request| request.dir != Path::new("/work/api"))
+            );
+        }
+
+        #[test]
+        fn confirm_with_the_switch_off_starts_in_the_project_dir_without_a_gateway_create() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.press(KeyCode::Tab);
+            assert_eq!(rig.form().focus, crate::ui::form::FormFocus::Isolated);
+            rig.press(KeyCode::Char(' '));
+            assert!(!rig.form().isolated);
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.creates(), 0);
+            assert_eq!(
+                rig.host.create_requests()[0].dir,
+                PathBuf::from("/work/api")
+            );
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert!(!session.isolated);
+            assert!(session.workspace.is_none());
+            assert!(rig.app.unobserved.is_empty());
+        }
+
+        #[test]
+        fn a_limit_reached_before_confirm_makes_no_gateway_create() {
+            let mut rig = Rig::new();
+            let rows: Vec<_> = (1..=9)
+                .map(|id| (id, 1, format!("s{id}"), SessionStatus::Working))
+                .collect();
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(id, project, name, status)| (*id, *project, name.as_str(), *status))
+                .collect();
+            rig.app.sessions = sessions(&rows);
+            rig.open_form();
+            rig.app.sessions = rig.app.sessions.with_added(crate::ui::testing::session(
+                10,
+                1,
+                "late",
+                SessionStatus::Working,
+            ));
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.creates(), 0);
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn a_name_that_is_refused_makes_no_gateway_create() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            for _ in 0..9 {
+                rig.press(KeyCode::Backspace);
+            }
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.form().errors.len(), 1);
+            assert_eq!(rig.creates(), 0);
+        }
+
+        fn failing_create(rig: &mut Rig, error: CreateError) {
+            rig.workspaces = ScriptedWorkspaces::new()
+                .with_availability(vec![available(), available()])
+                .with_create(vec![Err(error)]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+        }
+
+        fn failure(rig: &Rig) -> &CreateFailure {
+            match &rig.app.mode {
+                Mode::CreateFailed(failure) => failure,
+                other => panic!("not the creation-failure dialog: {other:?}"),
+            }
+        }
+
+        fn disk_full() -> CreateError {
+            create_error(
+                "the worktree /work/api-oxherd/session-1 could not be created",
+                Some("fatal: could not write: No space left on device"),
+                RollbackReport::default(),
+            )
+        }
+
+        #[test]
+        fn a_workspace_that_cannot_be_created_closes_the_form_into_the_dialog() {
+            let mut rig = Rig::new();
+            failing_create(&mut rig, disk_full());
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            let failure = failure(&rig);
+            assert_eq!(failure.name, "session-1");
+            assert_eq!(
+                failure.what,
+                "the worktree /work/api-oxherd/session-1 could not be created"
+            );
+            assert_eq!(
+                failure.detail.as_deref(),
+                Some("fatal: could not write: No space left on device")
+            );
+            assert!(failure.leftovers.is_clean());
+            assert!(failure.form.isolated);
+            assert_eq!(
+                failure.lines(),
+                [
+                    "Could not create an isolated workspace for \"session-1\": the worktree /work/api-oxherd/session-1 could not be created. Nothing was created and the repository is unchanged.",
+                    "fatal: could not write: No space left on device",
+                ]
+            );
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.sessions.sessions.is_empty());
+        }
+
+        #[test]
+        fn a_collision_has_no_os_line() {
+            let mut rig = Rig::new();
+            failing_create(
+                &mut rig,
+                create_error(
+                    "branch oxherd/Session-1 already exists",
+                    None,
+                    RollbackReport::default(),
+                ),
+            );
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                failure(&rig).lines(),
+                [
+                    "Could not create an isolated workspace for \"session-1\": branch oxherd/Session-1 already exists. Nothing was created and the repository is unchanged."
+                ]
+            );
+        }
+
+        #[test]
+        fn a_creation_whose_undo_failed_selects_the_rollback_summary() {
+            let mut rig = Rig::new();
+            let rollback = RollbackReport {
+                remaining: vec![
+                    Remaining::Folder {
+                        path: PathBuf::from("/work/api-oxherd/session-1"),
+                        detail: "Permission denied (os error 13)".to_string(),
+                    },
+                    Remaining::Branch {
+                        name: "oxherd/session-1".to_string(),
+                        checked_out_at: Some(PathBuf::from("/work/api-oxherd/session-1")),
+                        detail: "error: cannot delete branch".to_string(),
+                    },
+                ],
+            };
+            failing_create(
+                &mut rig,
+                create_error(
+                    "the worktree /work/api-oxherd/session-1 could not be created",
+                    Some("fatal: boom"),
+                    rollback.clone(),
+                ),
+            );
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(failure(&rig).leftovers, rollback);
+            assert_eq!(
+                failure(&rig).lines(),
+                [
+                    "Could not create an isolated workspace for \"session-1\": the worktree /work/api-oxherd/session-1 could not be created. Undoing the attempt also failed; these remain: folder /work/api-oxherd/session-1, branch oxherd/session-1 (checked out at /work/api-oxherd/session-1). Remove them yourself, or press n or p to continue without them.",
+                    "Permission denied (os error 13)",
+                    "error: cannot delete branch",
+                ]
+            );
+        }
+
+        #[test]
+        fn n_reopens_the_form_with_the_same_choices_and_runs_the_checks_again() {
+            let mut rig = Rig::new();
+            failing_create(&mut rig, disk_full());
+            rig.workspaces = rig
+                .workspaces
+                .clone()
+                .with_has_uncommitted(vec![Ok(false), Ok(true)]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.open_form();
+            for _ in 0..2 {
+                rig.press(KeyCode::Backspace);
+            }
+            rig.press(KeyCode::Char('x'));
+            rig.press(KeyCode::Enter);
+            let tool = failure(&rig).form.tool;
+            let name = failure(&rig).form.name.text.clone();
+            assert_eq!(name, "sessionx");
+
+            rig.press(KeyCode::Char('n'));
+
+            let form = rig.form();
+            assert_eq!(form.name.text, name);
+            assert_eq!(form.tool, tool);
+            assert!(form.isolated);
+            assert_eq!(form.focus, crate::ui::form::FormFocus::Name);
+            assert!(form.errors.is_empty());
+            assert_eq!(
+                form.isolation,
+                FormIsolation::Available {
+                    base: base(),
+                    uncommitted: Some(true)
+                }
+            );
+            let calls = rig.workspaces.calls();
+            assert_eq!(
+                calls[calls.len() - 2..],
+                [
+                    WorkspaceCall::Availability(PathBuf::from("/work/api")),
+                    WorkspaceCall::HasUncommitted(PathBuf::from("/work/api")),
+                ]
+            );
+            assert_eq!(rig.creates(), 1);
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn n_keeps_the_switch_off_when_it_was_turned_off_and_forces_it_off_when_unavailable() {
+            let mut rig = Rig::new();
+            failing_create(&mut rig, disk_full());
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            // The project stopped qualifying while the dialog was open.
+            rig.workspaces = ScriptedWorkspaces::new()
+                .with_availability(vec![Availability::Unavailable(Unavailable::NoCommits)]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.press(KeyCode::Char('n'));
+
+            assert!(!rig.form().isolated);
+            assert_eq!(
+                rig.form().isolation,
+                FormIsolation::Unavailable(Unavailable::NoCommits)
+            );
+            assert_eq!(
+                rig.workspaces.calls(),
+                [WorkspaceCall::Availability(PathBuf::from("/work/api"))]
+            );
+        }
+
+        #[test]
+        fn p_creates_a_session_in_the_project_directory_with_the_same_name_and_tool() {
+            let mut rig = Rig::new();
+            failing_create(&mut rig, disk_full());
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            rig.press(KeyCode::Char('p'));
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.creates(), 1, "no second workspace create");
+            let session = &rig.app.sessions.sessions[0];
+            assert_eq!(session.name, "session-1");
+            assert_eq!(session.tool, ToolId::ClaudeCode);
+            assert!(!session.isolated);
+            assert_eq!(session.workspace, None);
+            assert_eq!(rig.app.selected, Some(Selected::Session(session.id)));
+            assert!(rig.app.unobserved.is_empty());
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn a_p_that_fails_reopens_the_form_with_the_switch_off_and_the_003_lines() {
+            let mut rig = Rig::new();
+            failing_create(&mut rig, disk_full());
+            rig.host.push_create(Err(HostFailure {
+                what: "start the agent in the session host".to_string(),
+                detail: "create failed".to_string(),
+            }));
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            rig.press(KeyCode::Char('p'));
+
+            let form = rig.form();
+            assert!(!form.isolated);
+            assert_eq!(form.name.text, "session-1");
+            assert_eq!(form.errors.len(), 2, "{:?}", form.errors);
+            assert!(form.errors[0].starts_with(
+                "Could not create session \"session-1\": the session host could not start the agent."
+            ));
+            assert!(!form.errors[0].contains("isolated workspace"));
+            assert_eq!(rig.creates(), 1);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn enter_esc_and_every_other_key_cancel_and_write_nothing() {
+            for code in [
+                KeyCode::Enter,
+                KeyCode::Esc,
+                KeyCode::Char('x'),
+                KeyCode::Char('N'),
+                KeyCode::Char('P'),
+                KeyCode::Char('y'),
+                KeyCode::Tab,
+            ] {
+                let mut rig = Rig::new();
+                failing_create(&mut rig, disk_full());
+                rig.open_form();
+                rig.press(KeyCode::Enter);
+                rig.press(code);
+
+                assert_eq!(rig.app.mode, Mode::Browse, "{code:?}");
+                assert_eq!(rig.creates(), 1, "{code:?}");
+                assert!(rig.host.calls().is_empty(), "{code:?}");
+                assert!(rig.sink.saved().is_empty(), "{code:?}");
+                assert!(rig.app.sessions.sessions.is_empty(), "{code:?}");
+            }
+        }
+
+        #[test]
+        fn a_modified_n_or_p_cancels() {
+            for code in ['n', 'p'] {
+                let mut rig = Rig::new();
+                failing_create(&mut rig, disk_full());
+                rig.open_form();
+                rig.press(KeyCode::Enter);
+                rig.app.handle_event(
+                    &key(KeyCode::Char(code), KeyModifiers::CONTROL),
+                    &mut rig.services,
+                );
+                assert_eq!(rig.app.mode, Mode::Browse, "{code}");
+                assert!(rig.sink.saved().is_empty());
+            }
+        }
+
+        #[test]
+        fn ctrl_c_quits_from_the_dialog() {
+            let mut rig = Rig::new();
+            failing_create(&mut rig, disk_full());
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            rig.app.handle_event(
+                &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut rig.services,
+            );
+            assert!(rig.app.should_quit);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn a_host_that_refuses_to_create_rolls_the_workspace_back_and_says_so() {
+            let mut rig = Rig::new();
+            rig.host.push_create(Err(HostFailure {
+                what: "start the agent in the session host".to_string(),
+                detail: "create failed".to_string(),
+            }));
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            let errors = &rig.form().errors;
+            assert_eq!(errors.len(), 2, "{errors:?}");
+            assert!(errors[0].starts_with(
+                "Could not create session \"session-1\": the session host could not start the agent."
+            ));
+            assert!(errors[0].ends_with(REMOVED_AGAIN), "{}", errors[0]);
+            assert_eq!(errors[1], "create failed");
+            assert_eq!(rig.rollbacks(), [made("session-1").1]);
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.sessions.sessions.is_empty());
+            assert!(rig.app.unobserved.is_empty());
+        }
+
+        #[test]
+        fn a_host_that_cannot_be_asked_rolls_the_workspace_back() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([unknown("timed out after 2s")]);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert!(rig.form().errors[0].ends_with(REMOVED_AGAIN));
+            assert_eq!(rig.rollbacks().len(), 1);
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+        }
+
+        #[test]
+        fn a_failed_save_ends_the_agent_then_rolls_the_workspace_back() {
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.signals.calls(), [(DEFAULT_PID, GroupSignal::Kill)]);
+            let errors = &rig.form().errors;
+            assert_eq!(errors.len(), 2, "{errors:?}");
+            assert_eq!(
+                errors[0],
+                format!(
+                    "Could not create session \"session-1\": saved state could not be written to /s/oxherd/state.json. Nothing was created and no agent is left running. Free disk space or fix permissions on /s/oxherd, then press Enter again.{REMOVED_AGAIN}"
+                )
+            );
+            assert_eq!(errors[1], "disk full");
+            assert_eq!(rig.rollbacks().len(), 1);
+            assert!(rig.app.sessions.sessions.is_empty());
+        }
+
+        #[test]
+        fn a_rollback_that_leaves_something_says_what_remains() {
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            rig.workspaces = rig.workspaces.clone().with_rollback(vec![RollbackReport {
+                remaining: vec![Remaining::Branch {
+                    name: "oxherd/session-1".to_string(),
+                    checked_out_at: None,
+                    detail: "error: cannot delete".to_string(),
+                }],
+            }]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            let errors = &rig.form().errors;
+            assert!(
+                errors[0].ends_with(
+                    " The isolated workspace could not be removed again; these remain: branch oxherd/session-1. Remove them yourself."
+                ),
+                "{}",
+                errors[0]
+            );
+            assert_eq!(errors.last().unwrap(), "error: cannot delete");
+        }
+
+        #[test]
+        fn an_agent_that_could_not_be_ended_keeps_its_workspace() {
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert!(rig.rollbacks().is_empty());
+            let errors = &rig.form().errors;
+            assert!(
+                errors[0].ends_with(
+                    " Its isolated workspace /work/api-oxherd/session-1 was left in place."
+                ),
+                "{}",
+                errors[0]
+            );
+        }
+
+        // ---- automatic removal ----
+
+        fn untouched() -> Inspection {
+            Inspection::Present {
+                changed: 0,
+                unmerged: 0,
+                branch_tip: Some(base()),
+                head: base(),
+            }
+        }
+
+        /// An app with one isolated Working session `fix` (id 1) that was created in this run and
+        /// has not been seen running; the first poll is due at one second.
+        fn auto_rig() -> Rig {
+            let mut rig = Rig::new();
+            let (workspace, _) = made("fix");
+            let mut app = app_over(&["/work/api"]);
+            app.sessions = sessions(&[(1, 1, "fix", SessionStatus::Working)]);
+            app.sessions.sessions[0].isolated = true;
+            app.sessions.sessions[0].workspace = Some(workspace);
+            app.unobserved.insert(SessionId(1));
+            app.next_poll = Some(SECOND);
+            rig.app = app;
+            rig
+        }
+
+        fn poll(rig: &mut Rig, at: Duration) {
+            rig.app.tick(at, &mut rig.services);
+        }
+
+        fn removed_calls(rig: &Rig) -> Vec<(bool, PathBuf)> {
+            rig.workspaces
+                .calls()
+                .into_iter()
+                .filter_map(|call| match call {
+                    WorkspaceCall::Remove {
+                        workspace, force, ..
+                    } => Some((force, workspace.path)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn inspected(rig: &Rig) -> usize {
+            rig.workspaces
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, WorkspaceCall::Inspect { .. }))
+                .count()
+        }
+
+        #[test]
+        fn an_untouched_workspace_is_removed_when_the_agent_ended_before_it_was_seen() {
+            let mut rig = auto_rig();
+            rig.workspaces = rig.workspaces.clone().with_inspect(vec![untouched()]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.host.script_liveness([listing(&[])]);
+
+            poll(&mut rig, SECOND);
+
+            assert_eq!(
+                removed_calls(&rig),
+                [(false, PathBuf::from("/work/api-oxherd/fix"))]
+            );
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Exited);
+            assert_eq!(session.location(), Location::Removed);
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.app.unobserved.is_empty());
+            // One write carries the status and the removed flag.
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            let stored = &saved[0].sessions[0];
+            assert_eq!(stored.status, "exited");
+            assert!(stored.workspace.as_ref().unwrap().removed);
+        }
+
+        #[test]
+        fn a_workspace_the_agent_touched_is_kept_whichever_way_it_was_touched() {
+            let touched = [
+                Inspection::Present {
+                    changed: 2,
+                    unmerged: 0,
+                    branch_tip: Some(base()),
+                    head: base(),
+                },
+                Inspection::Present {
+                    changed: 0,
+                    unmerged: 1,
+                    branch_tip: Some(moved()),
+                    head: moved(),
+                },
+                Inspection::Present {
+                    changed: 0,
+                    unmerged: 1,
+                    branch_tip: Some(base()),
+                    head: moved(),
+                },
+                Inspection::Present {
+                    changed: 0,
+                    unmerged: 0,
+                    branch_tip: None,
+                    head: base(),
+                },
+                Inspection::FolderGone {
+                    branch_tip: Some(base()),
+                    unmerged: 0,
+                    registered: false,
+                },
+                Inspection::Unverified {
+                    detail: "git blew up".to_string(),
+                },
+            ];
+            for inspection in touched {
+                let mut rig = auto_rig();
+                rig.workspaces = rig
+                    .workspaces
+                    .clone()
+                    .with_inspect(vec![inspection.clone()]);
+                rig.services.workspaces = Box::new(rig.workspaces.clone());
+                rig.host.script_liveness([listing(&[])]);
+
+                poll(&mut rig, SECOND);
+
+                assert!(removed_calls(&rig).is_empty(), "{inspection:?}");
+                let session = rig.app.sessions.get(SessionId(1)).unwrap();
+                assert_eq!(session.status, SessionStatus::Exited, "{inspection:?}");
+                assert_eq!(
+                    session.location(),
+                    Location::Branch("oxherd/fix"),
+                    "{inspection:?}"
+                );
+                assert!(rig.app.notices.is_empty(), "{inspection:?}");
+            }
+        }
+
+        #[test]
+        fn a_listing_that_could_not_be_had_postpones_the_decision() {
+            let mut rig = auto_rig();
+            rig.workspaces = rig.workspaces.clone().with_inspect(vec![untouched()]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.host
+                .script_liveness([unknown("timed out"), listing(&[])]);
+
+            poll(&mut rig, SECOND);
+            assert_eq!(inspected(&rig), 0);
+            assert!(rig.app.unobserved.contains(&SessionId(1)));
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().status,
+                SessionStatus::Working
+            );
+
+            poll(&mut rig, SECOND * 2);
+            assert_eq!(removed_calls(&rig).len(), 1);
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().location(),
+                Location::Removed
+            );
+        }
+
+        #[test]
+        fn a_session_shown_alive_first_is_never_removed_automatically() {
+            let mut rig = auto_rig();
+            rig.workspaces = rig.workspaces.clone().with_inspect(vec![untouched()]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.host
+                .script_liveness([listing(&[(1, 7, false)]), listing(&[])]);
+
+            poll(&mut rig, SECOND);
+            assert!(rig.app.unobserved.is_empty());
+            poll(&mut rig, SECOND * 2);
+
+            assert_eq!(inspected(&rig), 0);
+            assert!(removed_calls(&rig).is_empty());
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Exited);
+            assert_eq!(session.location(), Location::Branch("oxherd/fix"));
+        }
+
+        #[test]
+        fn a_session_found_ended_after_a_restart_is_never_removed_automatically() {
+            let mut rig = auto_rig();
+            rig.app.unobserved.clear();
+            rig.host.script_liveness([listing(&[])]);
+
+            poll(&mut rig, SECOND);
+
+            assert_eq!(inspected(&rig), 0);
+            assert!(removed_calls(&rig).is_empty());
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().location(),
+                Location::Branch("oxherd/fix")
+            );
+        }
+
+        #[test]
+        fn a_session_that_is_being_stopped_was_seen_and_keeps_its_workspace() {
+            let mut rig = auto_rig();
+            rig.app.stopping.insert(
+                SessionId(1),
+                Stopping::requested(
+                    SessionId(1),
+                    4242,
+                    Duration::ZERO,
+                    &rig.services.timing,
+                    StopThen::MarkExited,
+                ),
+            );
+            rig.host.script_liveness([listing(&[])]);
+
+            poll(&mut rig, SECOND);
+
+            assert_eq!(inspected(&rig), 0);
+            assert!(rig.app.unobserved.is_empty());
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().location(),
+                Location::Branch("oxherd/fix")
+            );
+        }
+
+        #[test]
+        fn a_removal_that_fails_keeps_the_branch_on_the_row_and_says_what_remains() {
+            let mut rig = auto_rig();
+            rig.workspaces = rig
+                .workspaces
+                .clone()
+                .with_inspect(vec![untouched()])
+                .with_remove(vec![RemovalReport {
+                    remaining: vec![Remaining::Folder {
+                        path: PathBuf::from("/work/api-oxherd/fix"),
+                        detail: "fatal: cannot remove".to_string(),
+                    }],
+                    ..RemovalReport::default()
+                }]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.host.script_liveness([listing(&[])]);
+
+            poll(&mut rig, SECOND);
+
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Exited);
+            assert_eq!(session.location(), Location::Branch("oxherd/fix"));
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            assert_eq!(
+                rig.app.notices[0].lines,
+                [
+                    "The agent in \"fix\" ended before it changed anything, but its workspace could not be removed. Still on disk: folder /work/api-oxherd/fix. The session is Exited; press X to delete it.",
+                    "fatal: cannot remove",
+                ]
+            );
+            let stored = &rig.sink.saved()[0].sessions[0];
+            assert!(!stored.workspace.as_ref().unwrap().removed);
+        }
+
+        #[test]
+        fn the_unobserved_set_is_never_saved() {
+            let mut rig = auto_rig();
+            rig.workspaces = rig.workspaces.clone().with_inspect(vec![untouched()]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.host.script_liveness([listing(&[])]);
+            poll(&mut rig, SECOND);
+            let json = format!("{:?}", rig.sink.saved());
+            assert!(!json.contains("unobserved"));
+        }
+
+        // ---- choosing isolation, with limits (US3) ----
+
+        const REASONS: [(Unavailable, &str); 4] = [
+            (
+                Unavailable::GitMissing,
+                "Isolation unavailable: git was not found on the search path.",
+            ),
+            (
+                Unavailable::NotTopFolder,
+                "Isolation unavailable: /work/api is not the top folder of a git repository.",
+            ),
+            (
+                Unavailable::NoCommits,
+                "Isolation unavailable: the repository has no commits yet.",
+            ),
+            (
+                Unavailable::NoParent,
+                "Isolation unavailable: /work/api has no parent folder for the workspace folder.",
+            ),
+        ];
+
+        fn unavailable_rig(reason: Unavailable) -> Rig {
+            let mut rig = Rig::new();
+            rig.workspaces = ScriptedWorkspaces::new()
+                .with_availability(vec![Availability::Unavailable(reason)]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig
+        }
+
+        /// A live session of project 1 (`/work/api`) that is isolated or shares the directory.
+        fn live_session(rig: &mut Rig, isolated: bool) {
+            let mut list = sessions(&[(1, 1, "other", SessionStatus::Working)]);
+            if isolated {
+                list.sessions[0].isolated = true;
+                list.sessions[0].workspace = Some(made("other").0);
+            }
+            rig.app.sessions = list;
+        }
+
+        #[test]
+        fn each_unavailable_reason_disables_the_switch_and_ignores_space() {
+            for (reason, line) in REASONS {
+                let mut rig = unavailable_rig(reason);
+                rig.open_form();
+                let form = rig.form();
+                assert!(!form.isolated, "{reason:?}");
+                assert!(!form.isolation_enabled(), "{reason:?}");
+                assert_eq!(form.isolation, FormIsolation::Unavailable(reason));
+                assert_eq!(reason.reason_line(Path::new("/work/api")), line);
+                for _ in 0..4 {
+                    rig.press(KeyCode::Tab);
+                    assert_ne!(rig.form().focus, form::FormFocus::Isolated);
+                }
+                rig.form_mut().focus = form::FormFocus::Isolated;
+                rig.press(KeyCode::Char(' '));
+                assert!(!rig.form().isolated);
+                assert_eq!(rig.form().name.text, "session-1");
+            }
+        }
+
+        #[test]
+        fn the_uncommitted_note_follows_the_switch_without_a_second_check() {
+            let mut rig = Rig::new();
+            rig.workspaces = rig.workspaces.clone().with_has_uncommitted(vec![Ok(true)]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.open_form();
+            let uncommitted = |rig: &Rig| {
+                matches!(
+                    rig.form().isolation,
+                    FormIsolation::Available {
+                        uncommitted: Some(true),
+                        ..
+                    }
+                )
+            };
+            assert!(rig.form().isolated && uncommitted(&rig));
+            rig.press(KeyCode::Tab);
+            rig.press(KeyCode::Char(' '));
+            assert!(!rig.form().isolated);
+            rig.press(KeyCode::Char(' '));
+            assert!(rig.form().isolated);
+            assert!(uncommitted(&rig));
+            let checks = rig
+                .workspaces
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, WorkspaceCall::HasUncommitted(_)))
+                .count();
+            assert_eq!(checks, 1);
+        }
+
+        #[test]
+        fn the_shared_files_warning_needs_a_live_session_in_the_project_directory() {
+            // An isolated live session does not share files with a new one.
+            let mut rig = Rig::new();
+            live_session(&mut rig, true);
+            rig.open_form();
+            assert!(!rig.form().shared_warning);
+
+            // A live session in the project directory does.
+            let mut rig = Rig::new();
+            live_session(&mut rig, false);
+            rig.open_form();
+            assert!(rig.form().shared_warning);
+            assert!(rig.form().isolated);
+        }
+
+        #[test]
+        fn the_warning_is_kept_when_isolation_is_unavailable() {
+            let mut rig = unavailable_rig(Unavailable::NoCommits);
+            live_session(&mut rig, false);
+            rig.open_form();
+            assert!(rig.form().shared_warning);
+        }
+
+        #[test]
+        fn confirm_with_the_switch_off_makes_no_create_call_and_starts_the_003_session() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.press(KeyCode::Tab);
+            rig.press(KeyCode::Char(' '));
+            assert!(!rig.form().isolated);
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.creates(), 0);
+            assert!(rig.rollbacks().is_empty());
+            let requests = rig.host.create_requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].dir, PathBuf::from("/work/api"));
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert!(!session.isolated);
+            assert_eq!(session.location(), Location::ProjectDir);
+            assert!(rig.sink.saved()[0].sessions[0].workspace.is_none());
+            assert!(!rig.app.unobserved.contains(&SessionId(1)));
+        }
+
+        #[test]
+        fn confirm_with_the_switch_disabled_makes_no_create_call_and_starts_the_003_session() {
+            for (reason, _) in REASONS {
+                let mut rig = unavailable_rig(reason);
+                rig.open_form();
+                rig.press(KeyCode::Enter);
+
+                assert_eq!(rig.creates(), 0, "{reason:?}");
+                let requests = rig.host.create_requests();
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].dir, PathBuf::from("/work/api"));
+                assert_eq!(rig.app.mode, Mode::Browse);
+                let session = rig.app.sessions.get(SessionId(1)).unwrap();
+                assert_eq!(session.location(), Location::ProjectDir);
+            }
+        }
+    }
+
     mod attach {
         use super::*;
 
@@ -5592,7 +7369,10 @@ mod tests {
                     let mut rig = Rig::new();
                     rig.select(id);
                     rig.press_with(KeyCode::Char('X'), modifiers);
-                    assert_eq!(rig.app.mode, Mode::ConfirmDelete(SessionId(id)));
+                    assert_eq!(
+                        rig.app.mode,
+                        Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(id) })
+                    );
                     let running = rig.status(id) == SessionStatus::Working;
                     let name = rig.app.sessions.get(SessionId(id)).unwrap().name.clone();
                     assert_eq!(confirm_delete_line(&name, running), expected);
@@ -5893,7 +7673,10 @@ mod tests {
             assert!(rig.notice_text().starts_with("Could not delete \"one\""));
             // Pressing X again takes the Exited path and tries the write again.
             rig.press(KeyCode::Char('X'));
-            assert_eq!(rig.app.mode, Mode::ConfirmDelete(SessionId(1)));
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) })
+            );
         }
 
         #[test]
@@ -5918,7 +7701,7 @@ mod tests {
             let mut rig = Rig::new();
             rig.press(KeyCode::Char('S'));
             rig.press(KeyCode::Char('y'));
-            rig.app.mode = Mode::ConfirmDelete(SessionId(1));
+            rig.app.mode = Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) });
             let signals = rig.signals.calls();
             rig.press(KeyCode::Char('y'));
             assert_eq!(rig.app.mode, Mode::Browse);
@@ -5935,7 +7718,7 @@ mod tests {
         #[test]
         fn a_confirmation_for_a_session_that_is_gone_cancels_quietly() {
             let mut rig = Rig::new();
-            rig.app.mode = Mode::ConfirmDelete(SessionId(99));
+            rig.app.mode = Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(99) });
             rig.press(KeyCode::Char('y'));
             assert_eq!(rig.app.mode, Mode::Browse);
             assert!(rig.app.notices.is_empty());
@@ -5965,18 +7748,745 @@ mod tests {
                 KeyCode::Backspace,
                 KeyCode::F(5),
             ] {
-                rig.app.mode = Mode::ConfirmDelete(SessionId(3));
+                rig.app.mode = Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(3) });
                 rig.press(code);
                 rig.app.should_quit = false;
             }
-            rig.app.mode = Mode::ConfirmDelete(SessionId(1));
+            rig.app.mode = Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) });
             rig.app
                 .handle_event(&Event::Paste("x".repeat(1 << 20)), &mut rig.services);
-            assert_eq!(rig.app.mode, Mode::ConfirmDelete(SessionId(1)));
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) })
+            );
             let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
             terminal
                 .draw(|frame| render::render(frame, &mut rig.app, &rig.services))
                 .unwrap();
+        }
+    }
+    mod isolated_delete {
+        use super::stop::Rig;
+        use super::*;
+
+        use crate::process::GroupSignal;
+        use crate::session_host::fake::listing;
+        use crate::workspace::fake::{ScriptedWorkspaces, WorkspaceCall};
+        use crate::workspace::{Inspection, ObjectId, RemovalReport};
+
+        const PROJECT: &str = "/work/api";
+        const KILL_FAILED: &str = "Could not end the agent in \"one\". The session was left running. Try Stop again, or end the process yourself.";
+
+        fn base() -> ObjectId {
+            ObjectId::parse(&"a".repeat(40)).unwrap()
+        }
+
+        fn workspace(name: &str, removed: bool) -> Workspace {
+            Workspace {
+                path: PathBuf::from(format!("/work/api-oxherd/{name}")),
+                branch: format!("oxherd/{name}"),
+                base: base(),
+                removed,
+            }
+        }
+
+        fn present(changed: u64, unmerged: u64) -> Inspection {
+            Inspection::Present {
+                changed,
+                unmerged,
+                branch_tip: Some(base()),
+                head: base(),
+            }
+        }
+
+        fn gone(unmerged: u64) -> Inspection {
+            Inspection::FolderGone {
+                branch_tip: Some(base()),
+                unmerged,
+                registered: false,
+            }
+        }
+
+        fn unverified(detail: &str) -> Inspection {
+            Inspection::Unverified {
+                detail: detail.to_string(),
+            }
+        }
+
+        fn clean(id: u64) -> Mode {
+            Mode::ConfirmDelete(DeleteDecision::Clean { id: SessionId(id) })
+        }
+
+        fn dirty(id: u64, changed: u64, unmerged: u64) -> Mode {
+            Mode::ConfirmDelete(DeleteDecision::Dirty {
+                id: SessionId(id),
+                changed,
+                unmerged,
+            })
+        }
+
+        /// The stop rig with sessions 1 (`one`, Working) and 3 (`old`, Exited) isolated, and a
+        /// gateway that answers `inspections` in order.
+        fn rig_over(sink: MemorySink, inspections: Vec<Inspection>) -> (Rig, ScriptedWorkspaces) {
+            let mut rig = Rig::over(sink);
+            let workspaces = ScriptedWorkspaces::new().with_inspect(inspections);
+            rig.services.workspaces = Box::new(workspaces.clone());
+            for session in &mut rig.app.sessions.sessions {
+                if session.id == SessionId(1) || session.id == SessionId(3) {
+                    session.isolated = true;
+                    session.workspace = Some(workspace(&session.name, false));
+                }
+            }
+            (rig, workspaces)
+        }
+
+        fn isolated(inspections: Vec<Inspection>) -> (Rig, ScriptedWorkspaces) {
+            rig_over(MemorySink::default(), inspections)
+        }
+
+        fn inspect_call(name: &str) -> WorkspaceCall {
+            WorkspaceCall::Inspect {
+                project: PathBuf::from(PROJECT),
+                workspace: workspace(name, false),
+            }
+        }
+
+        fn remove_call(name: &str, force: bool) -> WorkspaceCall {
+            WorkspaceCall::Remove {
+                project: PathBuf::from(PROJECT),
+                workspace: workspace(name, false),
+                force,
+            }
+        }
+
+        fn removes(workspaces: &ScriptedWorkspaces) -> Vec<WorkspaceCall> {
+            workspaces
+                .calls()
+                .into_iter()
+                .filter(|call| matches!(call, WorkspaceCall::Remove { .. }))
+                .collect()
+        }
+
+        /// The saves so far (the poll writes the Exited status of the ended agent) all still
+        /// hold session `id`.
+        fn assert_still_recorded(rig: &Rig, id: u64) {
+            assert!(
+                rig.sink
+                    .saved()
+                    .iter()
+                    .all(|state| state.sessions.iter().any(|stored| stored.id == id))
+            );
+        }
+
+        /// `X` on the selected row, then `key`, then the tick the run loop makes after every
+        /// event.
+        fn ask(rig: &mut Rig, keys: &[char]) {
+            rig.press(KeyCode::Char('X'));
+            for key in keys {
+                rig.press(KeyCode::Char(*key));
+            }
+            if rig.app.next_poll.is_none() {
+                rig.tick(rig.timer.now());
+            }
+        }
+
+        #[test]
+        fn the_decision_follows_the_inspection() {
+            let cases = [
+                (present(0, 0), clean(1)),
+                (present(3, 0), dirty(1, 3, 0)),
+                (present(0, 2), dirty(1, 0, 2)),
+                (present(1, 1), dirty(1, 1, 1)),
+                (gone(0), clean(1)),
+                (gone(4), dirty(1, 0, 4)),
+                (
+                    unverified("fatal: not a git repository"),
+                    Mode::ConfirmDelete(DeleteDecision::Unverified {
+                        id: SessionId(1),
+                        detail: "fatal: not a git repository".to_string(),
+                    }),
+                ),
+            ];
+            for (inspection, expected) in cases {
+                let (mut rig, workspaces) = isolated(vec![inspection.clone()]);
+                rig.press(KeyCode::Char('X'));
+                assert_eq!(rig.app.mode, expected, "{inspection:?}");
+                assert_eq!(workspaces.calls(), [inspect_call("one")]);
+                // Asking changes nothing.
+                assert!(rig.host.calls().is_empty());
+                assert!(rig.signals.calls().is_empty());
+                assert!(rig.sink.saved().is_empty());
+                assert!(rig.app.notices.is_empty());
+            }
+        }
+
+        #[test]
+        fn a_session_without_a_workspace_or_with_a_removed_one_asks_the_plain_question_with_no_git()
+        {
+            let (mut rig, workspaces) = isolated(Vec::new());
+            rig.select(2);
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(2) })
+            );
+
+            rig.app.mode = Mode::Browse;
+            for session in &mut rig.app.sessions.sessions {
+                if session.id == SessionId(3) {
+                    session.workspace = Some(workspace("old", true));
+                }
+            }
+            rig.select(3);
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(3) })
+            );
+            assert!(workspaces.calls().is_empty());
+        }
+
+        #[test]
+        fn the_texts_are_the_contract_texts() {
+            assert_eq!(
+                confirm_clean_line("fix-login", false),
+                "Delete \"fix-login\"? Its workspace and branch oxherd/fix-login will be removed."
+            );
+            assert_eq!(
+                confirm_clean_line("fix-login", true),
+                "Delete \"fix-login\"? Its agent is still running and will be ended first. Its workspace and branch oxherd/fix-login will be removed."
+            );
+            let cases = [
+                (
+                    3,
+                    0,
+                    "\"fix-login\" has 3 changed files that exist nowhere else.",
+                ),
+                (
+                    0,
+                    2,
+                    "\"fix-login\" has 2 unmerged commits that exist nowhere else.",
+                ),
+                (
+                    1,
+                    1,
+                    "\"fix-login\" has 1 changed file and 1 unmerged commit that exist nowhere else.",
+                ),
+                (
+                    1,
+                    0,
+                    "\"fix-login\" has 1 changed file that exist nowhere else.",
+                ),
+                (
+                    0,
+                    1,
+                    "\"fix-login\" has 1 unmerged commit that exist nowhere else.",
+                ),
+                (
+                    6,
+                    3,
+                    "\"fix-login\" has 6 changed files and 3 unmerged commits that exist nowhere else.",
+                ),
+            ];
+            for (changed, unmerged, expected) in cases {
+                assert_eq!(dirty_line("fix-login", changed, unmerged, false), expected);
+                assert_eq!(
+                    dirty_line("fix-login", changed, unmerged, true),
+                    format!("{expected} Its agent is still running and will be ended first.")
+                );
+            }
+            assert_eq!(
+                unverified_lines(
+                    "fix-login",
+                    &workspace("fix-login", false),
+                    "fatal: bad object\nsecond line"
+                ),
+                [
+                    "Could not verify the workspace of \"fix-login\", so it will not be deleted. Its folder /work/api-oxherd/fix-login and branch oxherd/fix-login are left as they are.",
+                    "fatal: bad object",
+                    "second line",
+                ]
+            );
+        }
+
+        #[test]
+        fn the_summary_matches_the_decision() {
+            for (inspection, expected) in [
+                (present(0, 0), "y Delete  any other key Cancel"),
+                (
+                    present(1, 0),
+                    "k Keep workspace and branch  d Delete everything  any other key Cancel",
+                ),
+                (
+                    unverified("x"),
+                    "k Remove session, keep workspace  any other key Cancel",
+                ),
+            ] {
+                let (mut rig, _) = isolated(vec![inspection]);
+                rig.press(KeyCode::Char('X'));
+                assert_eq!(
+                    rig.app
+                        .bindings
+                        .summary_for(render::summary_state(&rig.app)),
+                    expected
+                );
+            }
+        }
+
+        #[test]
+        fn only_y_confirms_a_clean_workspace() {
+            let others = [
+                (KeyCode::Char('k'), KeyModifiers::NONE),
+                (KeyCode::Char('d'), KeyModifiers::NONE),
+                (KeyCode::Char('Y'), KeyModifiers::NONE),
+                (KeyCode::Char('y'), KeyModifiers::CONTROL),
+                (KeyCode::Char('x'), KeyModifiers::NONE),
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Esc, KeyModifiers::NONE),
+            ];
+            for (code, modifiers) in others {
+                let (mut rig, workspaces) = isolated(vec![present(0, 0)]);
+                rig.press(KeyCode::Char('X'));
+                rig.press_with(code, modifiers);
+                assert_eq!(rig.app.mode, Mode::Browse, "{code:?} {modifiers:?}");
+                assert!(removes(&workspaces).is_empty());
+                assert_eq!(workspaces.calls().len(), 1);
+                assert!(rig.app.sessions.get(SessionId(1)).is_some());
+                assert!(rig.sink.saved().is_empty());
+                assert!(rig.signals.calls().is_empty());
+                assert!(rig.app.pending_delete.is_empty());
+            }
+        }
+
+        #[test]
+        fn only_k_and_d_act_on_a_dirty_workspace() {
+            let others = [
+                (KeyCode::Char('y'), KeyModifiers::NONE),
+                (KeyCode::Char('K'), KeyModifiers::NONE),
+                (KeyCode::Char('D'), KeyModifiers::NONE),
+                (KeyCode::Char('d'), KeyModifiers::CONTROL),
+                (KeyCode::Char('k'), KeyModifiers::SHIFT),
+                (KeyCode::Char('x'), KeyModifiers::NONE),
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Esc, KeyModifiers::NONE),
+            ];
+            for (code, modifiers) in others {
+                let (mut rig, workspaces) = isolated(vec![present(2, 1)]);
+                rig.press(KeyCode::Char('X'));
+                rig.press_with(code, modifiers);
+                assert_eq!(rig.app.mode, Mode::Browse, "{code:?} {modifiers:?}");
+                assert!(removes(&workspaces).is_empty());
+                assert!(rig.app.sessions.get(SessionId(1)).is_some());
+                assert!(rig.sink.saved().is_empty());
+                assert!(rig.signals.calls().is_empty());
+            }
+        }
+
+        #[test]
+        fn only_k_acts_on_an_unverified_workspace() {
+            for key in ['y', 'd', 'x'] {
+                let (mut rig, workspaces) = isolated(vec![unverified("boom")]);
+                rig.press(KeyCode::Char('X'));
+                rig.press(KeyCode::Char(key));
+                assert_eq!(rig.app.mode, Mode::Browse);
+                assert!(removes(&workspaces).is_empty());
+                assert!(rig.app.sessions.get(SessionId(1)).is_some());
+            }
+            let (mut rig, workspaces) = isolated(vec![unverified("boom")]);
+            rig.select(3);
+            ask(&mut rig, &['k']);
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+            assert_eq!(rig.sink.saved().len(), 1);
+            // The unverified workspace is not looked at again and never removed.
+            assert!(removes(&workspaces).is_empty());
+            assert_eq!(workspaces.calls().len(), 1);
+        }
+
+        #[test]
+        fn y_on_a_clean_exited_session_saves_without_it_then_removes_without_force() {
+            let (mut rig, workspaces) = isolated(vec![present(0, 0), present(0, 0)]);
+            rig.select(3);
+            ask(&mut rig, &['y']);
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert!(saved[0].sessions.iter().all(|stored| stored.id != 3));
+            assert_eq!(
+                workspaces.calls(),
+                [
+                    inspect_call("old"),
+                    inspect_call("old"),
+                    remove_call("old", false)
+                ]
+            );
+            assert!(rig.signals.calls().is_empty());
+            assert!(rig.app.pending_delete.is_empty());
+        }
+
+        #[test]
+        fn d_removes_with_force_and_k_removes_nothing() {
+            let (mut rig, workspaces) = isolated(vec![present(2, 1), present(2, 1)]);
+            rig.select(3);
+            ask(&mut rig, &['d']);
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+            assert_eq!(removes(&workspaces), [remove_call("old", true)]);
+
+            let (mut rig, workspaces) = isolated(vec![present(2, 1)]);
+            rig.select(3);
+            ask(&mut rig, &['k']);
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+            assert_eq!(rig.sink.saved().len(), 1);
+            // Keep checks nothing again and calls no removal.
+            assert_eq!(workspaces.calls(), [inspect_call("old")]);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn a_failed_write_keeps_the_record_and_removes_nothing() {
+            let (mut rig, workspaces) = rig_over(
+                MemorySink::failing(false, "No space left on device"),
+                vec![present(0, 0), present(0, 0)],
+            );
+            rig.select(3);
+            ask(&mut rig, &['y']);
+            assert!(rig.app.sessions.get(SessionId(3)).is_some());
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.notices.len(), 1);
+            assert!(rig.notice_text().starts_with("Could not delete \"old\""));
+            assert!(removes(&workspaces).is_empty());
+        }
+
+        #[test]
+        fn a_running_agent_is_ended_first_then_the_check_is_repeated_and_equal_counts_proceed() {
+            let (mut rig, workspaces) = isolated(vec![present(0, 0), present(0, 0)]);
+            ask(&mut rig, &['y']);
+            assert_eq!(rig.signals.calls(), [(101, GroupSignal::Hangup)]);
+            assert_eq!(rig.app.stopping[&SessionId(1)].then, StopThen::Delete);
+            assert!(rig.app.pending_delete.contains_key(&SessionId(1)));
+            // Nothing is checked again, written, or removed until the agent has ended.
+            assert_eq!(workspaces.calls(), [inspect_call("one")]);
+            assert!(rig.sink.saved().is_empty());
+
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(rig.app.sessions.get(SessionId(1)).is_none());
+            assert!(rig.app.pending_delete.is_empty());
+            assert_eq!(
+                workspaces.calls(),
+                [
+                    inspect_call("one"),
+                    inspect_call("one"),
+                    remove_call("one", false)
+                ]
+            );
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn more_to_lose_after_the_agent_ended_reopens_the_decision_with_nothing_removed() {
+            for (second, expected) in [
+                (present(2, 0), dirty(1, 2, 0)),
+                (present(0, 1), dirty(1, 0, 1)),
+                (gone(3), dirty(1, 0, 3)),
+            ] {
+                let (mut rig, workspaces) = isolated(vec![present(0, 0), second.clone()]);
+                ask(&mut rig, &['y']);
+                rig.host.script_liveness([listing(&[(2, 102, false)])]);
+                rig.tick(ms(1000));
+                assert_eq!(rig.app.mode, expected, "{second:?}");
+                assert!(rig.app.sessions.get(SessionId(1)).is_some());
+                assert_still_recorded(&rig, 1);
+                assert!(removes(&workspaces).is_empty());
+                assert!(rig.app.pending_delete.is_empty());
+            }
+
+            // "Delete everything" with more than the counts it was told about.
+            let (mut rig, workspaces) = isolated(vec![present(2, 1), present(2, 2)]);
+            ask(&mut rig, &['d']);
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert_eq!(rig.app.mode, dirty(1, 2, 2));
+            assert!(removes(&workspaces).is_empty());
+            assert!(rig.app.sessions.get(SessionId(1)).is_some());
+
+            // The same counts, or fewer, proceed.
+            let (mut rig, workspaces) = isolated(vec![present(2, 1), present(1, 1)]);
+            ask(&mut rig, &['d']);
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert_eq!(removes(&workspaces), [remove_call("one", true)]);
+        }
+
+        #[test]
+        fn a_check_that_fails_after_the_agent_ended_reopens_as_unverified() {
+            let (mut rig, workspaces) = isolated(vec![present(0, 0), unverified("git went away")]);
+            ask(&mut rig, &['y']);
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Unverified {
+                    id: SessionId(1),
+                    detail: "git went away".to_string()
+                })
+            );
+            assert!(removes(&workspaces).is_empty());
+            assert!(rig.app.sessions.get(SessionId(1)).is_some());
+            assert_still_recorded(&rig, 1);
+        }
+
+        #[test]
+        fn k_on_a_running_agent_ends_it_then_saves_and_leaves_the_workspace() {
+            let (mut rig, workspaces) = isolated(vec![present(1, 0)]);
+            ask(&mut rig, &['k']);
+            assert_eq!(rig.signals.calls(), [(101, GroupSignal::Hangup)]);
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(rig.app.sessions.get(SessionId(1)).is_none());
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert_eq!(workspaces.calls(), [inspect_call("one")]);
+        }
+
+        #[test]
+        fn an_agent_that_cannot_be_ended_keeps_the_record_and_never_touches_the_workspace() {
+            let (mut rig, workspaces) = isolated(vec![present(0, 0)]);
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            ask(&mut rig, &['y']);
+            assert!(rig.app.sessions.get(SessionId(1)).is_some());
+            assert!(rig.app.pending_delete.is_empty());
+            assert!(rig.app.stopping.is_empty());
+
+            // A kill that does not end the agent.
+            let (mut rig, workspaces2) = isolated(vec![present(0, 0)]);
+            ask(&mut rig, &['y']);
+            rig.tick(ms(5000));
+            rig.tick(ms(7000));
+            assert!(rig.app.sessions.get(SessionId(1)).is_some());
+            assert!(rig.app.pending_delete.is_empty());
+            assert_eq!(rig.notice_text(), KILL_FAILED);
+            assert!(rig.sink.saved().is_empty());
+            for workspaces in [workspaces, workspaces2] {
+                assert_eq!(workspaces.calls(), [inspect_call("one")]);
+            }
+        }
+
+        #[test]
+        fn an_unknown_host_answer_keeps_everything() {
+            let (mut rig, workspaces) = isolated(vec![present(0, 0)]);
+            rig.host
+                .script_liveness([crate::session_host::fake::unknown("timed out after 2s")]);
+            ask(&mut rig, &['y']);
+            assert!(rig.app.sessions.get(SessionId(1)).is_some());
+            assert!(rig.app.pending_delete.is_empty());
+            assert_eq!(workspaces.calls(), [inspect_call("one")]);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn quit_drops_a_pending_choice() {
+            let (mut rig, _) = isolated(vec![present(0, 0)]);
+            ask(&mut rig, &['y']);
+            assert!(!rig.app.pending_delete.is_empty());
+            rig.press(KeyCode::Char('q'));
+            assert!(rig.app.should_quit);
+            assert!(rig.app.pending_delete.is_empty());
+        }
+
+        #[test]
+        fn a_reopened_decision_never_replaces_a_form_the_user_has_open() {
+            let (mut rig, workspaces) = isolated(vec![present(0, 0), present(5, 0)]);
+            ask(&mut rig, &['y']);
+            rig.app.mode = Mode::ConfirmStop(SessionId(2));
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(2)));
+            assert!(rig.app.sessions.get(SessionId(1)).is_some());
+            assert!(removes(&workspaces).is_empty());
+        }
+
+        #[test]
+        fn a_removal_report_never_stops_the_session_leaving_the_list() {
+            let (mut rig, workspaces) = isolated(vec![present(0, 0), present(0, 0)]);
+            let workspaces = workspaces.with_remove(vec![RemovalReport {
+                remaining: vec![crate::workspace::Remaining::Folder {
+                    path: PathBuf::from("/work/api-oxherd/old"),
+                    detail: "busy".to_string(),
+                }],
+                ..RemovalReport::default()
+            }]);
+            rig.services.workspaces = Box::new(workspaces);
+            rig.select(3);
+            ask(&mut rig, &['y']);
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+        }
+
+        // ---- parts of the workspace already gone (US5) ----
+
+        /// Deletes session 3 (`old`) with `y` after a first check of `inspections`, the removal
+        /// answering `report`.
+        fn delete_old(inspections: Vec<Inspection>, report: RemovalReport) -> Rig {
+            let (mut rig, workspaces) = isolated(inspections);
+            rig.services.workspaces = Box::new(workspaces.with_remove(vec![report]));
+            rig.select(3);
+            ask(&mut rig, &['y']);
+            rig
+        }
+
+        #[test]
+        fn a_clean_delete_with_everything_present_shows_no_notice() {
+            let rig = delete_old(vec![present(0, 0), present(0, 0)], RemovalReport::default());
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn a_gone_folder_with_a_leftover_branch_says_so_with_and_without_a_registration() {
+            let with = RemovalReport {
+                folder_already_gone: true,
+                stale_registration_removed: true,
+                ..RemovalReport::default()
+            };
+            let without = RemovalReport {
+                folder_already_gone: true,
+                ..RemovalReport::default()
+            };
+            for (report, expected) in [
+                (
+                    with,
+                    "Deleted \"old\". Its workspace folder /work/api-oxherd/old was already gone; removed the stale registration and the leftover branch oxherd/old.",
+                ),
+                (
+                    without,
+                    "Deleted \"old\". Its workspace folder /work/api-oxherd/old was already gone; removed the leftover branch oxherd/old.",
+                ),
+            ] {
+                let rig = delete_old(vec![gone(0), gone(0)], report);
+                assert!(rig.app.sessions.get(SessionId(3)).is_none());
+                assert_eq!(rig.notice_text(), expected);
+                assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            }
+        }
+
+        #[test]
+        fn a_gone_folder_and_branch_says_so_with_and_without_a_registration() {
+            let with = RemovalReport {
+                folder_already_gone: true,
+                branch_already_gone: true,
+                stale_registration_removed: true,
+                ..RemovalReport::default()
+            };
+            let without = RemovalReport {
+                folder_already_gone: true,
+                branch_already_gone: true,
+                ..RemovalReport::default()
+            };
+            for (report, expected) in [
+                (
+                    with,
+                    "Deleted \"old\". Its workspace folder /work/api-oxherd/old and branch oxherd/old were already gone; removed the stale registration.",
+                ),
+                (
+                    without,
+                    "Deleted \"old\". Its workspace folder /work/api-oxherd/old and branch oxherd/old were already gone.",
+                ),
+            ] {
+                let inspection = Inspection::FolderGone {
+                    branch_tip: None,
+                    unmerged: 0,
+                    registered: false,
+                };
+                let rig = delete_old(vec![inspection.clone(), inspection], report);
+                assert!(rig.app.sessions.get(SessionId(3)).is_none());
+                assert_eq!(rig.notice_text(), expected);
+            }
+        }
+
+        #[test]
+        fn leftovers_are_listed_with_where_the_branch_is_checked_out_and_the_os_text() {
+            use crate::workspace::Remaining;
+            let report = RemovalReport {
+                remaining: vec![
+                    Remaining::Folder {
+                        path: PathBuf::from("/work/api-oxherd/old"),
+                        detail: "fatal: cannot remove a locked working tree\nlocked: by hand"
+                            .to_string(),
+                    },
+                    Remaining::Branch {
+                        name: "oxherd/old".to_string(),
+                        checked_out_at: Some(PathBuf::from("/work/elsewhere")),
+                        detail: "error: cannot delete branch".to_string(),
+                    },
+                ],
+                ..RemovalReport::default()
+            };
+            let rig = delete_old(vec![present(0, 0), present(0, 0)], report);
+            // The session leaves the list in every case.
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(
+                rig.app.notices[0].lines,
+                [
+                    "Deleted \"old\", but part of its workspace could not be removed. Still on disk: folder /work/api-oxherd/old, branch oxherd/old (checked out at /work/elsewhere). Nothing else was changed. Remove them yourself when you no longer need them.",
+                    "fatal: cannot remove a locked working tree",
+                    "locked: by hand",
+                    "error: cannot delete branch",
+                ]
+            );
+
+            let report = RemovalReport {
+                folder_already_gone: true,
+                remaining: vec![Remaining::Branch {
+                    name: "oxherd/old".to_string(),
+                    checked_out_at: None,
+                    detail: "error: not fully merged".to_string(),
+                }],
+                ..RemovalReport::default()
+            };
+            let rig = delete_old(vec![gone(0), gone(0)], report);
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+            assert_eq!(
+                rig.notice_text(),
+                "Deleted \"old\", but part of its workspace could not be removed. Still on disk: branch oxherd/old. Nothing else was changed. Remove them yourself when you no longer need them.\nerror: not fully merged"
+            );
+        }
+
+        #[test]
+        fn an_unverified_workspace_offers_only_keep_and_keep_saves_without_removing() {
+            for detail in [
+                "fatal: not a git repository",
+                "git was not found on the search path",
+            ] {
+                let (mut rig, workspaces) = isolated(vec![unverified(detail)]);
+                rig.select(3);
+                rig.press(KeyCode::Char('X'));
+                assert_eq!(
+                    rig.app
+                        .bindings
+                        .summary_for(render::summary_state(&rig.app)),
+                    "k Remove session, keep workspace  any other key Cancel"
+                );
+                rig.press(KeyCode::Char('k'));
+                rig.tick(rig.timer.now());
+                assert!(rig.app.sessions.get(SessionId(3)).is_none());
+                assert_eq!(rig.sink.saved().len(), 1);
+                assert!(removes(&workspaces).is_empty());
+                assert!(rig.app.notices.is_empty());
+            }
+        }
+
+        #[test]
+        fn a_gone_folder_with_commits_asks_with_only_the_commit_count() {
+            let (mut rig, workspaces) = isolated(vec![gone(2)]);
+            rig.select(3);
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(rig.app.mode, dirty(3, 0, 2));
+            assert_eq!(
+                dirty_line("old", 0, 2, false),
+                "\"old\" has 2 unmerged commits that exist nowhere else."
+            );
+            assert!(removes(&workspaces).is_empty());
+            assert!(rig.sink.saved().is_empty());
         }
     }
 }

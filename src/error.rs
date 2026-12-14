@@ -459,14 +459,14 @@ mod tests {
     fn state_from_newer_version() {
         let m = LaunchError::StateFromNewerVersion {
             path: PathBuf::from("/s/oxherd/state.json"),
-            found: 4,
-            supported: 3,
+            found: 5,
+            supported: 4,
         }
         .user_message();
         assert_eq!(
             three_lines(&m),
             [
-                "error: saved state was written by a newer oxherd version (format 4, this build supports 3)",
+                "error: saved state was written by a newer oxherd version (format 5, this build supports 4)",
                 "unchanged: saved state left unchanged at /s/oxherd/state.json",
                 "next: run the newer oxherd or upgrade"
             ]

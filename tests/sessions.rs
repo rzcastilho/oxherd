@@ -266,8 +266,12 @@ fn form_opens_with_tool_proposed_name_and_disabled_switch() {
     assert!(form.contains(&"New session in \"api\""), "{form:?}");
     assert!(form.contains(&"  Tool: Claude Code"), "{form:?}");
     assert!(form.contains(&"> Name: session-1"), "{form:?}");
+    // The project is a plain directory: the switch is off and disabled, with its reason.
+    assert!(form.contains(&"  Isolated workspace: off"), "{form:?}");
     assert!(
-        form.contains(&"  Isolated workspace: off (not available in this version)"),
+        form.iter()
+            .any(|row| row.starts_with("Isolation unavailable: ")
+                && row.ends_with("is not the top folder of a git repository.")),
         "{form:?}"
     );
     assert_eq!(
@@ -313,7 +317,7 @@ fn confirm_starts_the_agent_in_the_project_dir_and_selects_the_row() {
     assert_eq!(read_text(&out).trim_end(), rig.project.to_str().unwrap());
 
     let state = rig.state();
-    assert_eq!(state["version"], 3);
+    assert_eq!(state["version"], 4);
     assert_eq!(state["next_session_id"], 2);
     let session = &state["sessions"][0];
     assert_eq!(session["handle"], "oxherd-1");

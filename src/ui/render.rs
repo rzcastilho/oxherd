@@ -5,15 +5,17 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::form::{FormFocus, SessionForm};
+use std::path::Path;
+
+use super::form::{FormFocus, FormIsolation, SessionForm};
 use super::keys::{Action, KeyBindings, SummaryState};
 use super::{
-    App, Mode, Notice, NoticeKind, Prompt, Selected, Services, confirm_delete_line,
-    confirm_remove_line, confirm_stop_line,
+    App, DeleteDecision, Mode, Notice, NoticeKind, Prompt, Selected, Services, confirm_clean_line,
+    confirm_delete_line, confirm_remove_line, confirm_stop_line, dirty_line, unverified_lines,
 };
 use crate::projects::{Project, ProjectId};
 use crate::session_counts::{SessionCounts, StatusCounts};
-use crate::sessions::{Session, SessionId, SessionStatus};
+use crate::sessions::{Location, Session, SessionId, SessionStatus};
 
 /// Shown in the middle of the empty list.
 const HINT: &str = "Add a project to begin";
@@ -32,7 +34,12 @@ pub fn render(frame: &mut Frame, app: &mut App, _services: &Services) {
         Mode::Input(prompt) => wrapped_error_lines(prompt, area.width),
         Mode::ConfirmRemove(id) => wrapped_confirm_lines(app, *id, area.width),
         Mode::ConfirmStop(id) => wrapped_stop_lines(app, *id, area.width),
-        Mode::ConfirmDelete(id) => wrapped_delete_lines(app, *id, area.width),
+        Mode::ConfirmDelete(decision) => wrapped_delete_lines(app, decision, area.width),
+        Mode::CreateFailed(failure) => failure
+            .lines()
+            .iter()
+            .flat_map(|line| wrap(line, usize::from(area.width)))
+            .collect(),
         Mode::NewSession(form) => {
             let (lines, cursor) = form_block(app, form, area.width);
             form_cursor = cursor;
@@ -45,6 +52,7 @@ pub fn render(frame: &mut Frame, app: &mut App, _services: &Services) {
         Mode::ConfirmRemove(_)
         | Mode::ConfirmStop(_)
         | Mode::ConfirmDelete(_)
+        | Mode::CreateFailed(_)
         | Mode::NewSession(_) => u16::try_from(input_lines.len()).unwrap_or(u16::MAX),
         Mode::Browse => 0,
     };
@@ -69,11 +77,13 @@ pub fn render(frame: &mut Frame, app: &mut App, _services: &Services) {
     );
     match &app.mode {
         Mode::Input(prompt) => render_input(frame, input, prompt, input_lines),
-        Mode::ConfirmRemove(_) | Mode::ConfirmStop(_) | Mode::ConfirmDelete(_) => frame
-            .render_widget(
-                Paragraph::new(input_lines.into_iter().map(Line::from).collect::<Vec<_>>()),
-                input,
-            ),
+        Mode::ConfirmRemove(_)
+        | Mode::ConfirmStop(_)
+        | Mode::ConfirmDelete(_)
+        | Mode::CreateFailed(_) => frame.render_widget(
+            Paragraph::new(input_lines.into_iter().map(Line::from).collect::<Vec<_>>()),
+            input,
+        ),
         Mode::NewSession(_) => render_form(frame, input, input_lines, form_cursor),
         Mode::Browse => {}
     }
@@ -113,19 +123,30 @@ fn wrapped_stop_lines(app: &App, id: SessionId, width: u16) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// M-S-CONFIRM-DELETE or -RUNNING for session `id`, wrapped to `width`; nothing when the session
-/// is gone.
-fn wrapped_delete_lines(app: &App, id: SessionId, width: u16) -> Vec<String> {
-    app.sessions
-        .get(id)
-        .map(|session| {
-            let running = session.status == SessionStatus::Working;
-            wrap(
-                &confirm_delete_line(&session.name, running),
-                usize::from(width),
-            )
-        })
-        .unwrap_or_default()
+/// The delete question of `decision`, wrapped to `width`: M-S-CONFIRM-DELETE or -RUNNING,
+/// M-W-CONFIRM-CLEAN or -RUNNING, M-W-DIRTY, or M-W-UNVERIFIED; nothing when the session is gone.
+fn wrapped_delete_lines(app: &App, decision: &DeleteDecision, width: u16) -> Vec<String> {
+    let Some(session) = app.sessions.get(decision.id()) else {
+        return Vec::new();
+    };
+    let running = session.status == SessionStatus::Working;
+    let width = usize::from(width);
+    let name = session.name.as_str();
+    match decision {
+        DeleteDecision::Plain { .. } => wrap(&confirm_delete_line(name, running), width),
+        DeleteDecision::Clean { .. } => wrap(&confirm_clean_line(name, running), width),
+        DeleteDecision::Dirty {
+            changed, unmerged, ..
+        } => wrap(&dirty_line(name, *changed, *unmerged, running), width),
+        DeleteDecision::Unverified { detail, .. } => session
+            .workspace
+            .as_ref()
+            .map(|workspace| unverified_lines(name, workspace, detail))
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|line| wrap(line, width))
+            .collect(),
+    }
 }
 
 /// The error lines, then one row `<prompt><text>` that never wraps: a long text scrolls so the
@@ -154,8 +175,8 @@ fn render_input(frame: &mut Frame, area: Rect, prompt: &Prompt, errors: Vec<Stri
 }
 
 /// The rows of the new-session form block (contracts/main-screen.md "New-session form"): the
-/// title, the tool, the name, the isolated line, then the shared-files warning and the inline
-/// error lines; and where the terminal cursor goes (row and column inside the block) while the
+/// title, the tool, the name, the isolated switch with its reason line or uncommitted-changes
+/// note, then the shared-files warning and the inline error lines; and where the terminal cursor goes (row and column inside the block) while the
 /// name is focused. The name row is the only one that never wraps: it scrolls so the cursor stays
 /// visible.
 fn form_block(app: &App, form: &SessionForm, width: u16) -> (Vec<String>, Option<(usize, usize)>) {
@@ -174,9 +195,26 @@ fn form_block(app: &App, form: &SessionForm, width: u16) -> (Vec<String>, Option
     let (visible, column) = form.name.window(width.saturating_sub(label_width));
     let cursor = (form.focus == FormFocus::Name).then_some((lines.len(), label_width + column));
     lines.push(format!("{label}{visible}"));
-    lines.push("  Isolated workspace: off (not available in this version)".to_string());
-    if form.shared_warning {
-        let path = project.map_or("", |project| project.path.as_str());
+    let path = project.map_or("", |project| project.path.as_str());
+    let switch = if form.isolated { "on" } else { "off" };
+    lines.push(format!(
+        "{}Isolated workspace: {switch}",
+        marker(FormFocus::Isolated)
+    ));
+    match &form.isolation {
+        FormIsolation::Unavailable(reason) => {
+            lines.extend(wrap(&reason.reason_line(Path::new(path)), width));
+        }
+        FormIsolation::Available {
+            uncommitted: Some(true),
+            ..
+        } if form.isolated => lines.extend(wrap(
+            &format!("Uncommitted changes in {path} are not carried into the workspace."),
+            width,
+        )),
+        FormIsolation::Available { .. } => {}
+    }
+    if form.shared_warning && !form.isolated {
         lines.extend(wrap(
             &format!("Another agent is running in {path}; both agents will share its files."),
             width,
@@ -216,10 +254,16 @@ pub(super) fn summary_state(app: &App) -> SummaryState {
             _ => SummaryState::Browse,
         },
         Mode::Input(_) => SummaryState::Input,
+        Mode::NewSession(form) if form.isolation_enabled() => SummaryState::NewSessionIsolated,
         Mode::NewSession(_) => SummaryState::NewSession,
         Mode::ConfirmRemove(_) => SummaryState::ConfirmRemove,
         Mode::ConfirmStop(_) => SummaryState::ConfirmStop,
+        Mode::ConfirmDelete(DeleteDecision::Dirty { .. }) => SummaryState::ConfirmDeleteDirty,
+        Mode::ConfirmDelete(DeleteDecision::Unverified { .. }) => {
+            SummaryState::ConfirmDeleteUnverified
+        }
         Mode::ConfirmDelete(_) => SummaryState::ConfirmDelete,
+        Mode::CreateFailed(_) => SummaryState::CreateFailed,
     }
 }
 
@@ -277,10 +321,12 @@ fn render_rows(frame: &mut Frame, list: Rect, app: &App) {
 }
 
 /// The row of a session (contracts/main-screen.md "Session row") for a list area `width` columns
-/// wide: marker, four spaces of indent, status symbol and label, name, tool, and `project dir`.
-/// A session that is being stopped adds `  stopping…` after `project dir`. A row that is too wide
-/// first drops the tool, then cuts the name to a prefix and `…`; what is still too wide is clipped
-/// by the paragraph.
+/// wide: marker, four spaces of indent, status symbol and label, name, tool, and the location
+/// (`project dir`, the branch of the workspace, or `workspace removed`). A session that is being
+/// stopped adds `  stopping…` after the location. A row that is too wide narrows in the order of
+/// research W-20: a `project dir` row first drops the tool, then cuts the name to a prefix and
+/// `…`; a workspace row drops the tool, then the location, then cuts the name. What is still too
+/// wide is clipped by the paragraph.
 fn session_line(session: &Session, selected: bool, stopping: bool, width: usize) -> String {
     let marker = if selected { "> " } else { "  " };
     let (symbol, label) = match session.status {
@@ -289,18 +335,34 @@ fn session_line(session: &Session, selected: bool, stopping: bool, width: usize)
     };
     let head = format!("{marker}    {symbol} {label}  ");
     let tool = format!("  {}", session.tool.display_name());
-    let tail = if stopping {
-        "  project dir  stopping…"
-    } else {
-        "  project dir"
+    let stop = if stopping { "  stopping…" } else { "" };
+    let workspace = match session.location() {
+        Location::ProjectDir => None,
+        Location::Branch(branch) => Some(branch),
+        Location::Removed => Some("workspace removed"),
     };
-    let name = Span::raw(session.name.as_str()).width();
-    let with_tool = Span::raw(head.as_str()).width() + name + Span::raw(tool.as_str()).width();
-    if with_tool + Span::raw(tail).width() <= width {
-        return format!("{head}{}{tool}{tail}", session.name);
+    let fits = |text: &str| Span::raw(text).width() <= width;
+    let tail = match workspace {
+        None => format!("  project dir{stop}"),
+        Some(location) => format!("  {location}{stop}"),
+    };
+    let full = format!("{head}{}{tool}{tail}", session.name);
+    if fits(&full) {
+        return full;
     }
+    let without_tool = format!("{head}{}{tail}", session.name);
+    // A `project dir` row keeps its location and cuts the name; a workspace row gives up the
+    // location before the name.
+    let tail = if workspace.is_some() {
+        if fits(&without_tool) {
+            return without_tool;
+        }
+        stop.to_string()
+    } else {
+        tail
+    };
     let available =
-        width.saturating_sub(Span::raw(head.as_str()).width() + Span::raw(tail).width());
+        width.saturating_sub(Span::raw(head.as_str()).width() + Span::raw(tail.as_str()).width());
     format!("{head}{}{tail}", truncate_name(&session.name, available))
 }
 
@@ -451,8 +513,8 @@ mod tests {
     use crate::sessions::stop::{SessionTiming, StopThen, Stopping};
     use crate::sessions::{SessionId, SessionStatus};
     use crate::store::DamagedCopy;
-    use crate::ui::Selected;
     use crate::ui::testing::{select_index, selected_index, services, sessions};
+    use crate::ui::{CreateFailure, DeleteDecision, Selected};
     use crate::ui::{Dismiss, name_error_lines};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1951,11 +2013,11 @@ mod tests {
             &[
                 HEADER_API,
                 "",
-                "",
                 "New session in \"api\"",
                 "  Tool: Claude Code",
                 "> Name: session-1",
-                "  Isolated workspace: off (not available in this version)",
+                "  Isolated workspace: off",
+                "Isolation unavailable: git was not found on the search path.",
                 SUMMARY_FORM,
             ],
         ));
@@ -1965,10 +2027,10 @@ mod tests {
     fn the_terminal_cursor_is_in_the_name_text() {
         let mut terminal = draw(&form_app(false), 110, 8);
 
-        // Row 5 holds the name; `> Name: ` is 8 columns and `session-1` 9 more.
+        // Row 4 holds the name; `> Name: ` is 8 columns and `session-1` 9 more.
         terminal
             .backend_mut()
-            .assert_cursor_position(Position::new(17, 5));
+            .assert_cursor_position(Position::new(17, 4));
     }
 
     #[test]
@@ -1983,17 +2045,17 @@ mod tests {
             &[
                 HEADER_API,
                 "",
-                "",
                 "New session in \"api\"",
                 "> Tool: Claude Code",
                 "  Name: session-1",
-                "  Isolated workspace: off (not available in this version)",
+                "  Isolated workspace: off",
+                "Isolation unavailable: git was not found on the search path.",
                 SUMMARY_FORM,
             ],
         ));
         assert_ne!(
             terminal.get_cursor_position().ok(),
-            Some(Position::new(17, 5))
+            Some(Position::new(17, 4))
         );
     }
 
@@ -2008,11 +2070,11 @@ mod tests {
             &[
                 HEADER_API,
                 "",
-                "",
                 "New session in \"api\"",
                 "  Tool: Claude Code",
                 "> Name: session-1",
-                "  Isolated workspace: off (not available in this version)",
+                "  Isolated workspace: off",
+                "Isolation unavailable: git was not found on the search path.",
                 "Another agent is running in /home/dev/code/api; both agents will share its files.",
                 SUMMARY_FORM,
             ],
@@ -2034,11 +2096,11 @@ mod tests {
             &[
                 HEADER_API,
                 "",
-                "",
                 "New session in \"api\"",
                 "  Tool: Claude Code",
                 "> Name: session-1",
-                "  Isolated workspace: off (not available in this version)",
+                "  Isolated workspace: off",
+                "Isolation unavailable: git was not found on the search path.",
                 "Name is required.",
                 first.trim_end(),
                 second.trim_end(),
@@ -2059,18 +2121,18 @@ mod tests {
             30,
             &[
                 "> ▾ …  Starting 0  Working 0",
-                "",
-                "",
                 "New session in \"api\"",
                 "  Tool: Claude Code",
                 "> Name: nnnnnnnnnnnnnnnnnnnnn",
-                "  Isolated workspace: off (not",
+                "  Isolated workspace: off",
+                "Isolation unavailable: git was",
+                "not found on the search path.",
                 "Enter Create  Tab Next field",
             ],
         ));
         terminal
             .backend_mut()
-            .assert_cursor_position(Position::new(29, 5));
+            .assert_cursor_position(Position::new(29, 3));
     }
 
     #[test]
@@ -2123,5 +2185,765 @@ mod tests {
         assert_eq!(summary(&app), SUMMARY_WORKING);
         app.selected = Some(Selected::Session(SessionId(2)));
         assert_eq!(summary(&app), SUMMARY_EXITED);
+    }
+
+    // ---- isolated workspaces: locations and the switch (004, US1) ----
+
+    use crate::ui::form::FormIsolation;
+    use crate::workspace::{ObjectId, Remaining, RollbackReport, Unavailable, Workspace};
+
+    const SUMMARY_FORM_ISOLATED: &str =
+        "Enter Create  Tab Next field  Space Toggle isolation  Esc Cancel";
+
+    fn base() -> ObjectId {
+        ObjectId::parse(&"a".repeat(40)).unwrap()
+    }
+
+    fn workspace(name: &str, removed: bool) -> Workspace {
+        Workspace {
+            path: format!("/home/dev/code/api-oxherd/{name}").into(),
+            branch: format!("oxherd/{name}"),
+            base: base(),
+            removed,
+        }
+    }
+
+    /// The row of one isolated session at `width` columns.
+    fn isolated_row_at(
+        width: u16,
+        name: &str,
+        status: SessionStatus,
+        removed: bool,
+        stopping: bool,
+    ) -> String {
+        let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
+        app.sessions = sessions(&[(1, 1, name, status)]);
+        app.sessions.sessions[0].isolated = true;
+        app.sessions.sessions[0].workspace = Some(workspace(name, removed));
+        app.selected = Some(Selected::Session(SessionId(1)));
+        if stopping {
+            app.stopping.insert(
+                SessionId(1),
+                Stopping::requested(
+                    SessionId(1),
+                    4242,
+                    Duration::ZERO,
+                    &SessionTiming::default(),
+                    StopThen::MarkExited,
+                ),
+            );
+        }
+        let terminal = draw(&app, width, 4);
+        let buffer = terminal.backend().buffer();
+        (0..width)
+            .map(|x| buffer[(x, 1)].symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn a_workspace_row_shows_the_branch_and_a_removed_one_says_so_at_100_columns() {
+        assert_eq!(
+            isolated_row_at(100, "fix-login", SessionStatus::Working, false, false),
+            ">     ● Working  fix-login  Claude Code  oxherd/fix-login"
+        );
+        assert_eq!(
+            isolated_row_at(100, "quick", SessionStatus::Exited, true, false),
+            ">     ○ Exited  quick  Claude Code  workspace removed"
+        );
+    }
+
+    #[test]
+    fn a_workspace_row_drops_the_tool_then_the_location_then_cuts_the_name() {
+        // 40 columns: without the tool the branch still fits only for the removed row.
+        assert_eq!(
+            isolated_row_at(40, "fix-login", SessionStatus::Working, false, false),
+            ">     ● Working  fix-login"
+        );
+        assert_eq!(
+            isolated_row_at(40, "quick", SessionStatus::Exited, true, false),
+            ">     ○ Exited  quick  workspace removed"
+        );
+        // 24 columns: the location is gone too; a long name is cut last.
+        assert_eq!(
+            isolated_row_at(24, "quick", SessionStatus::Exited, true, false),
+            ">     ○ Exited  quick"
+        );
+        assert_eq!(
+            isolated_row_at(
+                24,
+                "fix-login-in-checkout",
+                SessionStatus::Working,
+                false,
+                false
+            ),
+            ">     ● Working  fix-lo…"
+        );
+    }
+
+    #[test]
+    fn a_stopping_workspace_row_keeps_its_marker_after_the_branch() {
+        assert_eq!(
+            isolated_row_at(100, "fix-login", SessionStatus::Working, false, true),
+            ">     ● Working  fix-login  Claude Code  oxherd/fix-login  stopping…"
+        );
+    }
+
+    #[test]
+    fn a_project_dir_row_keeps_the_003_narrowing_order_at_40_and_24_columns() {
+        assert_eq!(
+            session_row_at(40, "fix-login", SessionStatus::Working).trim_end(),
+            ">     ● Working  fix-login  project dir"
+        );
+        assert_eq!(
+            session_row_at(24, "fix-login", SessionStatus::Working).trim_end(),
+            ">     ● Working  …  proj"
+        );
+    }
+
+    fn isolation_form(uncommitted: Option<bool>, isolated: bool, shared: bool) -> App {
+        let mut app = form_app(shared);
+        let form = form_mut(&mut app);
+        form.isolation = FormIsolation::Available {
+            base: base(),
+            uncommitted,
+        };
+        form.isolated = isolated;
+        app
+    }
+
+    #[test]
+    fn the_form_with_the_switch_on_has_its_own_key_summary() {
+        let app = isolation_form(Some(false), true, false);
+
+        let terminal = draw(&app, 110, 8);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "> Name: session-1",
+                "  Isolated workspace: on",
+                SUMMARY_FORM_ISOLATED,
+            ],
+        ));
+    }
+
+    #[test]
+    fn the_form_with_the_switch_off_shows_it_off_and_no_note() {
+        let app = isolation_form(Some(true), false, false);
+
+        let terminal = draw(&app, 110, 8);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "> Name: session-1",
+                "  Isolated workspace: off",
+                SUMMARY_FORM_ISOLATED,
+            ],
+        ));
+    }
+
+    #[test]
+    fn the_uncommitted_note_shows_only_with_the_switch_on_and_changes_found() {
+        let note = "Uncommitted changes in /home/dev/code/api are not carried into the workspace.";
+        let with_note = draw(&isolation_form(Some(true), true, false), 110, 9);
+        with_note.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "> Name: session-1",
+                "  Isolated workspace: on",
+                note,
+                SUMMARY_FORM_ISOLATED,
+            ],
+        ));
+        // No changes, or a check that failed: no note.
+        for uncommitted in [Some(false), None] {
+            let terminal = draw(&isolation_form(uncommitted, true, false), 110, 9);
+            let buffer = terminal.backend().buffer();
+            let text: String = (0..9u16)
+                .flat_map(|y| (0..110u16).map(move |x| (x, y)))
+                .map(|position| buffer[position].symbol())
+                .collect();
+            assert!(!text.contains("Uncommitted"), "{uncommitted:?}");
+        }
+    }
+
+    #[test]
+    fn the_shared_files_warning_is_hidden_while_the_new_session_would_be_isolated() {
+        let isolated = isolation_form(Some(false), true, true);
+        let terminal = draw(&isolated, 110, 8);
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..8u16)
+            .flat_map(|y| (0..110u16).map(move |x| (x, y)))
+            .map(|position| buffer[position].symbol())
+            .collect();
+        assert!(!text.contains("Another agent"));
+
+        let shared = isolation_form(Some(false), false, true);
+        let terminal = draw(&shared, 110, 9);
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "> Name: session-1",
+                "  Isolated workspace: off",
+                "Another agent is running in /home/dev/code/api; both agents will share its files.",
+                SUMMARY_FORM_ISOLATED,
+            ],
+        ));
+    }
+
+    #[test]
+    fn the_focus_marker_moves_to_the_switch_and_the_cursor_leaves_the_name() {
+        let mut app = isolation_form(Some(false), true, false);
+        form_mut(&mut app).focus = FormFocus::Isolated;
+
+        let mut terminal = draw(&app, 110, 8);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "  Name: session-1",
+                "> Isolated workspace: on",
+                SUMMARY_FORM_ISOLATED,
+            ],
+        ));
+        assert_ne!(
+            terminal.get_cursor_position().ok(),
+            Some(Position::new(17, 5))
+        );
+    }
+
+    #[test]
+    fn the_disabled_switch_shows_its_reason_line_and_the_003_key_summary() {
+        let mut app = form_app(false);
+        form_mut(&mut app).isolation = FormIsolation::Unavailable(Unavailable::NoCommits);
+
+        let terminal = draw(&app, 110, 8);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "> Name: session-1",
+                "  Isolated workspace: off",
+                "Isolation unavailable: the repository has no commits yet.",
+                SUMMARY_FORM,
+            ],
+        ));
+    }
+    /// The form of `api` with isolation unavailable for `reason`.
+    fn unavailable_form(reason: Unavailable, shared: bool) -> App {
+        let mut app = form_app(shared);
+        form_mut(&mut app).isolation = FormIsolation::Unavailable(reason);
+        app
+    }
+
+    #[test]
+    fn each_unavailable_reason_shows_its_line_directly_under_the_switch() {
+        let lines = [
+            (
+                Unavailable::GitMissing,
+                "Isolation unavailable: git was not found on the search path.",
+            ),
+            (
+                Unavailable::NotTopFolder,
+                "Isolation unavailable: /home/dev/code/api is not the top folder of a git repository.",
+            ),
+            (
+                Unavailable::NoCommits,
+                "Isolation unavailable: the repository has no commits yet.",
+            ),
+            (
+                Unavailable::NoParent,
+                "Isolation unavailable: /home/dev/code/api has no parent folder for the workspace folder.",
+            ),
+        ];
+        for (reason, line) in lines {
+            let app = unavailable_form(reason, false);
+            assert_eq!(
+                bottom_rows(&app, 110, 3),
+                ["  Isolated workspace: off", line, SUMMARY_FORM],
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reason_lines_wrap_at_40_columns() {
+        let cases: [(Unavailable, &[&str]); 4] = [
+            (
+                Unavailable::GitMissing,
+                &[
+                    "Isolation unavailable: git was not found",
+                    "on the search path.",
+                ],
+            ),
+            (
+                Unavailable::NotTopFolder,
+                &[
+                    "Isolation unavailable:",
+                    "/home/dev/code/api is not the top folder",
+                    "of a git repository.",
+                ],
+            ),
+            (
+                Unavailable::NoCommits,
+                &[
+                    "Isolation unavailable: the repository",
+                    "has no commits yet.",
+                ],
+            ),
+            (
+                Unavailable::NoParent,
+                &[
+                    "Isolation unavailable:",
+                    "/home/dev/code/api has no parent folder",
+                    "for the workspace folder.",
+                ],
+            ),
+        ];
+        for (reason, reason_rows) in cases {
+            let app = unavailable_form(reason, false);
+            let mut expected = vec!["  Isolated workspace: off"];
+            expected.extend_from_slice(reason_rows);
+            expected.push(SUMMARY_FORM);
+            assert_eq!(
+                bottom_rows(&app, 40, expected.len()),
+                expected,
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shared_files_warning_follows_the_reason_line_and_the_003_key_summary_stays() {
+        let app = unavailable_form(Unavailable::NoCommits, true);
+        assert_eq!(
+            bottom_rows(&app, 40, 7),
+            [
+                "  Isolated workspace: off",
+                "Isolation unavailable: the repository",
+                "has no commits yet.",
+                "Another agent is running in",
+                "/home/dev/code/api; both agents will",
+                "share its files.",
+                SUMMARY_FORM,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_disabled_switch_never_shows_the_uncommitted_note() {
+        let app = unavailable_form(Unavailable::NotTopFolder, false);
+        let rows = bottom_rows(&app, 110, 12).join("\n");
+        assert!(!rows.contains("Uncommitted changes"));
+    }
+
+    /// An app with one isolated session `fix-login` of the given status (the workspace folder
+    /// `/home/dev/code/api-oxherd/fix-login`) and the delete question of `decision` open.
+    fn delete_app(status: SessionStatus, decision: DeleteDecision) -> App {
+        let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
+        app.sessions = sessions(&[(1, 1, "fix-login", status)]);
+        app.sessions.sessions[0].isolated = true;
+        app.sessions.sessions[0].workspace = Some(workspace("fix-login", false));
+        app.selected = Some(Selected::Session(SessionId(1)));
+        app.mode = Mode::ConfirmDelete(decision);
+        app
+    }
+
+    /// The last `count` rows of the screen drawn at `width` columns, trailing blanks cut.
+    fn bottom_rows(app: &App, width: u16, count: usize) -> Vec<String> {
+        let terminal = draw(app, width, 12);
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..12u16)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        rows[rows.len() - count..].to_vec()
+    }
+
+    const SUMMARY_CLEAN: &str = "y Delete  any other key Cancel";
+    const SUMMARY_DIRTY: &str =
+        "k Keep workspace and branch  d Delete everything  any other key Cancel";
+    const SUMMARY_UNVERIFIED: &str = "k Remove session, keep workspace  any other key Cancel";
+
+    #[test]
+    fn the_plain_delete_question_is_the_003_text() {
+        let mut app = delete_app(
+            SessionStatus::Working,
+            DeleteDecision::Plain { id: SessionId(1) },
+        );
+        assert_eq!(
+            bottom_rows(&app, 110, 2),
+            [
+                "Delete \"fix-login\"? Its agent is still running and will be ended first. Files are not touched.",
+                SUMMARY_CLEAN,
+            ]
+        );
+        app.sessions = sessions(&[(1, 1, "fix-login", SessionStatus::Exited)]);
+        assert_eq!(
+            bottom_rows(&app, 110, 2),
+            [
+                "Delete \"fix-login\"? Files are not touched.",
+                SUMMARY_CLEAN
+            ]
+        );
+    }
+
+    #[test]
+    fn the_clean_delete_question_names_the_workspace_and_the_branch() {
+        let exited = delete_app(
+            SessionStatus::Exited,
+            DeleteDecision::Clean { id: SessionId(1) },
+        );
+        assert_eq!(
+            bottom_rows(&exited, 110, 2),
+            [
+                "Delete \"fix-login\"? Its workspace and branch oxherd/fix-login will be removed.",
+                SUMMARY_CLEAN,
+            ]
+        );
+        let running = delete_app(
+            SessionStatus::Working,
+            DeleteDecision::Clean { id: SessionId(1) },
+        );
+        assert_eq!(
+            bottom_rows(&running, 160, 2),
+            [
+                "Delete \"fix-login\"? Its agent is still running and will be ended first. Its workspace and branch oxherd/fix-login will be removed.",
+                SUMMARY_CLEAN,
+            ]
+        );
+        assert_eq!(
+            bottom_rows(&running, 60, 4),
+            [
+                "Delete \"fix-login\"? Its agent is still running and will be",
+                "ended first. Its workspace and branch oxherd/fix-login will",
+                "be removed.",
+                SUMMARY_CLEAN,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_dirty_delete_question_counts_and_offers_keep_or_delete_everything() {
+        let dirty = |status, changed, unmerged| {
+            delete_app(
+                status,
+                DeleteDecision::Dirty {
+                    id: SessionId(1),
+                    changed,
+                    unmerged,
+                },
+            )
+        };
+        assert_eq!(
+            bottom_rows(&dirty(SessionStatus::Exited, 3, 0), 110, 2),
+            [
+                "\"fix-login\" has 3 changed files that exist nowhere else.",
+                SUMMARY_DIRTY
+            ]
+        );
+        assert_eq!(
+            bottom_rows(&dirty(SessionStatus::Working, 1, 1), 160, 2),
+            [
+                "\"fix-login\" has 1 changed file and 1 unmerged commit that exist nowhere else. Its agent is still running and will be ended first.",
+                SUMMARY_DIRTY
+            ]
+        );
+        assert_eq!(
+            bottom_rows(&dirty(SessionStatus::Exited, 0, 2), 40, 3),
+            [
+                "\"fix-login\" has 2 unmerged commits that",
+                "exist nowhere else.",
+                &SUMMARY_DIRTY[..40]
+            ]
+        );
+    }
+
+    #[test]
+    fn the_unverified_delete_question_shows_the_text_of_the_failed_check_line_by_line() {
+        let app = delete_app(
+            SessionStatus::Exited,
+            DeleteDecision::Unverified {
+                id: SessionId(1),
+                detail: "fatal: bad object HEAD\nerror: could not read the index".to_string(),
+            },
+        );
+        assert_eq!(
+            bottom_rows(&app, 200, 4),
+            [
+                "Could not verify the workspace of \"fix-login\", so it will not be deleted. Its folder /home/dev/code/api-oxherd/fix-login and branch oxherd/fix-login are left as they are.",
+                "fatal: bad object HEAD",
+                "error: could not read the index",
+                SUMMARY_UNVERIFIED,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_vanished_session_draws_no_delete_question_but_keeps_the_summary() {
+        let mut app = delete_app(
+            SessionStatus::Exited,
+            DeleteDecision::Dirty {
+                id: SessionId(9),
+                changed: 1,
+                unmerged: 0,
+            },
+        );
+        app.sessions = sessions(&[(1, 1, "fix-login", SessionStatus::Exited)]);
+        assert_eq!(bottom_rows(&app, 80, 2), ["", SUMMARY_DIRTY]);
+    }
+
+    /// The creation-failure dialog of project `api` for session `fix-login`.
+    fn failed_app(detail: Option<&str>, leftovers: RollbackReport) -> App {
+        let mut app = api_app();
+        let form = SessionForm::new(ProjectId(1), vec![claude()], "fix-login".to_string(), false);
+        app.mode = Mode::CreateFailed(CreateFailure {
+            form,
+            name: "fix-login".to_string(),
+            what: "the worktree /home/dev/code/api-oxherd/fix-login could not be created"
+                .to_string(),
+            detail: detail.map(str::to_string),
+            leftovers,
+        });
+        app
+    }
+
+    const SUMMARY_FAILED: &str =
+        "n Different name  p Run in project directory  any other key Cancel";
+    const FAILED_SUMMARY_LINE: &str = "Could not create an isolated workspace for \"fix-login\": the worktree /home/dev/code/api-oxherd/fix-login could not be created. Nothing was created and the repository is unchanged.";
+
+    #[test]
+    fn the_creation_failure_dialog_without_an_os_line_is_one_line_and_the_key_summary() {
+        let app = failed_app(None, RollbackReport::default());
+        assert_eq!(
+            bottom_rows(&app, 220, 2),
+            [FAILED_SUMMARY_LINE, SUMMARY_FAILED]
+        );
+    }
+
+    #[test]
+    fn the_creation_failure_dialog_shows_the_os_text_on_its_own_line() {
+        let app = failed_app(
+            Some("fatal: could not write: No space left on device"),
+            RollbackReport::default(),
+        );
+        assert_eq!(
+            bottom_rows(&app, 220, 3),
+            [
+                FAILED_SUMMARY_LINE,
+                "fatal: could not write: No space left on device",
+                SUMMARY_FAILED,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_creation_failure_dialog_shows_a_multi_line_os_text_line_by_line() {
+        let app = failed_app(
+            Some("fatal: cannot lock ref\nerror: unable to create file"),
+            RollbackReport::default(),
+        );
+        assert_eq!(
+            bottom_rows(&app, 220, 4),
+            [
+                FAILED_SUMMARY_LINE,
+                "fatal: cannot lock ref",
+                "error: unable to create file",
+                SUMMARY_FAILED,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_creation_failure_dialog_wraps_the_summary_to_the_width() {
+        let app = failed_app(None, RollbackReport::default());
+        assert_eq!(
+            bottom_rows(&app, 60, 5),
+            [
+                "Could not create an isolated workspace for \"fix-login\": the",
+                "worktree /home/dev/code/api-oxherd/fix-login could not be",
+                "created. Nothing was created and the repository is",
+                "unchanged.",
+                SUMMARY_FAILED[..60].trim_end(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_rollback_dialog_lists_what_remains_and_the_text_of_each_failed_undo() {
+        let app = failed_app(
+            Some("fatal: boom"),
+            RollbackReport {
+                remaining: vec![
+                    Remaining::Folder {
+                        path: std::path::PathBuf::from("/home/dev/code/api-oxherd/fix-login"),
+                        detail: "Permission denied (os error 13)".to_string(),
+                    },
+                    Remaining::Branch {
+                        name: "oxherd/fix-login".to_string(),
+                        checked_out_at: None,
+                        detail: "error: cannot delete branch".to_string(),
+                    },
+                ],
+            },
+        );
+        assert_eq!(
+            bottom_rows(&app, 400, 4),
+            [
+                "Could not create an isolated workspace for \"fix-login\": the worktree /home/dev/code/api-oxherd/fix-login could not be created. Undoing the attempt also failed; these remain: folder /home/dev/code/api-oxherd/fix-login, branch oxherd/fix-login. Remove them yourself, or press n or p to continue without them.",
+                "Permission denied (os error 13)",
+                "error: cannot delete branch",
+                SUMMARY_FAILED,
+            ]
+        );
+    }
+
+    // ---- isolated workspaces: Delete notices (004, US5) ----
+
+    /// An app browsing with one Exited session left and the notice of a Delete of `fix-login`
+    /// whose removal answered `report`.
+    fn deleted_app(report: &crate::workspace::RemovalReport) -> App {
+        let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
+        app.sessions = sessions(&[(2, 1, "other", SessionStatus::Exited)]);
+        app.selected = Some(Selected::Session(SessionId(2)));
+        app.notices.extend(Notice::workspace_deleted(
+            "fix-login",
+            &workspace("fix-login", false),
+            report,
+        ));
+        app
+    }
+
+    #[test]
+    fn the_gone_branch_notice_names_the_folder_and_the_leftover_branch() {
+        let app = deleted_app(&crate::workspace::RemovalReport {
+            folder_already_gone: true,
+            stale_registration_removed: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            bottom_rows(&app, 400, 2),
+            [
+                "Deleted \"fix-login\". Its workspace folder /home/dev/code/api-oxherd/fix-login was already gone; removed the stale registration and the leftover branch oxherd/fix-login.",
+                SUMMARY_EXITED,
+            ]
+        );
+        let app = deleted_app(&crate::workspace::RemovalReport {
+            folder_already_gone: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            bottom_rows(&app, 400, 2)[0],
+            "Deleted \"fix-login\". Its workspace folder /home/dev/code/api-oxherd/fix-login was already gone; removed the leftover branch oxherd/fix-login."
+        );
+    }
+
+    #[test]
+    fn the_gone_all_notice_wraps_to_the_width() {
+        let app = deleted_app(&crate::workspace::RemovalReport {
+            folder_already_gone: true,
+            branch_already_gone: true,
+            stale_registration_removed: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            bottom_rows(&app, 400, 2)[0],
+            "Deleted \"fix-login\". Its workspace folder /home/dev/code/api-oxherd/fix-login and branch oxherd/fix-login were already gone; removed the stale registration."
+        );
+        assert_eq!(
+            bottom_rows(&app, 60, 5),
+            [
+                "Deleted \"fix-login\". Its workspace folder",
+                "/home/dev/code/api-oxherd/fix-login and branch",
+                "oxherd/fix-login were already gone; removed the stale",
+                "registration.",
+                SUMMARY_EXITED,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_remains_notice_lists_a_folder_and_a_branch_with_the_text_of_each_step() {
+        let app = deleted_app(&crate::workspace::RemovalReport {
+            remaining: vec![
+                Remaining::Folder {
+                    path: std::path::PathBuf::from("/home/dev/code/api-oxherd/fix-login"),
+                    detail: "fatal: cannot remove a locked working tree".to_string(),
+                },
+                Remaining::Branch {
+                    name: "oxherd/fix-login".to_string(),
+                    checked_out_at: None,
+                    detail: "error: cannot delete branch".to_string(),
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            bottom_rows(&app, 400, 4),
+            [
+                "Deleted \"fix-login\", but part of its workspace could not be removed. Still on disk: folder /home/dev/code/api-oxherd/fix-login, branch oxherd/fix-login. Nothing else was changed. Remove them yourself when you no longer need them.",
+                "fatal: cannot remove a locked working tree",
+                "error: cannot delete branch",
+                SUMMARY_EXITED,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_remains_notice_says_where_the_branch_is_checked_out() {
+        let app = deleted_app(&crate::workspace::RemovalReport {
+            folder_already_gone: true,
+            remaining: vec![Remaining::Branch {
+                name: "oxherd/fix-login".to_string(),
+                checked_out_at: Some(std::path::PathBuf::from("/home/dev/code/second")),
+                detail: "error: Cannot delete branch 'oxherd/fix-login' checked out at '/home/dev/code/second'".to_string(),
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            bottom_rows(&app, 400, 3),
+            [
+                "Deleted \"fix-login\", but part of its workspace could not be removed. Still on disk: branch oxherd/fix-login (checked out at /home/dev/code/second). Nothing else was changed. Remove them yourself when you no longer need them.",
+                "error: Cannot delete branch 'oxherd/fix-login' checked out at '/home/dev/code/second'",
+                SUMMARY_EXITED,
+            ]
+        );
     }
 }

@@ -21,12 +21,13 @@ use oxherd::session_host::TmuxGateway;
 use oxherd::sessions::stop::SessionTiming;
 use oxherd::store::{FileSink, StateLocation};
 use oxherd::ui::{App, EventSource, NoticeKind, PathContext, Services, run};
+use oxherd::workspace::GitWorkspaces;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use common::{
-    FakeAgentDir, HostGuard, SCREEN_40X7, SESSION, TempEnv, TmuxTestServer, canonical,
+    FakeAgentDir, HostGuard, IsolatedRig, SCREEN_40X7, SESSION, TempEnv, TmuxTestServer, canonical,
     env_with_both_tools, key, launch_env, launch_in_process, press, real_tmux, render_lines,
     seed_sessions, seed_state, serialized, start_oxherd, state_json, wait_for_exit_file,
     wait_for_screen, wait_until_observed,
@@ -72,6 +73,7 @@ fn q_sets_quit_within_100_milliseconds() {
         )),
         signals: Box::new(SystemSignals),
         tools: ToolLookup::for_sessions(None),
+        workspaces: Box::new(GitWorkspaces::system(None, &[])),
         timer: Box::<StdPollTimer>::default(),
         clock: Box::new(SystemClock),
         timing: SessionTiming::default(),
@@ -492,4 +494,61 @@ fn ten_sessions_idle_cpu_under_two_percent() {
 #[test]
 fn ten_sessions_idle_cpu_under_two_percent() {
     eprintln!("skipped: process CPU time is read from /proc, which exists on Linux only");
+}
+
+// ---- 004: isolated workspaces ----
+
+/// SC-002 of 004: with a repository of 9,000 files, an isolated session is running (its agent has
+/// started in the worktree) within 3 s of the confirm. The form is opened first: the live check is
+/// not part of the confirm.
+#[test]
+fn isolated_session_running_within_three_seconds() {
+    let names: Vec<String> = (0..9_000)
+        .map(|number| format!("file-{number:04}.txt"))
+        .collect();
+    let files: Vec<(&str, &str)> = names
+        .iter()
+        .map(|name| (name.as_str(), "content\n"))
+        .collect();
+    let mut rig = IsolatedRig::build(&files, &[], SessionTiming::default());
+    let out = rig.env.root().join("pwd.txt");
+    rig.agents.fake_agent_pwd(&out);
+    rig.press_char('n');
+
+    let started = Instant::now();
+    rig.confirm();
+    common::wait_until("the agent to write its directory", || {
+        fs::read_to_string(&out).is_ok_and(|text| !text.trim().is_empty())
+    });
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        fs::read_to_string(&out).unwrap().trim(),
+        rig.workspace_path("session-1").display().to_string()
+    );
+    assert!(elapsed <= Duration::from_secs(3), "took {elapsed:?}");
+}
+
+/// Plan Performance Goals of 004: opening the form, with the availability and the uncommitted
+/// check it shows, takes at most 100 ms on a small repository (in-process key handling plus draw).
+#[test]
+fn isolated_form_open_within_key_budget() {
+    let mut rig = IsolatedRig::new();
+    fs::write(rig.project.join("dirty.txt"), "uncommitted\n").unwrap();
+
+    let started = Instant::now();
+    rig.press_char('n');
+    let rows = rig.screen(110, 12);
+    let elapsed = started.elapsed();
+
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Isolated workspace: on")),
+        "the form is not open: {rows:#?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("Uncommitted changes")),
+        "the uncommitted check is not shown: {rows:#?}"
+    );
+    assert!(elapsed <= Duration::from_millis(100), "took {elapsed:?}");
 }

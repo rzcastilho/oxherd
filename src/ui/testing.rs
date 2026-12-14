@@ -10,6 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::adapters::ToolLookup;
 use crate::clock::FixedClock;
 use crate::process::{PollTimer, RecordingSignals};
+use crate::workspace::fake::ScriptedWorkspaces;
 use ratatui::crossterm::event::Event;
 
 use crate::projects::ProjectId;
@@ -193,6 +194,7 @@ pub(crate) fn session(id: u64, project: u64, name: &str, status: SessionStatus) 
         name: name.to_string(),
         tool: ToolId::ClaudeCode,
         isolated: false,
+        workspace: None,
         handle: Handle::of(SessionId(id)),
         status,
         created_at: NOW_SECONDS,
@@ -263,6 +265,7 @@ pub(crate) fn services_full(
         host: Box::new(host),
         signals: Box::new(signals),
         tools: ToolLookup::for_sessions(None),
+        workspaces: Box::new(ScriptedWorkspaces::new()),
         timer: Box::new(timer),
         clock: Box::new(FixedClock(UNIX_EPOCH + Duration::from_secs(NOW_SECONDS))),
         timing: SessionTiming::default(),

@@ -47,14 +47,22 @@ pub enum SummaryState {
     BrowseExited,
     /// A text input is open (add or rename).
     Input,
-    /// The new-session form is open.
+    /// The new-session form is open and isolation is unavailable.
     NewSession,
+    /// The new-session form is open and the isolated-workspace switch can be used.
+    NewSessionIsolated,
     /// Waiting for the answer to the remove confirmation.
     ConfirmRemove,
     /// Waiting for the answer to the stop confirmation.
     ConfirmStop,
     /// Waiting for the answer to the delete confirmation.
     ConfirmDelete,
+    /// Waiting for the answer to a delete whose workspace holds work that exists nowhere else.
+    ConfirmDeleteDirty,
+    /// Waiting for the answer to a delete whose workspace could not be checked.
+    ConfirmDeleteUnverified,
+    /// Waiting for the answer to the creation-failure dialog.
+    CreateFailed,
 }
 
 /// A key and the modifiers held with it.
@@ -156,9 +164,21 @@ impl KeyBindings {
             ),
             SummaryState::Input => "Enter Confirm  Esc Cancel".to_string(),
             SummaryState::NewSession => "Enter Create  Tab Next field  Esc Cancel".to_string(),
+            SummaryState::NewSessionIsolated => {
+                "Enter Create  Tab Next field  Space Toggle isolation  Esc Cancel".to_string()
+            }
             SummaryState::ConfirmRemove => "y Remove  any other key Cancel".to_string(),
             SummaryState::ConfirmStop => "y Stop  any other key Cancel".to_string(),
             SummaryState::ConfirmDelete => "y Delete  any other key Cancel".to_string(),
+            SummaryState::ConfirmDeleteDirty => {
+                "k Keep workspace and branch  d Delete everything  any other key Cancel".to_string()
+            }
+            SummaryState::ConfirmDeleteUnverified => {
+                "k Remove session, keep workspace  any other key Cancel".to_string()
+            }
+            SummaryState::CreateFailed => {
+                "n Different name  p Run in project directory  any other key Cancel".to_string()
+            }
         }
     }
 
@@ -307,6 +327,10 @@ mod tests {
             "Enter Create  Tab Next field  Esc Cancel"
         );
         assert_eq!(
+            bindings.summary_for(SummaryState::NewSessionIsolated),
+            "Enter Create  Tab Next field  Space Toggle isolation  Esc Cancel"
+        );
+        assert_eq!(
             bindings.summary_for(SummaryState::Input),
             "Enter Confirm  Esc Cancel"
         );
@@ -376,9 +400,13 @@ mod tests {
             SummaryState::BrowseExited,
             SummaryState::Input,
             SummaryState::NewSession,
+            SummaryState::NewSessionIsolated,
             SummaryState::ConfirmRemove,
             SummaryState::ConfirmStop,
             SummaryState::ConfirmDelete,
+            SummaryState::ConfirmDeleteDirty,
+            SummaryState::ConfirmDeleteUnverified,
+            SummaryState::CreateFailed,
         ] {
             assert!(!bindings.summary_for(state).contains("Ctrl"), "{state:?}");
         }

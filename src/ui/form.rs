@@ -5,6 +5,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::input::TextInput;
 use crate::projects::ProjectId;
 use crate::sessions::ToolId;
+use crate::workspace::{Availability, ObjectId, Unavailable};
 
 /// One tool the form offers: an installed tool of the session tools, looked up when `n` was pressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,11 +14,37 @@ pub struct ToolChoice {
     pub display_name: &'static str,
 }
 
-/// The field that takes the keys. The isolated-workspace line is never focused.
+/// The field that takes the keys. The isolated-workspace switch takes it only while isolation is
+/// available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormFocus {
     Tool,
     Name,
+    Isolated,
+}
+
+/// What the live check found when the form opened (data-model.md `Session form.isolation`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormIsolation {
+    /// A workspace can be made now, from the commit `base`. `uncommitted` is the one open-time
+    /// check for changes in the project directory; `None` when that check failed.
+    Available {
+        base: ObjectId,
+        uncommitted: Option<bool>,
+    },
+    /// The switch is off and disabled, with the reason line under it.
+    Unavailable(Unavailable),
+}
+
+impl FormIsolation {
+    /// The form's view of `availability`, with the result of the uncommitted check (only run when
+    /// isolation is available).
+    pub fn from_checks(availability: Availability, uncommitted: Option<bool>) -> Self {
+        match availability {
+            Availability::Available { base } => Self::Available { base, uncommitted },
+            Availability::Unavailable(reason) => Self::Unavailable(reason),
+        }
+    }
 }
 
 /// An open new-session form.
@@ -33,6 +60,11 @@ pub struct SessionForm {
     pub name: TextInput,
     /// `Session form.focus`: starts on the name.
     pub focus: FormFocus,
+    /// `Session form.isolation`: set when the form opens or reopens.
+    pub isolation: FormIsolation,
+    /// `Session form.isolated`: the switch; on at open when isolation is available, never on when
+    /// it is not.
+    pub isolated: bool,
     /// `Session form.shared_warning`: the project had a session that is not Exited.
     pub shared_warning: bool,
     /// `Session form.errors`: the inline lines of the last confirm that failed.
@@ -40,7 +72,8 @@ pub struct SessionForm {
 }
 
 impl SessionForm {
-    /// A form for `project` offering `tools` (not empty), with `proposal` as the name.
+    /// A form for `project` offering `tools` (not empty), with `proposal` as the name and
+    /// isolation unavailable; [`SessionForm::with_isolation`] sets what the live check found.
     pub fn new(
         project: ProjectId,
         tools: Vec<ToolChoice>,
@@ -53,9 +86,24 @@ impl SessionForm {
             tool: 0,
             name: TextInput::with_text(proposal),
             focus: FormFocus::Name,
+            isolation: FormIsolation::Unavailable(Unavailable::GitMissing),
+            isolated: false,
             shared_warning,
             errors: Vec::new(),
         }
+    }
+
+    /// The form with the result of the live check: the switch is on when isolation is available
+    /// and off otherwise.
+    pub fn with_isolation(mut self, isolation: FormIsolation) -> Self {
+        self.isolated = matches!(isolation, FormIsolation::Available { .. });
+        self.isolation = isolation;
+        self
+    }
+
+    /// Whether the switch can be focused and toggled.
+    pub fn isolation_enabled(&self) -> bool {
+        matches!(self.isolation, FormIsolation::Available { .. })
     }
 
     /// The tool the form would start.
@@ -64,13 +112,16 @@ impl SessionForm {
     }
 
     /// A key press that is neither `Enter` nor `Esc` (the caller handles those). `Tab` and
-    /// `Shift+Tab` toggle the focus, the arrows cycle the tool while it is focused, and text
-    /// editing applies to the name while it is focused. Anything else does nothing.
+    /// `Shift+Tab` move the focus through the enabled fields, the arrows cycle the tool while it
+    /// is focused, `Space` toggles the switch while it is focused, and text editing applies to
+    /// the name while it is focused. Anything else does nothing.
     pub fn handle_key(&mut self, key: &KeyEvent) {
         match key.code {
-            KeyCode::Tab | KeyCode::BackTab => self.toggle_focus(),
+            KeyCode::Tab => self.move_focus(true),
+            KeyCode::BackTab => self.move_focus(false),
             KeyCode::Left if self.focus == FormFocus::Tool => self.cycle_tool(false),
             KeyCode::Right if self.focus == FormFocus::Tool => self.cycle_tool(true),
+            KeyCode::Char(' ') if self.focus == FormFocus::Isolated => self.toggle_isolated(),
             _ if self.focus == FormFocus::Name => self.edit_name(key),
             _ => {}
         }
@@ -83,11 +134,29 @@ impl SessionForm {
         }
     }
 
-    fn toggle_focus(&mut self) {
-        self.focus = match self.focus {
-            FormFocus::Tool => FormFocus::Name,
-            FormFocus::Name => FormFocus::Tool,
-        };
+    /// The next (or previous) field of Tool, Name, Isolated, skipping the switch while it is
+    /// disabled.
+    fn move_focus(&mut self, forward: bool) {
+        let mut order = vec![FormFocus::Tool, FormFocus::Name];
+        if self.isolation_enabled() {
+            order.push(FormFocus::Isolated);
+        }
+        let at = order
+            .iter()
+            .position(|field| *field == self.focus)
+            .unwrap_or(0);
+        let count = order.len();
+        self.focus = order[if forward {
+            (at + 1) % count
+        } else {
+            (at + count - 1) % count
+        }];
+    }
+
+    fn toggle_isolated(&mut self) {
+        if self.isolation_enabled() {
+            self.isolated = !self.isolated;
+        }
     }
 
     fn cycle_tool(&mut self, forward: bool) {
@@ -220,6 +289,87 @@ mod tests {
         form.handle_key(&press(KeyCode::Backspace));
         form.paste("zz");
         assert_eq!(form.name.text, "session-1");
+    }
+
+    fn available() -> FormIsolation {
+        FormIsolation::Available {
+            base: ObjectId::parse(&"a".repeat(40)).unwrap(),
+            uncommitted: Some(false),
+        }
+    }
+
+    fn isolated_form() -> SessionForm {
+        form(vec![choice("Claude Code")]).with_isolation(available())
+    }
+
+    #[test]
+    fn the_switch_is_on_when_isolation_is_available_and_off_when_it_is_not() {
+        assert!(isolated_form().isolated);
+        let disabled = form(vec![choice("Claude Code")])
+            .with_isolation(FormIsolation::Unavailable(Unavailable::NoCommits));
+        assert!(!disabled.isolated);
+        assert!(!disabled.isolation_enabled());
+    }
+
+    #[test]
+    fn tab_and_back_tab_cycle_tool_name_isolated() {
+        let mut form = isolated_form();
+        assert_eq!(form.focus, FormFocus::Name);
+        form.handle_key(&press(KeyCode::Tab));
+        assert_eq!(form.focus, FormFocus::Isolated);
+        form.handle_key(&press(KeyCode::Tab));
+        assert_eq!(form.focus, FormFocus::Tool);
+        form.handle_key(&press(KeyCode::Tab));
+        assert_eq!(form.focus, FormFocus::Name);
+        form.handle_key(&press(KeyCode::BackTab));
+        assert_eq!(form.focus, FormFocus::Tool);
+        form.handle_key(&press(KeyCode::BackTab));
+        assert_eq!(form.focus, FormFocus::Isolated);
+        form.handle_key(&press(KeyCode::BackTab));
+        assert_eq!(form.focus, FormFocus::Name);
+    }
+
+    #[test]
+    fn a_disabled_switch_is_skipped_by_tab() {
+        let mut form = form(vec![choice("Claude Code")])
+            .with_isolation(FormIsolation::Unavailable(Unavailable::NotTopFolder));
+        form.handle_key(&press(KeyCode::Tab));
+        assert_eq!(form.focus, FormFocus::Tool);
+        form.handle_key(&press(KeyCode::BackTab));
+        assert_eq!(form.focus, FormFocus::Name);
+        form.handle_key(&press(KeyCode::BackTab));
+        assert_eq!(form.focus, FormFocus::Tool);
+    }
+
+    #[test]
+    fn space_toggles_the_switch_while_it_is_focused() {
+        let mut form = isolated_form();
+        form.handle_key(&press(KeyCode::Tab));
+        assert_eq!(form.focus, FormFocus::Isolated);
+        form.handle_key(&press(KeyCode::Char(' ')));
+        assert!(!form.isolated);
+        form.handle_key(&press(KeyCode::Char(' ')));
+        assert!(form.isolated);
+        assert_eq!(form.name.text, "session-1");
+    }
+
+    #[test]
+    fn space_on_the_name_types_a_space_and_leaves_the_switch_alone() {
+        let mut form = isolated_form();
+        form.handle_key(&press(KeyCode::Char(' ')));
+        assert_eq!(form.name.text, "session-1 ");
+        assert!(form.isolated);
+    }
+
+    #[test]
+    fn other_keys_and_pastes_do_nothing_while_the_switch_is_focused() {
+        let mut form = isolated_form();
+        form.handle_key(&press(KeyCode::Tab));
+        form.handle_key(&press(KeyCode::Char('x')));
+        form.handle_key(&press(KeyCode::Backspace));
+        form.paste("zz");
+        assert_eq!(form.name.text, "session-1");
+        assert!(form.isolated);
     }
 
     #[test]
