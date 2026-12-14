@@ -67,27 +67,62 @@ impl TerminalControl for CrosstermControl {
 /// Open order: install panic hook, raw mode, alternate screen, hide cursor, bracketed paste on.
 /// Restore order: bracketed paste off, leave alternate screen, raw mode off, show cursor. Restore
 /// runs at most once.
+///
+/// [`TerminalSession::suspend`] gives the screen to another program for a while and
+/// [`TerminalSession::resume`] takes it back (research S-13). A restore while suspended skips the
+/// steps `suspend` already did.
 pub struct TerminalSession {
     control: Arc<dyn TerminalControl>,
     active: Arc<AtomicBool>,
+    /// Bracketed paste is off, the alternate screen is left and the cursor is shown, and nothing
+    /// has put them back.
+    suspended: Arc<AtomicBool>,
+}
+
+/// What the run loop needs to hand the whole terminal to an attached agent and get it back.
+pub trait Screen {
+    /// Leaves the main screen so another program can use the terminal.
+    fn suspend(&self) -> io::Result<()>;
+    /// Takes the main screen back after [`Screen::suspend`].
+    fn resume(&self) -> io::Result<()>;
+}
+
+/// A screen with no terminal behind it, for loops that have none (tests, scripted drivers).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoScreen;
+
+impl Screen for NoScreen {
+    fn suspend(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn resume(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl TerminalSession {
     /// Opens the session. When a step fails, the steps already done are undone and the error returned.
     pub fn open(control: Arc<dyn TerminalControl>) -> io::Result<Self> {
         let active = Arc::new(AtomicBool::new(false));
+        let suspended = Arc::new(AtomicBool::new(false));
 
         let previous = panic::take_hook();
         {
             let control = Arc::clone(&control);
             let active = Arc::clone(&active);
+            let suspended = Arc::clone(&suspended);
             panic::set_hook(Box::new(move |info| {
-                restore(control.as_ref(), &active);
+                restore(control.as_ref(), &active, &suspended);
                 previous(info);
             }));
         }
 
-        let session = Self { control, active };
+        let session = Self {
+            control,
+            active,
+            suspended,
+        };
         session.active.store(true, Ordering::SeqCst);
         // A failure drops `session`, which restores whatever was already changed.
         session.control.enable_raw_mode()?;
@@ -99,7 +134,44 @@ impl TerminalSession {
 
     /// Restores the terminal now, ignoring errors. Dropping the session does the same.
     pub fn restore(&self) {
-        restore(self.control.as_ref(), &self.active);
+        restore(self.control.as_ref(), &self.active, &self.suspended);
+    }
+
+    /// Bracketed paste off, leave the alternate screen, show the cursor. Raw mode stays on, so no
+    /// moment exists in which `Ctrl+C` would raise `SIGINT` in the manager. Does nothing when
+    /// already suspended or restored. When a step fails, the error comes back and a later restore
+    /// runs every step.
+    pub fn suspend(&self) -> io::Result<()> {
+        if !self.active.load(Ordering::SeqCst) || self.suspended.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.control.disable_bracketed_paste()?;
+        self.control.leave_alternate_screen()?;
+        self.control.show_cursor()?;
+        self.suspended.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Enter the alternate screen, hide the cursor, bracketed paste on. Does nothing unless
+    /// suspended. When a step fails, the error comes back and a later restore runs every step.
+    pub fn resume(&self) -> io::Result<()> {
+        if !self.suspended.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.control.enter_alternate_screen()?;
+        self.control.hide_cursor()?;
+        self.control.enable_bracketed_paste()?;
+        Ok(())
+    }
+}
+
+impl Screen for TerminalSession {
+    fn suspend(&self) -> io::Result<()> {
+        Self::suspend(self)
+    }
+
+    fn resume(&self) -> io::Result<()> {
+        Self::resume(self)
     }
 }
 
@@ -109,16 +181,22 @@ impl Drop for TerminalSession {
     }
 }
 
-/// Runs the four inverse operations once; later calls do nothing. Every step is tried even
-/// when an earlier one fails, since there is nobody left to tell.
-fn restore(control: &dyn TerminalControl, active: &AtomicBool) {
+/// Runs the four inverse operations once; later calls do nothing. While suspended, the steps
+/// `suspend` already did are skipped. Every step is tried even when an earlier one fails, since
+/// there is nobody left to tell.
+fn restore(control: &dyn TerminalControl, active: &AtomicBool, suspended: &AtomicBool) {
     if !active.swap(false, Ordering::SeqCst) {
         return;
     }
-    let _ = control.disable_bracketed_paste();
-    let _ = control.leave_alternate_screen();
+    let undone = suspended.swap(false, Ordering::SeqCst);
+    if !undone {
+        let _ = control.disable_bracketed_paste();
+        let _ = control.leave_alternate_screen();
+    }
     let _ = control.disable_raw_mode();
-    let _ = control.show_cursor();
+    if !undone {
+        let _ = control.show_cursor();
+    }
     let _ = io::stdout().flush();
 }
 
@@ -133,20 +211,24 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         calls: Mutex<Vec<&'static str>>,
-        fail_on: Option<&'static str>,
+        fail_on: Mutex<Option<&'static str>>,
     }
 
     impl Recorder {
         fn failing_on(step: &'static str) -> Self {
-            Self {
-                calls: Mutex::default(),
-                fail_on: Some(step),
-            }
+            let recorder = Self::default();
+            recorder.fail_from_now_on(step);
+            recorder
+        }
+
+        /// Makes `step` fail from the next time it runs, whatever happened before.
+        fn fail_from_now_on(&self, step: &'static str) {
+            *self.fail_on.lock().unwrap() = Some(step);
         }
 
         fn record(&self, step: &'static str) -> io::Result<()> {
             self.calls.lock().unwrap().push(step);
-            match self.fail_on {
+            match *self.fail_on.lock().unwrap() {
                 Some(failing) if failing == step => Err(io::Error::other(step)),
                 _ => Ok(()),
             }
@@ -269,6 +351,117 @@ mod tests {
                     "raw off",
                     "cursor show"
                 ]
+            );
+        });
+    }
+
+    const SUSPEND: [&str; 3] = ["paste off", "alt off", "cursor show"];
+    const RESUME: [&str; 3] = ["alt on", "cursor hide", "paste on"];
+
+    #[test]
+    fn suspend_turns_paste_off_leaves_the_alternate_screen_and_shows_the_cursor_keeping_raw_mode() {
+        with_hook_guard(|| {
+            let recorder = Arc::new(Recorder::default());
+            let session = TerminalSession::open(recorder.clone()).unwrap();
+            session.suspend().unwrap();
+            assert_eq!(recorder.calls(), [OPEN.as_slice(), &SUSPEND].concat());
+            assert!(!recorder.calls().contains(&"raw off"));
+            std::mem::forget(session);
+        });
+    }
+
+    #[test]
+    fn resume_enters_the_alternate_screen_hides_the_cursor_and_turns_paste_on() {
+        with_hook_guard(|| {
+            let recorder = Arc::new(Recorder::default());
+            let session = TerminalSession::open(recorder.clone()).unwrap();
+            session.suspend().unwrap();
+            session.resume().unwrap();
+            assert_eq!(
+                recorder.calls(),
+                [OPEN.as_slice(), &SUSPEND, &RESUME].concat()
+            );
+            std::mem::forget(session);
+        });
+    }
+
+    #[test]
+    fn a_restore_after_suspend_skips_the_steps_already_undone() {
+        with_hook_guard(|| {
+            let recorder = Arc::new(Recorder::default());
+            let session = TerminalSession::open(recorder.clone()).unwrap();
+            session.suspend().unwrap();
+            drop(session);
+            assert_eq!(
+                recorder.calls(),
+                [OPEN.as_slice(), &SUSPEND, &["raw off"]].concat()
+            );
+        });
+    }
+
+    #[test]
+    fn a_restore_after_resume_runs_every_step_again() {
+        with_hook_guard(|| {
+            let recorder = Arc::new(Recorder::default());
+            let session = TerminalSession::open(recorder.clone()).unwrap();
+            session.suspend().unwrap();
+            session.resume().unwrap();
+            drop(session);
+            assert_eq!(
+                recorder.calls(),
+                [OPEN.as_slice(), &SUSPEND, &RESUME, &RESTORE].concat()
+            );
+        });
+    }
+
+    #[test]
+    fn suspend_twice_and_resume_without_suspend_do_nothing() {
+        with_hook_guard(|| {
+            let recorder = Arc::new(Recorder::default());
+            let session = TerminalSession::open(recorder.clone()).unwrap();
+            session.resume().unwrap();
+            assert_eq!(recorder.calls(), OPEN);
+            session.suspend().unwrap();
+            session.suspend().unwrap();
+            assert_eq!(recorder.calls(), [OPEN.as_slice(), &SUSPEND].concat());
+            std::mem::forget(session);
+        });
+    }
+
+    #[test]
+    fn a_failed_suspend_step_leaves_a_full_restore_to_do() {
+        with_hook_guard(|| {
+            let recorder = Arc::new(Recorder::failing_on("alt off"));
+            let session = TerminalSession::open(recorder.clone()).unwrap();
+            let error = session.suspend().unwrap_err();
+            assert_eq!(error.to_string(), "alt off");
+            drop(session);
+            assert_eq!(
+                recorder.calls(),
+                [OPEN.as_slice(), &["paste off", "alt off"], &RESTORE].concat()
+            );
+        });
+    }
+
+    #[test]
+    fn a_failed_resume_step_leaves_a_full_restore_to_do() {
+        with_hook_guard(|| {
+            let recorder = Arc::new(Recorder::default());
+            let session = TerminalSession::open(recorder.clone()).unwrap();
+            session.suspend().unwrap();
+            recorder.fail_from_now_on("cursor hide");
+            let error = session.resume().unwrap_err();
+            assert_eq!(error.to_string(), "cursor hide");
+            drop(session);
+            assert_eq!(
+                recorder.calls(),
+                [
+                    OPEN.as_slice(),
+                    &SUSPEND,
+                    &["alt on", "cursor hide"],
+                    &RESTORE
+                ]
+                .concat()
             );
         });
     }

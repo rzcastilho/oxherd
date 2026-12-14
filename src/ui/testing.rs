@@ -1,18 +1,28 @@
-//! Test doubles for the main screen: an in-memory state sink, a fake count provider, and a
-//! ready-made `Services`.
+//! Test doubles for the main screen: an in-memory state sink, a fake timer, seeded sessions, and
+//! a ready-made `Services` over a scripted host.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
+use std::time::{Duration, UNIX_EPOCH};
+
+use crate::adapters::ToolLookup;
+use crate::clock::FixedClock;
+use crate::process::{PollTimer, RecordingSignals};
+use ratatui::crossterm::event::Event;
 
 use crate::projects::ProjectId;
 use crate::projects::path::PathContext;
 use crate::projects::probe::fake::ScriptedProbe;
-use crate::session_counts::{NoSessions, SessionCounts, StatusCounts};
+use crate::session_host::Handle;
+use crate::session_host::fake::ScriptedHost;
+use crate::sessions::stop::SessionTiming;
+use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::store::{SaveError, SavedState, StateLocation, StateSink};
 
-use super::Services;
+use super::terminal::Screen;
+use super::{App, EventSource, Selected, Services};
 
 #[derive(Debug, Default)]
 struct SinkState {
@@ -64,14 +74,155 @@ impl StateSink for MemorySink {
     }
 }
 
-/// Counts from a table; ids not in it have no sessions.
+/// A timer the test moves by hand: `now` only changes through [`FakeTimer::advance`] (or a
+/// `sleep`, which advances by what it was asked to wait). Clones share one time.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct FakeCounts(pub HashMap<ProjectId, StatusCounts>);
+pub(crate) struct FakeTimer {
+    now: Rc<Cell<Duration>>,
+}
 
-impl SessionCounts for FakeCounts {
-    fn counts(&self, project: ProjectId) -> StatusCounts {
-        self.0.get(&project).copied().unwrap_or_default()
+impl FakeTimer {
+    pub(crate) fn advance(&self, by: Duration) {
+        self.now.set(self.now.get() + by);
     }
+}
+
+impl PollTimer for FakeTimer {
+    fn now(&self) -> Duration {
+        self.now.get()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.advance(duration);
+    }
+}
+
+/// One step of a [`ScriptedEvents`] script.
+#[derive(Debug, Clone)]
+pub(crate) enum Step {
+    /// The source yields this event.
+    Event(Event),
+    /// The wait times out after `0` more time has passed on the fake timer.
+    Timeout(Duration),
+}
+
+/// An event source that follows a script and moves a [`FakeTimer`] on each timeout, so the loop
+/// can be driven through time without waiting. It records the timeout of every call, and ends
+/// with an end-of-input error when the script runs out.
+#[derive(Debug)]
+pub(crate) struct ScriptedEvents {
+    timer: FakeTimer,
+    steps: VecDeque<Step>,
+    /// The timeout each `next` call was given, in order.
+    pub(crate) timeouts: Vec<Option<Duration>>,
+}
+
+impl ScriptedEvents {
+    pub(crate) fn new(timer: &FakeTimer, steps: impl IntoIterator<Item = Step>) -> Self {
+        Self {
+            timer: timer.clone(),
+            steps: steps.into_iter().collect(),
+            timeouts: Vec::new(),
+        }
+    }
+}
+
+impl EventSource for ScriptedEvents {
+    fn next(&mut self, timeout: Option<Duration>) -> io::Result<Option<Event>> {
+        self.timeouts.push(timeout);
+        match self.steps.pop_front() {
+            Some(Step::Event(event)) => Ok(Some(event)),
+            Some(Step::Timeout(after)) => {
+                self.timer.advance(after);
+                Ok(None)
+            }
+            None => Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+        }
+    }
+}
+
+/// A [`Screen`] that records each call with the number of calls the scripted host had received by
+/// then, so a test can tell what happened between a suspend and the matching resume.
+#[derive(Debug)]
+pub(crate) struct RecordingScreen {
+    host: ScriptedHost,
+    calls: RefCell<Vec<String>>,
+}
+
+impl RecordingScreen {
+    pub(crate) fn over(host: &ScriptedHost) -> Self {
+        Self {
+            host: host.clone(),
+            calls: RefCell::default(),
+        }
+    }
+
+    /// `"<step> after <n> host calls"`, oldest first.
+    pub(crate) fn calls(&self) -> Vec<String> {
+        self.calls.borrow().clone()
+    }
+
+    fn record(&self, step: &str) {
+        let seen = self.host.calls().len();
+        self.calls
+            .borrow_mut()
+            .push(format!("{step} after {seen} host calls"));
+    }
+}
+
+impl Screen for RecordingScreen {
+    fn suspend(&self) -> io::Result<()> {
+        self.record("suspend");
+        Ok(())
+    }
+
+    fn resume(&self) -> io::Result<()> {
+        self.record("resume");
+        Ok(())
+    }
+}
+
+/// The time every test clock shows: 2026-12-14T09:08:07Z.
+pub(crate) const NOW_SECONDS: u64 = 1_797_239_287;
+
+/// A session of `project` with the handle of its id and the fixed creation time.
+pub(crate) fn session(id: u64, project: u64, name: &str, status: SessionStatus) -> Session {
+    Session {
+        id: SessionId(id),
+        project: ProjectId(project),
+        name: name.to_string(),
+        tool: ToolId::ClaudeCode,
+        isolated: false,
+        handle: Handle::of(SessionId(id)),
+        status,
+        created_at: NOW_SECONDS,
+    }
+}
+
+/// A list of `(id, project id, name, status)` in order; the counter is one past the largest id.
+pub(crate) fn sessions(rows: &[(u64, u64, &str, SessionStatus)]) -> SessionList {
+    rows.iter().fold(
+        SessionList::default(),
+        |list, &(id, project, name, status)| list.with_added(session(id, project, name, status)),
+    )
+}
+
+/// The index in `app.projects` of the selected header; `None` when nothing or a session is
+/// selected.
+pub(crate) fn selected_index(app: &App) -> Option<usize> {
+    match app.selected? {
+        Selected::Project(id) => app.projects.index_of(id),
+        Selected::Session(_) => None,
+    }
+}
+
+/// Selects the header of the project at `index` in `app.projects`.
+pub(crate) fn select_index(app: &mut App, index: usize) {
+    app.selected = app
+        .projects
+        .projects
+        .get(index)
+        .map(|project| Selected::Project(project.id));
 }
 
 /// The state location the messages of the tests name.
@@ -79,18 +230,45 @@ pub(crate) fn location() -> StateLocation {
     StateLocation::new("/s/oxherd".into())
 }
 
-/// Services over `sink` and `probe`, no sessions, and `/home/dev` and `/work` as the home and
-/// launch directories.
+/// Services over `sink` and `probe`, a scripted host with no server, recording signals, a fake
+/// timer at zero, the fixed clock, the default timing, no installed tool, and `/home/dev` and
+/// `/work` as the home and launch directories.
 pub(crate) fn services_over(sink: MemorySink, probe: ScriptedProbe) -> Services {
+    services_full(
+        sink,
+        probe,
+        ScriptedHost::new(),
+        RecordingSignals::new(),
+        FakeTimer::default(),
+    )
+}
+
+/// [`services_over`] with the host, signals, and timer the test keeps a handle on (each is a
+/// clone-shares-state double).
+pub(crate) fn services_full(
+    sink: MemorySink,
+    probe: ScriptedProbe,
+    host: ScriptedHost,
+    signals: RecordingSignals,
+    timer: FakeTimer,
+) -> Services {
     Services {
         sink: Box::new(sink),
-        counts: Box::new(NoSessions),
         dirs: Box::new(probe),
         paths: PathContext {
             home: Some("/home/dev".into()),
             launch_dir: Some("/work".into()),
         },
         location: location(),
+        host: Box::new(host),
+        signals: Box::new(signals),
+        tools: ToolLookup::for_sessions(None),
+        timer: Box::new(timer),
+        clock: Box::new(FixedClock(UNIX_EPOCH + Duration::from_secs(NOW_SECONDS))),
+        timing: SessionTiming::default(),
+        limit: 10,
+        agent_env_names: Vec::new(),
+        terminal_size: || (80, 24),
     }
 }
 
@@ -102,14 +280,6 @@ pub(crate) fn services_with(sink: MemorySink) -> Services {
     }
 }
 
-/// Services whose session counts come from `counts`.
-pub(crate) fn services_with_counts(counts: FakeCounts) -> Services {
-    Services {
-        counts: Box::new(counts),
-        ..services()
-    }
-}
-
 /// Services over a fresh in-memory sink.
 pub(crate) fn services() -> Services {
     services_with(MemorySink::default())
@@ -118,15 +288,35 @@ pub(crate) fn services() -> Services {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_counts::{SessionCounts, StatusCounts};
 
     #[test]
-    fn fake_counts_answers_from_its_table_and_zero_otherwise() {
-        let working = StatusCounts {
-            working: 3,
-            ..StatusCounts::default()
-        };
-        let counts = FakeCounts(HashMap::from([(ProjectId(2), working)]));
-        assert_eq!(counts.counts(ProjectId(2)), working);
-        assert_eq!(counts.counts(ProjectId(1)), StatusCounts::default());
+    fn seeded_sessions_count_by_project_and_move_the_counter() {
+        let list = sessions(&[
+            (1, 1, "a", SessionStatus::Working),
+            (4, 1, "b", SessionStatus::Exited),
+            (5, 2, "c", SessionStatus::Working),
+        ]);
+        assert_eq!(list.next_id, 6);
+        assert_eq!(
+            list.counts(ProjectId(1)),
+            StatusCounts {
+                working: 1,
+                exited: 1,
+                ..StatusCounts::default()
+            }
+        );
+        assert_eq!(list.counts(ProjectId(3)), StatusCounts::default());
+    }
+
+    #[test]
+    fn the_fake_timer_only_moves_when_told_and_clones_share_time() {
+        let timer = FakeTimer::default();
+        let shared = timer.clone();
+        assert_eq!(shared.now(), Duration::ZERO);
+        timer.advance(Duration::from_secs(2));
+        assert_eq!(shared.now(), Duration::from_secs(2));
+        shared.sleep(Duration::from_millis(5));
+        assert_eq!(timer.now(), Duration::from_millis(2005));
     }
 }

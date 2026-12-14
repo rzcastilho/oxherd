@@ -13,6 +13,8 @@ pub enum Action {
     Rename,
     Remove,
     NewSession,
+    Attach,
+    Stop,
 }
 
 impl Action {
@@ -26,6 +28,8 @@ impl Action {
             Self::Rename => "Rename",
             Self::Remove => "Remove",
             Self::NewSession => "New session",
+            Self::Attach => "Attach",
+            Self::Stop => "Stop",
         }
     }
 }
@@ -35,12 +39,22 @@ impl Action {
 pub enum SummaryState {
     /// Browsing with no projects registered.
     BrowseEmpty,
-    /// Browsing with at least one project.
+    /// Browsing with a project header selected (or nothing selected).
     Browse,
+    /// Browsing with a session that is Working selected.
+    BrowseWorking,
+    /// Browsing with an Exited session selected.
+    BrowseExited,
     /// A text input is open (add or rename).
     Input,
+    /// The new-session form is open.
+    NewSession,
     /// Waiting for the answer to the remove confirmation.
     ConfirmRemove,
+    /// Waiting for the answer to the stop confirmation.
+    ConfirmStop,
+    /// Waiting for the answer to the delete confirmation.
+    ConfirmDelete,
 }
 
 /// A key and the modifiers held with it.
@@ -76,9 +90,10 @@ impl Default for KeyBindings {
             code,
             modifiers: KeyModifiers::NONE,
         };
-        // Terminals differ in whether an upper-case letter arrives with Shift, so `X` has both.
-        let shifted_x = KeyChord {
-            code: KeyCode::Char('X'),
+        // Terminals differ in whether an upper-case letter arrives with Shift, so `X` and `S` have
+        // both.
+        let shifted = |c| KeyChord {
+            code: KeyCode::Char(c),
             modifiers: KeyModifiers::SHIFT,
         };
         Self {
@@ -91,8 +106,11 @@ impl Default for KeyBindings {
                 (plain(KeyCode::Char('f')), Action::Fold),
                 (plain(KeyCode::Char('r')), Action::Rename),
                 (plain(KeyCode::Char('X')), Action::Remove),
-                (shifted_x, Action::Remove),
+                (shifted('X'), Action::Remove),
                 (plain(KeyCode::Char('n')), Action::NewSession),
+                (plain(KeyCode::Enter), Action::Attach),
+                (plain(KeyCode::Char('S')), Action::Stop),
+                (shifted('S'), Action::Stop),
                 (plain(KeyCode::Char('q')), Action::Quit),
             ],
         }
@@ -111,16 +129,36 @@ impl KeyBindings {
                 )
             }
             SummaryState::Browse => format!(
-                "{}  ↑↓ {}  {}  {}  {}  {}",
+                "{}  {}  ↑↓ {}  {}  {}  {}  {}",
                 self.pair(Action::AddProject),
+                self.pair(Action::NewSession),
                 Action::SelectUp.label(),
                 self.pair(Action::Fold),
                 self.pair(Action::Rename),
                 self.pair(Action::Remove),
                 self.pair(Action::Quit),
             ),
+            SummaryState::BrowseWorking => format!(
+                "{}  {}  {}  X Delete  ↑↓ {}  {}  {}",
+                self.pair(Action::NewSession),
+                self.pair(Action::Attach),
+                self.pair(Action::Stop),
+                Action::SelectUp.label(),
+                self.pair(Action::Fold),
+                self.pair(Action::Quit),
+            ),
+            SummaryState::BrowseExited => format!(
+                "{}  X Delete  ↑↓ {}  {}  {}",
+                self.pair(Action::NewSession),
+                Action::SelectUp.label(),
+                self.pair(Action::Fold),
+                self.pair(Action::Quit),
+            ),
             SummaryState::Input => "Enter Confirm  Esc Cancel".to_string(),
+            SummaryState::NewSession => "Enter Create  Tab Next field  Esc Cancel".to_string(),
             SummaryState::ConfirmRemove => "y Remove  any other key Cancel".to_string(),
+            SummaryState::ConfirmStop => "y Stop  any other key Cancel".to_string(),
+            SummaryState::ConfirmDelete => "y Delete  any other key Cancel".to_string(),
         }
     }
 
@@ -185,6 +223,7 @@ mod tests {
             (KeyCode::Char('f'), Action::Fold),
             (KeyCode::Char('r'), Action::Rename),
             (KeyCode::Char('n'), Action::NewSession),
+            (KeyCode::Enter, Action::Attach),
             (KeyCode::Char('q'), Action::Quit),
         ];
         for (code, expected) in cases {
@@ -206,6 +245,20 @@ mod tests {
     }
 
     #[test]
+    fn upper_case_s_stops_with_or_without_shift() {
+        assert_eq!(
+            action(KeyCode::Char('S'), KeyModifiers::NONE),
+            Some(Action::Stop)
+        );
+        assert_eq!(
+            action(KeyCode::Char('S'), KeyModifiers::SHIFT),
+            Some(Action::Stop)
+        );
+        assert_eq!(action(KeyCode::Char('S'), KeyModifiers::CONTROL), None);
+        assert_eq!(action(KeyCode::Char('s'), KeyModifiers::NONE), None);
+    }
+
+    #[test]
     fn other_keys_map_to_nothing() {
         for code in [
             KeyCode::Char('x'),
@@ -214,7 +267,6 @@ mod tests {
             KeyCode::Char('R'),
             KeyCode::Char('Q'),
             KeyCode::Char('y'),
-            KeyCode::Enter,
             KeyCode::Esc,
             KeyCode::Tab,
         ] {
@@ -232,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn the_four_summaries_are_exact() {
+    fn the_summaries_are_exact() {
         let bindings = KeyBindings::default();
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseEmpty),
@@ -240,7 +292,19 @@ mod tests {
         );
         assert_eq!(
             bindings.summary_for(SummaryState::Browse),
-            "a Add project  ↑↓ Select  f Fold  r Rename  X Remove  q Quit"
+            "a Add project  n New session  ↑↓ Select  f Fold  r Rename  X Remove  q Quit"
+        );
+        assert_eq!(
+            bindings.summary_for(SummaryState::BrowseWorking),
+            "n New session  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  q Quit"
+        );
+        assert_eq!(
+            bindings.summary_for(SummaryState::BrowseExited),
+            "n New session  X Delete  ↑↓ Select  f Fold  q Quit"
+        );
+        assert_eq!(
+            bindings.summary_for(SummaryState::NewSession),
+            "Enter Create  Tab Next field  Esc Cancel"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::Input),
@@ -249,6 +313,10 @@ mod tests {
         assert_eq!(
             bindings.summary_for(SummaryState::ConfirmRemove),
             "y Remove  any other key Cancel"
+        );
+        assert_eq!(
+            bindings.summary_for(SummaryState::ConfirmStop),
+            "y Stop  any other key Cancel"
         );
     }
 
@@ -260,6 +328,19 @@ mod tests {
                 .as_deref(),
             Some("n")
         );
+    }
+
+    #[test]
+    fn the_key_of_attach_is_enter_and_a_modified_enter_is_not_attach() {
+        let bindings = KeyBindings::default();
+        assert_eq!(bindings.key_for(Action::Attach).as_deref(), Some("Enter"));
+        for modifiers in [
+            KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+        ] {
+            assert_eq!(action(KeyCode::Enter, modifiers), None, "{modifiers:?}");
+        }
     }
 
     #[test]
@@ -291,8 +372,13 @@ mod tests {
         for state in [
             SummaryState::BrowseEmpty,
             SummaryState::Browse,
+            SummaryState::BrowseWorking,
+            SummaryState::BrowseExited,
             SummaryState::Input,
+            SummaryState::NewSession,
             SummaryState::ConfirmRemove,
+            SummaryState::ConfirmStop,
+            SummaryState::ConfirmDelete,
         ] {
             assert!(!bindings.summary_for(state).contains("Ctrl"), "{state:?}");
         }

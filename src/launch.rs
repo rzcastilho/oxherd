@@ -7,16 +7,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::adapters::{self, AgentTool, SUPPORTED_TOOLS, ToolPresence};
+use crate::adapters::{self, AgentTool, SUPPORTED_TOOLS, ToolLookup, ToolPresence};
 use crate::clock::{Clock, SystemClock};
 use crate::error::LaunchError;
 use crate::platform::{self, Os};
-use crate::process::{ProcessRunner, StdProcessRunner};
+use crate::process::{
+    GroupSignals, PollTimer, ProcessRunner, StdForegroundRunner, StdPollTimer, StdProcessRunner,
+    SystemSignals,
+};
 use crate::projects::ProjectList;
 use crate::projects::path::PathContext;
 use crate::projects::probe::{DirProbe, StdDirProbe};
-use crate::session_counts::NoSessions;
-use crate::session_host::{self, SessionHost, SessionHostStatus};
+use crate::session_host::{
+    self, Liveness, SessionGateway, SessionHost, SessionHostStatus, TmuxGateway,
+};
+use crate::sessions::stop::SessionTiming;
+use crate::sessions::{SessionList, SessionStatus};
 use crate::store::{self, FileSink, InstanceGuard, SavedState, StateLocation, StateSink};
 use crate::ui::{App, Notice, Services};
 
@@ -31,17 +37,21 @@ pub struct LaunchEnv {
     pub xdg_state_home: Option<OsString>,
     /// The directory the process started in; relative project paths resolve against it (P-19).
     pub launch_dir: Option<PathBuf>,
+    /// The whole process environment, as it is at launch: what every agent receives (research
+    /// S-05). Values only travel to tmux's client environment, never to argv or a file.
+    pub agent_env: Vec<(OsString, OsString)>,
 }
 
 impl LaunchEnv {
-    /// Read `PATH`, `HOME`, `XDG_STATE_HOME` and the working directory, and nothing else. Only
-    /// `main` calls this (R-01).
+    /// Read `PATH`, `HOME`, `XDG_STATE_HOME`, the working directory, and the environment that
+    /// agents inherit, and nothing else. Only `main` calls this (R-01).
     pub fn from_process() -> Self {
         Self {
             path: std::env::var_os("PATH"),
             home: std::env::var_os("HOME"),
             xdg_state_home: std::env::var_os("XDG_STATE_HOME"),
             launch_dir: std::env::current_dir().ok(),
+            agent_env: std::env::vars_os().collect(),
         }
     }
 
@@ -120,6 +130,49 @@ pub struct LaunchDeps {
     pub dirs: Arc<dyn DirProbe>,
     /// Builds the sink the main screen writes the project list through.
     pub sink: fn(&StateLocation) -> Box<dyn StateSink>,
+    /// The tmux socket name of the private session host (`-L <name>`).
+    pub socket_name: String,
+    /// Builds the signals that end agents.
+    pub signals: fn() -> Box<dyn GroupSignals>,
+    /// Builds the monotonic timer of polls and stop deadlines.
+    pub timer: fn() -> Box<dyn PollTimer>,
+    /// How long polls, the grace period and the kill wait take.
+    pub timing: SessionTiming,
+    /// Builds the gateway to the session host.
+    pub host: fn(HostSetup) -> Box<dyn SessionGateway>,
+}
+
+/// What the production gateway is built from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostSetup {
+    /// The tmux executable the probe found.
+    pub program: PathBuf,
+    /// The tmux socket name of the private session host.
+    pub socket_name: String,
+    /// The environment agents receive.
+    pub agent_env: Vec<(OsString, OsString)>,
+}
+
+/// The most sessions that may run at once (FR-006).
+const SESSION_LIMIT: usize = 10;
+
+fn system_signals() -> Box<dyn GroupSignals> {
+    Box::new(SystemSignals)
+}
+
+fn std_timer() -> Box<dyn PollTimer> {
+    Box::<StdPollTimer>::default()
+}
+
+fn tmux_gateway(setup: HostSetup) -> Box<dyn SessionGateway> {
+    Box::new(TmuxGateway::new(
+        Box::new(StdProcessRunner::new()),
+        Box::new(StdForegroundRunner),
+        setup.program,
+        setup.socket_name,
+        setup.agent_env,
+        session_host::PROBE_TIMEOUT,
+    ))
 }
 
 /// The production sink: `state.json` in the state directory.
@@ -137,6 +190,11 @@ impl Default for LaunchDeps {
             clock: Box::new(SystemClock),
             dirs: Arc::new(StdDirProbe),
             sink: file_sink,
+            socket_name: session_host::SOCKET_NAME.to_string(),
+            signals: system_signals,
+            timer: std_timer,
+            timing: SessionTiming::default(),
+            host: tmux_gateway,
         }
     }
 }
@@ -168,6 +226,8 @@ pub struct Launched {
 /// 4. require an interactive terminal
 /// 5. load or create saved state
 ///    5a. re-check each project's repository flag, and save once if any changed
+///    5b. ask the session host once which agents run; Working sessions whose agent ended
+///    become Exited, with at most one save
 /// 6. detect agent tools
 /// 7. open the main screen
 ///
@@ -177,9 +237,15 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
     // Step 1: first, so that a missing session host leaves the disk untouched.
     let session_host =
         SessionHost::new(deps.runner.as_ref(), deps.probe_timeout).probe(env.path.as_deref());
-    if let SessionHostStatus::Unavailable { reason, detail } = session_host {
-        return Err(LaunchError::SessionHostUnavailable { reason, detail });
-    }
+    let tmux = match &session_host {
+        SessionHostStatus::Available { program } => program.clone(),
+        SessionHostStatus::Unavailable { reason, detail } => {
+            return Err(LaunchError::SessionHostUnavailable {
+                reason: reason.clone(),
+                detail: detail.clone(),
+            });
+        }
+    };
 
     // Step 2.
     let dir = platform::state_dir_for(Os::current(), env)
@@ -206,10 +272,11 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
     // Step 5a: a directory may have become (or stopped being) a repository since the last run.
     // A failed save never fails the launch: the new flags are used for this run only.
     let mut sink = (deps.sink)(&location);
+    let sessions = SessionList::from(&loaded.state);
     let (projects, changed) =
         ProjectList::from(&loaded.state).with_rechecked_flags(deps.dirs.as_ref());
     let recheck_notice = if changed {
-        match sink.save(&SavedState::from(&projects)) {
+        match sink.save(&SavedState::from((&projects, &sessions))) {
             Ok(()) => None,
             // The new file is in place but the directory flush failed.
             Err(error) if error.committed => {
@@ -221,6 +288,16 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         None
     };
 
+    // Step 5b: agents outlive the manager, so a record may name an agent that ended meanwhile.
+    // Neither a failed query nor a failed save fails the launch: both are notices.
+    let host = (deps.host)(HostSetup {
+        program: tmux,
+        socket_name: deps.socket_name.clone(),
+        agent_env: env.agent_env.clone(),
+    });
+    let (sessions, reconcile_notices) =
+        reconcile_sessions(&projects, sessions, host.as_ref(), sink.as_mut(), &location);
+
     // Step 6: a missing tool is a notice on the main screen, not a failure.
     let tools = adapters::detect(deps.tools, env.path.as_deref());
 
@@ -230,15 +307,25 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         .iter()
         .map(Notice::damaged_state)
         .chain(recheck_notice)
+        .chain(reconcile_notices)
         .chain(Notice::missing_tools(&tools))
         .collect();
-    let app = App::with_projects(notices, projects);
+    let mut app = App::with_projects(notices, projects);
+    app.sessions = sessions;
     let services = Services {
         sink,
-        counts: Box::new(NoSessions),
         dirs: Box::new(Arc::clone(&deps.dirs)),
         paths: env.path_context(),
         location: location.clone(),
+        host,
+        signals: (deps.signals)(),
+        tools: ToolLookup::for_sessions(env.path.clone()),
+        timer: (deps.timer)(),
+        clock: Box::new(SystemClock),
+        timing: deps.timing,
+        limit: SESSION_LIMIT,
+        agent_env_names: env.agent_env.iter().map(|(name, _)| name.clone()).collect(),
+        terminal_size: crate::ui::terminal_size,
     };
     Ok(Launched {
         location,
@@ -252,12 +339,47 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
     })
 }
 
+/// Step 5b (S-18): the sessions with every Working record whose handle is absent or whose pane is
+/// dead marked Exited, and the notices of what went wrong. Nothing is queried while no record is
+/// Working. At most one write, and only when a status changed; a failed write keeps the new
+/// statuses for this run (M-S-SAVE-STATUS), a failed query keeps every status (M-S-HOST-QUERY).
+fn reconcile_sessions(
+    projects: &ProjectList,
+    sessions: SessionList,
+    host: &dyn SessionGateway,
+    sink: &mut dyn StateSink,
+    location: &StateLocation,
+) -> (SessionList, Vec<Notice>) {
+    if sessions.live_count() == 0 {
+        return (sessions, Vec::new());
+    }
+    let liveness = host.liveness();
+    if let Liveness::Unknown(failure) = &liveness {
+        return (sessions, vec![Notice::host_query(failure)]);
+    }
+    let changes: Vec<_> = sessions
+        .ended_by(&liveness)
+        .into_iter()
+        .map(|id| (id, SessionStatus::Exited))
+        .collect();
+    if changes.is_empty() {
+        return (sessions, Vec::new());
+    }
+    let sessions = sessions.with_status(&changes);
+    let notice = sink
+        .save(&SavedState::from((projects, &sessions)))
+        .err()
+        .map(|error| Notice::save_status_failed(location, &error.source));
+    (sessions, notice.into_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::HostUnavailableReason;
     use crate::process::{RunError, ScriptedRunner};
     use crate::ui::NoticeKind;
+    use crate::ui::testing::selected_index;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -284,6 +406,7 @@ mod tests {
                 home: Some(tmp.path().join("home").into_os_string()),
                 xdg_state_home: None,
                 launch_dir: None,
+                agent_env: Vec::new(),
             };
             fs::create_dir(tmp.path().join("home")).unwrap();
             Self { tmp, env }
@@ -446,8 +569,9 @@ mod tests {
     }
 
     #[test]
-    fn from_process_reads_only_the_three_variables_and_the_working_directory() {
+    fn from_process_reads_the_launch_variables_the_working_directory_and_the_agent_environment() {
         let env = LaunchEnv::from_process();
+        assert_eq!(env.agent_env, std::env::vars_os().collect::<Vec<_>>());
         assert_eq!(env.path, std::env::var_os("PATH"));
         assert_eq!(env.home, std::env::var_os("HOME"));
         assert_eq!(env.xdg_state_home, std::env::var_os("XDG_STATE_HOME"));
@@ -507,7 +631,7 @@ mod tests {
             .collect();
         assert_eq!(names, ["api", "notes"]);
         assert_eq!(launched.app.projects.next_id, 3);
-        assert_eq!(launched.app.selected, Some(0));
+        assert_eq!(selected_index(&launched.app), Some(0));
     }
 
     #[test]
@@ -769,7 +893,10 @@ mod tests {
         assert_eq!(flags(&launched), [false, true]);
         assert_eq!(
             saves(),
-            [crate::store::SavedState::from(&launched.app.projects)]
+            [crate::store::SavedState::from((
+                &launched.app.projects,
+                &launched.app.sessions
+            ))]
         );
         assert_eq!(saves()[0].projects.len(), 2);
         assert!(launched.app.notices.is_empty());
@@ -870,7 +997,7 @@ mod tests {
         let state = fs::read_to_string(launched.location.state_file).unwrap();
         assert_eq!(
             state,
-            "{\n  \"version\": 2,\n  \"next_project_id\": 1,\n  \"projects\": []\n}\n"
+            "{\n  \"version\": 3,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": []\n}\n"
         );
     }
 
@@ -897,7 +1024,7 @@ mod tests {
     #[test]
     fn a_state_from_a_newer_version_stops_launch_at_step_5() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":3}");
+        write_state(&machine, b"{\"version\":4}");
 
         let err = run_launch(&machine.env, &interactive()).unwrap_err();
 
@@ -905,8 +1032,8 @@ mod tests {
             matches!(
                 err,
                 LaunchError::StateFromNewerVersion {
-                    found: 3,
-                    supported: 2,
+                    found: 4,
+                    supported: 3,
                     ..
                 }
             ),
@@ -1008,5 +1135,192 @@ mod tests {
         let again = run_launch(&machine.env, &fixed_clock_deps()).unwrap();
         assert_eq!(again.app.notices.len(), 1);
         assert_eq!(again.app.notices[0].kind, NoticeKind::MissingTools);
+    }
+
+    // ---- step 5b: reconciling recorded sessions with the host ----
+
+    use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
+    use crate::sessions::{SessionId, SessionStatus};
+
+    thread_local! {
+        /// The host `scripted_host` hands to the launch on this thread.
+        static HOST: RefCell<ScriptedHost> = RefCell::new(ScriptedHost::new());
+    }
+
+    fn scripted_host(_: HostSetup) -> Box<dyn SessionGateway> {
+        Box::new(HOST.with(|host| host.borrow().clone()))
+    }
+
+    /// A launch whose host answers `answers` in order and whose saves are recorded.
+    fn reconcile_deps(
+        answers: impl IntoIterator<Item = Liveness>,
+        failure: Option<bool>,
+    ) -> (LaunchDeps, ScriptedHost) {
+        let host = ScriptedHost::new();
+        host.script_liveness(answers);
+        HOST.with(|cell| *cell.borrow_mut() = host.clone());
+        let deps = LaunchDeps {
+            host: scripted_host,
+            ..recording_deps(failure)
+        };
+        (deps, host)
+    }
+
+    /// Writes a v3 state with one project and a session per `(id, status)`.
+    fn state_with_sessions(machine: &Machine, statuses: &[(u64, &str)]) {
+        let sessions: Vec<String> = statuses
+            .iter()
+            .map(|(id, status)| {
+                format!(
+                    r#"{{"id":{id},"project_id":1,"name":"s{id}","tool":"claude","isolated":false,"handle":"oxherd-{id}","status":"{status}","created_at":1797239287}}"#
+                )
+            })
+            .collect();
+        let next = statuses.iter().map(|(id, _)| *id).max().unwrap_or(0) + 1;
+        let path = machine.home().join("api");
+        fs::create_dir(&path).unwrap();
+        let state = format!(
+            r#"{{"version":3,"next_project_id":2,"projects":[{{"id":1,"name":"api","path":"{}","repository":false,"folded":false}}],"next_session_id":{next},"sessions":[{}]}}"#,
+            path.display(),
+            sessions.join(",")
+        );
+        write_state(machine, state.as_bytes());
+    }
+
+    fn status_of(launched: &Launched, id: u64) -> SessionStatus {
+        launched.app.sessions.get(SessionId(id)).unwrap().status
+    }
+
+    fn notice_kinds(launched: &Launched) -> Vec<NoticeKind> {
+        launched.app.notices.iter().map(|n| n.kind).collect()
+    }
+
+    #[test]
+    fn an_absent_or_dead_handle_becomes_exited_with_one_write() {
+        let machine = both_tools();
+        state_with_sessions(&machine, &[(1, "working"), (2, "working"), (3, "working")]);
+        let (deps, host) = reconcile_deps([listing(&[(1, 7, false), (3, 9, true)])], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert_eq!(status_of(&launched, 1), SessionStatus::Working);
+        assert_eq!(status_of(&launched, 2), SessionStatus::Exited);
+        assert_eq!(status_of(&launched, 3), SessionStatus::Exited);
+        let saved = saves();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(SessionList::from(&saved[0]), launched.app.sessions);
+        assert_eq!(host.calls(), [HostCall::Liveness]);
+        assert!(launched.app.notices.is_empty());
+    }
+
+    #[test]
+    fn nothing_changed_means_no_write() {
+        let machine = both_tools();
+        state_with_sessions(&machine, &[(1, "working"), (2, "exited")]);
+        let (deps, _) = reconcile_deps([listing(&[(1, 7, false)])], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert!(saves().is_empty());
+        assert_eq!(status_of(&launched, 1), SessionStatus::Working);
+        assert_eq!(status_of(&launched, 2), SessionStatus::Exited);
+    }
+
+    #[test]
+    fn no_server_turns_every_working_session_exited() {
+        let machine = both_tools();
+        state_with_sessions(&machine, &[(1, "working"), (2, "working"), (3, "exited")]);
+        let (deps, _) = reconcile_deps([Liveness::NoServer], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        for id in [1, 2, 3] {
+            assert_eq!(status_of(&launched, id), SessionStatus::Exited);
+        }
+        assert_eq!(saves().len(), 1);
+    }
+
+    #[test]
+    fn an_unknown_answer_keeps_every_status_and_raises_one_host_query_notice() {
+        let machine = both_tools();
+        state_with_sessions(&machine, &[(1, "working")]);
+        let (deps, _) = reconcile_deps([unknown("timed out after 2s")], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert_eq!(status_of(&launched, 1), SessionStatus::Working);
+        assert!(saves().is_empty());
+        assert_eq!(notice_kinds(&launched), [NoticeKind::HostQuery]);
+        assert_eq!(
+            launched.app.notices[0].lines.last().unwrap(),
+            "timed out after 2s"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_statuses_and_raises_the_save_notice() {
+        let machine = both_tools();
+        state_with_sessions(&machine, &[(1, "working")]);
+        let (deps, _) = reconcile_deps([listing(&[])], Some(false));
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert_eq!(status_of(&launched, 1), SessionStatus::Exited);
+        assert_eq!(notice_kinds(&launched), [NoticeKind::StateWrite]);
+        let state_file = launched.location.state_file.display();
+        let dir = launched.location.dir.display();
+        assert_eq!(
+            launched.app.notices[0].lines,
+            [
+                format!(
+                    "Could not save session statuses to {state_file}. The new statuses are shown, but saved state was left unchanged; they are saved with the next change. Free disk space or fix permissions on {dir}."
+                ),
+                "Disk full".to_string(),
+                "second line".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_host_is_asked_only_while_a_session_is_working() {
+        let machine = both_tools();
+        state_with_sessions(&machine, &[(1, "exited")]);
+        let (deps, host) = reconcile_deps([listing(&[])], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert!(host.calls().is_empty());
+        assert!(saves().is_empty());
+        assert_eq!(status_of(&launched, 1), SessionStatus::Exited);
+    }
+
+    #[test]
+    fn a_listed_handle_without_a_record_is_ignored() {
+        let machine = both_tools();
+        state_with_sessions(&machine, &[(1, "working")]);
+        let (deps, host) = reconcile_deps([listing(&[(1, 7, false), (9, 8, false)])], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert!(saves().is_empty());
+        assert_eq!(launched.app.sessions.sessions.len(), 1);
+        assert_eq!(host.calls(), [HostCall::Liveness]);
+    }
+
+    #[test]
+    fn the_recheck_write_and_the_reconcile_write_are_separate_and_whole() {
+        let machine = both_tools();
+        state_with_sessions(&machine, &[(1, "working")]);
+        fs::create_dir_all(machine.home().join("api").join(".git")).unwrap();
+        let (deps, _) = reconcile_deps([listing(&[])], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        let saved = saves();
+        assert_eq!(saved.len(), 2);
+        // The second write carries the rechecked flag and the new status together.
+        assert_eq!(ProjectList::from(&saved[1]), launched.app.projects);
+        assert!(launched.app.projects.projects[0].repository);
+        assert_eq!(SessionList::from(&saved[1]), launched.app.sessions);
     }
 }

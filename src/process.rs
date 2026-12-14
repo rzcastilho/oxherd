@@ -1,6 +1,6 @@
 //! Child process runner with timeout.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
 use std::io::{self, Read};
 use std::path::Path;
@@ -28,14 +28,123 @@ pub enum RunError {
     TimedOut,
 }
 
+/// The environment a child starts with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildEnv {
+    /// The environment of this process.
+    Inherit,
+    /// Nothing inherited: exactly these variables.
+    Exactly(Vec<(OsString, OsString)>),
+}
+
+impl ChildEnv {
+    fn apply(&self, command: &mut Command) {
+        if let Self::Exactly(vars) = self {
+            command.env_clear().envs(vars.iter().map(|(k, v)| (k, v)));
+        }
+    }
+}
+
 /// Runs one program to completion under a deadline.
 pub trait ProcessRunner: Debug {
     fn run(
         &self,
         program: &Path,
         args: &[&OsStr],
+        env: &ChildEnv,
         timeout: Duration,
     ) -> Result<ProcessOutput, RunError>;
+}
+
+/// Runs one program with the terminal of this process and waits for it, with no deadline.
+pub trait ForegroundRunner: Debug {
+    fn run_foreground(
+        &self,
+        program: &Path,
+        args: &[&OsStr],
+        env: &ChildEnv,
+    ) -> io::Result<ExitStatus>;
+}
+
+/// Spawns real foreground children: stdin, stdout and stderr are inherited.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StdForegroundRunner;
+
+impl ForegroundRunner for StdForegroundRunner {
+    fn run_foreground(
+        &self,
+        program: &Path,
+        args: &[&OsStr],
+        env: &ChildEnv,
+    ) -> io::Result<ExitStatus> {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        env.apply(&mut command);
+        command.spawn()?.wait()
+    }
+}
+
+/// What a signal to a process group did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalOutcome {
+    /// The signal was sent.
+    Delivered,
+    /// The group no longer exists (`ESRCH`); the next listing confirms the end.
+    Gone,
+}
+
+/// Which signal was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupSignal {
+    Hangup,
+    Kill,
+}
+
+/// Signals to the process group of an agent (research S-10). A pid of 0 or 1 is never signaled:
+/// it would reach this process's own group or every process.
+pub trait GroupSignals: Debug {
+    /// The request to end: `SIGHUP`.
+    fn hangup(&self, pid: u32) -> io::Result<SignalOutcome>;
+    /// The forced end: `SIGKILL`.
+    fn kill(&self, pid: u32) -> io::Result<SignalOutcome>;
+}
+
+/// `rustix::process::kill_process_group`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemSignals;
+
+impl SystemSignals {
+    fn send(pid: u32, signal: rustix::process::Signal) -> io::Result<SignalOutcome> {
+        let group = i32::try_from(pid)
+            .ok()
+            .filter(|raw| *raw > 1)
+            .and_then(rustix::process::Pid::from_raw)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to signal process group {pid}"),
+                )
+            })?;
+        match rustix::process::kill_process_group(group, signal) {
+            Ok(()) => Ok(SignalOutcome::Delivered),
+            Err(rustix::io::Errno::SRCH) => Ok(SignalOutcome::Gone),
+            Err(errno) => Err(io::Error::from(errno)),
+        }
+    }
+}
+
+impl GroupSignals for SystemSignals {
+    fn hangup(&self, pid: u32) -> io::Result<SignalOutcome> {
+        Self::send(pid, rustix::process::Signal::HUP)
+    }
+
+    fn kill(&self, pid: u32) -> io::Result<SignalOutcome> {
+        Self::send(pid, rustix::process::Signal::KILL)
+    }
 }
 
 /// The clock and sleep behind the poll loop, so tests can drive the deadline without waiting.
@@ -97,15 +206,17 @@ impl ProcessRunner for StdProcessRunner {
         &self,
         program: &Path,
         args: &[&OsStr],
+        env: &ChildEnv,
         timeout: Duration,
     ) -> Result<ProcessOutput, RunError> {
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(RunError::Spawn)?;
+            .stderr(Stdio::piped());
+        env.apply(&mut command);
+        let mut child = command.spawn().map_err(RunError::Spawn)?;
         let stdout = child.stdout.take().map(drain);
         let stderr = child.stderr.take().map(drain);
 
@@ -161,6 +272,7 @@ fn collect(reader: Option<JoinHandle<Vec<u8>>>) -> String {
 pub struct ScriptedRunner {
     outcome: Box<dyn Fn() -> Result<ProcessOutput, RunError>>,
     calls: std::cell::RefCell<Vec<(std::path::PathBuf, Vec<std::ffi::OsString>)>>,
+    envs: std::cell::RefCell<Vec<ChildEnv>>,
 }
 
 #[cfg(test)]
@@ -169,6 +281,7 @@ impl ScriptedRunner {
         Self {
             outcome: Box::new(outcome),
             calls: std::cell::RefCell::new(Vec::new()),
+            envs: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -182,6 +295,31 @@ impl ScriptedRunner {
                 stderr: stderr.clone(),
             })
         })
+    }
+
+    /// A runner that answers call *n* with the *n*-th `(exit code, stdout, stderr)`, and every
+    /// call after the last with the last.
+    pub fn sequence(answers: &[(i32, &str, &str)]) -> Self {
+        let answers: Vec<(i32, String, String)> = answers
+            .iter()
+            .map(|(code, stdout, stderr)| (*code, stdout.to_string(), stderr.to_string()))
+            .collect();
+        let next = std::cell::Cell::new(0usize);
+        Self::new(move || {
+            let index = next.get().min(answers.len().saturating_sub(1));
+            next.set(next.get() + 1);
+            let (code, stdout, stderr) = answers[index].clone();
+            Ok(ProcessOutput {
+                status: exit_status(code),
+                stdout,
+                stderr,
+            })
+        })
+    }
+
+    /// The environment of every call so far.
+    pub fn envs(&self) -> Vec<ChildEnv> {
+        self.envs.borrow().clone()
     }
 
     /// The program and arguments of every call so far.
@@ -203,8 +341,10 @@ impl ProcessRunner for ScriptedRunner {
         &self,
         program: &Path,
         args: &[&OsStr],
+        env: &ChildEnv,
         _timeout: Duration,
     ) -> Result<ProcessOutput, RunError> {
+        self.envs.borrow_mut().push(env.clone());
         self.calls.borrow_mut().push((
             program.to_path_buf(),
             args.iter().map(|arg| (*arg).to_owned()).collect(),
@@ -223,6 +363,127 @@ pub fn exit_status(code: i32) -> ExitStatus {
 #[cfg(test)]
 pub fn signal_status(signal: i32) -> ExitStatus {
     std::os::unix::process::ExitStatusExt::from_raw(signal)
+}
+
+/// Lets a test keep a handle on the runner it gave away.
+#[cfg(test)]
+impl ProcessRunner for std::rc::Rc<ScriptedRunner> {
+    fn run(
+        &self,
+        program: &Path,
+        args: &[&OsStr],
+        env: &ChildEnv,
+        timeout: Duration,
+    ) -> Result<ProcessOutput, RunError> {
+        self.as_ref().run(program, args, env, timeout)
+    }
+}
+
+/// A foreground runner for unit tests of its callers: it returns `outcome` and records each
+/// call (program, arguments, environment).
+#[cfg(test)]
+#[derive(Clone)]
+pub struct ScriptedForeground {
+    outcome: std::rc::Rc<dyn Fn() -> io::Result<ExitStatus>>,
+    calls: std::rc::Rc<std::cell::RefCell<Vec<ForegroundCall>>>,
+}
+
+/// One call to a [`ScriptedForeground`].
+#[cfg(test)]
+pub type ForegroundCall = (std::path::PathBuf, Vec<OsString>, ChildEnv);
+
+#[cfg(test)]
+impl ScriptedForeground {
+    pub fn new(outcome: impl Fn() -> io::Result<ExitStatus> + 'static) -> Self {
+        Self {
+            outcome: std::rc::Rc::new(outcome),
+            calls: std::rc::Rc::default(),
+        }
+    }
+
+    /// A client that exited with `code`.
+    pub fn exits(code: i32) -> Self {
+        Self::new(move || Ok(exit_status(code)))
+    }
+
+    pub fn calls(&self) -> Vec<ForegroundCall> {
+        self.calls.borrow().clone()
+    }
+}
+
+#[cfg(test)]
+impl Debug for ScriptedForeground {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScriptedForeground")
+    }
+}
+
+#[cfg(test)]
+impl ForegroundRunner for ScriptedForeground {
+    fn run_foreground(
+        &self,
+        program: &Path,
+        args: &[&OsStr],
+        env: &ChildEnv,
+    ) -> io::Result<ExitStatus> {
+        self.calls.borrow_mut().push((
+            program.to_path_buf(),
+            args.iter().map(|arg| (*arg).to_owned()).collect(),
+            env.clone(),
+        ));
+        (self.outcome)()
+    }
+}
+
+/// Signals that are only recorded: each call is answered from the scripted results in order,
+/// then with `Delivered`. Clones share the record.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub struct RecordingSignals {
+    calls: std::rc::Rc<std::cell::RefCell<Vec<(u32, GroupSignal)>>>,
+    results: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<io::Result<SignalOutcome>>>>,
+}
+
+#[cfg(test)]
+impl RecordingSignals {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The next unanswered call gets `result`.
+    pub fn push_result(&self, result: io::Result<SignalOutcome>) {
+        self.results.borrow_mut().push_back(result);
+    }
+
+    pub fn calls(&self) -> Vec<(u32, GroupSignal)> {
+        self.calls.borrow().clone()
+    }
+
+    fn record(&self, pid: u32, signal: GroupSignal) -> io::Result<SignalOutcome> {
+        self.calls.borrow_mut().push((pid, signal));
+        self.results
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(Ok(SignalOutcome::Delivered))
+    }
+}
+
+#[cfg(test)]
+impl Debug for RecordingSignals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecordingSignals")
+    }
+}
+
+#[cfg(test)]
+impl GroupSignals for RecordingSignals {
+    fn hangup(&self, pid: u32) -> io::Result<SignalOutcome> {
+        self.record(pid, GroupSignal::Hangup)
+    }
+
+    fn kill(&self, pid: u32) -> io::Result<SignalOutcome> {
+        self.record(pid, GroupSignal::Kill)
+    }
 }
 
 #[cfg(test)]
@@ -250,7 +511,7 @@ mod tests {
     fn run_sh(script: &Path, args: &[&str], timeout: Duration) -> Result<ProcessOutput, RunError> {
         let mut argv: Vec<&OsStr> = vec![script.as_os_str()];
         argv.extend(args.iter().map(OsStr::new));
-        StdProcessRunner::new().run(Path::new("/bin/sh"), &argv, timeout)
+        StdProcessRunner::new().run(Path::new("/bin/sh"), &argv, &ChildEnv::Inherit, timeout)
     }
 
     fn run_script(body: &str, timeout: Duration) -> Result<ProcessOutput, RunError> {
@@ -307,7 +568,9 @@ mod tests {
         let path = dir.path().join("script");
         fs::write(&path, "#!/nonexistent/oxherd-test-interpreter\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        let error = StdProcessRunner::new().run(&path, &[], LONG).unwrap_err();
+        let error = StdProcessRunner::new()
+            .run(&path, &[], &ChildEnv::Inherit, LONG)
+            .unwrap_err();
         assert!(matches!(error, RunError::Spawn(_)), "{error:?}");
     }
 
@@ -353,7 +616,12 @@ mod tests {
         let runner = StdProcessRunner::with_timer(Box::new(timer.clone()));
         let timeout = Duration::from_secs(2);
 
-        let result = runner.run(Path::new("/bin/sh"), &[program.as_os_str()], timeout);
+        let result = runner.run(
+            Path::new("/bin/sh"),
+            &[program.as_os_str()],
+            &ChildEnv::Inherit,
+            timeout,
+        );
 
         assert!(matches!(result, Err(RunError::TimedOut)), "{result:?}");
         assert!(
@@ -371,6 +639,148 @@ mod tests {
             .status()
             .unwrap();
         assert!(!probe.success(), "process {} still exists", pid.trim());
+    }
+
+    #[test]
+    fn exactly_clears_the_environment_and_sets_only_the_listed_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = script(
+            dir.path(),
+            "echo \"A=$A\"; echo \"HOME=$HOME\"; echo \"PATH=$PATH\"",
+        );
+        let env = ChildEnv::Exactly(vec![(OsString::from("A"), OsString::from("one"))]);
+        let output = StdProcessRunner::new()
+            .run(Path::new("/bin/sh"), &[path.as_os_str()], &env, LONG)
+            .unwrap();
+        // `sh` fills in a default PATH when none is set; HOME stays empty.
+        assert!(
+            output.stdout.starts_with("A=one\nHOME=\n"),
+            "{:?}",
+            output.stdout
+        );
+    }
+
+    #[test]
+    fn inherit_passes_this_process_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = script(dir.path(), "test -n \"$PATH\" && echo inherited");
+        let output = run_sh(&path, &[], LONG).unwrap();
+        assert_eq!(output.stdout, "inherited\n");
+    }
+
+    #[test]
+    fn a_foreground_child_reports_its_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = script(dir.path(), "exit 3");
+        let status = StdForegroundRunner
+            .run_foreground(
+                Path::new("/bin/sh"),
+                &[path.as_os_str()],
+                &ChildEnv::Inherit,
+            )
+            .unwrap();
+        assert_eq!(status.code(), Some(3));
+    }
+
+    #[test]
+    fn a_foreground_child_gets_exactly_the_given_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let path = script(
+            dir.path(),
+            &format!("echo \"$A|$HOME\" > '{}'", out.display()),
+        );
+        let env = ChildEnv::Exactly(vec![(OsString::from("A"), OsString::from("one"))]);
+        let status = StdForegroundRunner
+            .run_foreground(Path::new("/bin/sh"), &[path.as_os_str()], &env)
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(out).unwrap(), "one|\n");
+    }
+
+    #[test]
+    fn a_missing_foreground_program_is_an_io_error() {
+        let error = StdForegroundRunner
+            .run_foreground(
+                Path::new("/nonexistent/oxherd-test"),
+                &[],
+                &ChildEnv::Inherit,
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn pid_zero_and_one_are_refused_without_a_syscall() {
+        for pid in [0, 1] {
+            for result in [SystemSignals.hangup(pid), SystemSignals.kill(pid)] {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "pid {pid}");
+                assert!(error.to_string().contains(&pid.to_string()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_pid_that_does_not_fit_a_pid_t_is_refused() {
+        let error = SystemSignals.kill(u32::MAX).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Starts `sleep` as the leader of a new process group.
+    fn sleeper() -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn hangup_reaches_the_group_of_a_real_child() {
+        let mut child = sleeper();
+        let outcome = SystemSignals.hangup(child.id()).unwrap();
+        assert_eq!(outcome, SignalOutcome::Delivered);
+        assert_eq!(child.wait().unwrap().signal(), Some(1));
+    }
+
+    #[test]
+    fn kill_reaches_the_group_of_a_real_child() {
+        let mut child = sleeper();
+        let outcome = SystemSignals.kill(child.id()).unwrap();
+        assert_eq!(outcome, SignalOutcome::Delivered);
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+    }
+
+    #[test]
+    fn a_group_that_is_gone_is_not_an_error() {
+        let mut child = sleeper();
+        let pid = child.id();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // The child is reaped, so the group no longer exists.
+        assert_eq!(SystemSignals.hangup(pid).unwrap(), SignalOutcome::Gone);
+        assert_eq!(SystemSignals.kill(pid).unwrap(), SignalOutcome::Gone);
+    }
+
+    #[test]
+    fn recording_signals_record_and_answer_in_order() {
+        let signals = RecordingSignals::new();
+        signals.push_result(Ok(SignalOutcome::Gone));
+        signals.push_result(Err(io::Error::from_raw_os_error(1)));
+        assert_eq!(signals.hangup(7).unwrap(), SignalOutcome::Gone);
+        assert!(signals.kill(7).is_err());
+        assert_eq!(signals.kill(8).unwrap(), SignalOutcome::Delivered);
+        assert_eq!(
+            signals.calls(),
+            [
+                (7, GroupSignal::Hangup),
+                (7, GroupSignal::Kill),
+                (8, GroupSignal::Kill)
+            ]
+        );
     }
 
     #[test]

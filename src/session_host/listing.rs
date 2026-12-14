@@ -1,0 +1,257 @@
+//! Reading the answer of `list-panes -a` (research S-09).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use super::{HostFailure, Liveness, PaneInfo};
+use crate::error::probe_detail;
+use crate::process::{ProcessOutput, RunError};
+
+/// What the host is asked about: one tmux server command per question.
+pub(super) const LIST_WHAT: &str = "list the running agents";
+
+/// The format of `list-panes -a`: session name, pane pid, pane dead flag, tab separated.
+pub(super) const LIST_FORMAT: &str = "#{session_name}\t#{pane_pid}\t#{pane_dead}";
+
+/// The two answers of tmux 3.3a when no server is running.
+const NO_SERVER_PREFIXES: [&str; 2] = ["no server running on ", "error connecting to "];
+
+/// Turns the outcome of the listing command into a [`Liveness`]. Never fails: every problem is
+/// [`Liveness::Unknown`], which changes no session status.
+pub(super) fn interpret(result: Result<ProcessOutput, RunError>, timeout: Duration) -> Liveness {
+    let unknown = |detail: String| {
+        Liveness::Unknown(HostFailure {
+            what: LIST_WHAT.to_string(),
+            detail,
+        })
+    };
+    let output = match result {
+        Ok(output) => output,
+        Err(RunError::Spawn(error)) => return unknown(error.to_string()),
+        Err(RunError::TimedOut) => {
+            return unknown(format!("timed out after {}s", timeout.as_secs()));
+        }
+    };
+    if !output.status.success() {
+        if NO_SERVER_PREFIXES
+            .iter()
+            .any(|prefix| output.stderr.starts_with(prefix))
+        {
+            return Liveness::NoServer;
+        }
+        let detail = probe_detail(&output.stderr, &output.stdout);
+        return unknown(if detail.is_empty() {
+            output.status.to_string()
+        } else {
+            detail
+        });
+    }
+    match parse_panes(&output.stdout) {
+        Some(panes) => Liveness::Listing(panes),
+        None => unknown(probe_detail(&output.stderr, &output.stdout)),
+    }
+}
+
+/// `<name>\t<pid>\t<0|1>` per line, or `None` when any line does not have that shape.
+fn parse_panes(stdout: &str) -> Option<BTreeMap<String, PaneInfo>> {
+    let mut panes = BTreeMap::new();
+    for line in stdout.lines().filter(|line| !line.is_empty()) {
+        let mut fields = line.split('\t');
+        let (name, pid, dead) = (fields.next()?, fields.next()?, fields.next()?);
+        if fields.next().is_some() || name.is_empty() {
+            return None;
+        }
+        let pid = pid.parse::<u32>().ok()?;
+        let dead = match dead {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        panes.insert(name.to_string(), PaneInfo { pid, dead });
+    }
+    Some(panes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::{exit_status, signal_status};
+    use crate::session_host::{AgentState, Handle};
+    use crate::sessions::SessionId;
+    use std::io;
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    fn answer(code: i32, stdout: &str, stderr: &str) -> Liveness {
+        interpret(
+            Ok(ProcessOutput {
+                status: exit_status(code),
+                stdout: stdout.to_string(),
+                stderr: stderr.to_string(),
+            }),
+            TIMEOUT,
+        )
+    }
+
+    fn failure(liveness: Liveness) -> HostFailure {
+        match liveness {
+            Liveness::Unknown(failure) => failure,
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    fn state(liveness: &Liveness, id: u64) -> AgentState {
+        liveness.state_of(&Handle::of(SessionId(id)))
+    }
+
+    #[test]
+    fn a_listing_maps_handles_to_pid_and_dead_flag() {
+        let liveness = answer(
+            0,
+            "oxherd-1\t4242\t0\noxherd-2\t4243\t1\nuser-thing\t9\t0\n",
+            "",
+        );
+        let Liveness::Listing(panes) = &liveness else {
+            panic!("expected Listing, got {liveness:?}");
+        };
+        assert_eq!(
+            panes["oxherd-1"],
+            PaneInfo {
+                pid: 4242,
+                dead: false
+            }
+        );
+        assert_eq!(
+            panes["oxherd-2"],
+            PaneInfo {
+                pid: 4243,
+                dead: true
+            }
+        );
+        assert_eq!(panes.len(), 3);
+    }
+
+    #[test]
+    fn a_live_pane_is_alive_with_its_pid() {
+        let liveness = answer(0, "oxherd-1\t4242\t0\n", "");
+        assert_eq!(state(&liveness, 1), AgentState::Alive(4242));
+    }
+
+    #[test]
+    fn a_dead_pane_has_ended() {
+        let liveness = answer(0, "oxherd-1\t4242\t1\n", "");
+        assert_eq!(state(&liveness, 1), AgentState::Ended);
+    }
+
+    #[test]
+    fn an_absent_handle_has_ended() {
+        let liveness = answer(0, "oxherd-2\t4243\t0\n", "");
+        assert_eq!(state(&liveness, 1), AgentState::Ended);
+        assert_eq!(state(&answer(0, "", ""), 1), AgentState::Ended);
+    }
+
+    #[test]
+    fn a_handle_never_matches_by_prefix() {
+        let liveness = answer(0, "oxherd-10\t4242\t0\n", "");
+        assert_eq!(state(&liveness, 1), AgentState::Ended);
+        assert_eq!(state(&liveness, 10), AgentState::Alive(4242));
+        let liveness = answer(0, "oxherd-1\t4242\t0\n", "");
+        assert_eq!(state(&liveness, 10), AgentState::Ended);
+    }
+
+    #[test]
+    fn an_unparsable_line_is_unknown_with_the_output_verbatim() {
+        for stdout in [
+            "oxherd-1\tabc\t0\n",
+            "oxherd-1\t4242\n",
+            "oxherd-1\t4242\t2\n",
+            "oxherd-1\t4242\t0\textra\n",
+            "\t4242\t0\n",
+            "garbage\n",
+            "oxherd-1\t-5\t0\n",
+        ] {
+            let liveness = answer(0, stdout, "");
+            assert_eq!(failure(liveness.clone()).detail, stdout, "{stdout:?}");
+            assert_eq!(state(&liveness, 1), AgentState::Unknown, "{stdout:?}");
+        }
+    }
+
+    #[test]
+    fn one_bad_line_spoils_the_whole_listing() {
+        let liveness = answer(0, "oxherd-1\t4242\t0\nnot a line\n", "");
+        assert!(matches!(liveness, Liveness::Unknown(_)));
+    }
+
+    #[test]
+    fn both_no_server_texts_mean_no_server() {
+        for stderr in [
+            "no server running on /tmp/tmux-1000/oxherd\n",
+            "error connecting to /tmp/tmux-1000/oxherd (No such file or directory)\n",
+        ] {
+            let liveness = answer(1, "", stderr);
+            assert_eq!(liveness, Liveness::NoServer, "{stderr:?}");
+            assert_eq!(state(&liveness, 1), AgentState::Ended);
+        }
+    }
+
+    #[test]
+    fn a_no_server_text_with_exit_zero_is_not_no_server() {
+        assert!(matches!(
+            answer(0, "", "no server running on /x\n"),
+            Liveness::Listing(_)
+        ));
+    }
+
+    #[test]
+    fn any_other_failure_is_unknown_with_stderr_verbatim() {
+        let failure = failure(answer(
+            1,
+            "ignored\n",
+            "protocol version mismatch\nsecond\n",
+        ));
+        assert_eq!(failure.what, "list the running agents");
+        assert_eq!(failure.detail, "protocol version mismatch\nsecond\n");
+    }
+
+    #[test]
+    fn a_failure_without_stderr_falls_back_to_stdout_then_the_exit_status() {
+        assert_eq!(
+            failure(answer(1, "only stdout\n", "")).detail,
+            "only stdout\n"
+        );
+        assert_eq!(
+            failure(answer(3, "", "")).detail,
+            exit_status(3).to_string()
+        );
+        let signaled = interpret(
+            Ok(ProcessOutput {
+                status: signal_status(9),
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+            TIMEOUT,
+        );
+        assert_eq!(failure(signaled).detail, signal_status(9).to_string());
+    }
+
+    #[test]
+    fn a_spawn_error_carries_the_os_text() {
+        let liveness = interpret(
+            Err(RunError::Spawn(io::Error::from_raw_os_error(2))),
+            TIMEOUT,
+        );
+        assert_eq!(
+            failure(liveness).detail,
+            io::Error::from_raw_os_error(2).to_string()
+        );
+    }
+
+    #[test]
+    fn a_timeout_says_how_long_it_waited() {
+        let liveness = interpret(Err(RunError::TimedOut), TIMEOUT);
+        let failure = failure(liveness.clone());
+        assert_eq!(failure.what, "list the running agents");
+        assert_eq!(failure.detail, "timed out after 2s");
+        assert_eq!(state(&liveness, 1), AgentState::Unknown);
+    }
+}

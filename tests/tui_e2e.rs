@@ -218,7 +218,7 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
 }
 
 #[test]
-fn the_state_file_exists_with_version_2_before_quitting() {
+fn the_state_file_exists_with_version_3_before_quitting() {
     let env = env_with_both_tools();
     let server = TmuxTestServer::new(&env);
     start_oxherd(&env, &server, 40, 7);
@@ -229,7 +229,13 @@ fn the_state_file_exists_with_version_2_before_quitting() {
     let value: serde_json::Value = serde_json::from_slice(&state).unwrap();
     assert_eq!(
         value,
-        serde_json::json!({"version": 2, "next_project_id": 1, "projects": []})
+        serde_json::json!({
+            "version": 3,
+            "next_project_id": 1,
+            "projects": [],
+            "next_session_id": 1,
+            "sessions": []
+        })
     );
     assert!(!exit_file(&env).exists());
 }
@@ -332,7 +338,8 @@ const SCREEN_110X8_EMPTY: [&str; 8] = [
     "a Add project  q Quit",
 ];
 
-const SUMMARY_BROWSE: &str = "a Add project  ↑↓ Select  f Fold  r Rename  X Remove  q Quit";
+const SUMMARY_BROWSE: &str =
+    "a Add project  n New session  ↑↓ Select  f Fold  r Rename  X Remove  q Quit";
 
 const API_HEADER: &str =
     "▾ api  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session";
@@ -385,4 +392,397 @@ fn projects_added_by_typing_and_by_paste_survive_a_restart() {
         "both headers after a restart",
         &browse_screen(&again),
     );
+}
+
+// ---- attach and detach (US2) ----
+
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use common::{FakeAgentDir, HostGuard, canonical, real_tmux, seed_sessions};
+
+/// The locale of the user's terminal: tmux draws non-ASCII text only for a UTF-8 client.
+const LOCALE: &str = "C.UTF-8";
+
+/// The key summary while a Working session is selected.
+const SUMMARY_WORKING: &str =
+    "n New session  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  q Quit";
+
+/// A binary run for attach tests: its own private session host (per-test `TMUX_TMPDIR`), a
+/// directory of fake agents plus the real `tmux` on `PATH`, and projects seeded into saved state.
+/// Fields drop in order: the pane that runs the binary first, then the host guard, which kills every
+/// agent and the private host, then the directories.
+struct AttachRun {
+    server: TmuxTestServer,
+    guard: HostGuard,
+    agents: FakeAgentDir,
+    env: TempEnv,
+}
+
+impl AttachRun {
+    /// `projects` are `(name, directory name below HOME)`; the directories are created.
+    fn new(projects: &[(&str, &str)]) -> Self {
+        let env = TempEnv::new();
+        let agents = FakeAgentDir::new();
+        symlink(real_tmux(), agents.path().join("tmux")).unwrap();
+        // A second tool that is installed, so no missing-tool notice takes rows of the screen.
+        let antigravity = agents.path().join("antigravity");
+        fs::write(&antigravity, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&antigravity, fs::Permissions::from_mode(0o755)).unwrap();
+        let rows: Vec<(u64, String, String)> = projects
+            .iter()
+            .enumerate()
+            .map(|(index, (name, dir))| {
+                let path = env.home().join(dir);
+                fs::create_dir_all(&path).unwrap();
+                (
+                    index as u64 + 1,
+                    (*name).to_string(),
+                    canonical(&path).to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(id, name, path)| (*id, name.as_str(), path.as_str(), false, false))
+            .collect();
+        seed_sessions(&env, &rows, &[]);
+        // Declared after `env`, dropped before it; the guard outlives the pane that runs the binary.
+        let guard = HostGuard::for_binary();
+        let server = TmuxTestServer::new(&env);
+        Self {
+            server,
+            guard,
+            agents,
+            env,
+        }
+    }
+
+    /// `PATH` of the binary and of every agent: the fake agents, then tmux and the system tools.
+    fn path(&self) -> OsString {
+        let mut dirs = vec![self.agents.path().to_path_buf()];
+        dirs.extend(real_tmux().parent().map(Path::to_path_buf));
+        dirs.extend([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+        std::env::join_paths(dirs).unwrap()
+    }
+
+    /// Starts the binary in a detached `width`×`height` pane with `extra` added to its environment.
+    fn start(&self, width: u16, height: u16, extra: &[(&str, &str)]) {
+        let mut assignments = vec![
+            format!("PATH='{}'", self.path().to_string_lossy()),
+            format!("HOME='{}'", self.env.home().display()),
+            "TERM=xterm-256color".to_string(),
+            format!("LANG={LOCALE}"),
+            format!(
+                "TMUX_TMPDIR='{}'",
+                self.guard.tmux_tmpdir().unwrap().display()
+            ),
+        ];
+        assignments.extend(
+            extra
+                .iter()
+                .map(|(name, value)| format!("{name}='{value}'")),
+        );
+        let command = format!(
+            "env -i {} '{}'; echo exit=$? > '{}'; sleep 30",
+            assignments.join(" "),
+            env!("CARGO_BIN_EXE_oxherd"),
+            exit_file(&self.env).display(),
+        );
+        self.server
+            .new_session(SESSION, width, height, Some(&command));
+    }
+
+    /// A fake `claude` with this shell script body, for the agents of a kind `FakeAgentDir` has no
+    /// writer for.
+    fn write_agent(&self, body: &str) {
+        let path = self.agents.claude();
+        common::serialized(|| {
+            fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        });
+    }
+
+    fn screen(&self) -> String {
+        self.server.capture_pane(SESSION)
+    }
+
+    fn wait_for_text(&self, what: &str, text: &str) -> Duration {
+        let started = Instant::now();
+        wait_until_observed(what, || self.screen(), |screen| screen.contains(text));
+        started.elapsed()
+    }
+
+    /// `n` and Enter: a session with the proposed name, selected once the row shows.
+    fn create_session(&self, name: &str) {
+        self.server.send_keys(SESSION, &["n"]);
+        self.wait_for_text("the new-session form", "Enter Create");
+        self.server.send_keys(SESSION, &["Enter"]);
+        self.wait_for_text(
+            "the new session row",
+            &format!("● Working  {name}  Claude Code  project dir"),
+        );
+    }
+
+    /// Enter on the selected Working row; returns how long the hint took to show.
+    fn attach(&self, hint: &str) -> Duration {
+        let started = Instant::now();
+        self.server.send_keys(SESSION, &["Enter"]);
+        wait_until_observed(
+            "the attached agent with the detach hint",
+            || self.screen(),
+            |screen| screen.contains(hint),
+        );
+        started.elapsed()
+    }
+
+    /// `Ctrl+]`; returns how long the list took to come back.
+    fn detach(&self) -> Duration {
+        self.detach_to(SUMMARY_WORKING)
+    }
+
+    /// `Ctrl+]`, then waits for the list to show `summary` (it is clipped on a narrow screen).
+    fn detach_to(&self, summary: &str) -> Duration {
+        let started = Instant::now();
+        self.server.send_keys(SESSION, &["C-]"]);
+        wait_until_observed(
+            "the list after detaching",
+            || self.screen(),
+            |screen| screen.contains(summary),
+        );
+        started.elapsed()
+    }
+
+    /// The pid of the agent of session `id`, read from the private host.
+    fn agent_pid(&self, id: u64) -> u32 {
+        let target = format!("=oxherd-{id}:");
+        self.guard
+            .tmux(&["list-panes", "-t", &target, "-F", "#{pane_pid}"])
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// Removes the pane that ran the binary and starts the binary again on the same state and the
+    /// same private host, as a user would after quitting.
+    fn restart(&self, width: u16, height: u16) {
+        let _ = self.server.tmux(&["kill-session", "-t", SESSION]);
+        let _ = fs::remove_file(exit_file(&self.env));
+        self.start(width, height, &[]);
+    }
+
+    /// Whether the pane of the agent of session `id` still runs.
+    fn agent_runs(&self, id: u64) -> bool {
+        let target = format!("=oxherd-{id}:");
+        self.guard
+            .tmux(&["list-panes", "-t", &target, "-F", "#{pane_dead}"])
+            .trim()
+            == "0"
+    }
+}
+
+fn read_bytes(path: &Path) -> Vec<u8> {
+    fs::read(path).unwrap_or_default()
+}
+
+/// SC-003: attaching and detaching each take at most 500 ms.
+const ATTACH_BUDGET: Duration = Duration::from_millis(500);
+
+#[test]
+fn attach_sends_every_key_but_detach_and_returns() {
+    let run = AttachRun::new(&[("api", "api")]);
+    let out = run.env.root().join("agent-input");
+    run.agents.fake_agent_record(&out);
+    run.start(120, 12, &[]);
+    run.wait_for_text("the project list", "Starting 0");
+    run.create_session("session-1");
+    let selected = run.screen();
+    assert!(
+        selected.contains(">     ● Working  session-1  Claude Code  project dir"),
+        "{selected}"
+    );
+
+    let attach = run.attach("Ctrl+] Detach  session-1 · api");
+    assert!(attach <= ATTACH_BUDGET, "attach took {attach:?}");
+
+    run.server.send_keys(SESSION, &["-l", "hello"]);
+    run.server.send_keys(SESSION, &["C-c"]);
+    wait_until("the agent to receive the text and Ctrl+C", || {
+        read_bytes(&out) == b"hello\x03"
+    });
+    let detach = run.detach();
+    assert!(detach <= ATTACH_BUDGET, "detach took {detach:?}");
+
+    // Every byte but the detach key arrived; the key itself did not.
+    assert_eq!(read_bytes(&out), b"hello\x03");
+    // Back on the list with the same row selected; the agent still runs.
+    let list = run.screen();
+    assert!(
+        list.contains(">     ● Working  session-1  Claude Code  project dir"),
+        "{list}"
+    );
+    assert_eq!(run.server.display(SESSION, "#{alternate_on}"), "1");
+    assert!(run.agent_runs(1));
+    assert!(!exit_file(&run.env).exists());
+}
+
+#[test]
+fn resize_while_attached_reaches_the_agent() {
+    let run = AttachRun::new(&[("api", "api")]);
+    let size = run.env.root().join("agent-size");
+    run.write_agent(&format!(
+        "trap 'stty size > \"{}\"' WINCH\nwhile :; do sleep 1 & wait $!; done\n",
+        size.display()
+    ));
+    run.start(120, 12, &[]);
+    run.wait_for_text("the project list", "Starting 0");
+    run.create_session("session-1");
+    run.attach("Ctrl+] Detach  session-1 · api");
+
+    run.server
+        .tmux(&["resize-window", "-t", SESSION, "-x", "70", "-y", "10"]);
+
+    // The status line takes one row of the ten; the agent gets the rest.
+    wait_until("the agent to see its new size", || {
+        fs::read_to_string(&size).is_ok_and(|text| text.trim() == "9 70")
+    });
+    // The list is laid out again at the new size: the key summary, clipped to 70 columns, is on
+    // the last of ten rows.
+    let clipped: String = SUMMARY_WORKING.chars().take(70).collect();
+    run.detach_to(&clipped);
+    let screen = run.screen();
+    let rows: Vec<&str> = screen.lines().collect();
+    assert_eq!(rows.len(), 10, "{screen}");
+    assert_eq!(rows[9].trim_end(), clipped);
+}
+
+#[test]
+fn agent_ending_while_attached_returns_with_notice() {
+    let run = AttachRun::new(&[("api", "api")]);
+    let flag = run.env.root().join("end-now");
+    run.write_agent(&format!(
+        "while [ ! -e '{}' ]; do sleep 0.1; done\n",
+        flag.display()
+    ));
+    run.start(120, 12, &[]);
+    run.wait_for_text("the project list", "Starting 0");
+    run.create_session("session-1");
+    run.attach("Ctrl+] Detach  session-1 · api");
+
+    fs::write(&flag, "").unwrap();
+
+    run.wait_for_text(
+        "the list with the ended notice",
+        "The agent in \"session-1\" ended. The session is now Exited; press X to delete it.",
+    );
+    let screen = run.screen();
+    assert!(screen.contains("○ Exited  session-1"), "{screen}");
+    assert!(screen.contains("Working 0"), "{screen}");
+    assert!(!exit_file(&run.env).exists());
+}
+
+#[test]
+fn the_hint_shows_names_with_a_hash_or_a_trailing_semicolon_literally() {
+    let run = AttachRun::new(&[("api", "api"), ("a#b", "hash"), ("c;", "semi")]);
+    run.agents.fake_agent_sleep();
+    run.start(120, 12, &[]);
+    run.wait_for_text("the project list", "Starting 0");
+
+    for (index, project) in ["api", "a#b", "c;"].into_iter().enumerate() {
+        if index > 0 {
+            // From the last row of the previous project to the next header.
+            run.server.send_keys(SESSION, &["j"]);
+        }
+        run.create_session("session-1");
+        run.attach(&format!("Ctrl+] Detach  session-1 · {project}"));
+        let attached = run.screen();
+        let last = attached.lines().last().unwrap().trim_end();
+        assert_eq!(last, format!("Ctrl+] Detach  session-1 · {project}"));
+        run.detach();
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn attach_works_with_TMUX_set() {
+    let run = AttachRun::new(&[("api", "api")]);
+    run.agents.fake_agent_sleep();
+    run.start(120, 12, &[("TMUX", "/dev/null/dummy,1,0")]);
+    run.wait_for_text("the project list", "Starting 0");
+    run.create_session("session-1");
+
+    run.attach("Ctrl+] Detach  session-1 · api");
+    run.detach();
+
+    assert!(run.agent_runs(1));
+}
+
+#[test]
+fn quit_and_kill_leave_agents_running() {
+    let run = AttachRun::new(&[("api", "api")]);
+    run.agents.fake_agent_sleep();
+    run.start(120, 12, &[]);
+    run.wait_for_text("the project list", "Starting 0");
+    run.create_session("session-1");
+    let pid = run.agent_pid(1);
+
+    // Quit: the agent keeps running and a relaunch lists it.
+    run.server.send_keys(SESSION, &["q"]);
+    assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
+    assert!(run.agent_runs(1));
+    assert_eq!(run.agent_pid(1), pid);
+    run.restart(120, 12);
+    run.wait_for_text(
+        "the running session after a relaunch",
+        "● Working  session-1  Claude Code  project dir",
+    );
+    assert_eq!(run.agent_pid(1), pid);
+
+    // Kill -9 of the manager: same outcome. The process list needs /proc, so Linux only.
+    #[cfg(target_os = "linux")]
+    {
+        let pane_pid: u32 = run.server.display(SESSION, "#{pane_pid}").parse().unwrap();
+        let manager = oxherd_pid(pane_pid).expect("the manager process");
+        let status = std::process::Command::new("kill")
+            .args(["-9", &manager.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        wait_until("the manager to be gone", || {
+            std::fs::read_to_string(format!("/proc/{manager}/stat"))
+                .map_or(true, |stat| stat.contains(") Z "))
+        });
+        assert!(run.agent_runs(1));
+        assert_eq!(run.agent_pid(1), pid);
+        run.restart(120, 12);
+        run.wait_for_text(
+            "the running session after a kill and a relaunch",
+            "● Working  session-1  Claude Code  project dir",
+        );
+        assert_eq!(run.agent_pid(1), pid);
+    }
+}
+
+/// Quickstart §3: add a project by typing its path, then `n` and Enter; the new session shows as
+/// a Working row. The same flow as the scripted smoke run, through the built binary.
+#[test]
+fn smoke_run_adds_a_project_and_starts_a_session() {
+    let run = AttachRun::new(&[]);
+    let project = run.env.home().join("proj");
+    fs::create_dir_all(&project).unwrap();
+    run.agents.fake_agent_sleep();
+    run.start(110, 20, &[]);
+    run.wait_for_text("the empty main screen", "Add a project to begin");
+
+    run.server.send_keys(SESSION, &["a"]);
+    run.server
+        .send_keys(SESSION, &["-l", &project.to_string_lossy()]);
+    run.server.send_keys(SESSION, &["Enter"]);
+    run.wait_for_text("the project header", "▾ proj");
+    run.server.send_keys(SESSION, &["n", "Enter"]);
+
+    run.wait_for_text("the new session row", "● Working  session-1");
 }

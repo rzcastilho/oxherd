@@ -5,7 +5,6 @@
 
 mod common;
 
-use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -14,18 +13,18 @@ use std::path::{Path, PathBuf};
 
 use oxherd::launch::Launched;
 use oxherd::projects::ProjectId;
-use oxherd::session_counts::StatusCounts;
 use oxherd::store::{self, FileSink, LoadOutcome, SavedState, StateLocation, WriteStep};
 use oxherd::ui::{Mode, Notice, NoticeKind, save_failed_lines};
 use ratatui::crossterm::event::{Event, KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
 
 use common::{
-    FakeCounts, TempEnv, canonical, git_init, git_worktree_add, key, launch_in_process, paste,
-    press, read_state, render_lines, restart, screen, seed_state, snapshot_dir, state_json,
-    type_text,
+    TempEnv, canonical, git_init, git_worktree_add, key, launch_in_process, paste, press,
+    read_state, render_lines, restart, screen, seed_sessions, seed_state, selected_index,
+    snapshot_dir, state_json, state_json_v2, type_text, working_sessions,
 };
 
-const SUMMARY_BROWSE: &str = "a Add project  ↑↓ Select  f Fold  r Rename  X Remove  q Quit";
+const SUMMARY_BROWSE: &str =
+    "a Add project  n New session  ↑↓ Select  f Fold  r Rename  X Remove  q Quit";
 const SUMMARY_INPUT: &str = "Enter Confirm  Esc Cancel";
 const SUMMARY_EMPTY: &str = "a Add project  q Quit";
 const SUMMARY_CONFIRM: &str = "y Remove  any other key Cancel";
@@ -86,9 +85,18 @@ impl Rig {
         self.enter();
     }
 
-    /// A rig launched over a seeded version-2 state: `(name, repository, folded)` per project, ids
+    /// A rig launched over a seeded version-3 state: `(name, repository, folded)` per project, ids
     /// from 1, paths `/srv/p/<name>` (never on disk, so the launch re-check keeps the flags).
     fn seeded(projects: &[(&str, bool, bool)]) -> Self {
+        Self::seeded_with_sessions(projects, &[])
+    }
+
+    /// As [`Rig::seeded`], with the session records `(id, project id, name)`, all Exited: the
+    /// launch then asks the host nothing, and the records still count for the remove gate.
+    fn seeded_with_sessions(
+        projects: &[(&str, bool, bool)],
+        sessions: &[(u64, u64, &str)],
+    ) -> Self {
         let env = TempEnv::new();
         fs::create_dir_all(env.home().join("code")).unwrap();
         let paths: Vec<String> = projects
@@ -103,7 +111,11 @@ impl Rig {
                 (id, *name, path.as_str(), *repository, *folded)
             })
             .collect();
-        seed_state(&env, &state_json(rows.len() as u64 + 1, &rows));
+        let sessions: Vec<(u64, u64, &str, &str)> = sessions
+            .iter()
+            .map(|&(id, project, name)| (id, project, name, "exited"))
+            .collect();
+        seed_sessions(&env, &rows, &sessions);
         let launched = launch_in_process(&env, &env.home());
         Self { env, launched }
     }
@@ -189,7 +201,7 @@ fn adding_tilde_code_api_adds_an_unfolded_project_at_the_bottom() {
 
     rig.assert_browsing();
     assert_eq!(rig.names(), ["api"]);
-    assert_eq!(rig.launched.app.selected, Some(0));
+    assert_eq!(selected_index(&rig.launched.app), Some(0));
     assert!(!rig.launched.app.projects.projects[0].folded);
     assert_eq!(
         rig.screen(110, 8),
@@ -223,7 +235,7 @@ fn a_second_project_goes_below_the_first_and_is_selected() {
     rig.add("~/code/notes");
 
     assert_eq!(rig.names(), ["api", "notes"]);
-    assert_eq!(rig.launched.app.selected, Some(1));
+    assert_eq!(selected_index(&rig.launched.app), Some(1));
     let rows = rig.screen(110, 8);
     assert_eq!(
         rows[0],
@@ -494,7 +506,7 @@ fn assert_duplicate(prepare: impl FnOnce(&Rig), text: impl FnOnce(&Rig) -> Strin
     let mut rig = Rig { env, launched };
     prepare(&rig);
     rig.add("~/code/other");
-    assert_eq!(rig.launched.app.selected, Some(1));
+    assert_eq!(selected_index(&rig.launched.app), Some(1));
     let before = rig.state();
     let typed = text(&rig);
 
@@ -502,7 +514,11 @@ fn assert_duplicate(prepare: impl FnOnce(&Rig), text: impl FnOnce(&Rig) -> Strin
 
     rig.assert_browsing();
     assert_eq!(rig.names(), ["api", "other"]);
-    assert_eq!(rig.launched.app.selected, Some(0), "typed {typed:?}");
+    assert_eq!(
+        selected_index(&rig.launched.app),
+        Some(0),
+        "typed {typed:?}"
+    );
     assert!(rig.launched.app.projects.projects[0].folded);
     let notices: Vec<_> = rig
         .launched
@@ -649,8 +665,10 @@ fn projects_added_in_order_come_back_after_a_restart() {
     assert_eq!(
         launched.app.projects,
         oxherd::projects::ProjectList::from(&oxherd::store::SavedState {
-            version: 2,
+            version: 3,
             next_project_id: 3,
+            next_session_id: 1,
+            sessions: Vec::new(),
             projects: vec![
                 stored(1, "api", &canonical(&api), true),
                 stored(
@@ -662,7 +680,7 @@ fn projects_added_in_order_come_back_after_a_restart() {
             ],
         })
     );
-    assert_eq!(launched.app.selected, Some(0));
+    assert_eq!(selected_index(&launched.app), Some(0));
 }
 
 fn stored(id: u64, name: &str, path: &Path, repository: bool) -> oxherd::store::StoredProject {
@@ -777,19 +795,32 @@ fn up(rig: &mut Rig) {
 }
 
 /// `api` (repository), `notes` (folded, not a repository), `web` (repository).
+const THREE: [(&str, bool, bool); 3] = [
+    ("api", true, false),
+    ("notes", false, true),
+    ("web", true, false),
+];
+
 fn three_projects() -> Rig {
-    Rig::seeded(&[
-        ("api", true, false),
-        ("notes", false, true),
-        ("web", true, false),
-    ])
+    Rig::seeded(&THREE)
+}
+
+/// The three projects, with `count` session records in project 1.
+fn three_projects_with_sessions(count: u64) -> Rig {
+    let names: Vec<String> = (1..=count).map(|n| format!("session-{n}")).collect();
+    let sessions: Vec<(u64, u64, &str)> = names
+        .iter()
+        .zip(1u64..)
+        .map(|(name, id)| (id, 1, name.as_str()))
+        .collect();
+    Rig::seeded_with_sessions(&THREE, &sessions)
 }
 
 #[test]
 fn seeded_projects_launch_with_the_first_selected_and_the_fold_state_shown() {
     let mut rig = three_projects();
 
-    assert_eq!(rig.launched.app.selected, Some(0));
+    assert_eq!(selected_index(&rig.launched.app), Some(0));
     assert_eq!(
         rig.screen(110, 8),
         screen(
@@ -815,19 +846,19 @@ fn the_selection_stops_at_both_ends_and_j_k_match_the_arrows() {
     for _ in 0..5 {
         down(&mut rig);
     }
-    assert_eq!(rig.launched.app.selected, Some(2));
+    assert_eq!(selected_index(&rig.launched.app), Some(2));
     for _ in 0..5 {
         up(&mut rig);
     }
-    assert_eq!(rig.launched.app.selected, Some(0));
+    assert_eq!(selected_index(&rig.launched.app), Some(0));
 
     rig.send(key('j'));
-    assert_eq!(rig.launched.app.selected, Some(1));
+    assert_eq!(selected_index(&rig.launched.app), Some(1));
     rig.send(key('j'));
     rig.send(key('j'));
-    assert_eq!(rig.launched.app.selected, Some(2));
+    assert_eq!(selected_index(&rig.launched.app), Some(2));
     rig.send(key('k'));
-    assert_eq!(rig.launched.app.selected, Some(1));
+    assert_eq!(selected_index(&rig.launched.app), Some(1));
 }
 
 #[test]
@@ -849,7 +880,7 @@ fn fold_toggles_the_selected_project_keeps_its_counts_and_is_saved() {
 
     rig.send(key('f'));
 
-    assert_eq!(rig.launched.app.selected, Some(0));
+    assert_eq!(selected_index(&rig.launched.app), Some(0));
     let rows = rig.screen(110, 8);
     assert_eq!(
         rows[0],
@@ -895,7 +926,7 @@ fn the_fold_state_comes_back_after_a_restart() {
         .map(|project| project.folded)
         .collect();
     assert_eq!(folded, [true, false, false]);
-    assert_eq!(launched.app.selected, Some(0));
+    assert_eq!(selected_index(&launched.app), Some(0));
 }
 
 #[test]
@@ -905,7 +936,7 @@ fn keys_without_a_browse_action_change_nothing() {
     let state_before = rig.state();
 
     for event in [
-        key('n'),
+        key('z'),
         key('F'),
         key('x'),
         key('A'),
@@ -979,7 +1010,7 @@ fn thirty_projects_in_eight_rows_keep_the_selection_visible_with_minimal_scrolli
             expected_offset = selected + 1 - height;
         }
         let rows = rig.screen(110, 8);
-        assert_eq!(rig.launched.app.selected, Some(selected));
+        assert_eq!(selected_index(&rig.launched.app), Some(selected));
         assert_eq!(rig.launched.app.offset, expected_offset);
         let marked: Vec<&String> = rows[..height]
             .iter()
@@ -1068,7 +1099,7 @@ fn rename_opens_prefilled_with_the_cursor_at_the_end_and_the_new_name_survives_a
 
     rig.assert_browsing();
     assert_eq!(rig.names(), ["billing api", "notes", "web"]);
-    assert_eq!(rig.launched.app.selected, Some(0));
+    assert_eq!(selected_index(&rig.launched.app), Some(0));
     assert_eq!(
         String::from_utf8(rig.state()).unwrap(),
         state_json(
@@ -1194,13 +1225,10 @@ fn r_with_no_projects_does_nothing() {
 
 // ---- removing ----
 
-/// Gives project `id` `working` working sessions.
-fn with_working(rig: &mut Rig, id: u64, working: u32) {
-    let counts = StatusCounts {
-        working,
-        ..StatusCounts::default()
-    };
-    rig.launched.services.counts = Box::new(FakeCounts(HashMap::from([(ProjectId(id), counts)])));
+/// Gives project `id` `working` working sessions after the launch (they appear while a
+/// confirmation is open).
+fn with_working(rig: &mut Rig, id: u64, working: u64) {
+    rig.launched.app.sessions = working_sessions(id, working);
 }
 
 fn refused(name: &str, sessions: &str) -> String {
@@ -1233,7 +1261,7 @@ fn removing_with_y_drops_the_group_selects_the_next_one_and_survives_a_restart()
 
     rig.assert_browsing();
     assert_eq!(rig.names(), ["api", "web"]);
-    assert_eq!(rig.launched.app.selected, Some(1));
+    assert_eq!(selected_index(&rig.launched.app), Some(1));
     assert_eq!(
         String::from_utf8(rig.state()).unwrap(),
         state_json(
@@ -1262,7 +1290,7 @@ fn removing_the_last_project_in_the_list_selects_the_previous_one() {
     rig.send(key('y'));
 
     assert_eq!(rig.names(), ["api", "notes"]);
-    assert_eq!(rig.launched.app.selected, Some(1));
+    assert_eq!(selected_index(&rig.launched.app), Some(1));
 }
 
 #[test]
@@ -1325,8 +1353,7 @@ fn n_enter_escape_shift_y_and_x_cancel_the_removal() {
 
 #[test]
 fn three_sessions_refuse_without_a_confirmation() {
-    let mut rig = three_projects();
-    with_working(&mut rig, 1, 3);
+    let mut rig = three_projects_with_sessions(3);
     let state_before = rig.state();
 
     rig.send(key('X'));
@@ -1345,8 +1372,7 @@ fn three_sessions_refuse_without_a_confirmation() {
 
 #[test]
 fn three_sessions_refuse_names_one_session_in_the_singular() {
-    let mut rig = three_projects();
-    with_working(&mut rig, 1, 1);
+    let mut rig = three_projects_with_sessions(1);
 
     rig.send(key('X'));
 
@@ -1537,7 +1563,7 @@ fn a_write_stopped_after_any_step_leaves_a_loadable_file_and_a_consistent_list()
                 assert_ne!(rig.launched.app.projects, old_list, "{context}");
                 assert_eq!(
                     on_disk,
-                    SavedState::from(&rig.launched.app.projects),
+                    SavedState::from((&rig.launched.app.projects, &rig.launched.app.sessions)),
                     "{context}"
                 );
                 assert!(rig.launched.app.notices.contains(&unconfirmed), "{context}");
@@ -1572,4 +1598,42 @@ fn a_full_add_fold_rename_remove_cycle_leaves_the_project_directory_byte_identic
 
     assert!(rig.names().is_empty());
     assert_eq!(snapshot_dir(&api), before);
+}
+
+#[test]
+fn a_v2_state_file_launches_without_a_notice_and_its_bytes_are_unchanged() {
+    let env = TempEnv::new();
+    let v2 = state_json_v2(
+        3,
+        &[
+            (1, "api", "/srv/p/api", true, false),
+            (2, "notes", "/srv/p/notes", false, true),
+        ],
+    );
+    seed_state(&env, &v2);
+
+    let launched = launch_in_process(&env, &env.home());
+
+    assert!(
+        launched
+            .app
+            .notices
+            .iter()
+            .all(|notice| notice.kind != NoticeKind::DamagedState),
+        "{:?}",
+        launched.app.notices
+    );
+    assert!(launched.app.sessions.sessions.is_empty());
+    assert_eq!(launched.app.sessions.next_id, 1);
+    assert_eq!(launched.app.projects.projects.len(), 2);
+    assert_eq!(read_state(&env), v2.as_bytes());
+    // No damaged copy was made either.
+    let entries: Vec<String> = fs::read_dir(launched.location.dir.as_path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries.iter().all(|name| !name.contains("damaged")),
+        "{entries:?}"
+    );
 }

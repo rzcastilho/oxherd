@@ -80,6 +80,20 @@ fn assert_only_in(needle: &str, allowed: &str) {
     );
 }
 
+/// Like [`assert_only_in`], for a whole directory: every file under `src/<dir>/`.
+fn assert_only_under(needle: &str, dir: &str) {
+    let found = files_containing(needle);
+    assert!(
+        found.iter().all(|file| is_under(file, dir)),
+        "`{needle}` may appear only under src/{dir}/, found in: {found:?}"
+    );
+}
+
+/// Whether `file` (relative to `src/`) is inside the directory `dir`.
+fn is_under(file: &str, dir: &str) -> bool {
+    Path::new(file).starts_with(dir)
+}
+
 /// True when `word` occurs in `code` as a whole identifier (not part of a longer one).
 fn contains_word(code: &str, word: &str) -> bool {
     let is_ident = |c: char| c.is_alphanumeric() || c == '_';
@@ -96,8 +110,8 @@ fn processes_are_spawned_only_in_process_rs() {
 }
 
 #[test]
-fn tmux_is_named_only_in_session_host_rs() {
-    assert_only_in("\"tmux\"", "session_host.rs");
+fn tmux_is_named_only_under_session_host() {
+    assert_only_under("\"tmux\"", "session_host");
 }
 
 #[test]
@@ -165,4 +179,9 @@ fn scanner_helpers_behave() {
     assert!(!contains_word("not_unsafe", "unsafe"));
     assert!(contains_word("fs::remove_dir(p)", "remove_dir"));
     assert!(!contains_word("fs::remove_dir_all(p)", "remove_dir"));
+    assert!(is_under("session_host/mod.rs", "session_host"));
+    assert!(is_under("session_host/config.rs", "session_host"));
+    assert!(!is_under("session_host.rs", "session_host"));
+    assert!(!is_under("ui/session_host/x.rs", "session_host"));
+    assert!(!is_under("launch.rs", "session_host"));
 }

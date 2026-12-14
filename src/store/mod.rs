@@ -13,6 +13,9 @@ use crate::clock::{Clock, format_utc_timestamp};
 use crate::error::LaunchError;
 use crate::projects::name::{NameError, validate_name};
 use crate::projects::{PathKey, Project, ProjectId, ProjectList};
+use crate::session_host::Handle;
+use crate::sessions::name::validate_session_name;
+use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 
 mod atomic;
 mod guard;
@@ -23,17 +26,54 @@ pub use guard::InstanceGuard;
 pub use sink::{FileSink, SaveError, StateSink};
 
 /// The saved-state format this build reads and writes.
-pub const CURRENT_VERSION: u32 = 2;
+pub const CURRENT_VERSION: u32 = 3;
 
 /// The contents of `state.json`. Fields this build does not know are ignored when loading.
 ///
-/// A version-1 file carries no project fields: it loads as no projects with
-/// `next_project_id = 1` (contracts/state-store.md "Load classification").
+/// A version-1 file carries no project fields and a version-2 file no session fields: they load
+/// as no projects (version 1) or their projects (version 2), with no sessions and
+/// `next_session_id = 1` (contracts/state-store.md "Load classification"). `version` holds the
+/// number of the file that was read; every write is version [`CURRENT_VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedState {
     pub version: u32,
     pub next_project_id: u64,
     pub projects: Vec<StoredProject>,
+    pub next_session_id: u64,
+    pub sessions: Vec<StoredSession>,
+}
+
+/// The fields of a version-2 body. A `sessions` field, if any, is ignored.
+#[derive(Debug, Deserialize)]
+struct SavedStateV2 {
+    version: u32,
+    next_project_id: u64,
+    projects: Vec<StoredProject>,
+}
+
+impl From<SavedStateV2> for SavedState {
+    fn from(old: SavedStateV2) -> Self {
+        Self {
+            version: old.version,
+            next_project_id: old.next_project_id,
+            projects: old.projects,
+            ..Self::default()
+        }
+    }
+}
+
+/// One session as `state.json` holds it. Strings stay strings here so that a value this build
+/// does not know is reported by [`SavedState::validate`] instead of failing to deserialize.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSession {
+    pub id: u64,
+    pub project_id: u64,
+    pub name: String,
+    pub tool: String,
+    pub isolated: bool,
+    pub handle: String,
+    pub status: String,
+    pub created_at: u64,
 }
 
 /// One project as `state.json` holds it.
@@ -52,16 +92,19 @@ impl Default for SavedState {
             version: CURRENT_VERSION,
             next_project_id: 1,
             projects: Vec::new(),
+            next_session_id: 1,
+            sessions: Vec::new(),
         }
     }
 }
 
-impl From<&ProjectList> for SavedState {
-    fn from(list: &ProjectList) -> Self {
+/// What every write holds: both lists (contracts/state-store.md "Writes").
+impl From<(&ProjectList, &SessionList)> for SavedState {
+    fn from((projects, sessions): (&ProjectList, &SessionList)) -> Self {
         Self {
             version: CURRENT_VERSION,
-            next_project_id: list.next_id,
-            projects: list
+            next_project_id: projects.next_id,
+            projects: projects
                 .projects
                 .iter()
                 .map(|project| StoredProject {
@@ -70,6 +113,21 @@ impl From<&ProjectList> for SavedState {
                     path: project.path.clone(),
                     repository: project.repository,
                     folded: project.folded,
+                })
+                .collect(),
+            next_session_id: sessions.next_id,
+            sessions: sessions
+                .sessions
+                .iter()
+                .map(|session| StoredSession {
+                    id: session.id.0,
+                    project_id: session.project.0,
+                    name: session.name.clone(),
+                    tool: session.tool.as_str().to_string(),
+                    isolated: session.isolated,
+                    handle: session.handle.as_str().to_string(),
+                    status: session.status.as_str().to_string(),
+                    created_at: session.created_at,
                 })
                 .collect(),
         }
@@ -95,10 +153,42 @@ impl From<&SavedState> for ProjectList {
     }
 }
 
+/// The sessions of a validated state. An entry with a value this build does not know is skipped;
+/// validation at load makes that unreachable.
+impl From<&SavedState> for SessionList {
+    fn from(state: &SavedState) -> Self {
+        Self {
+            sessions: state
+                .sessions
+                .iter()
+                .filter_map(|stored| {
+                    Some(Session {
+                        id: SessionId(stored.id),
+                        project: ProjectId(stored.project_id),
+                        name: stored.name.clone(),
+                        tool: ToolId::parse(&stored.tool)?,
+                        isolated: stored.isolated,
+                        handle: Handle::of(SessionId(stored.id)),
+                        status: SessionStatus::parse(&stored.status)?,
+                        created_at: stored.created_at,
+                    })
+                })
+                .collect(),
+            next_id: state.next_session_id,
+        }
+    }
+}
+
 impl SavedState {
-    /// The first broken rule of a version-2 body in array order, worded as in
-    /// contracts/state-store.md "Validation reasons".
+    /// The first broken rule in array order, worded as in contracts/state-store.md "Validation
+    /// reasons": the project rules first, then the session rules.
     fn validate(&self) -> Result<(), String> {
+        self.validate_projects()?;
+        self.validate_sessions()
+    }
+
+    /// The first broken rule of the project fields (the version-2 rules).
+    fn validate_projects(&self) -> Result<(), String> {
         let next = self.next_project_id;
         if next == 0 {
             return Err("\"next_project_id\" is 0".to_string());
@@ -152,6 +242,81 @@ impl SavedState {
                     ));
                 }
                 Ok(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The first broken rule of the session fields (version 3).
+    fn validate_sessions(&self) -> Result<(), String> {
+        let next = self.next_session_id;
+        if next == 0 {
+            return Err("\"next_session_id\" is 0".to_string());
+        }
+        let mut ids: HashMap<u64, usize> = HashMap::new();
+        let mut names: HashMap<(u64, String), usize> = HashMap::new();
+        for (i, session) in self.sessions.iter().enumerate() {
+            let id = session.id;
+            if id == 0 {
+                return Err(format!("sessions[{i}]: \"id\" is 0"));
+            }
+            if id >= next {
+                return Err(format!(
+                    "sessions[{i}]: \"id\" {id} is not below \"next_session_id\" {next}"
+                ));
+            }
+            if ids.insert(id, i).is_some() {
+                return Err(format!("sessions[{i}]: \"id\" {id} is used twice"));
+            }
+            let project = session.project_id;
+            if !self.projects.iter().any(|stored| stored.id == project) {
+                return Err(format!(
+                    "sessions[{i}]: \"project_id\" {project} is not a registered project"
+                ));
+            }
+            // Whitespace is not a name character, so a name that trimming would change breaks
+            // the characters rule.
+            match validate_session_name(&session.name, []) {
+                Err(error) => {
+                    return Err(format!("sessions[{i}]: \"name\" is invalid: {error}"));
+                }
+                Ok(trimmed) if trimmed != session.name => {
+                    return Err(format!(
+                        "sessions[{i}]: \"name\" is invalid: {}",
+                        crate::sessions::name::SessionNameError::BadCharacters
+                    ));
+                }
+                Ok(_) => {}
+            }
+            let key = (project, session.name.to_ascii_lowercase());
+            if names.insert(key, i).is_some() {
+                return Err(format!(
+                    "sessions[{i}]: \"name\" \"{}\" is used twice in project {project} (names ignore letter case)",
+                    session.name
+                ));
+            }
+            if ToolId::parse(&session.tool).is_none() {
+                return Err(format!(
+                    "sessions[{i}]: \"tool\" \"{}\" is not a supported tool",
+                    session.tool
+                ));
+            }
+            if session.isolated {
+                return Err(format!(
+                    "sessions[{i}]: \"isolated\" is true, which this version does not support"
+                ));
+            }
+            if session.handle != Handle::of(SessionId(id)).as_str() {
+                return Err(format!(
+                    "sessions[{i}]: \"handle\" \"{}\" is not \"oxherd-{id}\"",
+                    session.handle
+                ));
+            }
+            if SessionStatus::parse(&session.status).is_none() {
+                return Err(format!(
+                    "sessions[{i}]: \"status\" \"{}\" is not \"working\" or \"exited\"",
+                    session.status
+                ));
             }
         }
         Ok(())
@@ -220,11 +385,22 @@ pub fn load(state_file: &Path) -> LoadOutcome {
         0 => damaged("\"version\" is 0"),
         found if found > u64::from(CURRENT_VERSION) => LoadOutcome::Newer { found },
         // Version 1 predates projects: every other field is ignored and the file stays as it is
-        // until the first change writes version 2 (research P-01).
+        // until the first change writes the current version (research P-01, S-01).
         1 => LoadOutcome::Valid(SavedState {
             version: 1,
             ..SavedState::default()
         }),
+        // Version 2 predates sessions: valid by the project rules, zero sessions, not rewritten.
+        2 => match serde_json::from_value::<SavedStateV2>(value) {
+            Ok(old) => {
+                let state = SavedState::from(old);
+                match state.validate_projects() {
+                    Ok(()) => LoadOutcome::Valid(state),
+                    Err(reason) => damaged(reason),
+                }
+            }
+            Err(err) => damaged(err.to_string()),
+        },
         _ => match serde_json::from_value::<SavedState>(value) {
             Ok(state) => match state.validate() {
                 Ok(()) => LoadOutcome::Valid(state),
@@ -502,8 +678,7 @@ mod tests {
     fn version_1_is_valid_and_unknown_fields_are_ignored() {
         let empty = SavedState {
             version: 1,
-            next_project_id: 1,
-            projects: Vec::new(),
+            ..SavedState::default()
         };
         assert_eq!(
             load_bytes(b"{\"version\": 1}"),
@@ -518,8 +693,8 @@ mod tests {
     #[test]
     fn a_newer_version_is_newer_whatever_else_the_file_holds() {
         assert_eq!(
-            load_bytes(b"{\"version\":3}"),
-            LoadOutcome::Newer { found: 3 }
+            load_bytes(b"{\"version\":4}"),
+            LoadOutcome::Newer { found: 4 }
         );
         assert_eq!(
             load_bytes(b"{\"version\":99,\"x\":1}"),
@@ -586,8 +761,7 @@ mod tests {
     const FIXED_TIMESTAMP: &str = "20261214T090807Z";
 
     /// contracts/state-store.md "Default".
-    const DEFAULT_TEXT: &str =
-        "{\n  \"version\": 2,\n  \"next_project_id\": 1,\n  \"projects\": []\n}\n";
+    const DEFAULT_TEXT: &str = "{\n  \"version\": 3,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": []\n}\n";
 
     fn clock() -> FixedClock {
         FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_287))
@@ -710,7 +884,7 @@ mod tests {
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found: 7, supported: 2 }
+                LaunchError::StateFromNewerVersion { path, found: 7, supported: 3 }
                     if *path == location.state_file
             ),
             "{err:?}"
@@ -766,13 +940,14 @@ mod tests {
         }
     }
 
+    /// A version-2 file: no session fields.
     fn state_text(next: u64, projects: &[StoredProject]) -> String {
-        let state = SavedState {
-            version: 2,
-            next_project_id: next,
-            projects: projects.to_vec(),
-        };
-        serde_json::to_string_pretty(&state).unwrap()
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 2,
+            "next_project_id": next,
+            "projects": projects,
+        }))
+        .unwrap()
     }
 
     fn two_projects() -> Vec<StoredProject> {
@@ -791,6 +966,8 @@ mod tests {
                 version: 2,
                 next_project_id: 3,
                 projects: two_projects(),
+                next_session_id: 1,
+                sessions: Vec::new(),
             })
         );
     }
@@ -814,9 +991,11 @@ mod tests {
         let text = serde_json::to_string_pretty(&SavedState::default()).unwrap();
         assert_eq!(text + "\n", DEFAULT_TEXT);
         let text = serde_json::to_string_pretty(&SavedState {
-            version: 2,
+            version: 3,
             next_project_id: 3,
             projects: two_projects(),
+            next_session_id: 2,
+            sessions: vec![stored_session(1, 1, "fix-login")],
         })
         .unwrap();
         let order: Vec<usize> = [
@@ -828,6 +1007,16 @@ mod tests {
             "\"path\"",
             "\"repository\"",
             "\"folded\"",
+            "\"next_session_id\"",
+            "\"sessions\"",
+            "\"id\": 1,\n      \"project_id\"",
+            "\"project_id\"",
+            "\"name\": \"fix-login\"",
+            "\"tool\"",
+            "\"isolated\"",
+            "\"handle\"",
+            "\"status\"",
+            "\"created_at\"",
         ]
         .iter()
         .map(|key| text.find(key).unwrap())
@@ -943,24 +1132,331 @@ mod tests {
     #[test]
     fn saved_state_and_project_list_convert_both_ways_without_loss() {
         let state = SavedState {
-            version: 2,
+            version: 3,
             next_project_id: 7,
             projects: two_projects(),
+            next_session_id: 5,
+            sessions: vec![
+                stored_session(1, 1, "fix-login"),
+                StoredSession {
+                    status: "exited".to_string(),
+                    ..stored_session(4, 2, "Notes-1")
+                },
+            ],
         };
         let list = ProjectList::from(&state);
         assert_eq!(list.next_id, 7);
         assert_eq!(list.projects[1].id, ProjectId(2));
         assert_eq!(list.projects[1].name, "notes");
         assert!(list.projects[1].folded);
-        assert_eq!(SavedState::from(&list), state);
+        let sessions = SessionList::from(&state);
+        assert_eq!(sessions.next_id, 5);
+        assert_eq!(sessions.sessions[1].id, SessionId(4));
+        assert_eq!(sessions.sessions[1].project, ProjectId(2));
+        assert_eq!(sessions.sessions[1].name, "Notes-1");
+        assert_eq!(sessions.sessions[1].handle, Handle::of(SessionId(4)));
+        assert_eq!(sessions.sessions[1].status, SessionStatus::Exited);
+        assert_eq!(SavedState::from((&list, &sessions)), state);
     }
 
     #[test]
-    fn an_empty_list_converts_to_the_default_state() {
+    fn empty_lists_convert_to_the_default_state() {
         assert_eq!(
-            SavedState::from(&ProjectList::default()),
+            SavedState::from((&ProjectList::default(), &SessionList::default())),
             SavedState::default()
         );
+    }
+
+    #[test]
+    fn a_write_carries_the_current_version_whatever_version_was_read() {
+        let loaded = SavedState {
+            version: 1,
+            ..SavedState::default()
+        };
+        let written = SavedState::from((&ProjectList::from(&loaded), &SessionList::from(&loaded)));
+        assert_eq!(written.version, 3);
+    }
+
+    // ---- version 3 ----
+
+    fn stored_session(id: u64, project_id: u64, name: &str) -> StoredSession {
+        StoredSession {
+            id,
+            project_id,
+            name: name.to_string(),
+            tool: "claude".to_string(),
+            isolated: false,
+            handle: format!("oxherd-{id}"),
+            status: "working".to_string(),
+            created_at: 1_797_239_287,
+        }
+    }
+
+    /// A version-3 file over the two projects of `two_projects`.
+    fn state_text_v3(next_session_id: u64, sessions: Vec<StoredSession>) -> String {
+        serde_json::to_string_pretty(&SavedState {
+            version: 3,
+            next_project_id: 3,
+            projects: two_projects(),
+            next_session_id,
+            sessions,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_valid_version_3_file_loads_with_its_sessions() {
+        let sessions = vec![
+            stored_session(1, 1, "fix-login"),
+            StoredSession {
+                status: "exited".to_string(),
+                ..stored_session(2, 2, "A")
+            },
+        ];
+        let text = state_text_v3(3, sessions.clone());
+        assert_eq!(
+            load_bytes(text.as_bytes()),
+            LoadOutcome::Valid(SavedState {
+                version: 3,
+                next_project_id: 3,
+                projects: two_projects(),
+                next_session_id: 3,
+                sessions,
+            })
+        );
+    }
+
+    #[test]
+    fn a_session_name_may_repeat_in_another_project() {
+        let text = state_text_v3(
+            3,
+            vec![stored_session(1, 1, "same"), stored_session(2, 2, "same")],
+        );
+        assert!(matches!(load_bytes(text.as_bytes()), LoadOutcome::Valid(_)));
+    }
+
+    #[test]
+    fn a_forty_character_name_is_valid() {
+        let text = state_text_v3(2, vec![stored_session(1, 1, &"a".repeat(40))]);
+        assert!(matches!(load_bytes(text.as_bytes()), LoadOutcome::Valid(_)));
+    }
+
+    #[test]
+    fn version_3_unknown_fields_are_ignored_and_not_written_back() {
+        let text = r#"{"version":3,"next_project_id":2,"extra":1,"projects":[
+            {"id":1,"name":"api","path":"/a","repository":true,"folded":false}],
+            "next_session_id":2,"sessions":[{"id":1,"project_id":1,"name":"a","tool":"claude",
+            "isolated":false,"handle":"oxherd-1","status":"working","created_at":5,"pane":7}]}"#;
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+        let written = serde_json::to_string(&state).unwrap();
+        assert!(
+            !written.contains("extra") && !written.contains("pane"),
+            "{written}"
+        );
+    }
+
+    #[test]
+    fn a_version_2_sessions_field_is_ignored() {
+        let text = r#"{"version":2,"next_project_id":2,"projects":[
+            {"id":1,"name":"api","path":"/a","repository":true,"folded":false}],
+            "sessions":[{"id":1}]}"#;
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+        assert_eq!(state.version, 2);
+        assert_eq!(SessionList::from(&state), SessionList::default());
+    }
+
+    #[test]
+    fn a_version_3_body_that_does_not_deserialize_is_damaged_with_the_serde_error() {
+        assert_eq!(
+            damaged_error(br#"{"version":3,"next_project_id":1,"projects":[],"sessions":[]}"#),
+            "missing field `next_session_id`"
+        );
+        assert_eq!(
+            damaged_error(
+                br#"{"version":3,"next_project_id":1,"projects":[],"next_session_id":1}"#
+            ),
+            "missing field `sessions`"
+        );
+        assert_eq!(
+            damaged_error(
+                br#"{"version":3,"next_project_id":2,"projects":[{"id":1,"name":"a","path":"/a","repository":true,"folded":false}],"next_session_id":2,"sessions":[{"id":1,"project_id":1,"name":"a","tool":"claude","isolated":false,"handle":"oxherd-1","status":"working"}]}"#
+            ),
+            "missing field `created_at`"
+        );
+        assert!(
+            damaged_error(
+                br#"{"version":3,"next_project_id":1,"projects":[],"next_session_id":"1","sessions":[]}"#
+            )
+            .starts_with("invalid type: string \"1\"")
+        );
+    }
+
+    #[test]
+    fn a_version_3_file_with_a_broken_project_rule_reports_the_project_reason_first() {
+        let text = serde_json::to_string_pretty(&SavedState {
+            version: 3,
+            next_project_id: 0,
+            projects: Vec::new(),
+            next_session_id: 0,
+            sessions: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(damaged_error(text.as_bytes()), "\"next_project_id\" is 0");
+    }
+
+    #[test]
+    fn every_broken_session_rule_is_damaged_with_its_exact_reason() {
+        let ok = |id, project, name: &str| stored_session(id, project, name);
+        let with = |change: &dyn Fn(&mut StoredSession)| {
+            let mut session = ok(1, 1, "a");
+            change(&mut session);
+            state_text_v3(2, vec![session])
+        };
+        let cases: Vec<(String, String)> = vec![
+            (
+                state_text_v3(0, Vec::new()),
+                "\"next_session_id\" is 0".to_string(),
+            ),
+            (
+                state_text_v3(2, vec![ok(0, 1, "a")]),
+                "sessions[0]: \"id\" is 0".to_string(),
+            ),
+            (
+                state_text_v3(3, vec![ok(5, 1, "a")]),
+                "sessions[0]: \"id\" 5 is not below \"next_session_id\" 3".to_string(),
+            ),
+            (
+                state_text_v3(2, vec![ok(1, 1, "a")]).replace("\"next_session_id\": 2", "\"next_session_id\": 1"),
+                "sessions[0]: \"id\" 1 is not below \"next_session_id\" 1".to_string(),
+            ),
+            (
+                state_text_v3(3, vec![ok(1, 1, "a"), ok(1, 2, "b")]),
+                "sessions[1]: \"id\" 1 is used twice".to_string(),
+            ),
+            (
+                state_text_v3(2, vec![ok(1, 9, "a")]),
+                "sessions[0]: \"project_id\" 9 is not a registered project".to_string(),
+            ),
+            (
+                state_text_v3(2, vec![ok(1, 1, "")]),
+                "sessions[0]: \"name\" is invalid: Name is required.".to_string(),
+            ),
+            (
+                state_text_v3(2, vec![ok(1, 1, &"a".repeat(41))]),
+                "sessions[0]: \"name\" is invalid: Name must be at most 40 characters."
+                    .to_string(),
+            ),
+            (
+                state_text_v3(2, vec![ok(1, 1, "a_b")]),
+                "sessions[0]: \"name\" is invalid: Name may contain only letters, digits, and hyphens."
+                    .to_string(),
+            ),
+            (
+                state_text_v3(2, vec![ok(1, 1, " a")]),
+                "sessions[0]: \"name\" is invalid: Name may contain only letters, digits, and hyphens."
+                    .to_string(),
+            ),
+            (
+                state_text_v3(2, vec![ok(1, 1, "-a")]),
+                "sessions[0]: \"name\" is invalid: Name must start with a letter or a digit."
+                    .to_string(),
+            ),
+            (
+                state_text_v3(3, vec![ok(1, 1, "Fix"), ok(2, 1, "fix")]),
+                "sessions[1]: \"name\" \"fix\" is used twice in project 1 (names ignore letter case)"
+                    .to_string(),
+            ),
+            (
+                with(&|s| s.tool = "antigravity".to_string()),
+                "sessions[0]: \"tool\" \"antigravity\" is not a supported tool".to_string(),
+            ),
+            (
+                with(&|s| s.isolated = true),
+                "sessions[0]: \"isolated\" is true, which this version does not support"
+                    .to_string(),
+            ),
+            (
+                with(&|s| s.handle = "oxherd-2".to_string()),
+                "sessions[0]: \"handle\" \"oxherd-2\" is not \"oxherd-1\"".to_string(),
+            ),
+            (
+                with(&|s| s.handle = "fix-login".to_string()),
+                "sessions[0]: \"handle\" \"fix-login\" is not \"oxherd-1\"".to_string(),
+            ),
+            (
+                with(&|s| s.status = "idle".to_string()),
+                "sessions[0]: \"status\" \"idle\" is not \"working\" or \"exited\"".to_string(),
+            ),
+        ];
+        for (text, reason) in cases {
+            assert_eq!(damaged_error(text.as_bytes()), reason);
+        }
+    }
+
+    #[test]
+    fn the_first_broken_session_rule_in_array_order_is_reported() {
+        // Entry 1 has a bad name and entry 2 a duplicate id: entry 1 comes first. Within one
+        // entry the id rules come before the name rules.
+        let text = state_text_v3(
+            4,
+            vec![
+                stored_session(1, 1, "a"),
+                stored_session(2, 1, "-b"),
+                stored_session(1, 1, "c"),
+            ],
+        );
+        assert_eq!(
+            damaged_error(text.as_bytes()),
+            "sessions[1]: \"name\" is invalid: Name must start with a letter or a digit."
+        );
+        let text = state_text_v3(
+            4,
+            vec![
+                stored_session(1, 1, "a"),
+                StoredSession {
+                    handle: "bad".to_string(),
+                    ..stored_session(2, 9, "b")
+                },
+            ],
+        );
+        assert_eq!(
+            damaged_error(text.as_bytes()),
+            "sessions[1]: \"project_id\" 9 is not a registered project"
+        );
+    }
+
+    #[test]
+    fn a_version_3_file_is_valid_not_rewritten_at_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let location = location(&tmp);
+        let text = state_text_v3(2, vec![stored_session(1, 1, "fix-login")]);
+        fs::write(&location.state_file, &text).unwrap();
+
+        let loaded = load_or_create(&location, &clock()).unwrap();
+
+        assert_eq!(loaded.damaged, None);
+        assert_eq!(SessionList::from(&loaded.state).sessions.len(), 1);
+        assert_eq!(fs::read_to_string(&location.state_file).unwrap(), text);
+    }
+
+    #[test]
+    fn a_version_2_file_is_valid_not_rewritten_and_has_no_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let location = location(&tmp);
+        let text = state_text(3, &two_projects());
+        fs::write(&location.state_file, &text).unwrap();
+
+        let loaded = load_or_create(&location, &clock()).unwrap();
+
+        assert_eq!(loaded.damaged, None);
+        let sessions = SessionList::from(&loaded.state);
+        assert!(sessions.sessions.is_empty());
+        assert_eq!(sessions.next_id, 1);
+        assert_eq!(fs::read_to_string(&location.state_file).unwrap(), text);
     }
 
     #[test]
@@ -977,5 +1473,6 @@ mod tests {
             fs::read(&location.state_file).unwrap(),
             b"{\"version\":1,\"projects\":[1,2]}"
         );
+        assert_eq!(SessionList::from(&loaded.state), SessionList::default());
     }
 }

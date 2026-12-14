@@ -1,4 +1,4 @@
-//! Per-project session status counts (contracts/session-count-provider.md).
+//! Per-project session status counts (contracts/session-count-provider.md); `SessionList` is the provider.
 
 use std::fmt::Debug;
 
@@ -36,16 +36,6 @@ pub trait SessionCounts: Debug {
     fn counts(&self, project: ProjectId) -> StatusCounts;
 }
 
-/// The production provider of this slice: no project has a session.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoSessions;
-
-impl SessionCounts for NoSessions {
-    fn counts(&self, _project: ProjectId) -> StatusCounts {
-        StatusCounts::default()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,12 +63,5 @@ mod tests {
             exited: u32::MAX,
         };
         assert_eq!(counts.total(), 5 * u64::from(u32::MAX));
-    }
-
-    #[test]
-    fn no_sessions_returns_zeros_for_any_id() {
-        for id in [0, 1, 42, u64::MAX] {
-            assert_eq!(NoSessions.counts(ProjectId(id)), StatusCounts::default());
-        }
     }
 }

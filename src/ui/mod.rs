@@ -1,5 +1,6 @@
 //! Main screen state and event loop.
 
+pub mod form;
 pub mod input;
 pub mod keys;
 pub mod render;
@@ -7,26 +8,38 @@ pub mod terminal;
 #[cfg(test)]
 pub(crate) mod testing;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::adapters::ToolPresence;
+use crate::adapters::{ToolLookup, ToolPresence};
+use crate::clock::Clock;
+use crate::process::{GroupSignals, PollTimer, SignalOutcome};
 use crate::projects::name::{NameError, validate_name};
 pub use crate::projects::path::PathContext;
 use crate::projects::path::interpret_path;
 use crate::projects::probe::DirProbe;
 use crate::projects::{Duplicate, Project, ProjectId, ProjectList};
-use crate::session_counts::SessionCounts;
+use crate::session_host::config::hint_text;
+use crate::session_host::{
+    AgentState, CreateRequest, Handle, HostFailure, Liveness, SessionGateway,
+};
+use crate::sessions::name::{propose_name, validate_session_name};
+use crate::sessions::stop::{SessionTiming, StopStep, StopThen, Stopping, step};
+use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::store::{DamagedCopy, SaveError, SavedState, StateLocation, StateSink};
 
+use self::form::{SessionForm, ToolChoice};
 use self::input::TextInput;
 use self::keys::{Action, KeyBindings, is_force_quit};
-use self::terminal::{CrosstermControl, TerminalSession};
+use self::terminal::{CrosstermControl, NoScreen, Screen, TerminalSession};
 
 /// What a notice reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +48,10 @@ pub enum NoticeKind {
     DamagedState,
     /// A save of the project list failed or could not be confirmed.
     StateWrite,
+    /// The session host could not be asked which agents run; at most one exists.
+    HostQuery,
+    /// A refusal or an outcome of a session action.
+    Session,
     /// A duplicate add or a refused removal.
     Project,
 }
@@ -163,6 +180,93 @@ impl Notice {
         Self::state_write(with_os_lines(summary, source))
     }
 
+    /// M-S-LIMIT: no session can be created while the limit is reached.
+    pub fn session_limit(count: usize, limit: usize) -> Self {
+        Self::session(vec![limit_line(count, limit)])
+    }
+
+    /// M-S-NO-TOOL: none of the tools a session can use is installed. `commands` are the names
+    /// that were looked for.
+    pub fn no_tool(commands: &[&str]) -> Self {
+        Self::session(vec![format!(
+            "Cannot create a session: no supported agent tool is installed (looked for: {}). Nothing was created. Install Claude Code, then press n again.",
+            commands.join(", ")
+        )])
+    }
+
+    /// M-S-EXITED: Attach or Stop on a session whose agent has ended.
+    pub fn session_exited(name: &str) -> Self {
+        Self::session(vec![format!(
+            "\"{name}\" has exited; only Delete (X) is available."
+        )])
+    }
+
+    /// M-S-ENDED: the agent ended while the user was attached to it.
+    pub fn session_ended(name: &str) -> Self {
+        Self::session(vec![format!(
+            "The agent in \"{name}\" ended. The session is now Exited; press X to delete it."
+        )])
+    }
+
+    /// M-S-STOPPING: Attach, Stop, or Delete on a session whose agent is being ended.
+    pub fn session_stopping(name: &str) -> Self {
+        Self::session(vec![format!(
+            "\"{name}\" is being stopped; wait until it shows Exited."
+        )])
+    }
+
+    /// M-S-KILL-FAILED: the agent could not be ended, so the session was left running. `detail` is
+    /// the OS text, when there is one.
+    pub fn kill_failed(name: &str, detail: Option<&str>) -> Self {
+        let summary = format!(
+            "Could not end the agent in \"{name}\". The session was left running. Try Stop again, or end the process yourself."
+        );
+        Self::session(match detail {
+            Some(detail) => with_detail_lines(summary, detail),
+            None => vec![summary],
+        })
+    }
+
+    /// M-S-SAVE-DELETE: the record could not be removed from saved state, so it was kept.
+    pub fn delete_failed(name: &str, location: &StateLocation, source: &io::Error) -> Self {
+        let summary = format!(
+            "Could not delete \"{name}\": saved state could not be written to {}. The session was kept and saved state was left unchanged. Free disk space or fix permissions on {}, then press X again.",
+            location.state_file.display(),
+            location.dir.display(),
+        );
+        Self::state_write(with_os_lines(summary, source))
+    }
+
+    /// M-S-HOST-QUERY: the host could not say which agents run, so no status changed.
+    pub fn host_query(failure: &HostFailure) -> Self {
+        Self {
+            kind: NoticeKind::HostQuery,
+            lines: with_detail_lines(
+                "Could not ask the session host which agents are running. Session statuses were left unchanged. oxherd asks again every second; if this keeps happening, quit and restart oxherd.".to_string(),
+                &failure.detail,
+            ),
+            dismiss: Dismiss::OnNextNonQuitKey,
+        }
+    }
+
+    /// M-S-SAVE-STATUS: new statuses are shown but could not be written.
+    pub fn save_status_failed(location: &StateLocation, source: &io::Error) -> Self {
+        let summary = format!(
+            "Could not save session statuses to {}. The new statuses are shown, but saved state was left unchanged; they are saved with the next change. Free disk space or fix permissions on {}.",
+            location.state_file.display(),
+            location.dir.display(),
+        );
+        Self::state_write(with_os_lines(summary, source))
+    }
+
+    fn session(lines: Vec<String>) -> Self {
+        Self {
+            kind: NoticeKind::Session,
+            lines,
+            dismiss: Dismiss::OnNextNonQuitKey,
+        }
+    }
+
     fn state_write(lines: Vec<String>) -> Self {
         Self {
             kind: NoticeKind::StateWrite,
@@ -184,8 +288,90 @@ pub fn save_failed_lines(location: &StateLocation, source: &io::Error) -> Vec<St
 }
 
 fn with_os_lines(summary: String, source: &io::Error) -> Vec<String> {
+    with_detail_lines(summary, &source.to_string())
+}
+
+/// The summary line, then `detail` verbatim, one line per line of it.
+fn with_detail_lines(summary: String, detail: &str) -> Vec<String> {
     let mut lines = vec![summary];
-    lines.extend(source.to_string().lines().map(str::to_string));
+    lines.extend(detail.lines().map(str::to_string));
+    lines
+}
+
+/// M-S-LIMIT.
+fn limit_line(count: usize, limit: usize) -> String {
+    format!(
+        "Cannot create a session: {count} of {limit} sessions are not Exited (limit {limit}). Nothing was created. Stop or delete a session first; the limit will be adjustable in Settings in a later release."
+    )
+}
+
+/// M-S-NO-DIR: the project directory is gone or is not a directory; `source` is the OS error when
+/// there was one.
+fn no_dir_lines(path: &str, source: Option<&io::Error>) -> Vec<String> {
+    let summary = format!(
+        "Cannot create a session: {path} does not exist or is not a directory. Nothing was created. Restore the directory, then try again."
+    );
+    match source {
+        Some(source) => with_os_lines(summary, source),
+        None => vec![summary],
+    }
+}
+
+/// M-S-START-TOOL.
+fn start_tool_lines(name: &str) -> Vec<String> {
+    vec![format!(
+        "Could not create session \"{name}\": the executable \"claude\" was not found on PATH. Nothing was created and no agent is left running. Install Claude Code, then press Enter again."
+    )]
+}
+
+/// M-S-START-QUERY.
+fn start_query_lines(name: &str, failure: &HostFailure) -> Vec<String> {
+    with_detail_lines(
+        format!(
+            "Could not create session \"{name}\": the session host could not be asked which agents are running. Nothing was created and no agent is left running. Press Enter to try again; if this keeps happening, quit and restart oxherd."
+        ),
+        &failure.detail,
+    )
+}
+
+/// M-S-START-HOST.
+fn start_host_lines(name: &str, failure: &HostFailure) -> Vec<String> {
+    with_detail_lines(
+        format!(
+            "Could not create session \"{name}\": the session host could not start the agent. Nothing was created and no agent is left running. Press Enter to try again, or press Esc to cancel."
+        ),
+        &failure.detail,
+    )
+}
+
+/// M-S-START-SAVE.
+fn start_save_lines(name: &str, location: &StateLocation, source: &io::Error) -> Vec<String> {
+    with_os_lines(
+        format!(
+            "Could not create session \"{name}\": saved state could not be written to {}. Nothing was created and no agent is left running. Free disk space or fix permissions on {}, then press Enter again.",
+            location.state_file.display(),
+            location.dir.display(),
+        ),
+        source,
+    )
+}
+
+/// M-S-ROLLBACK: the save failed and the agent that was started could not be ended. The OS text
+/// of the failed kill comes first, then the one of the failed save.
+fn rollback_lines(
+    name: &str,
+    location: &StateLocation,
+    kill: &io::Error,
+    save: &io::Error,
+) -> Vec<String> {
+    let mut lines = with_os_lines(
+        format!(
+            "Could not create session \"{name}\": saved state could not be written to {}, and the agent that was started could not be ended. Nothing was saved; the agent may still be running in the session host. Quit oxherd and end the process yourself.",
+            location.state_file.display(),
+        ),
+        kill,
+    );
+    lines.extend(save.to_string().lines().map(str::to_string));
     lines
 }
 
@@ -212,6 +398,23 @@ pub fn confirm_remove_line(project: &Project) -> String {
         "Remove project \"{}\" from oxherd? Files in {} are not touched.",
         project.name, project.path
     )
+}
+
+/// M-S-CONFIRM-STOP: the question shown while a stop waits for `y`.
+pub fn confirm_stop_line(name: &str) -> String {
+    format!("Stop \"{name}\"? Its agent will be ended. Files are not touched.")
+}
+
+/// M-S-CONFIRM-DELETE, or M-S-CONFIRM-DELETE-RUNNING while the agent still runs: the question
+/// shown while a delete waits for `y`.
+pub fn confirm_delete_line(name: &str, running: bool) -> String {
+    if running {
+        format!(
+            "Delete \"{name}\"? Its agent is still running and will be ended first. Files are not touched."
+        )
+    } else {
+        format!("Delete \"{name}\"? Files are not touched.")
+    }
 }
 
 /// What an open text input is for.
@@ -272,6 +475,27 @@ pub enum Mode {
     Input(Prompt),
     /// Waiting for `y` to remove the project; any other key cancels.
     ConfirmRemove(ProjectId),
+    /// The new-session form is open.
+    NewSession(SessionForm),
+    /// Waiting for `y` to stop the agent of the session; any other key cancels.
+    ConfirmStop(SessionId),
+    /// Waiting for `y` to delete the session; any other key cancels.
+    ConfirmDelete(SessionId),
+}
+
+/// Work the run loop does for the screen, because only it owns the terminal (research S-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Give the whole terminal to the agent of this session until the user detaches.
+    Attach(SessionId),
+}
+
+/// A row of the list: a project header or one of its sessions. Selection is by id, so it survives
+/// insertions and removals (research S-16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selected {
+    Project(ProjectId),
+    Session(SessionId),
 }
 
 /// Main screen state: plain values only, so it stays comparable. Collaborators are in [`Services`].
@@ -281,11 +505,19 @@ pub struct App {
     pub bindings: KeyBindings,
     pub should_quit: bool,
     pub projects: ProjectList,
-    /// Index into `projects` of the selected header; `None` with no projects. Not persisted.
-    pub selected: Option<usize>,
-    /// Index of the first visible header (research P-13).
+    /// The recorded sessions; loaded from saved state and written with every change.
+    pub sessions: SessionList,
+    /// The selected row; `None` with no projects. Not persisted.
+    pub selected: Option<Selected>,
+    /// Index into [`App::visible_rows`] of the first row shown (research P-13, S-16).
     pub offset: usize,
     pub mode: Mode,
+    /// The stops in progress, by session (research S-11). Dropped, never finished, on quit.
+    pub stopping: BTreeMap<SessionId, Stopping>,
+    /// When the next liveness query is due, on the timer's clock; `None` until one is scheduled.
+    pub next_poll: Option<Duration>,
+    /// What the run loop must do next; taken by the loop.
+    pub effect: Option<Effect>,
 }
 
 /// The collaborators the main screen acts through, injected so tests can fake each of them
@@ -294,13 +526,28 @@ pub struct App {
 pub struct Services {
     /// Where every change of the project list is written.
     pub sink: Box<dyn StateSink>,
-    /// Session counts for the headers and the remove gate.
-    pub counts: Box<dyn SessionCounts>,
     /// Read-only directory checks of the add input.
     pub dirs: Box<dyn DirProbe>,
     pub paths: PathContext,
     /// Names the state file and directory in messages.
     pub location: StateLocation,
+    /// The private session host: the only way to list, start, remove, and attach agents.
+    pub host: Box<dyn SessionGateway>,
+    /// Hang-up and kill of an agent's process group.
+    pub signals: Box<dyn GroupSignals>,
+    /// Looks the session tools up on `PATH` on every call.
+    pub tools: ToolLookup,
+    /// Monotonic time of polls and stop deadlines.
+    pub timer: Box<dyn PollTimer>,
+    /// The time `created_at` is taken from.
+    pub clock: Box<dyn Clock>,
+    pub timing: SessionTiming,
+    /// The most sessions that may be non-Exited at once.
+    pub limit: usize,
+    /// The names of the environment variables an agent receives (`LaunchEnv.agent_env`, names only).
+    pub agent_env_names: Vec<OsString>,
+    /// Columns and rows of the terminal, for the size an agent starts with.
+    pub terminal_size: fn() -> (u16, u16),
 }
 
 /// What [`App::commit`] did with a change.
@@ -325,7 +572,10 @@ impl App {
 
     /// The main screen over a loaded project list: the first project is selected, if any.
     pub fn with_projects(notices: Vec<Notice>, projects: ProjectList) -> Self {
-        let selected = (!projects.projects.is_empty()).then_some(0);
+        let selected = projects
+            .projects
+            .first()
+            .map(|project| Selected::Project(project.id));
         Self {
             notices,
             projects,
@@ -338,7 +588,10 @@ impl App {
     /// failure before the rename leaves the list as it was; one after it applies the list, since
     /// the file on disk already holds it.
     pub fn commit(&mut self, services: &mut Services, next: ProjectList) -> CommitOutcome {
-        match services.sink.save(&SavedState::from(&next)) {
+        match services
+            .sink
+            .save(&SavedState::from((&next, &self.sessions)))
+        {
             Ok(()) => {
                 self.projects = next;
                 CommitOutcome::Applied
@@ -354,17 +607,124 @@ impl App {
         }
     }
 
+    /// Whether anything can change by itself: a session that is Working, or a stop in progress.
+    fn has_live_work(&self) -> bool {
+        !self.stopping.is_empty()
+            || self
+                .sessions
+                .sessions
+                .iter()
+                .any(|session| session.status == SessionStatus::Working)
+    }
+
+    /// How long the loop may wait for input from `now` on: until the next liveness query while
+    /// anything is Working or stopping (at once when none is scheduled yet), or until the
+    /// earliest stop deadline if that comes first; `None` (wait for input) when nothing can
+    /// change by itself (research S-12).
+    pub fn next_wake(&self, now: Duration) -> Option<Duration> {
+        if !self.has_live_work() {
+            return None;
+        }
+        let poll = self.next_poll.unwrap_or(now);
+        let due = self
+            .stopping
+            .values()
+            .map(|stopping| stopping.deadline)
+            .fold(poll, Duration::min);
+        Some(due.saturating_sub(now))
+    }
+
+    /// Runs what time has made due. The poll schedule follows the live work: it starts at `now`
+    /// plus one poll interval when work appears, moves on by one interval each time it comes
+    /// due, and is dropped when there is none. A due poll asks the host once which agents run
+    /// (research S-09, S-12).
+    pub fn tick(&mut self, now: Duration, services: &mut Services) {
+        if !self.has_live_work() {
+            self.next_poll = None;
+            return;
+        }
+        let poll_due = matches!(self.next_poll, Some(due) if now >= due);
+        // A stop whose deadline has passed does not wait for the next poll to escalate.
+        let stop_due = self
+            .stopping
+            .values()
+            .any(|stopping| now >= stopping.deadline);
+        if self.next_poll.is_none() || poll_due || stop_due {
+            self.next_poll = Some(now + services.timing.poll);
+        }
+        if poll_due || stop_due {
+            self.poll_host(now, services);
+        }
+    }
+
+    /// One liveness query: every stop in progress takes its next step, and every Working session
+    /// whose agent ended becomes Exited, all in one write, with no notice (the user is in the list
+    /// and sees the row change). A failed query changes no status and raises the host-query
+    /// notice; a stop counts the agent as still running (research S-11).
+    fn poll_host(&mut self, now: Duration, services: &mut Services) {
+        let liveness = services.host.liveness();
+        if let Liveness::Unknown(failure) = &liveness {
+            self.raise_host_query(failure);
+        }
+        self.advance_stops(now, &liveness, services);
+        let ended = self.sessions.ended_by(&liveness);
+        if !ended.is_empty() {
+            self.mark_exited(&ended, services);
+        }
+    }
+
+    /// Takes the next step of every stop in progress (research S-11). An ended agent finishes its
+    /// stop here and is shown as Exited by the caller; the kill goes out when the grace is over;
+    /// a kill that did not end the agent in time, or could not be sent, drops the stop and says so.
+    fn advance_stops(&mut self, now: Duration, liveness: &Liveness, services: &mut Services) {
+        let stops: Vec<Stopping> = self.stopping.values().copied().collect();
+        for stopping in stops {
+            let Some(session) = self.sessions.get(stopping.id) else {
+                self.stopping.remove(&stopping.id);
+                continue;
+            };
+            let name = session.name.clone();
+            match step(now, liveness.state_of(&session.handle), &stopping) {
+                StopStep::Wait => {}
+                StopStep::Ended => {
+                    self.stopping.remove(&stopping.id);
+                    if stopping.then == StopThen::Delete {
+                        self.finish_delete(stopping.id, liveness, services);
+                    }
+                }
+                StopStep::SendKill => {
+                    match send_signal(services.signals.as_ref(), stopping.pid, true) {
+                        // `Gone` is the group having ended already: the next listing confirms it.
+                        Ok(_) => {
+                            self.stopping
+                                .insert(stopping.id, stopping.forced(now, &services.timing));
+                        }
+                        Err(error) => {
+                            self.stopping.remove(&stopping.id);
+                            self.notices
+                                .push(Notice::kill_failed(&name, Some(&error.to_string())));
+                        }
+                    }
+                }
+                StopStep::Failed => {
+                    self.stopping.remove(&stopping.id);
+                    self.notices.push(Notice::kill_failed(&name, None));
+                }
+            }
+        }
+    }
+
     /// Applies one terminal event. The caller redraws after every event, so a resize needs no
     /// work here. Only key presses act, and a paste goes into an open input; mouse and focus
     /// events are ignored.
     pub fn handle_event(&mut self, event: &Event, services: &mut Services) {
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key, services),
-            Event::Paste(text) => {
-                if let Mode::Input(prompt) = &mut self.mode {
-                    prompt.input.insert_str(text);
-                }
-            }
+            Event::Paste(text) => match &mut self.mode {
+                Mode::Input(prompt) => prompt.input.insert_str(text),
+                Mode::NewSession(form) => form.paste(text),
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -373,21 +733,24 @@ impl App {
     /// that go on the next key, then acts.
     fn handle_key(&mut self, key: &KeyEvent, services: &mut Services) {
         if is_force_quit(key) {
-            self.should_quit = true;
+            self.quit();
             return;
         }
         match &self.mode {
             Mode::Browse => {
                 let action = self.bindings.action_for(key);
                 if action == Some(Action::Quit) {
-                    self.should_quit = true;
+                    self.quit();
                     return;
                 }
                 self.dismiss_notices();
                 match action {
                     Some(Action::AddProject) => self.mode = Mode::Input(Prompt::add_path()),
+                    Some(Action::NewSession) => self.open_new_session(services),
+                    Some(Action::Attach) => self.request_attach(),
+                    Some(Action::Stop) => self.request_stop(),
                     Some(Action::Rename) => self.open_rename(),
-                    Some(Action::Remove) => self.request_remove(services),
+                    Some(Action::Remove) => self.request_delete_or_remove(),
                     Some(Action::SelectUp) => self.select_previous(),
                     Some(Action::SelectDown) => self.select_next(),
                     Some(Action::Fold) => self.toggle_fold(services),
@@ -398,6 +761,10 @@ impl App {
                 self.dismiss_notices();
                 self.handle_input_key(key, services);
             }
+            Mode::NewSession(_) => {
+                self.dismiss_notices();
+                self.handle_form_key(key, services);
+            }
             Mode::ConfirmRemove(id) => {
                 let id = *id;
                 self.dismiss_notices();
@@ -407,63 +774,136 @@ impl App {
                     self.mode = Mode::Browse;
                 }
             }
+            Mode::ConfirmStop(id) => {
+                let id = *id;
+                self.dismiss_notices();
+                if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
+                    self.stop_confirmed(id, services);
+                } else {
+                    self.mode = Mode::Browse;
+                }
+            }
+            Mode::ConfirmDelete(id) => {
+                let id = *id;
+                self.dismiss_notices();
+                if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
+                    self.delete_confirmed(id, services);
+                } else {
+                    self.mode = Mode::Browse;
+                }
+            }
         }
     }
 
-    /// Moves the selection up one header; the first stays selected (no wrap).
+    /// Quit leaves every agent as it is. A stop in progress is abandoned: the hang-up already sent
+    /// is not undone, and nothing more is sent or written (research S-11).
+    fn quit(&mut self) {
+        self.stopping.clear();
+        self.should_quit = true;
+    }
+
+    /// The rows of the list, top to bottom: each project header, then, when the project is
+    /// unfolded, its sessions in creation order.
+    pub fn visible_rows(&self) -> Vec<Selected> {
+        let mut rows = Vec::new();
+        for project in &self.projects.projects {
+            rows.push(Selected::Project(project.id));
+            if !project.folded {
+                rows.extend(
+                    self.sessions
+                        .in_project(project.id)
+                        .map(|session| Selected::Session(session.id)),
+                );
+            }
+        }
+        rows
+    }
+
+    /// The project of the selected row: the project itself, or the one a session belongs to.
+    pub fn selected_project(&self) -> Option<&Project> {
+        let id = match self.selected? {
+            Selected::Project(id) => id,
+            Selected::Session(id) => self.sessions.get(id)?.project,
+        };
+        self.projects
+            .index_of(id)
+            .map(|index| &self.projects.projects[index])
+    }
+
+    /// The selected project, only when the selected row is its header.
+    fn selected_header(&self) -> Option<&Project> {
+        match self.selected? {
+            Selected::Project(id) => self
+                .projects
+                .index_of(id)
+                .map(|index| &self.projects.projects[index]),
+            Selected::Session(_) => None,
+        }
+    }
+
+    /// Moves the selection up one row; the first stays selected (no wrap). A selection that is no
+    /// row any more (nothing is selected, or its row is gone) goes to the first row.
     fn select_previous(&mut self) {
-        if let Some(index) = self.selected {
-            self.selected = Some(index.saturating_sub(1));
-        }
+        self.select_by(|index, _| index.saturating_sub(1));
     }
 
-    /// Moves the selection down one header; the last stays selected (no wrap).
+    /// Moves the selection down one row; the last stays selected (no wrap).
     fn select_next(&mut self) {
-        if let Some(index) = self.selected {
-            let last = self.projects.projects.len().saturating_sub(1);
-            self.selected = Some((index + 1).min(last));
-        }
+        self.select_by(|index, last| (index + 1).min(last));
     }
 
-    /// Folds or unfolds the selected project and saves the list. A failed save leaves the list
-    /// as it was and says so in a notice.
-    fn toggle_fold(&mut self, services: &mut Services) {
-        let Some(project) = self
-            .selected
-            .and_then(|index| self.projects.projects.get(index))
-        else {
+    fn select_by(&mut self, target: impl Fn(usize, usize) -> usize) {
+        let rows = self.visible_rows();
+        let Some(last) = rows.len().checked_sub(1) else {
             return;
         };
-        let next = self.projects.with_toggled_fold(project.id);
+        let current = self
+            .selected
+            .and_then(|selected| rows.iter().position(|row| *row == selected));
+        self.selected = Some(rows[current.map_or(0, |index| target(index, last))]);
+    }
+
+    /// Folds or unfolds the project of the selected row and saves the list. On a session row the
+    /// project is folded and its header is selected. A failed save leaves the list as it was and
+    /// says so in a notice.
+    fn toggle_fold(&mut self, services: &mut Services) {
+        let Some(project) = self.selected_project() else {
+            return;
+        };
+        let (id, from_session) = (project.id, self.selected_header().is_none());
+        let next = self.projects.with_toggled_fold(id);
         match self.commit(services, next) {
             CommitOutcome::Applied => {}
             CommitOutcome::AppliedUnconfirmed(notice) => self.notices.push(notice),
-            CommitOutcome::NotApplied(error) => self
-                .notices
-                .push(Notice::save_failed(&services.location, &error.source)),
+            CommitOutcome::NotApplied(error) => {
+                self.notices
+                    .push(Notice::save_failed(&services.location, &error.source));
+                return;
+            }
+        }
+        if from_session {
+            self.selected = Some(Selected::Project(id));
         }
     }
 
-    /// Opens the rename input for the selected project, holding its current name.
+    /// Opens the rename input for the selected project, holding its current name. A session row
+    /// does nothing.
     fn open_rename(&mut self) {
-        if let Some(project) = self
-            .selected
-            .and_then(|index| self.projects.projects.get(index))
-        {
+        if let Some(project) = self.selected_header() {
             self.mode = Mode::Input(Prompt::rename(project.id, &project.name));
         }
     }
 
-    /// `X`: asks for confirmation when the selected project has no sessions, and says why not
-    /// otherwise.
-    fn request_remove(&mut self, services: &Services) {
-        let Some(project) = self
-            .selected
-            .and_then(|index| self.projects.projects.get(index))
-        else {
+    /// `X` on a project header: asks for confirmation when the project has no sessions, and says
+    /// why not otherwise.
+    fn request_remove(&mut self) {
+        if self.refuse_if_stopping() {
+            return;
+        }
+        let Some(project) = self.selected_header() else {
             return;
         };
-        let sessions = services.counts.counts(project.id).total();
+        let sessions = self.sessions.total_in(project.id) as u64;
         if sessions == 0 {
             self.mode = Mode::ConfirmRemove(project.id);
         } else {
@@ -479,7 +919,7 @@ impl App {
         let Some(index) = self.projects.index_of(id) else {
             return;
         };
-        let sessions = services.counts.counts(id).total();
+        let sessions = self.sessions.total_in(id) as u64;
         if sessions > 0 {
             let notice = Notice::remove_refused(&self.projects.projects[index], sessions);
             self.notices.push(notice);
@@ -500,12 +940,11 @@ impl App {
 
     /// Selects what took the place of the removed project at `index`, else the one before it.
     fn select_after_removal(&mut self, index: usize) {
-        let count = self.projects.projects.len();
-        self.selected = if index < count {
-            Some(index)
-        } else {
-            count.checked_sub(1)
-        };
+        let projects = &self.projects.projects;
+        self.selected = projects
+            .get(index)
+            .or_else(|| index.checked_sub(1).and_then(|before| projects.get(before)))
+            .map(|project| Selected::Project(project.id));
     }
 
     fn dismiss_notices(&mut self) {
@@ -597,7 +1036,7 @@ impl App {
             Ok(next) => next,
             Err(Duplicate { index }) => {
                 self.mode = Mode::Browse;
-                self.selected = Some(index);
+                self.selected = Some(Selected::Project(self.projects.projects[index].id));
                 self.notices
                     .push(Notice::duplicate_project(&self.projects.projects[index]));
                 return;
@@ -619,7 +1058,11 @@ impl App {
     /// Closes the input and selects the project that was just added at the bottom.
     fn show_added(&mut self) {
         self.mode = Mode::Browse;
-        self.selected = self.projects.projects.len().checked_sub(1);
+        self.selected = self
+            .projects
+            .projects
+            .last()
+            .map(|project| Selected::Project(project.id));
     }
 
     /// Replaces the inline error lines of the open input.
@@ -628,33 +1071,511 @@ impl App {
             prompt.errors = errors;
         }
     }
+
+    /// `n`: opens the form for the project of the selected row, or says why not: no tool is
+    /// installed (FR-002), or the limit is reached (FR-006). With no projects nothing happens.
+    fn open_new_session(&mut self, services: &Services) {
+        let Some(project) = self.selected_project().map(|project| project.id) else {
+            return;
+        };
+        let tools = tool_choices(services);
+        if tools.is_empty() {
+            self.notices
+                .push(Notice::no_tool(&services.tools.commands()));
+            return;
+        }
+        let live = self.sessions.live_count();
+        if live >= services.limit {
+            self.notices
+                .push(Notice::session_limit(live, services.limit));
+            return;
+        }
+        let proposal = propose_name(
+            self.sessions
+                .in_project(project)
+                .map(|session| session.name.as_str()),
+        );
+        let shared = self.sessions.has_live_in(project);
+        self.mode = Mode::NewSession(SessionForm::new(project, tools, proposal, shared));
+    }
+
+    /// A key press while the new-session form is open: `Esc` closes it and writes nothing,
+    /// `Enter` creates the session, everything else edits the form.
+    fn handle_form_key(&mut self, key: &KeyEvent, services: &mut Services) {
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Browse,
+            KeyCode::Enter => self.confirm_session(services),
+            _ => {
+                if let Mode::NewSession(form) = &mut self.mode {
+                    form.handle_key(key);
+                }
+            }
+        }
+    }
+
+    /// Enter in the form (research S-03): the name is checked first, then the limit again, then
+    /// the agent is started. A failure keeps the form open with its text; a limit that was
+    /// reached in the meantime closes it and says so in a notice.
+    fn confirm_session(&mut self, services: &mut Services) {
+        let Mode::NewSession(form) = &self.mode else {
+            return;
+        };
+        let form = form.clone();
+        let Some(project) = self
+            .projects
+            .index_of(form.project)
+            .map(|index| self.projects.projects[index].clone())
+        else {
+            self.mode = Mode::Browse;
+            return;
+        };
+        let existing = self
+            .sessions
+            .in_project(project.id)
+            .map(|session| session.name.as_str());
+        let name = match validate_session_name(&form.name.text, existing) {
+            Ok(name) => name,
+            Err(error) => {
+                self.show_form_errors(vec![error.to_string()]);
+                return;
+            }
+        };
+        let live = self.sessions.live_count();
+        if live >= services.limit {
+            self.mode = Mode::Browse;
+            self.notices
+                .push(Notice::session_limit(live, services.limit));
+            return;
+        }
+        if let Err(lines) = self.start_session(&form, &project, &name, services) {
+            self.show_form_errors(lines);
+        }
+    }
+
+    /// Steps 3 to 8 of S-03: the tool and the directory are checked, the host is asked for a free
+    /// id, the agent is started, and the record is saved. A save that did not commit ends the
+    /// agent again. `Err` carries the inline lines; the form stays open.
+    fn start_session(
+        &mut self,
+        form: &SessionForm,
+        project: &Project,
+        name: &str,
+        services: &mut Services,
+    ) -> Result<(), Vec<String>> {
+        let tool = form.chosen_tool().ok_or_else(|| start_tool_lines(name))?;
+        let program = services
+            .tools
+            .installed()
+            .into_iter()
+            .find(|presence| ToolId::parse(presence.command) == Some(tool.id))
+            .and_then(|presence| presence.found)
+            .ok_or_else(|| start_tool_lines(name))?;
+        let dir = Path::new(&project.path);
+        match services.dirs.metadata_is_dir(dir) {
+            Ok(true) => {}
+            Ok(false) => return Err(no_dir_lines(&project.path, None)),
+            Err(error) => return Err(no_dir_lines(&project.path, Some(&error))),
+        }
+        let id = match services.host.liveness() {
+            Liveness::Unknown(failure) => return Err(start_query_lines(name, &failure)),
+            Liveness::NoServer => self.sessions.first_free_id(|_| false),
+            Liveness::Listing(panes) => self
+                .sessions
+                .first_free_id(|id| panes.contains_key(Handle::of(id).as_str())),
+        };
+        let handle = Handle::of(id);
+        let request = CreateRequest {
+            handle: handle.clone(),
+            program,
+            dir: PathBuf::from(&project.path),
+            size: (services.terminal_size)(),
+            hint: hint_text(name, &project.name),
+            env_names: services.agent_env_names.clone(),
+        };
+        let created = services
+            .host
+            .create(&request)
+            .map_err(|failure| start_host_lines(name, &failure))?;
+        let session = Session {
+            id,
+            project: project.id,
+            name: name.to_string(),
+            tool: tool.id,
+            isolated: false,
+            handle: handle.clone(),
+            status: SessionStatus::Working,
+            created_at: services
+                .clock
+                .now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs()),
+        };
+        let sessions = self.sessions.with_added(session);
+        let projects = if project.folded {
+            self.projects.with_toggled_fold(project.id)
+        } else {
+            self.projects.clone()
+        };
+        match services
+            .sink
+            .save(&SavedState::from((&projects, &sessions)))
+        {
+            Ok(()) => {}
+            Err(error) if error.committed => self
+                .notices
+                .push(Notice::save_unconfirmed(&services.location, &error.source)),
+            Err(error) => {
+                // The record never existed, so the agent that was just started must not outlive
+                // it: end it, then drop its host entry.
+                return Err(match services.signals.kill(created.pid) {
+                    Ok(_) => {
+                        // A host entry that cannot be removed is dead and unrecorded: the next
+                        // creation skips its handle (S-02).
+                        let _ = services.host.remove(&handle);
+                        start_save_lines(name, &services.location, &error.source)
+                    }
+                    Err(kill) => rollback_lines(name, &services.location, &kill, &error.source),
+                });
+            }
+        }
+        self.projects = projects;
+        self.sessions = sessions;
+        self.selected = Some(Selected::Session(id));
+        self.mode = Mode::Browse;
+        Ok(())
+    }
+
+    /// `Enter` on a session row: a Working session is attached by the run loop; an Exited one says
+    /// that only Delete is left. A header does nothing.
+    fn request_attach(&mut self) {
+        let Some(Selected::Session(id)) = self.selected else {
+            return;
+        };
+        if self.refuse_if_stopping() {
+            return;
+        }
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        match session.status {
+            SessionStatus::Working => self.effect = Some(Effect::Attach(id)),
+            SessionStatus::Exited => self.notices.push(Notice::session_exited(&session.name)),
+        }
+    }
+
+    /// When the selected row is a session that is being stopped: says so in a notice and returns
+    /// true, so the caller changes nothing (FR-020).
+    fn refuse_if_stopping(&mut self) -> bool {
+        let Some(Selected::Session(id)) = self.selected else {
+            return false;
+        };
+        if !self.stopping.contains_key(&id) {
+            return false;
+        }
+        if let Some(session) = self.sessions.get(id) {
+            self.notices.push(Notice::session_stopping(&session.name));
+        }
+        true
+    }
+
+    /// `S` on a session row: a Working session asks for confirmation; an Exited one says that only
+    /// Delete is left; one that is being stopped says so. A header does nothing.
+    fn request_stop(&mut self) {
+        let Some(Selected::Session(id)) = self.selected else {
+            return;
+        };
+        if self.refuse_if_stopping() {
+            return;
+        }
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        match session.status {
+            SessionStatus::Working => self.mode = Mode::ConfirmStop(id),
+            SessionStatus::Exited => self.notices.push(Notice::session_exited(&session.name)),
+        }
+    }
+
+    /// `X`: on a session row asks to delete it; on a header it is the project removal of 002.
+    fn request_delete_or_remove(&mut self) {
+        match self.selected {
+            Some(Selected::Session(id)) => self.request_delete(id),
+            _ => self.request_remove(),
+        }
+    }
+
+    /// `X` on a session row: asks for confirmation, with the text that says whether the agent
+    /// still runs; a session that is being stopped says so instead.
+    fn request_delete(&mut self, id: SessionId) {
+        if self.refuse_if_stopping() {
+            return;
+        }
+        if self.sessions.get(id).is_some() {
+            self.mode = Mode::ConfirmDelete(id);
+        }
+    }
+
+    /// `y` in the delete confirmation: the host is asked first, because the agent may have ended
+    /// (or, for an Exited row, a leftover may still run). An agent that is gone has its record
+    /// removed at once; a live one gets the hang-up and a stop that ends in the removal; a failed
+    /// query changes nothing. The key leaves the confirmation either way.
+    fn delete_confirmed(&mut self, id: SessionId, services: &mut Services) {
+        self.mode = Mode::Browse;
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let name = session.name.clone();
+        if self.stopping.contains_key(&id) {
+            self.notices.push(Notice::session_stopping(&name));
+            return;
+        }
+        let liveness = services.host.liveness();
+        match liveness.state_of(&session.handle) {
+            AgentState::Ended => self.finish_delete(id, &liveness, services),
+            AgentState::Unknown => {
+                if let Liveness::Unknown(failure) = &liveness {
+                    self.raise_host_query(failure);
+                }
+            }
+            AgentState::Alive(pid) => match send_signal(services.signals.as_ref(), pid, false) {
+                // `Gone` is the group having ended already: the next listing confirms it.
+                Ok(_) => {
+                    let stopping = Stopping::requested(
+                        id,
+                        pid,
+                        services.timer.now(),
+                        &services.timing,
+                        StopThen::Delete,
+                    );
+                    self.stopping.insert(id, stopping);
+                }
+                Err(error) => self
+                    .notices
+                    .push(Notice::kill_failed(&name, Some(&error.to_string()))),
+            },
+        }
+    }
+
+    /// The agent of session `id` is gone: its host entry is removed if the listing still shows
+    /// one, then the record is removed with one write, and the next visible row (else the previous
+    /// one) is selected when this row was. A write that fails keeps the record, shown as Exited
+    /// since its agent has ended, and says so.
+    fn finish_delete(&mut self, id: SessionId, liveness: &Liveness, services: &mut Services) {
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let name = session.name.clone();
+        let handle = session.handle.clone();
+        let shown =
+            matches!(liveness, Liveness::Listing(panes) if panes.contains_key(handle.as_str()));
+        if shown {
+            // A host entry that cannot be removed is dead and unrecorded: the next creation skips
+            // its handle (S-02).
+            let _ = services.host.remove(&handle);
+        }
+        let rows = self.visible_rows();
+        let next = self.sessions.without(id);
+        let state = SavedState::from((&self.projects, &next));
+        if let Err(error) = services.sink.save(&state) {
+            self.sessions = self.sessions.with_status(&[(id, SessionStatus::Exited)]);
+            self.notices.push(Notice::delete_failed(
+                &name,
+                &services.location,
+                &error.source,
+            ));
+            return;
+        }
+        self.sessions = next;
+        if self.selected == Some(Selected::Session(id)) {
+            let position = rows.iter().position(|row| *row == Selected::Session(id));
+            let rows = self.visible_rows();
+            self.selected = position.and_then(|index| {
+                rows.get(index)
+                    .or_else(|| index.checked_sub(1).and_then(|before| rows.get(before)))
+                    .copied()
+            });
+        }
+    }
+
+    /// `y` in the stop confirmation: the host is asked first, because the agent may have ended
+    /// since `S`. An ended agent becomes Exited with one write; a live one gets the hang-up and a
+    /// stop in progress; a failed query changes nothing. The key leaves the confirmation either way.
+    fn stop_confirmed(&mut self, id: SessionId, services: &mut Services) {
+        self.mode = Mode::Browse;
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let name = session.name.clone();
+        if session.status != SessionStatus::Working {
+            self.notices.push(Notice::session_exited(&name));
+            return;
+        }
+        if self.stopping.contains_key(&id) {
+            self.notices.push(Notice::session_stopping(&name));
+            return;
+        }
+        let liveness = services.host.liveness();
+        match liveness.state_of(&session.handle) {
+            AgentState::Ended => {
+                self.mark_exited(&[id], services);
+                self.notices.push(Notice::session_exited(&name));
+            }
+            AgentState::Unknown => {
+                if let Liveness::Unknown(failure) = &liveness {
+                    self.raise_host_query(failure);
+                }
+            }
+            AgentState::Alive(pid) => match send_signal(services.signals.as_ref(), pid, false) {
+                // `Gone` is the group having ended already: the next listing confirms it.
+                Ok(_) => {
+                    let stopping = Stopping::requested(
+                        id,
+                        pid,
+                        services.timer.now(),
+                        &services.timing,
+                        StopThen::MarkExited,
+                    );
+                    self.stopping.insert(id, stopping);
+                }
+                Err(error) => self
+                    .notices
+                    .push(Notice::kill_failed(&name, Some(&error.to_string()))),
+            },
+        }
+    }
+
+    /// What the host says after the user came back from an attach (research S-13, S-17). An agent
+    /// that ended becomes Exited with one write and a notice; one that still runs changes
+    /// nothing; a failed query raises the host-query notice and changes nothing. The same row
+    /// stays selected.
+    pub fn after_attach(&mut self, id: SessionId, liveness: Liveness, services: &mut Services) {
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        if session.status != SessionStatus::Working {
+            return;
+        }
+        match liveness.state_of(&session.handle) {
+            AgentState::Alive(_) => {}
+            AgentState::Unknown => {
+                if let Liveness::Unknown(failure) = &liveness {
+                    self.raise_host_query(failure);
+                }
+            }
+            AgentState::Ended => {
+                let ended = Notice::session_ended(&session.name);
+                self.mark_exited(&[id], services);
+                self.notices.push(ended);
+            }
+        }
+    }
+
+    /// Shows `ids` as Exited and writes the lists once. A write that fails leaves the statuses
+    /// shown and says so; they are written with the next change.
+    fn mark_exited(&mut self, ids: &[SessionId], services: &mut Services) {
+        let changes: Vec<_> = ids.iter().map(|id| (*id, SessionStatus::Exited)).collect();
+        self.sessions = self.sessions.with_status(&changes);
+        let state = SavedState::from((&self.projects, &self.sessions));
+        if let Err(error) = services.sink.save(&state) {
+            self.notices.push(Notice::save_status_failed(
+                &services.location,
+                &error.source,
+            ));
+        }
+    }
+
+    /// Replaces the host-query notice, if any: at most one exists.
+    fn raise_host_query(&mut self, failure: &HostFailure) {
+        self.notices
+            .retain(|notice| notice.kind != NoticeKind::HostQuery);
+        self.notices.push(Notice::host_query(failure));
+    }
+
+    /// Replaces the inline error lines of the open form.
+    fn show_form_errors(&mut self, errors: Vec<String>) {
+        if let Mode::NewSession(form) = &mut self.mode {
+            form.errors = errors;
+        }
+    }
 }
 
-/// Where terminal events come from. The production source blocks until input arrives.
+/// Sends the hang-up, or the kill when `kill` is set, to the process group of an agent. A pid of 1
+/// or less is refused here, before any signal goes out, so no stop can ever reach the manager's
+/// own group or every process (research S-10).
+fn send_signal(signals: &dyn GroupSignals, pid: u32, kill: bool) -> io::Result<SignalOutcome> {
+    if pid <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to signal process group {pid}"),
+        ));
+    }
+    if kill {
+        signals.kill(pid)
+    } else {
+        signals.hangup(pid)
+    }
+}
+
+/// The size of the real terminal, as a new agent starts with; 80 by 24 when it cannot be read.
+pub fn terminal_size() -> (u16, u16) {
+    ratatui::crossterm::terminal::size().unwrap_or((80, 24))
+}
+
+/// The session tools that are installed now, as the form offers them.
+fn tool_choices(services: &Services) -> Vec<ToolChoice> {
+    services
+        .tools
+        .installed()
+        .into_iter()
+        // A session tool's command is also its stored id.
+        .filter_map(|presence| {
+            ToolId::parse(presence.command).map(|id| ToolChoice {
+                id,
+                display_name: presence.display_name,
+            })
+        })
+        .collect()
+}
+
+/// Where terminal events come from.
 pub trait EventSource {
-    fn next(&mut self) -> io::Result<Event>;
+    /// The next event, waiting at most `timeout`: `Ok(None)` means the wait timed out. With no
+    /// timeout the call blocks until an event arrives.
+    fn next(&mut self, timeout: Option<Duration>) -> io::Result<Option<Event>>;
 }
 
-/// A scripted source for tests: events in order, then an end-of-input error.
+/// A scripted source for tests: events in order, then an end-of-input error. The timeout is
+/// ignored: this source never times out.
 impl EventSource for VecDeque<Event> {
-    fn next(&mut self) -> io::Result<Event> {
+    fn next(&mut self, _timeout: Option<Duration>) -> io::Result<Option<Event>> {
         self.pop_front()
+            .map(Some)
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
     }
 }
 
-/// Terminal events from crossterm. `next` blocks until input arrives: no timer, no polling.
+/// Terminal events from crossterm: `poll` for the timeout, then `read`. With no timeout the
+/// call blocks in `read`, so an idle screen wakes up for nothing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CrosstermEvents;
 
 impl EventSource for CrosstermEvents {
-    fn next(&mut self) -> io::Result<Event> {
-        event::read()
+    fn next(&mut self, timeout: Option<Duration>) -> io::Result<Option<Event>> {
+        match timeout {
+            None => event::read().map(Some),
+            Some(timeout) => {
+                if event::poll(timeout)? {
+                    event::read().map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
     }
 }
 
-/// Draws, reads one event, handles it, and repeats until Quit. Quit ends the loop right after
-/// its event: nothing is drawn or read after it.
+/// [`run_with_screen`] with no terminal to hand over: an attach still runs the host's client, but
+/// nothing leaves the main screen first. For loops that have no real terminal.
 pub fn run<B, E>(
     app: &mut App,
     services: &mut Services,
@@ -666,31 +1587,93 @@ where
     B::Error: Send + Sync + 'static,
     E: EventSource + ?Sized,
 {
+    run_with_screen(app, services, events, terminal, &NoScreen)
+}
+
+/// Draws, waits for one event or for the next time-driven wake-up, handles the event, runs
+/// [`App::tick`], and performs the effect the event asked for, until Quit. Quit ends the loop
+/// right after its event: nothing is ticked, drawn or read after it.
+pub fn run_with_screen<B, E>(
+    app: &mut App,
+    services: &mut Services,
+    events: &mut E,
+    terminal: &mut Terminal<B>,
+    screen: &dyn Screen,
+) -> io::Result<()>
+where
+    B: Backend,
+    B::Error: Send + Sync + 'static,
+    E: EventSource + ?Sized,
+{
     loop {
         terminal
             .draw(|frame| render::render(frame, app, services))
             .map_err(io::Error::other)?;
-        let event = events.next()?;
-        app.handle_event(&event, services);
-        if app.should_quit {
-            return Ok(());
+        let timeout = app.next_wake(services.timer.now());
+        if let Some(event) = events.next(timeout)? {
+            app.handle_event(&event, services);
+            if app.should_quit {
+                return Ok(());
+            }
+        }
+        app.tick(services.timer.now(), services);
+        if let Some(effect) = app.effect.take() {
+            perform(effect, app, services, terminal, screen)?;
         }
     }
+}
+
+/// Does what `effect` asks. An attach hands the terminal to the host's client: suspend, attach,
+/// resume, clear, then one question to the host. No event is read in between, so the manager
+/// consumes no input while the agent has the terminal (research S-13).
+fn perform<B>(
+    effect: Effect,
+    app: &mut App,
+    services: &mut Services,
+    terminal: &mut Terminal<B>,
+    screen: &dyn Screen,
+) -> io::Result<()>
+where
+    B: Backend,
+    B::Error: Send + Sync + 'static,
+{
+    let Effect::Attach(id) = effect;
+    let Some(session) = app.sessions.get(id) else {
+        return Ok(());
+    };
+    let handle = session.handle.clone();
+    let project_name = app
+        .projects
+        .index_of(session.project)
+        .map_or("", |index| app.projects.projects[index].name.as_str());
+    let hint = hint_text(&session.name, project_name);
+    screen.suspend()?;
+    // A client that could not even start leaves the user on the list; the question to the host
+    // below says whether the agent still runs.
+    let _ = services.host.attach(&handle, &hint);
+    screen.resume()?;
+    terminal.clear().map_err(io::Error::other)?;
+    let liveness = services.host.liveness();
+    app.after_attach(id, liveness, services);
+    Ok(())
 }
 
 /// Runs the main screen on the real terminal. The terminal is restored before this returns,
 /// also when the loop fails, so the caller can print the error on a normal screen.
 pub fn run_main_screen(app: &mut App, services: &mut Services) -> io::Result<()> {
     let session = TerminalSession::open(Arc::new(CrosstermControl))?;
-    let result = Terminal::new(CrosstermBackend::new(io::stdout()))
-        .and_then(|mut terminal| run(app, services, &mut CrosstermEvents, &mut terminal));
+    let result = Terminal::new(CrosstermBackend::new(io::stdout())).and_then(|mut terminal| {
+        run_with_screen(app, services, &mut CrosstermEvents, &mut terminal, &session)
+    });
     drop(session);
     result
 }
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{MemorySink, location, services, services_with};
+    use super::testing::{
+        MemorySink, location, select_index, selected_index, services, services_with,
+    };
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -866,7 +1849,7 @@ mod tests {
     /// Reads and handles events until Quit, as the run loop does, and returns the app.
     fn drain(mut app: App, events: &mut VecDeque<Event>) -> App {
         while !app.should_quit {
-            let event = events.next().unwrap();
+            let event = events.next(None).unwrap().unwrap();
             app.handle_event(&event, &mut services());
         }
         app
@@ -987,7 +1970,7 @@ mod tests {
     #[test]
     fn scripted_source_ends_with_an_error() {
         let mut events = VecDeque::new();
-        let error = events.next().unwrap_err();
+        let error = events.next(None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
@@ -1113,7 +2096,13 @@ mod tests {
 
         assert!(matches!(outcome, CommitOutcome::Applied), "{outcome:?}");
         assert_eq!(app.projects, list_with_api());
-        assert_eq!(sink.saved(), [SavedState::from(&list_with_api())]);
+        assert_eq!(
+            sink.saved(),
+            [SavedState::from((
+                &list_with_api(),
+                &SessionList::default()
+            ))]
+        );
     }
 
     #[test]
@@ -1421,7 +2410,7 @@ mod tests {
         let sink = MemorySink::default();
         let mut services = services_for(&sink, "/canonical/api");
         let mut app = app_over(&["/a/one", "/a/two"]);
-        app.selected = Some(0);
+        select_index(&mut app, 0);
         with_typed(&mut app, &mut services, "~/code/api");
 
         enter(&mut app, &mut services);
@@ -1439,8 +2428,11 @@ mod tests {
                 folded: false,
             }
         );
-        assert_eq!(app.selected, Some(2));
-        assert_eq!(sink.saved(), [SavedState::from(&app.projects)]);
+        assert_eq!(selected_index(&app), Some(2));
+        assert_eq!(
+            sink.saved(),
+            [SavedState::from((&app.projects, &app.sessions))]
+        );
     }
 
     #[test]
@@ -1452,7 +2444,7 @@ mod tests {
 
         enter(&mut app, &mut services);
 
-        assert_eq!(app.selected, Some(0));
+        assert_eq!(selected_index(&app), Some(0));
     }
 
     #[test]
@@ -1462,14 +2454,14 @@ mod tests {
         let mut app = app_over(&["/canonical/api", "/a/two"]);
         let folded = app.projects.with_toggled_fold(ProjectId(1));
         app.projects = folded;
-        app.selected = Some(1);
+        select_index(&mut app, 1);
         let before = app.projects.clone();
         with_typed(&mut app, &mut services, "~/code/api");
 
         enter(&mut app, &mut services);
 
         assert_eq!(app.mode, Mode::Browse);
-        assert_eq!(app.selected, Some(0));
+        assert_eq!(selected_index(&app), Some(0));
         assert_eq!(app.projects, before);
         assert!(app.projects.projects[0].folded);
         assert!(sink.saved().is_empty());
@@ -1519,7 +2511,7 @@ mod tests {
 
         assert_eq!(app.mode, Mode::Browse);
         assert_eq!(app.projects.projects.len(), 1);
-        assert_eq!(app.selected, Some(0));
+        assert_eq!(selected_index(&app), Some(0));
         assert_eq!(app.notices.len(), 1);
         assert_eq!(app.notices[0].kind, NoticeKind::StateWrite);
     }
@@ -1564,21 +2556,13 @@ mod tests {
         assert!(!app.should_quit);
     }
 
-    #[test]
-    fn new_session_does_nothing_in_this_slice() {
-        let mut app = app_over(&["/a/one"]);
-        let before = app.clone();
-        app.handle_event(&char_key('n'), &mut services());
-        assert_eq!(app, before);
-    }
-
     // ---- navigation and fold ----
 
     fn selected_after(app: &mut App, services: &mut Services, keys: &[char]) -> Option<usize> {
         for &c in keys {
             app.handle_event(&char_key(c), services);
         }
-        app.selected
+        selected_index(app)
     }
 
     #[test]
@@ -1590,11 +2574,11 @@ mod tests {
 
         for expected in [1, 2, 2, 2] {
             app.handle_event(&down, &mut services);
-            assert_eq!(app.selected, Some(expected));
+            assert_eq!(selected_index(&app), Some(expected));
         }
         for expected in [1, 0, 0, 0] {
             app.handle_event(&up, &mut services);
-            assert_eq!(app.selected, Some(expected));
+            assert_eq!(selected_index(&app), Some(expected));
         }
     }
 
@@ -1642,14 +2626,17 @@ mod tests {
         let sink = MemorySink::default();
         let mut services = services_with(sink.clone());
         let mut app = app_over(&["/a/one", "/a/two"]);
-        app.selected = Some(1);
+        select_index(&mut app, 1);
 
         app.handle_event(&char_key('f'), &mut services);
 
         let folded: Vec<bool> = app.projects.projects.iter().map(|p| p.folded).collect();
         assert_eq!(folded, [false, true]);
-        assert_eq!(app.selected, Some(1));
-        assert_eq!(sink.saved(), [SavedState::from(&app.projects)]);
+        assert_eq!(selected_index(&app), Some(1));
+        assert_eq!(
+            sink.saved(),
+            [SavedState::from((&app.projects, &app.sessions))]
+        );
 
         app.handle_event(&char_key('f'), &mut services);
 
@@ -1715,7 +2702,7 @@ mod tests {
     #[test]
     fn r_opens_the_rename_input_holding_the_current_name() {
         let mut app = app_over(&["/a/one", "/a/two"]);
-        app.selected = Some(1);
+        select_index(&mut app, 1);
 
         app.handle_event(&char_key('r'), &mut services());
 
@@ -1724,7 +2711,7 @@ mod tests {
         assert_eq!(prompt.input.text, "two");
         assert_eq!(prompt.input.cursor, 3);
         assert!(prompt.errors.is_empty());
-        assert_eq!(app.selected, Some(1));
+        assert_eq!(selected_index(&app), Some(1));
     }
 
     #[test]
@@ -1804,7 +2791,7 @@ mod tests {
         let sink = MemorySink::default();
         let mut services = services_with(sink.clone());
         let mut app = app_over(&["/a/one", "/a/two"]);
-        app.selected = Some(1);
+        select_index(&mut app, 1);
         rename_with(&mut app, &mut services, "  second  ");
 
         enter(&mut app, &mut services);
@@ -1812,8 +2799,11 @@ mod tests {
         assert_eq!(app.mode, Mode::Browse);
         assert_eq!(app.projects.projects[1].name, "second");
         assert_eq!(app.projects.projects[0].name, "one");
-        assert_eq!(app.selected, Some(1));
-        assert_eq!(sink.saved(), [SavedState::from(&app.projects)]);
+        assert_eq!(selected_index(&app), Some(1));
+        assert_eq!(
+            sink.saved(),
+            [SavedState::from((&app.projects, &app.sessions))]
+        );
     }
 
     #[test]
@@ -1887,22 +2877,568 @@ mod tests {
         assert!(sink.saved().is_empty());
     }
 
+    // ---- session rows: selection, fold, rename ----
+
+    use super::testing::sessions as seeded;
+    use crate::sessions::SessionStatus as Status;
+
+    fn sess(id: u64) -> Option<Selected> {
+        Some(Selected::Session(SessionId(id)))
+    }
+
+    fn proj(id: u64) -> Option<Selected> {
+        Some(Selected::Project(ProjectId(id)))
+    }
+
+    /// Projects `one` (1) and `two` (2); `one` holds sessions 1 (Working) and 2 (Exited), `two`
+    /// holds session 3 (Working). The first project is selected.
+    fn app_with_sessions() -> App {
+        let mut app = app_over(&["/a/one", "/a/two"]);
+        app.sessions = seeded(&[
+            (1, 1, "alpha", Status::Working),
+            (2, 1, "beta", Status::Exited),
+            (3, 2, "gamma", Status::Working),
+        ]);
+        app
+    }
+
+    fn press_keys(app: &mut App, services: &mut Services, keys: &str) {
+        for c in keys.chars() {
+            app.handle_event(&char_key(c), services);
+        }
+    }
+
+    #[test]
+    fn visible_rows_are_each_header_then_its_sessions_when_unfolded() {
+        let mut app = app_with_sessions();
+        let rows = [
+            Selected::Project(ProjectId(1)),
+            Selected::Session(SessionId(1)),
+            Selected::Session(SessionId(2)),
+            Selected::Project(ProjectId(2)),
+            Selected::Session(SessionId(3)),
+        ];
+        assert_eq!(app.visible_rows(), rows);
+
+        app.projects = app.projects.with_toggled_fold(ProjectId(1));
+        assert_eq!(app.visible_rows(), [rows[0], rows[3], rows[4]]);
+    }
+
+    #[test]
+    fn down_walks_headers_and_sessions_in_order_and_stops_at_the_last_row() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        let mut seen = vec![app.selected];
+        for _ in 0..6 {
+            press_keys(&mut app, &mut services, "j");
+            seen.push(app.selected);
+        }
+        assert_eq!(
+            seen,
+            [
+                proj(1),
+                sess(1),
+                sess(2),
+                proj(2),
+                sess(3),
+                sess(3),
+                sess(3)
+            ]
+        );
+    }
+
+    #[test]
+    fn up_walks_back_and_stops_at_the_first_row() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        app.selected = sess(3);
+        let mut seen = vec![app.selected];
+        for _ in 0..6 {
+            app.handle_event(&key(KeyCode::Up, KeyModifiers::NONE), &mut services);
+            seen.push(app.selected);
+        }
+        assert_eq!(
+            seen,
+            [
+                sess(3),
+                proj(2),
+                sess(2),
+                sess(1),
+                proj(1),
+                proj(1),
+                proj(1)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_sessions_of_a_folded_project_are_skipped() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        app.projects = app.projects.with_toggled_fold(ProjectId(1));
+
+        assert_eq!(app.selected, proj(1));
+        press_keys(&mut app, &mut services, "j");
+        assert_eq!(app.selected, proj(2));
+        press_keys(&mut app, &mut services, "k");
+        assert_eq!(app.selected, proj(1));
+    }
+
+    #[test]
+    fn nothing_selected_goes_to_the_first_row_on_the_first_move() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        app.selected = None;
+        press_keys(&mut app, &mut services, "j");
+        assert_eq!(app.selected, proj(1));
+        // A selection that is no row any more behaves the same.
+        app.selected = sess(99);
+        press_keys(&mut app, &mut services, "k");
+        assert_eq!(app.selected, proj(1));
+    }
+
+    #[test]
+    fn f_on_a_session_row_folds_its_project_selects_the_header_and_writes_once() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_with_sessions();
+        app.selected = sess(2);
+
+        press_keys(&mut app, &mut services, "f");
+
+        assert_eq!(app.selected, proj(1));
+        assert!(app.projects.projects[0].folded);
+        assert!(!app.projects.projects[1].folded);
+        assert_eq!(
+            sink.saved(),
+            [SavedState::from((&app.projects, &app.sessions))]
+        );
+        assert_eq!(
+            sink.saved()[0].sessions.len(),
+            3,
+            "the sessions are carried"
+        );
+        assert!(app.notices.is_empty());
+    }
+
+    #[test]
+    fn a_failed_save_on_f_from_a_session_row_keeps_the_row_selected() {
+        let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+        let mut services = services_with(sink);
+        let mut app = app_with_sessions();
+        app.selected = sess(3);
+        let before = app.projects.clone();
+
+        press_keys(&mut app, &mut services, "f");
+
+        assert_eq!(app.selected, sess(3));
+        assert_eq!(app.projects, before);
+        assert_eq!(
+            app.notices,
+            [Notice::save_failed(
+                &location(),
+                &io::Error::other("No space left on device (os error 28)")
+            )]
+        );
+    }
+
+    #[test]
+    fn f_on_a_header_keeps_the_header_selected() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        press_keys(&mut app, &mut services, "jjjf");
+        assert_eq!(app.selected, proj(2));
+        assert!(app.projects.projects[1].folded);
+        press_keys(&mut app, &mut services, "f");
+        assert_eq!(app.selected, proj(2));
+        assert!(!app.projects.projects[1].folded);
+    }
+
+    #[test]
+    fn r_on_a_session_row_does_nothing() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_with_sessions();
+        app.selected = sess(1);
+        let before = app.clone();
+
+        press_keys(&mut app, &mut services, "r");
+
+        assert_eq!(app, before);
+        assert!(sink.saved().is_empty());
+    }
+
+    #[test]
+    fn x_on_a_session_row_does_not_start_a_project_removal() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        app.selected = sess(1);
+        press_keys(&mut app, &mut services, "X");
+        assert!(!matches!(app.mode, Mode::ConfirmRemove(_)));
+        assert_eq!(app.mode, Mode::ConfirmDelete(SessionId(1)));
+    }
+
+    #[test]
+    fn the_selection_survives_a_session_inserted_above_it() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        app.selected = sess(3);
+
+        // A session of the first project appears: every row below it moves down.
+        app.sessions =
+            app.sessions
+                .with_added(crate::ui::testing::session(4, 1, "delta", Status::Working));
+
+        assert_eq!(app.selected, sess(3));
+        assert_eq!(app.visible_rows().len(), 6);
+        press_keys(&mut app, &mut services, "k");
+        assert_eq!(app.selected, proj(2));
+    }
+
+    #[test]
+    fn the_selection_survives_the_removal_of_another_row() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        app.selected = sess(3);
+
+        app.sessions = app.sessions.without(SessionId(1));
+
+        assert_eq!(app.selected, sess(3));
+        press_keys(&mut app, &mut services, "k");
+        press_keys(&mut app, &mut services, "k");
+        assert_eq!(app.selected, sess(2));
+    }
+
+    #[test]
+    fn a_status_change_does_not_move_the_selection() {
+        let mut app = app_with_sessions();
+        app.selected = sess(1);
+        let before = app.visible_rows();
+        app.sessions = app.sessions.with_status(&[(SessionId(1), Status::Exited)]);
+        assert_eq!(app.visible_rows(), before);
+        assert_eq!(app.selected, sess(1));
+    }
+
+    #[test]
+    fn the_selected_project_is_the_header_or_the_owner_of_the_session() {
+        let mut app = app_with_sessions();
+        for (selected, expected) in [
+            (proj(2), Some("two")),
+            (sess(1), Some("one")),
+            (sess(3), Some("two")),
+            (sess(99), None),
+            (None, None),
+        ] {
+            app.selected = selected;
+            assert_eq!(
+                app.selected_project().map(|project| project.name.as_str()),
+                expected,
+                "{selected:?}"
+            );
+        }
+    }
+
+    // ---- timer-driven loop ----
+
+    use super::testing::{FakeTimer, ScriptedEvents, Step, services_full};
+    use crate::process::RecordingSignals;
+    use crate::session_host::fake::ScriptedHost;
+    use crate::sessions::stop::{StopThen, Stopping};
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// An app with one project and one session per status in `statuses`.
+    fn app_with_statuses(statuses: &[Status]) -> App {
+        let mut app = app_over(&["/a/one"]);
+        let rows: Vec<(u64, u64, String, Status)> = statuses
+            .iter()
+            .enumerate()
+            .map(|(n, status)| (n as u64 + 1, 1, format!("s{}", n + 1), *status))
+            .collect();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(id, project, name, status)| (*id, *project, name.as_str(), *status))
+            .collect();
+        app.sessions = seeded(&rows);
+        app
+    }
+
+    fn stopping(id: u64, deadline: Duration) -> Stopping {
+        let mut stopping = Stopping::requested(
+            SessionId(id),
+            4242,
+            Duration::ZERO,
+            &SessionTiming::default(),
+            StopThen::MarkExited,
+        );
+        stopping.deadline = deadline;
+        stopping
+    }
+
+    #[test]
+    fn next_wake_is_none_with_no_sessions() {
+        assert_eq!(App::default().next_wake(Duration::ZERO), None);
+        assert_eq!(app_over(&["/a/one"]).next_wake(ms(500)), None);
+    }
+
+    #[test]
+    fn next_wake_is_none_when_every_session_has_exited_and_nothing_is_stopping() {
+        let app = app_with_statuses(&[Status::Exited, Status::Exited]);
+        assert_eq!(app.next_wake(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn next_wake_is_at_once_for_a_working_session_with_nothing_scheduled() {
+        let app = app_with_statuses(&[Status::Working]);
+        assert_eq!(app.next_wake(ms(300)), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn next_wake_is_the_time_left_until_the_next_poll() {
+        let mut app = app_with_statuses(&[Status::Exited, Status::Working]);
+        app.next_poll = Some(SECOND);
+        assert_eq!(app.next_wake(Duration::ZERO), Some(SECOND));
+        assert_eq!(app.next_wake(ms(400)), Some(ms(600)));
+        // Overdue: no wait at all.
+        assert_eq!(app.next_wake(Duration::from_secs(3)), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_stop_in_progress_keeps_the_loop_awake_even_when_every_session_has_exited() {
+        let mut app = app_with_statuses(&[Status::Exited]);
+        app.stopping
+            .insert(SessionId(1), stopping(1, Duration::from_secs(5)));
+        app.next_poll = Some(SECOND);
+        assert_eq!(app.next_wake(Duration::ZERO), Some(SECOND));
+    }
+
+    #[test]
+    fn the_wake_is_the_earliest_of_the_poll_and_the_stop_deadlines() {
+        let mut app = app_with_statuses(&[Status::Working, Status::Working]);
+        app.next_poll = Some(SECOND);
+        app.stopping
+            .insert(SessionId(1), stopping(1, Duration::from_secs(5)));
+        app.stopping.insert(SessionId(2), stopping(2, ms(1200)));
+        assert_eq!(app.next_wake(ms(1100)), Some(Duration::ZERO));
+
+        // A deadline before the next poll wakes the loop for the deadline.
+        app.next_poll = Some(Duration::from_secs(4));
+        assert_eq!(app.next_wake(ms(1000)), Some(ms(200)));
+    }
+
+    #[test]
+    fn tick_schedules_the_first_poll_one_interval_ahead() {
+        let mut services = services();
+        let mut app = app_with_statuses(&[Status::Working]);
+        assert_eq!(app.next_poll, None);
+
+        app.tick(ms(250), &mut services);
+
+        assert_eq!(app.next_poll, Some(ms(1250)));
+    }
+
+    #[test]
+    fn tick_before_the_poll_is_due_changes_nothing() {
+        let mut services = services();
+        let mut app = app_with_statuses(&[Status::Working]);
+        app.next_poll = Some(SECOND);
+        let before = app.clone();
+
+        app.tick(ms(999), &mut services);
+
+        assert_eq!(app, before);
+    }
+
+    #[test]
+    fn tick_moves_a_due_poll_on_by_one_interval() {
+        let mut services = services();
+        let mut app = app_with_statuses(&[Status::Working]);
+        app.next_poll = Some(SECOND);
+
+        app.tick(ms(1050), &mut services);
+
+        assert_eq!(app.next_poll, Some(ms(2050)));
+    }
+
+    #[test]
+    fn tick_follows_the_injected_poll_interval() {
+        let mut services = services();
+        services.timing.poll = ms(10);
+        let mut app = app_with_statuses(&[Status::Working]);
+
+        app.tick(Duration::ZERO, &mut services);
+
+        assert_eq!(app.next_poll, Some(ms(10)));
+    }
+
+    #[test]
+    fn tick_drops_the_schedule_when_nothing_is_live() {
+        let mut services = services();
+        let mut app = app_with_statuses(&[Status::Exited]);
+        app.next_poll = Some(SECOND);
+
+        app.tick(ms(100), &mut services);
+
+        assert_eq!(app.next_poll, None);
+    }
+
+    /// Services over a fake timer the test keeps.
+    fn timed_services() -> (Services, FakeTimer) {
+        let timer = FakeTimer::default();
+        let services = services_full(
+            MemorySink::default(),
+            ScriptedProbe::ok("/canonical"),
+            ScriptedHost::new(),
+            RecordingSignals::new(),
+            timer.clone(),
+        );
+        (services, timer)
+    }
+
+    fn draw_terminal() -> Terminal<TestBackend> {
+        Terminal::new(TestBackend::new(110, 6)).unwrap()
+    }
+
+    #[test]
+    fn the_loop_blocks_for_input_when_nothing_can_change_by_itself() {
+        let (mut services, timer) = timed_services();
+        let mut app = app_over(&["/a/one"]);
+        let mut events = ScriptedEvents::new(&timer, [Step::Event(char_key('q'))]);
+
+        run(&mut app, &mut services, &mut events, &mut draw_terminal()).unwrap();
+
+        assert_eq!(events.timeouts, [None]);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn the_loop_waits_for_the_next_poll_and_ticks_after_each_timeout() {
+        let (mut services, timer) = timed_services();
+        // The agent runs for the whole test, so the host keeps it Working.
+        let host = ScriptedHost::new();
+        host.script_liveness([crate::session_host::fake::listing(&[(1, 7, false)])]);
+        services.host = Box::new(host);
+        let mut app = app_with_statuses(&[Status::Working]);
+        let mut events = ScriptedEvents::new(
+            &timer,
+            [
+                Step::Timeout(Duration::ZERO),
+                Step::Timeout(SECOND),
+                Step::Timeout(SECOND),
+                Step::Event(char_key('q')),
+            ],
+        );
+
+        run(&mut app, &mut services, &mut events, &mut draw_terminal()).unwrap();
+
+        // First pass: nothing scheduled, wake at once. Then one interval each time.
+        assert_eq!(
+            events.timeouts,
+            [
+                Some(Duration::ZERO),
+                Some(SECOND),
+                Some(SECOND),
+                Some(SECOND)
+            ]
+        );
+        assert_eq!(app.next_poll, Some(Duration::from_secs(3)));
+        assert_eq!(timer.now(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn an_event_before_the_poll_is_due_does_not_move_the_schedule() {
+        let (mut services, timer) = timed_services();
+        let mut app = app_with_statuses(&[Status::Working]);
+        app.next_poll = Some(SECOND);
+        let mut events = ScriptedEvents::new(
+            &timer,
+            [Step::Event(char_key('j')), Step::Event(char_key('q'))],
+        );
+
+        run(&mut app, &mut services, &mut events, &mut draw_terminal()).unwrap();
+
+        assert_eq!(events.timeouts, [Some(SECOND), Some(SECOND)]);
+        assert_eq!(app.next_poll, Some(SECOND));
+        assert_eq!(selected_index(&app), None);
+        assert_eq!(app.selected, sess(1));
+    }
+
+    #[test]
+    fn quit_ends_the_loop_before_any_tick() {
+        let (mut services, timer) = timed_services();
+        let mut app = app_with_statuses(&[Status::Working]);
+        let mut events = ScriptedEvents::new(&timer, [Step::Event(char_key('q'))]);
+
+        run(&mut app, &mut services, &mut events, &mut draw_terminal()).unwrap();
+
+        // `next_poll` stays unscheduled: no tick ran after the Quit event.
+        assert_eq!(app.next_poll, None);
+    }
+
+    #[test]
+    fn the_loop_draws_before_every_wait() {
+        let (mut services, timer) = timed_services();
+        let mut app = app_over(&["/a/one"]);
+        let mut events = ScriptedEvents::new(
+            &timer,
+            [
+                Step::Event(char_key('a')),
+                Step::Event(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            ],
+        );
+        let mut terminal = draw_terminal();
+
+        run(&mut app, &mut services, &mut events, &mut terminal).unwrap();
+
+        // `a` opened the input; the draw after it, before the next wait, shows it.
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..buffer.area.height)
+            .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buffer[(x, y)].symbol().to_string())
+            .collect();
+        assert!(text.contains("Add project path:"), "{text}");
+    }
+
+    #[test]
+    fn an_event_source_that_fails_ends_the_loop_with_its_error() {
+        let (mut services, timer) = timed_services();
+        let mut app = app_over(&["/a/one"]);
+        let mut events = ScriptedEvents::new(&timer, []);
+
+        let error = run(&mut app, &mut services, &mut events, &mut draw_terminal()).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_plain_event_queue_never_times_out_whatever_the_timeout() {
+        let mut events = VecDeque::from([char_key('j')]);
+        assert!(matches!(events.next(Some(Duration::ZERO)), Ok(Some(_))));
+        assert_eq!(
+            events.next(None).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
     // ---- remove ----
 
-    use super::testing::FakeCounts;
-    use crate::session_counts::StatusCounts;
-    use std::collections::HashMap;
+    use super::testing::sessions;
+    use crate::sessions::SessionStatus;
 
-    /// Services over `sink` where project `id` has `working` working sessions.
-    fn services_with_sessions(sink: &MemorySink, id: u64, working: u32) -> Services {
-        let counts = StatusCounts {
-            working,
-            ..StatusCounts::default()
-        };
-        Services {
-            counts: Box::new(FakeCounts(HashMap::from([(ProjectId(id), counts)]))),
-            ..services_with(sink.clone())
-        }
+    /// `working` working sessions of project `id`, as saved state would hold them.
+    fn with_sessions(app: &mut App, id: u64, working: u64) {
+        let rows: Vec<(u64, u64, String)> = (1..=working)
+            .map(|n| (n, id, format!("session-{n}")))
+            .collect();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(n, id, name)| (*n, *id, name.as_str(), SessionStatus::Working))
+            .collect();
+        app.sessions = sessions(&rows);
     }
 
     fn shift_x() -> Event {
@@ -1915,7 +3451,7 @@ mod tests {
             let sink = MemorySink::default();
             let mut services = services_with(sink.clone());
             let mut app = app_over(&["/a/one", "/a/two"]);
-            app.selected = Some(1);
+            select_index(&mut app, 1);
 
             app.handle_event(&event, &mut services);
 
@@ -1943,8 +3479,9 @@ mod tests {
     #[test]
     fn x_with_sessions_is_refused_in_the_plural_and_stays_in_browse() {
         let sink = MemorySink::default();
-        let mut services = services_with_sessions(&sink, 1, 3);
+        let mut services = services_with(sink.clone());
         let mut app = app_over(&["/a/one"]);
+        with_sessions(&mut app, 1, 3);
 
         app.handle_event(&char_key('X'), &mut services);
 
@@ -1965,9 +3502,9 @@ mod tests {
 
     #[test]
     fn x_with_one_session_is_refused_in_the_singular() {
-        let sink = MemorySink::default();
-        let mut services = services_with_sessions(&sink, 1, 1);
+        let mut services = services();
         let mut app = app_over(&["/a/one"]);
+        with_sessions(&mut app, 1, 1);
 
         app.handle_event(&char_key('X'), &mut services);
 
@@ -1993,7 +3530,7 @@ mod tests {
         let sink = MemorySink::default();
         let mut services = services_with(sink.clone());
         let mut app = app_over(&["/a/one", "/a/two", "/a/three"]);
-        app.selected = Some(1);
+        select_index(&mut app, 1);
         app.handle_event(&char_key('X'), &mut services);
 
         app.handle_event(&char_key('y'), &mut services);
@@ -2006,19 +3543,22 @@ mod tests {
             .map(|p| p.name.as_str())
             .collect();
         assert_eq!(names, ["one", "three"]);
-        assert_eq!(app.selected, Some(1));
+        assert_eq!(selected_index(&app), Some(1));
         assert_eq!(app.projects.next_id, 4);
-        assert_eq!(sink.saved(), [SavedState::from(&app.projects)]);
+        assert_eq!(
+            sink.saved(),
+            [SavedState::from((&app.projects, &app.sessions))]
+        );
     }
 
     #[test]
     fn removing_the_last_project_selects_the_previous_and_the_only_one_selects_nothing() {
         let mut services = services();
         let mut app = app_over(&["/a/one", "/a/two"]);
-        app.selected = Some(1);
+        select_index(&mut app, 1);
         app.handle_event(&char_key('X'), &mut services);
         app.handle_event(&char_key('y'), &mut services);
-        assert_eq!(app.selected, Some(0));
+        assert_eq!(selected_index(&app), Some(0));
 
         app.handle_event(&char_key('X'), &mut services);
         app.handle_event(&char_key('y'), &mut services);
@@ -2103,7 +3643,7 @@ mod tests {
         let mut app = app_over(&["/a/one"]);
         app.handle_event(&char_key('X'), &mut services);
 
-        services.counts = services_with_sessions(&sink, 1, 2).counts;
+        with_sessions(&mut app, 1, 2);
         app.handle_event(&char_key('y'), &mut services);
 
         assert_eq!(app.mode, Mode::Browse);
@@ -2129,7 +3669,7 @@ mod tests {
 
         assert_eq!(app.mode, Mode::Browse);
         assert_eq!(app.projects, before);
-        assert_eq!(app.selected, Some(0));
+        assert_eq!(selected_index(&app), Some(0));
         assert_eq!(
             app.notices,
             [Notice::save_failed(
@@ -2161,8 +3701,7 @@ mod tests {
 
     #[test]
     fn the_key_that_answers_the_confirmation_dismisses_notices_first() {
-        let sink = MemorySink::default();
-        let mut services = services_with_sessions(&sink, 1, 0);
+        let mut services = services();
         let mut app = app_over(&["/a/one"]);
         app.handle_event(&char_key('X'), &mut services);
         app.notices.push(damaged_notice());
@@ -2170,5 +3709,2274 @@ mod tests {
         app.handle_event(&char_key('n'), &mut services);
 
         assert!(app.notices.is_empty());
+    }
+
+    // ---- new session: the form, the refusals, and the confirm steps (003, US1) ----
+
+    mod new_session {
+        use super::*;
+
+        use crate::process::{GroupSignal, RecordingSignals};
+        use crate::projects::probe::fake::{Fault, ScriptedProbe};
+        use crate::session_host::HostFailure;
+        use crate::session_host::fake::{DEFAULT_PID, HostCall, ScriptedHost, listing, unknown};
+        use crate::sessions::ToolId;
+        use crate::ui::testing::{
+            FakeTimer, NOW_SECONDS, services_full, session as seeded, sessions,
+        };
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        /// An app over one project `/work/api` (unfolded, selected) with every double kept in hand and
+        /// a `claude` executable on the tool lookup's `PATH`.
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+            signals: RecordingSignals,
+            bin: tempfile::TempDir,
+        }
+
+        impl Rig {
+            fn new() -> Self {
+                Self::over(MemorySink::default(), ScriptedProbe::ok("/work/api"))
+            }
+
+            fn over(sink: MemorySink, probe: ScriptedProbe) -> Self {
+                let bin = tempfile::tempdir().unwrap();
+                let claude = bin.path().join("claude");
+                fs::write(&claude, "#!/bin/sh\n").unwrap();
+                fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+                let host = ScriptedHost::new();
+                let signals = RecordingSignals::new();
+                let mut services = services_full(
+                    sink.clone(),
+                    probe,
+                    host.clone(),
+                    signals.clone(),
+                    FakeTimer::default(),
+                );
+                services.tools = ToolLookup::for_sessions(Some(bin.path().as_os_str().to_owned()));
+                Self {
+                    app: app_over(&["/work/api"]),
+                    services,
+                    sink,
+                    host,
+                    signals,
+                    bin,
+                }
+            }
+
+            fn press(&mut self, code: KeyCode) {
+                self.app
+                    .handle_event(&key(code, KeyModifiers::NONE), &mut self.services);
+            }
+
+            fn type_text(&mut self, text: &str) {
+                for c in text.chars() {
+                    self.press(KeyCode::Char(c));
+                }
+            }
+
+            /// `n`, then the form is open.
+            fn open_form(&mut self) {
+                self.press(KeyCode::Char('n'));
+                assert!(
+                    matches!(self.app.mode, Mode::NewSession(_)),
+                    "{:?}",
+                    self.app.mode
+                );
+            }
+
+            fn form(&self) -> &SessionForm {
+                match &self.app.mode {
+                    Mode::NewSession(form) => form,
+                    other => panic!("not the form: {other:?}"),
+                }
+            }
+
+            fn claude(&self) -> std::path::PathBuf {
+                self.bin.path().join("claude")
+            }
+
+            /// Replaces the sessions with `rows` (id, project 1, name, status).
+            fn seed(&mut self, rows: &[(u64, &str, SessionStatus)]) {
+                let rows: Vec<_> = rows
+                    .iter()
+                    .map(|&(id, name, status)| (id, 1, name, status))
+                    .collect();
+                self.app.sessions = sessions(&rows);
+            }
+
+            fn notice_text(&self) -> String {
+                self.app
+                    .notices
+                    .iter()
+                    .flat_map(|notice| notice.lines.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+
+        fn working(id: u64, name: &str) -> (u64, &str, SessionStatus) {
+            (id, name, SessionStatus::Working)
+        }
+
+        const NO_TOOL_TEXT: &str = "Cannot create a session: no supported agent tool is installed (looked for: claude). Nothing was created. Install Claude Code, then press n again.";
+
+        fn limit_text(count: usize) -> String {
+            format!(
+                "Cannot create a session: {count} of 10 sessions are not Exited (limit 10). Nothing was created. Stop or delete a session first; the limit will be adjustable in Settings in a later release."
+            )
+        }
+
+        #[test]
+        fn n_on_a_header_opens_the_form_with_the_tool_the_proposal_and_the_name_focused() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            let form = rig.form();
+            assert_eq!(form.project, ProjectId(1));
+            assert_eq!(form.tools.len(), 1);
+            assert_eq!(form.tools[0].id, ToolId::ClaudeCode);
+            assert_eq!(form.tools[0].display_name, "Claude Code");
+            assert_eq!(form.name.text, "session-1");
+            assert!(!form.shared_warning);
+            assert!(form.errors.is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn n_on_a_session_row_opens_the_form_for_its_project_proposing_a_free_name_and_warning() {
+            let mut rig = Rig::new();
+            rig.seed(&[
+                working(1, "session-1"),
+                (2, "Session-2", SessionStatus::Exited),
+            ]);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            rig.open_form();
+            assert_eq!(rig.form().name.text, "session-3");
+            assert!(rig.form().shared_warning);
+        }
+
+        #[test]
+        fn an_exited_session_does_not_raise_the_shared_files_warning() {
+            let mut rig = Rig::new();
+            rig.seed(&[(1, "old", SessionStatus::Exited)]);
+            rig.open_form();
+            assert!(!rig.form().shared_warning);
+        }
+
+        #[test]
+        fn n_with_no_projects_does_nothing() {
+            let mut app = App::default();
+            let mut services = services();
+            let before = app.clone();
+            app.handle_event(&char_key('n'), &mut services);
+            assert_eq!(app, before);
+        }
+
+        #[test]
+        fn n_at_the_limit_shows_the_limit_text_and_opens_no_form() {
+            let mut rig = Rig::new();
+            let rows: Vec<_> = (1..=10).map(|id| (id, format!("s{id}"))).collect();
+            let rows: Vec<_> = rows.iter().map(|(id, name)| working(*id, name)).collect();
+            rig.seed(&rows);
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), limit_text(10));
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            assert_eq!(rig.app.notices[0].dismiss, Dismiss::OnNextNonQuitKey);
+        }
+
+        #[test]
+        fn exited_sessions_do_not_count_toward_the_limit() {
+            let mut rig = Rig::new();
+            let mut rows: Vec<_> = (1..=9).map(|id| (id, format!("s{id}"))).collect();
+            rows.push((10, "gone".to_string()));
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(id, name)| {
+                    let status = if *id == 10 {
+                        SessionStatus::Exited
+                    } else {
+                        SessionStatus::Working
+                    };
+                    (*id, name.as_str(), status)
+                })
+                .collect();
+            rig.seed(&rows);
+            rig.press(KeyCode::Char('n'));
+            assert!(matches!(rig.app.mode, Mode::NewSession(_)));
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn a_limit_reached_before_confirm_closes_the_form_and_says_so_without_a_host_call() {
+            let mut rig = Rig::new();
+            let rows: Vec<_> = (1..=9).map(|id| (id, format!("s{id}"))).collect();
+            let rows: Vec<_> = rows.iter().map(|(id, name)| working(*id, name)).collect();
+            rig.seed(&rows);
+            rig.open_form();
+            rig.app.sessions =
+                rig.app
+                    .sessions
+                    .with_added(seeded(10, 1, "late", SessionStatus::Working));
+
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), limit_text(10));
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn n_without_an_installed_tool_shows_the_no_tool_text_and_opens_no_form() {
+            let mut rig = Rig::new();
+            fs::remove_file(rig.claude()).unwrap();
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), NO_TOOL_TEXT);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+        }
+
+        #[test]
+        fn a_tool_removed_before_confirm_says_so_inline_and_makes_no_host_call() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            fs::remove_file(rig.claude()).unwrap();
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.form().errors,
+                [
+                    "Could not create session \"session-1\": the executable \"claude\" was not found on PATH. Nothing was created and no agent is left running. Install Claude Code, then press Enter again."
+                ]
+            );
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn a_missing_directory_is_the_no_dir_text_and_keeps_the_form() {
+            let mut probe = ScriptedProbe::ok("/work/api");
+            probe.metadata_is_dir = Ok(false);
+            let mut rig = Rig::over(MemorySink::default(), probe);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.form().errors,
+                [
+                    "Cannot create a session: /work/api does not exist or is not a directory. Nothing was created. Restore the directory, then try again."
+                ]
+            );
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn a_directory_error_adds_the_os_text_on_its_own_line() {
+            let mut probe = ScriptedProbe::ok("/work/api");
+            probe.metadata_is_dir = Err(Fault::new(
+                io::ErrorKind::NotFound,
+                "No such file or directory (os error 2)",
+            ));
+            let mut rig = Rig::over(MemorySink::default(), probe);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            let errors = &rig.form().errors;
+            assert_eq!(errors.len(), 2);
+            assert!(errors[0].starts_with("Cannot create a session: /work/api does not exist"));
+            assert_eq!(errors[1], "No such file or directory (os error 2)");
+        }
+
+        #[test]
+        fn a_host_that_cannot_be_asked_is_the_query_text_with_the_detail_and_nothing_is_created() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([unknown("timed out after 2s")]);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.form().errors,
+                [
+                    "Could not create session \"session-1\": the session host could not be asked which agents are running. Nothing was created and no agent is left running. Press Enter to try again; if this keeps happening, quit and restart oxherd.",
+                    "timed out after 2s",
+                ]
+            );
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn a_host_that_refuses_to_create_is_the_host_text_and_the_form_keeps_the_typed_name() {
+            let mut rig = Rig::new();
+            rig.host.push_create(Err(HostFailure {
+                what: "start the agent in the session host".to_string(),
+                detail: "create failed\nsecond line".to_string(),
+            }));
+            rig.open_form();
+            rig.type_text("-x");
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.form().errors,
+                [
+                    "Could not create session \"session-1-x\": the session host could not start the agent. Nothing was created and no agent is left running. Press Enter to try again, or press Esc to cancel.",
+                    "create failed",
+                    "second line",
+                ]
+            );
+            assert_eq!(rig.form().name.text, "session-1-x");
+            assert!(rig.app.sessions.sessions.is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.signals.calls().is_empty());
+        }
+
+        #[test]
+        fn a_failed_save_kills_the_new_agent_then_removes_its_host_entry_and_keeps_the_form() {
+            let mut rig = Rig::over(
+                MemorySink::failing(false, "disk full"),
+                ScriptedProbe::ok("/work/api"),
+            );
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.signals.calls(), [(DEFAULT_PID, GroupSignal::Kill)]);
+            let calls = rig.host.calls();
+            assert_eq!(calls.len(), 3, "{calls:?}");
+            assert_eq!(calls[0], HostCall::Liveness);
+            assert!(matches!(calls[1], HostCall::Create(_)));
+            assert_eq!(calls[2], HostCall::Remove(Handle::of(SessionId(1))));
+            assert_eq!(
+                rig.form().errors,
+                [
+                    "Could not create session \"session-1\": saved state could not be written to /s/oxherd/state.json. Nothing was created and no agent is left running. Free disk space or fix permissions on /s/oxherd, then press Enter again.",
+                    "disk full",
+                ]
+            );
+            assert!(rig.app.sessions.sessions.is_empty());
+            assert_eq!(rig.app.sessions.next_id, 1);
+        }
+
+        #[test]
+        fn a_kill_that_fails_after_a_failed_save_is_the_rollback_text_and_removes_nothing() {
+            let mut rig = Rig::over(
+                MemorySink::failing(false, "disk full"),
+                ScriptedProbe::ok("/work/api"),
+            );
+            rig.signals.push_result(Err(io::Error::other(
+                "Operation not permitted (os error 1)",
+            )));
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(
+                rig.form().errors,
+                [
+                    "Could not create session \"session-1\": saved state could not be written to /s/oxherd/state.json, and the agent that was started could not be ended. Nothing was saved; the agent may still be running in the session host. Quit oxherd and end the process yourself.",
+                    "Operation not permitted (os error 1)",
+                    "disk full",
+                ]
+            );
+            assert!(
+                !rig.host
+                    .calls()
+                    .iter()
+                    .any(|call| matches!(call, HostCall::Remove(_)))
+            );
+            assert!(rig.app.sessions.sessions.is_empty());
+        }
+
+        #[test]
+        fn a_committed_but_unconfirmed_save_applies_the_session_and_raises_the_state_write_notice()
+        {
+            let mut rig = Rig::over(
+                MemorySink::failing(true, "sync failed"),
+                ScriptedProbe::ok("/work/api"),
+            );
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.sessions.sessions.len(), 1);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::StateWrite);
+            assert!(rig.app.notices[0].lines[0].contains("could not be confirmed on disk"));
+            assert!(rig.signals.calls().is_empty());
+            assert!(
+                !rig.host
+                    .calls()
+                    .iter()
+                    .any(|call| matches!(call, HostCall::Remove(_)))
+            );
+        }
+
+        #[test]
+        fn a_confirm_starts_the_agent_in_the_project_directory_and_saves_the_record() {
+            let mut rig = Rig::new();
+            rig.services.agent_env_names = vec!["PATH".into(), "SENTINEL".into()];
+            rig.app.projects = rig.app.projects.with_toggled_fold(ProjectId(1));
+            rig.open_form();
+
+            rig.press(KeyCode::Enter);
+
+            let requests = rig.host.create_requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].handle, Handle::of(SessionId(1)));
+            assert_eq!(requests[0].program, rig.claude());
+            assert_eq!(requests[0].dir, std::path::PathBuf::from("/work/api"));
+            assert_eq!(requests[0].size, (80, 24));
+            assert_eq!(requests[0].hint, "Ctrl+] Detach  session-1 · api");
+            assert_eq!(
+                requests[0].env_names,
+                [OsString::from("PATH"), OsString::from("SENTINEL")]
+            );
+            assert_eq!(rig.host.calls()[0], HostCall::Liveness);
+
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].next_session_id, 2);
+            assert!(!saved[0].projects[0].folded);
+            let stored = &saved[0].sessions[0];
+            assert_eq!(
+                (
+                    stored.id,
+                    stored.project_id,
+                    stored.name.as_str(),
+                    stored.tool.as_str()
+                ),
+                (1, 1, "session-1", "claude")
+            );
+            assert_eq!(
+                (
+                    stored.isolated,
+                    stored.handle.as_str(),
+                    stored.status.as_str(),
+                    stored.created_at
+                ),
+                (false, "oxherd-1", "working", NOW_SECONDS)
+            );
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert!(!rig.app.projects.projects[0].folded);
+            assert_eq!(rig.app.sessions.live_count(), 1);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn the_typed_case_of_the_name_is_kept_and_the_hint_names_it() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            for _ in 0..9 {
+                rig.press(KeyCode::Backspace);
+            }
+            rig.type_text("  Fix-Login ");
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.sessions.sessions[0].name, "Fix-Login");
+            assert_eq!(
+                rig.host.create_requests()[0].hint,
+                "Ctrl+] Detach  Fix-Login · api"
+            );
+        }
+
+        #[test]
+        fn a_handle_already_present_in_the_host_is_skipped_and_left_alone() {
+            let mut rig = Rig::new();
+            rig.host
+                .script_liveness([listing(&[(1, 77, false), (2, 78, false)])]);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.host.create_requests()[0].handle,
+                Handle::of(SessionId(3))
+            );
+            assert_eq!(rig.app.sessions.sessions[0].id, SessionId(3));
+            assert_eq!(rig.sink.saved()[0].next_session_id, 4);
+            assert!(
+                !rig.host
+                    .calls()
+                    .iter()
+                    .any(|call| matches!(call, HostCall::Remove(_)))
+            );
+            assert!(rig.signals.calls().is_empty());
+        }
+
+        #[test]
+        fn a_second_session_gets_the_next_id_and_name() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            rig.open_form();
+            assert_eq!(rig.form().name.text, "session-2");
+            assert!(rig.form().shared_warning);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.sessions.sessions[1].id, SessionId(2));
+            assert_eq!(rig.sink.saved()[1].next_session_id, 3);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+        }
+
+        #[test]
+        fn escape_closes_the_form_without_a_host_call_or_a_save() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.type_text("zzz");
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.sessions.sessions.is_empty());
+        }
+
+        #[test]
+        fn ctrl_c_quits_from_the_form_creating_and_writing_nothing() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.app.handle_event(
+                &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut rig.services,
+            );
+            assert!(rig.app.should_quit);
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn name_errors_show_inline_with_the_typed_text_intact_and_touch_nothing() {
+            let cases = [
+                ("!", "Name may contain only letters, digits, and hyphens."),
+                ("é", "Name may contain only letters, digits, and hyphens."),
+            ];
+            for (typed, message) in cases {
+                let mut rig = Rig::new();
+                rig.open_form();
+                rig.type_text(typed);
+                rig.press(KeyCode::Enter);
+                assert_eq!(rig.form().errors, [message], "{typed}");
+                assert_eq!(rig.form().name.text, format!("session-1{typed}"));
+                assert!(rig.host.calls().is_empty());
+                assert!(rig.sink.saved().is_empty());
+            }
+        }
+
+        #[test]
+        fn an_empty_a_long_and_a_taken_name_are_refused_with_their_texts() {
+            let mut rig = Rig::new();
+            rig.seed(&[working(1, "Fix-Login")]);
+            rig.open_form();
+            for _ in 0..9 {
+                rig.press(KeyCode::Backspace);
+            }
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.form().errors, ["Name is required."]);
+            rig.type_text(&"a".repeat(41));
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.form().errors, ["Name must be at most 40 characters."]);
+            for _ in 0..41 {
+                rig.press(KeyCode::Backspace);
+            }
+            rig.type_text("fix-login");
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.form().errors,
+                ["\"Fix-Login\" already exists in this project (names ignore letter case)."]
+            );
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn a_later_confirm_replaces_the_inline_errors() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.type_text("!");
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.form().errors.len(), 1);
+            rig.press(KeyCode::Backspace);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.sessions.sessions.len(), 1);
+        }
+
+        #[test]
+        fn a_notice_of_n_stays_through_that_key_and_goes_on_the_next_one() {
+            let mut rig = Rig::new();
+            fs::remove_file(rig.claude()).unwrap();
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.notices.len(), 1);
+            rig.press(KeyCode::Down);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn a_vanished_project_closes_the_form_on_confirm() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.app.projects = rig.app.projects.without(ProjectId(1));
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn every_key_in_every_mode_and_a_huge_paste_do_not_crash() {
+            let codes = [
+                KeyCode::Char('a'),
+                KeyCode::Char('n'),
+                KeyCode::Char('X'),
+                KeyCode::Char('y'),
+                KeyCode::Char('é'),
+                KeyCode::Enter,
+                KeyCode::Esc,
+                KeyCode::Tab,
+                KeyCode::BackTab,
+                KeyCode::Backspace,
+                KeyCode::Delete,
+                KeyCode::Left,
+                KeyCode::Right,
+                KeyCode::Up,
+                KeyCode::Down,
+                KeyCode::Home,
+                KeyCode::End,
+                KeyCode::PageUp,
+                KeyCode::F(1),
+                KeyCode::Null,
+            ];
+            let modifiers = [
+                KeyModifiers::NONE,
+                KeyModifiers::SHIFT,
+                KeyModifiers::ALT,
+                KeyModifiers::CONTROL.difference(KeyModifiers::CONTROL),
+            ];
+            let modes = [
+                Mode::Browse,
+                Mode::Input(Prompt::add_path()),
+                Mode::ConfirmRemove(ProjectId(1)),
+                Mode::NewSession(SessionForm::new(
+                    ProjectId(1),
+                    vec![form::ToolChoice {
+                        id: ToolId::ClaudeCode,
+                        display_name: "Claude Code",
+                    }],
+                    "session-1".to_string(),
+                    true,
+                )),
+            ];
+            let big = "é".repeat(1 << 20);
+            for mode in modes {
+                let mut rig = Rig::new();
+                rig.seed(&[working(1, "one"), (2, "two", SessionStatus::Exited)]);
+                rig.app.mode = mode.clone();
+                for code in codes {
+                    for modifier in modifiers {
+                        rig.app.mode = mode.clone();
+                        rig.app
+                            .handle_event(&key(code, modifier), &mut rig.services);
+                        rig.app.should_quit = false;
+                    }
+                }
+                rig.app.mode = mode.clone();
+                rig.app
+                    .handle_event(&Event::Paste(big.clone()), &mut rig.services);
+                let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+                terminal
+                    .draw(|frame| render::render(frame, &mut rig.app, &rig.services))
+                    .unwrap();
+            }
+        }
+    }
+
+    mod attach {
+        use super::*;
+
+        use crate::process::RecordingSignals;
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
+        use crate::ui::testing::{
+            FakeTimer, RecordingScreen, ScriptedEvents, Step, services_full, sessions,
+        };
+        use ratatui::backend::TestBackend;
+
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+        }
+
+        impl Rig {
+            /// One project `/work/api` with `session-1` Working (selected) and `old` Exited.
+            fn new() -> Self {
+                Self::over(MemorySink::default())
+            }
+
+            fn over(sink: MemorySink) -> Self {
+                let host = ScriptedHost::new();
+                let services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    RecordingSignals::new(),
+                    FakeTimer::default(),
+                );
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions(&[
+                    (1, 1, "session-1", SessionStatus::Working),
+                    (2, 1, "old", SessionStatus::Exited),
+                ]);
+                app.selected = Some(Selected::Session(SessionId(1)));
+                Self {
+                    app,
+                    services,
+                    sink,
+                    host,
+                }
+            }
+
+            fn press(&mut self, code: KeyCode) {
+                self.app
+                    .handle_event(&key(code, KeyModifiers::NONE), &mut self.services);
+            }
+
+            fn status(&self, id: u64) -> SessionStatus {
+                self.app.sessions.get(SessionId(id)).unwrap().status
+            }
+
+            fn notice_text(&self) -> String {
+                self.app
+                    .notices
+                    .iter()
+                    .flat_map(|notice| notice.lines.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+
+        #[test]
+        fn enter_on_a_working_row_asks_for_an_attach_and_touches_nothing_else() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.effect, Some(Effect::Attach(SessionId(1))));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn enter_on_an_exited_row_says_so_and_never_calls_attach() {
+            let mut rig = Rig::new();
+            rig.app.selected = Some(Selected::Session(SessionId(2)));
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.effect, None);
+            assert_eq!(
+                rig.notice_text(),
+                "\"old\" has exited; only Delete (X) is available."
+            );
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            assert_eq!(rig.app.notices[0].dismiss, Dismiss::OnNextNonQuitKey);
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn enter_on_a_header_or_with_nothing_selected_does_nothing() {
+            let mut rig = Rig::new();
+            rig.app.selected = Some(Selected::Project(ProjectId(1)));
+            rig.press(KeyCode::Enter);
+            rig.app.selected = None;
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.effect, None);
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn enter_in_an_open_input_is_not_an_attach() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('a'));
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.effect, None);
+        }
+
+        #[test]
+        fn an_ended_agent_becomes_exited_with_one_write_and_the_ended_notice() {
+            for ended in [listing(&[]), listing(&[(1, 7, true)]), Liveness::NoServer] {
+                let mut rig = Rig::new();
+                rig.app.after_attach(SessionId(1), ended, &mut rig.services);
+                assert_eq!(rig.status(1), SessionStatus::Exited);
+                let saved = rig.sink.saved();
+                assert_eq!(saved.len(), 1);
+                assert_eq!(
+                    rig.notice_text(),
+                    "The agent in \"session-1\" ended. The session is now Exited; press X to delete it."
+                );
+                assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+                assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+                assert_eq!(rig.app.sessions, SessionList::from(&saved[0]));
+            }
+        }
+
+        #[test]
+        fn a_running_agent_changes_nothing_and_keeps_the_same_row_selected() {
+            let mut rig = Rig::new();
+            rig.app
+                .after_attach(SessionId(1), listing(&[(1, 7, false)]), &mut rig.services);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+        }
+
+        #[test]
+        fn an_unknown_answer_raises_the_host_query_notice_and_changes_no_status() {
+            let mut rig = Rig::new();
+            rig.app.after_attach(
+                SessionId(1),
+                unknown("no route\nto host"),
+                &mut rig.services,
+            );
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::HostQuery);
+            assert_eq!(rig.app.notices[0].dismiss, Dismiss::OnNextNonQuitKey);
+            assert_eq!(
+                rig.app.notices[0].lines,
+                [
+                    "Could not ask the session host which agents are running. Session statuses were left unchanged. oxherd asks again every second; if this keeps happening, quit and restart oxherd.",
+                    "no route",
+                    "to host",
+                ]
+            );
+        }
+
+        #[test]
+        fn a_second_unknown_answer_replaces_the_host_query_notice() {
+            let mut rig = Rig::new();
+            rig.app
+                .after_attach(SessionId(1), unknown("first"), &mut rig.services);
+            rig.app
+                .after_attach(SessionId(1), unknown("second"), &mut rig.services);
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].lines.last().unwrap(), "second");
+        }
+
+        #[test]
+        fn a_failed_write_keeps_the_new_status_in_memory_and_says_so() {
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            rig.app
+                .after_attach(SessionId(1), listing(&[]), &mut rig.services);
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            let kinds: Vec<_> = rig.app.notices.iter().map(|n| n.kind).collect();
+            assert_eq!(kinds, [NoticeKind::StateWrite, NoticeKind::Session]);
+            assert_eq!(
+                rig.app.notices[0].lines,
+                [
+                    "Could not save session statuses to /s/oxherd/state.json. The new statuses are shown, but saved state was left unchanged; they are saved with the next change. Free disk space or fix permissions on /s/oxherd.",
+                    "disk full",
+                ]
+            );
+        }
+
+        #[test]
+        fn a_session_that_is_gone_or_already_exited_is_left_alone() {
+            let mut rig = Rig::new();
+            rig.app
+                .after_attach(SessionId(2), listing(&[]), &mut rig.services);
+            rig.app
+                .after_attach(SessionId(99), listing(&[]), &mut rig.services);
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.notices.is_empty());
+        }
+
+        fn enter_then_quit() -> Vec<Step> {
+            vec![
+                Step::Event(key(KeyCode::Enter, KeyModifiers::NONE)),
+                Step::Event(key(KeyCode::Char('q'), KeyModifiers::NONE)),
+            ]
+        }
+
+        #[test]
+        fn the_loop_suspends_attaches_resumes_clears_then_asks_the_host_once_more() {
+            let mut rig = Rig::new();
+            rig.app.projects = rig.app.projects.with_renamed(ProjectId(1), "api");
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            let screen = RecordingScreen::over(&rig.host);
+            let mut events = ScriptedEvents::new(&FakeTimer::default(), enter_then_quit());
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &screen,
+            )
+            .unwrap();
+
+            // Nothing happens between the suspend and the resume but the attach.
+            assert_eq!(
+                screen.calls(),
+                ["suspend after 0 host calls", "resume after 1 host calls"]
+            );
+            assert_eq!(
+                rig.host.calls(),
+                [
+                    HostCall::Attach {
+                        handle: Handle::of(SessionId(1)),
+                        hint: "Ctrl+] Detach  session-1 · api".to_string(),
+                    },
+                    HostCall::Liveness,
+                ]
+            );
+            assert_eq!(rig.app.effect, None);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            // The list is drawn again after the attach, before the next event is read.
+            assert!(events.timeouts.len() >= 2);
+        }
+
+        #[test]
+        fn the_loop_marks_an_agent_that_ended_while_attached_as_exited() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[])]);
+            let mut events = ScriptedEvents::new(&FakeTimer::default(), enter_then_quit());
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &crate::ui::terminal::NoScreen,
+            )
+            .unwrap();
+
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert!(
+                rig.notice_text()
+                    .starts_with("The agent in \"session-1\" ended.")
+            );
+        }
+
+        #[test]
+        fn the_loop_resumes_the_screen_when_the_attach_cannot_start() {
+            let mut rig = Rig::new();
+            rig.host.push_attach(Err(HostFailure {
+                what: "attach to the session".to_string(),
+                detail: "No such file or directory (os error 2)".to_string(),
+            }));
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            let screen = RecordingScreen::over(&rig.host);
+            let mut events = ScriptedEvents::new(&FakeTimer::default(), enter_then_quit());
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &screen,
+            )
+            .unwrap();
+
+            assert_eq!(screen.calls().len(), 2);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+        }
+
+        #[test]
+        fn a_session_removed_before_the_effect_runs_is_not_attached() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Enter);
+            rig.app.sessions = rig.app.sessions.without(SessionId(1));
+            let screen = RecordingScreen::over(&rig.host);
+            let mut events = ScriptedEvents::new(
+                &FakeTimer::default(),
+                [
+                    Step::Timeout(Duration::from_millis(1)),
+                    Step::Event(key(KeyCode::Char('q'), KeyModifiers::NONE)),
+                ],
+            );
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &screen,
+            )
+            .unwrap();
+            assert!(screen.calls().is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert_eq!(rig.app.effect, None);
+        }
+    }
+
+    mod poll {
+        use super::*;
+
+        use crate::process::RecordingSignals;
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
+        use crate::ui::testing::{FakeTimer, services_full, sessions};
+
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+        }
+
+        impl Rig {
+            /// One project with `one` and `two` Working and `old` Exited; the first poll is due
+            /// at one second.
+            fn new() -> Self {
+                Self::over(MemorySink::default())
+            }
+
+            fn over(sink: MemorySink) -> Self {
+                let host = ScriptedHost::new();
+                let services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    RecordingSignals::new(),
+                    FakeTimer::default(),
+                );
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions(&[
+                    (1, 1, "one", SessionStatus::Working),
+                    (2, 1, "two", SessionStatus::Working),
+                    (3, 1, "old", SessionStatus::Exited),
+                ]);
+                app.next_poll = Some(SECOND);
+                Self {
+                    app,
+                    services,
+                    sink,
+                    host,
+                }
+            }
+
+            fn tick(&mut self, at: Duration) {
+                self.app.tick(at, &mut self.services);
+            }
+
+            fn status(&self, id: u64) -> SessionStatus {
+                self.app.sessions.get(SessionId(id)).unwrap().status
+            }
+
+            fn kinds(&self) -> Vec<NoticeKind> {
+                self.app.notices.iter().map(|notice| notice.kind).collect()
+            }
+        }
+
+        #[test]
+        fn a_tick_before_the_poll_is_due_asks_nothing() {
+            let mut rig = Rig::new();
+            rig.tick(ms(999));
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn the_tick_that_schedules_the_first_poll_asks_nothing() {
+            let mut rig = Rig::new();
+            rig.app.next_poll = None;
+            rig.tick(ms(250));
+            assert!(rig.host.calls().is_empty());
+            assert_eq!(rig.app.next_poll, Some(ms(1250)));
+        }
+
+        #[test]
+        fn a_due_tick_asks_the_host_once_and_schedules_the_next_poll() {
+            let mut rig = Rig::new();
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            rig.tick(ms(1050));
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+            assert_eq!(rig.app.next_poll, Some(ms(2050)));
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn an_ended_agent_becomes_exited_with_no_notice() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.status(2), SessionStatus::Exited);
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert!(rig.app.notices.is_empty());
+            assert_eq!(rig.app.sessions, SessionList::from(&rig.sink.saved()[0]));
+        }
+
+        #[test]
+        fn several_changes_in_one_poll_are_one_write() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(2, 8, true)])]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(rig.status(2), SessionStatus::Exited);
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn no_server_ends_every_working_session() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([Liveness::NoServer]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(rig.status(2), SessionStatus::Exited);
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn nothing_to_change_is_no_write() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([Liveness::NoServer]);
+            rig.tick(SECOND);
+            rig.tick(ms(2000));
+            // Nothing is Working any more: no second query, no second write.
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert_eq!(rig.app.next_poll, None);
+        }
+
+        #[test]
+        fn exited_never_returns_to_working() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(2, 8, false)])]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            // The agent of `one` shows up again: the row stays Exited.
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false), (3, 9, false)])]);
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(rig.status(3), SessionStatus::Exited);
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn lines_for_unrecorded_handles_are_ignored() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[
+                (1, 7, false),
+                (2, 8, false),
+                (9, 5, true),
+                (10, 6, false),
+            ])]);
+            rig.tick(SECOND);
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.sessions.sessions.len(), 3);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn an_unknown_answer_keeps_every_status_and_raises_one_notice() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([unknown("first")]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.status(2), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.kinds(), [NoticeKind::HostQuery]);
+            assert_eq!(rig.app.next_poll, Some(ms(2000)));
+        }
+
+        #[test]
+        fn a_second_failure_replaces_the_notice_and_a_later_success_keeps_it() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([unknown("first")]);
+            rig.tick(SECOND);
+            rig.host.script_liveness([unknown("second")]);
+            rig.tick(ms(2000));
+            assert_eq!(rig.kinds(), [NoticeKind::HostQuery]);
+            assert_eq!(rig.app.notices[0].lines.last().unwrap(), "second");
+
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            rig.tick(ms(3000));
+            assert_eq!(rig.kinds(), [NoticeKind::HostQuery]);
+            // The next key that is not Quit removes it.
+            rig.app.handle_event(&char_key('j'), &mut rig.services);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn a_failed_write_keeps_the_statuses_in_memory_and_says_so() {
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(2), SessionStatus::Exited);
+            assert_eq!(rig.kinds(), [NoticeKind::StateWrite]);
+            assert_eq!(rig.app.notices[0].lines.last().unwrap(), "disk full");
+            // The statuses are written with the next change: the next poll has nothing new, but
+            // the in-memory list is what the next save carries.
+            assert_eq!(rig.status(1), SessionStatus::Working);
+        }
+
+        #[test]
+        fn notices_go_on_the_next_key_that_is_not_quit() {
+            let mut rig = Rig::new();
+            rig.app.notices.push(Notice::session_ended("one"));
+            rig.app.notices.push(Notice::host_query(&HostFailure {
+                what: "x".to_string(),
+                detail: "y".to_string(),
+            }));
+            rig.app.handle_event(&char_key('j'), &mut rig.services);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn quit_with_sessions_asks_nothing_and_sends_nothing() {
+            let mut rig = Rig::new();
+            rig.app.handle_event(&char_key('q'), &mut rig.services);
+            assert!(rig.app.should_quit);
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.mode, Mode::Browse);
+        }
+
+        #[test]
+        fn force_quit_with_sessions_sends_nothing_either() {
+            let mut rig = Rig::new();
+            rig.app.handle_event(
+                &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut rig.services,
+            );
+            assert!(rig.app.should_quit);
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+    }
+
+    mod stop {
+        use super::*;
+
+        use crate::process::{GroupSignal, RecordingSignals, SignalOutcome};
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
+        use crate::sessions::stop::StopPhase;
+        use crate::ui::testing::{FakeTimer, services_full, sessions};
+        use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+
+        const CONFIRM_ONE: &str = "Stop \"one\"? Its agent will be ended. Files are not touched.";
+        const STOPPING: &str = "\"one\" is being stopped; wait until it shows Exited.";
+        const KILL_FAILED: &str = "Could not end the agent in \"one\". The session was left running. Try Stop again, or end the process yourself.";
+
+        pub(super) struct Rig {
+            pub(super) app: App,
+            pub(super) services: Services,
+            pub(super) sink: MemorySink,
+            pub(super) host: ScriptedHost,
+            pub(super) signals: RecordingSignals,
+            pub(super) timer: FakeTimer,
+        }
+
+        impl Rig {
+            /// One project `/work/api`: `one` (id 1, pid 101, selected) and `two` (id 2, pid 102)
+            /// Working, `old` (id 3) Exited. The host lists both agents alive.
+            pub(super) fn new() -> Self {
+                Self::over(MemorySink::default())
+            }
+
+            pub(super) fn over(sink: MemorySink) -> Self {
+                let host = ScriptedHost::new();
+                host.script_liveness([listing(&[(1, 101, false), (2, 102, false)])]);
+                let signals = RecordingSignals::new();
+                let timer = FakeTimer::default();
+                let services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    signals.clone(),
+                    timer.clone(),
+                );
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions(&[
+                    (1, 1, "one", SessionStatus::Working),
+                    (2, 1, "two", SessionStatus::Working),
+                    (3, 1, "old", SessionStatus::Exited),
+                ]);
+                app.selected = Some(Selected::Session(SessionId(1)));
+                Self {
+                    app,
+                    services,
+                    sink,
+                    host,
+                    signals,
+                    timer,
+                }
+            }
+
+            pub(super) fn press(&mut self, code: KeyCode) {
+                self.press_with(code, KeyModifiers::NONE);
+            }
+
+            pub(super) fn press_with(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+                self.app
+                    .handle_event(&key(code, modifiers), &mut self.services);
+            }
+
+            pub(super) fn select(&mut self, id: u64) {
+                self.app.selected = Some(Selected::Session(SessionId(id)));
+            }
+
+            /// `S` then `y` on the selected row, then the tick the run loop makes after every
+            /// event: the first one only schedules the first poll.
+            fn stop(&mut self) {
+                self.press(KeyCode::Char('S'));
+                self.press(KeyCode::Char('y'));
+                if self.app.next_poll.is_none() {
+                    self.tick(self.timer.now());
+                }
+            }
+
+            pub(super) fn tick(&mut self, at: Duration) {
+                self.app.tick(at, &mut self.services);
+            }
+
+            pub(super) fn status(&self, id: u64) -> SessionStatus {
+                self.app.sessions.get(SessionId(id)).unwrap().status
+            }
+
+            pub(super) fn notice_text(&self) -> String {
+                self.app
+                    .notices
+                    .iter()
+                    .flat_map(|notice| notice.lines.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+
+            fn nothing_happened(&self) {
+                assert!(self.host.calls().is_empty(), "{:?}", self.host.calls());
+                assert!(self.signals.calls().is_empty());
+                assert!(self.sink.saved().is_empty());
+                assert!(self.app.stopping.is_empty());
+            }
+        }
+
+        #[test]
+        fn s_with_or_without_shift_asks_for_confirmation_and_touches_nothing() {
+            for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+                let mut rig = Rig::new();
+                rig.press_with(KeyCode::Char('S'), modifiers);
+                assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+                assert!(rig.app.notices.is_empty());
+                rig.nothing_happened();
+            }
+        }
+
+        #[test]
+        fn s_on_a_header_or_with_nothing_selected_does_nothing() {
+            let mut rig = Rig::new();
+            rig.app.selected = Some(Selected::Project(ProjectId(1)));
+            rig.press(KeyCode::Char('S'));
+            rig.app.selected = None;
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.app.notices.is_empty());
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn lower_case_s_is_not_stop() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('s'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn only_y_confirms_every_other_key_cancels_with_nothing_changed() {
+            let others = [
+                (KeyCode::Char('n'), KeyModifiers::NONE),
+                (KeyCode::Char('Y'), KeyModifiers::NONE),
+                (KeyCode::Char('Y'), KeyModifiers::SHIFT),
+                (KeyCode::Char('y'), KeyModifiers::CONTROL),
+                (KeyCode::Char('y'), KeyModifiers::ALT),
+                (KeyCode::Char('S'), KeyModifiers::NONE),
+                (KeyCode::Char('q'), KeyModifiers::NONE),
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Esc, KeyModifiers::NONE),
+                (KeyCode::Tab, KeyModifiers::NONE),
+                (KeyCode::Up, KeyModifiers::NONE),
+            ];
+            for (code, modifiers) in others {
+                let mut rig = Rig::new();
+                rig.press(KeyCode::Char('S'));
+                rig.press_with(code, modifiers);
+                assert_eq!(rig.app.mode, Mode::Browse, "{code:?} {modifiers:?}");
+                assert_eq!(rig.status(1), SessionStatus::Working);
+                assert!(!rig.app.should_quit, "{code:?} {modifiers:?}");
+                rig.nothing_happened();
+            }
+        }
+
+        #[test]
+        fn paste_mouse_focus_resize_and_releases_keep_the_confirmation() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('S'));
+            let events = [
+                Event::Paste("y".to_string()),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                Event::FocusGained,
+                Event::FocusLost,
+                Event::Resize(80, 24),
+                key_of_kind(
+                    KeyCode::Char('y'),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Release,
+                ),
+                key_of_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Repeat),
+            ];
+            for event in events {
+                rig.app.handle_event(&event, &mut rig.services);
+                assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)), "{event:?}");
+            }
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn force_quit_in_the_confirmation_quits_and_changes_nothing() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('S'));
+            rig.press_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(rig.app.should_quit);
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn stop_on_an_exited_row_says_so_and_opens_no_confirmation() {
+            let mut rig = Rig::new();
+            rig.select(3);
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(
+                rig.notice_text(),
+                "\"old\" has exited; only Delete (X) is available."
+            );
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn y_on_a_live_agent_hangs_up_its_group_and_marks_the_row_stopping() {
+            let mut rig = Rig::new();
+            rig.timer.advance(ms(300));
+            rig.stop();
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.signals.calls(), [(101, GroupSignal::Hangup)]);
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+            let stopping = rig.app.stopping[&SessionId(1)];
+            assert_eq!(stopping.pid, 101);
+            assert_eq!(stopping.phase, StopPhase::Requested);
+            assert_eq!(stopping.deadline, ms(5300));
+            assert_eq!(stopping.then, StopThen::MarkExited);
+            // Nothing is written until the agent has ended; the row stays Working.
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn y_on_an_agent_that_ended_since_s_marks_it_exited_with_one_write_and_a_notice() {
+            for ended in [listing(&[]), listing(&[(1, 101, true)]), Liveness::NoServer] {
+                let mut rig = Rig::new();
+                rig.host.script_liveness([ended]);
+                rig.stop();
+                assert_eq!(rig.status(1), SessionStatus::Exited);
+                assert_eq!(rig.sink.saved().len(), 1);
+                assert_eq!(
+                    rig.notice_text(),
+                    "\"one\" has exited; only Delete (X) is available."
+                );
+                assert!(rig.signals.calls().is_empty());
+                assert!(rig.app.stopping.is_empty());
+            }
+        }
+
+        #[test]
+        fn y_with_an_unknown_answer_raises_the_host_query_notice_and_sends_no_signal() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([unknown("timed out after 2s")]);
+            rig.stop();
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.signals.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::HostQuery);
+            assert!(rig.notice_text().ends_with("timed out after 2s"));
+        }
+
+        #[test]
+        fn a_failed_hangup_leaves_the_session_running_with_the_kill_failed_notice() {
+            let mut rig = Rig::new();
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            rig.stop();
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(
+                rig.notice_text(),
+                format!("{KILL_FAILED}\nOperation not permitted")
+            );
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+        }
+
+        #[test]
+        fn a_pid_of_one_or_less_is_never_signaled() {
+            for pid in [0, 1] {
+                let mut rig = Rig::new();
+                rig.host.script_liveness([listing(&[(1, pid, false)])]);
+                rig.stop();
+                assert!(rig.signals.calls().is_empty(), "pid {pid}");
+                assert!(rig.app.stopping.is_empty(), "pid {pid}");
+                assert_eq!(rig.status(1), SessionStatus::Working);
+                assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+                assert!(rig.notice_text().starts_with(KILL_FAILED), "pid {pid}");
+            }
+        }
+
+        #[test]
+        fn an_agent_that_ends_on_the_hangup_becomes_exited_at_the_next_poll() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(rig.status(2), SessionStatus::Working);
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            // No kill, and no notice: the user is in the list and sees the row change.
+            assert_eq!(rig.signals.calls(), [(101, GroupSignal::Hangup)]);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn the_kill_goes_out_when_the_grace_is_over_and_not_before() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.tick(ms(1000));
+            rig.tick(ms(4999));
+            assert_eq!(rig.signals.calls(), [(101, GroupSignal::Hangup)]);
+            rig.tick(ms(5000));
+            assert_eq!(
+                rig.signals.calls(),
+                [(101, GroupSignal::Hangup), (101, GroupSignal::Kill)]
+            );
+            let stopping = rig.app.stopping[&SessionId(1)];
+            assert_eq!(stopping.phase, StopPhase::Forced);
+            assert_eq!(stopping.deadline, ms(7000));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn the_kill_is_not_sent_twice() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.tick(ms(5000));
+            rig.tick(ms(6000));
+            rig.tick(ms(6999));
+            let kills = rig
+                .signals
+                .calls()
+                .into_iter()
+                .filter(|(_, signal)| *signal == GroupSignal::Kill)
+                .count();
+            assert_eq!(kills, 1);
+        }
+
+        #[test]
+        fn an_agent_that_ends_on_the_kill_becomes_exited() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.tick(ms(5000));
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(6000));
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn two_seconds_after_the_kill_the_stop_fails_and_the_session_stays_working() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.tick(ms(5000));
+            rig.tick(ms(6999));
+            assert!(rig.app.notices.is_empty());
+            rig.tick(ms(7000));
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.notice_text(), KILL_FAILED);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            assert!(rig.sink.saved().is_empty());
+            // Nothing more is sent, and Stop can be tried again.
+            let sent = rig.signals.calls().len();
+            rig.tick(ms(9000));
+            assert_eq!(rig.signals.calls().len(), sent);
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+        }
+
+        #[test]
+        fn a_failed_kill_ends_the_stop_with_the_os_text() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            rig.tick(ms(5000));
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(
+                rig.notice_text(),
+                format!("{KILL_FAILED}\nOperation not permitted")
+            );
+        }
+
+        #[test]
+        fn a_group_that_is_already_gone_counts_as_ended_at_the_next_listing() {
+            let mut rig = Rig::new();
+            rig.signals.push_result(Ok(SignalOutcome::Gone));
+            rig.stop();
+            assert!(rig.app.stopping.contains_key(&SessionId(1)));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+        }
+
+        #[test]
+        fn an_unknown_answer_counts_as_still_running_and_raises_one_host_query_notice() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.host.script_liveness([unknown("timed out after 2s")]);
+            rig.tick(ms(1000));
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.app.stopping.contains_key(&SessionId(1)));
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::HostQuery);
+            // The deadline still escalates: only a definitive answer ends a stop early.
+            rig.tick(ms(5000));
+            assert_eq!(
+                rig.signals.calls(),
+                [(101, GroupSignal::Hangup), (101, GroupSignal::Kill)]
+            );
+        }
+
+        #[test]
+        fn attach_stop_and_delete_on_a_stopping_row_say_so_and_change_nothing() {
+            for key_code in [KeyCode::Enter, KeyCode::Char('S'), KeyCode::Char('X')] {
+                let mut rig = Rig::new();
+                rig.stop();
+                let host_calls = rig.host.calls();
+                let signal_calls = rig.signals.calls();
+                let stopping = rig.app.stopping.clone();
+                rig.press(key_code);
+                assert_eq!(rig.app.mode, Mode::Browse, "{key_code:?}");
+                assert_eq!(rig.app.effect, None, "{key_code:?}");
+                assert_eq!(rig.notice_text(), STOPPING, "{key_code:?}");
+                assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+                assert_eq!(rig.host.calls(), host_calls);
+                assert_eq!(rig.signals.calls(), signal_calls);
+                assert_eq!(rig.app.stopping, stopping);
+                assert!(rig.sink.saved().is_empty());
+                assert_eq!(rig.app.sessions.sessions.len(), 3);
+            }
+        }
+
+        #[test]
+        fn several_sessions_stop_at_once_each_on_its_own_schedule() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.timer.advance(ms(2000));
+            rig.select(2);
+            rig.stop();
+            assert_eq!(
+                rig.signals.calls(),
+                [(101, GroupSignal::Hangup), (102, GroupSignal::Hangup)]
+            );
+            assert_eq!(rig.app.stopping[&SessionId(1)].deadline, ms(5000));
+            assert_eq!(rig.app.stopping[&SessionId(2)].deadline, ms(7000));
+
+            // `one` ends on its own; `two` ignores the hang-up and is killed at its own deadline.
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(3000));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(rig.status(2), SessionStatus::Working);
+            assert_eq!(rig.app.stopping.len(), 1);
+            rig.tick(ms(6999));
+            assert_eq!(rig.signals.calls().len(), 2);
+            rig.tick(ms(7000));
+            assert_eq!(rig.signals.calls().last(), Some(&(102, GroupSignal::Kill)));
+        }
+
+        #[test]
+        fn two_sessions_ending_in_one_poll_are_written_once() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.select(2);
+            rig.stop();
+            rig.host.script_liveness([listing(&[])]);
+            rig.tick(ms(1000));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(rig.status(2), SessionStatus::Exited);
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn a_failed_write_after_the_agent_ended_keeps_the_status_and_says_so() {
+            let mut rig = Rig::over(MemorySink::failing(false, "No space left on device"));
+            rig.stop();
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::StateWrite);
+        }
+
+        #[test]
+        fn selection_keys_work_while_a_session_is_stopping() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.press(KeyCode::Char('j'));
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+            rig.press(KeyCode::Down);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(3))));
+            rig.press(KeyCode::Char('k'));
+            rig.press(KeyCode::Up);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            // Another session can be stopped meanwhile, and a new one started.
+            rig.select(2);
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(2)));
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Char('n'));
+            assert!(matches!(rig.app.mode, Mode::Browse | Mode::NewSession(_)));
+            assert!(rig.app.stopping.contains_key(&SessionId(1)));
+        }
+
+        #[test]
+        fn next_wake_is_the_poll_while_a_stop_runs() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.tick(ms(0));
+            assert_eq!(rig.app.next_wake(ms(0)), Some(ms(1000)));
+        }
+
+        #[test]
+        fn a_stop_does_not_hold_up_the_loop_after_it_ends() {
+            let mut rig = Rig::new();
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            rig.stop();
+            rig.host.script_liveness([listing(&[])]);
+            rig.tick(ms(1000));
+            assert_eq!(rig.app.next_wake(ms(1000)), None);
+        }
+
+        #[test]
+        fn quit_during_a_stop_drops_the_map_and_writes_nothing() {
+            let mut rig = Rig::new();
+            rig.stop();
+            let signals = rig.signals.calls();
+            rig.press(KeyCode::Char('q'));
+            assert!(rig.app.should_quit);
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.signals.calls(), signals);
+            assert!(rig.sink.saved().is_empty());
+
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.press_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(rig.app.should_quit);
+            assert!(rig.app.stopping.is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn every_key_in_the_confirmation_and_a_big_paste_do_not_crash() {
+            let big = "x".repeat(1 << 20);
+            let codes = [
+                KeyCode::Char('y'),
+                KeyCode::Char('S'),
+                KeyCode::Enter,
+                KeyCode::Esc,
+                KeyCode::Tab,
+                KeyCode::BackTab,
+                KeyCode::Backspace,
+                KeyCode::Left,
+                KeyCode::F(5),
+            ];
+            let mut rig = Rig::new();
+            for code in codes {
+                rig.app.mode = Mode::ConfirmStop(SessionId(1));
+                rig.press(code);
+                rig.app.should_quit = false;
+            }
+            // A confirmation for a session that is gone cancels quietly.
+            rig.app.mode = Mode::ConfirmStop(SessionId(99));
+            rig.press(KeyCode::Char('y'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            rig.app.mode = Mode::ConfirmStop(SessionId(1));
+            rig.app.handle_event(&Event::Paste(big), &mut rig.services);
+            let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+            terminal
+                .draw(|frame| render::render(frame, &mut rig.app, &rig.services))
+                .unwrap();
+        }
+
+        #[test]
+        fn the_confirmation_names_the_session() {
+            assert_eq!(confirm_stop_line("one"), CONFIRM_ONE);
+        }
+    }
+
+    mod delete {
+        use super::stop::Rig;
+        use super::*;
+
+        use crate::process::{GroupSignal, SignalOutcome};
+        use crate::session_host::fake::{HostCall, listing, unknown};
+        use crate::sessions::stop::StopPhase;
+        use crate::ui::testing::{location, sessions};
+
+        const CONFIRM_RUNNING: &str = "Delete \"one\"? Its agent is still running and will be ended first. Files are not touched.";
+        const CONFIRM_EXITED: &str = "Delete \"old\"? Files are not touched.";
+        const KILL_FAILED: &str = "Could not end the agent in \"one\". The session was left running. Try Stop again, or end the process yourself.";
+
+        fn handle(id: u64) -> crate::session_host::Handle {
+            crate::session_host::Handle::of(SessionId(id))
+        }
+
+        impl Rig {
+            /// `X` then `y` on the selected row, then the tick the run loop makes after every
+            /// event: the first one only schedules the first poll.
+            fn delete(&mut self) {
+                self.press(KeyCode::Char('X'));
+                self.press(KeyCode::Char('y'));
+                if self.app.next_poll.is_none() {
+                    self.tick(self.timer.now());
+                }
+            }
+
+            fn has(&self, id: u64) -> bool {
+                self.app.sessions.get(SessionId(id)).is_some()
+            }
+        }
+
+        #[test]
+        fn the_confirmation_texts_name_the_session_and_say_whether_the_agent_runs() {
+            assert_eq!(confirm_delete_line("one", true), CONFIRM_RUNNING);
+            assert_eq!(confirm_delete_line("old", false), CONFIRM_EXITED);
+        }
+
+        #[test]
+        fn x_with_or_without_shift_on_a_session_asks_and_touches_nothing() {
+            for (id, expected) in [(1, CONFIRM_RUNNING), (3, CONFIRM_EXITED)] {
+                for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+                    let mut rig = Rig::new();
+                    rig.select(id);
+                    rig.press_with(KeyCode::Char('X'), modifiers);
+                    assert_eq!(rig.app.mode, Mode::ConfirmDelete(SessionId(id)));
+                    let running = rig.status(id) == SessionStatus::Working;
+                    let name = rig.app.sessions.get(SessionId(id)).unwrap().name.clone();
+                    assert_eq!(confirm_delete_line(&name, running), expected);
+                    assert!(rig.app.notices.is_empty());
+                    assert!(rig.host.calls().is_empty());
+                    assert!(rig.signals.calls().is_empty());
+                    assert!(rig.sink.saved().is_empty());
+                }
+            }
+        }
+
+        #[test]
+        fn the_summary_is_y_delete_any_other_key_cancel() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(
+                rig.app
+                    .bindings
+                    .summary_for(render::summary_state(&rig.app)),
+                "y Delete  any other key Cancel"
+            );
+        }
+
+        #[test]
+        fn only_y_confirms_every_other_key_cancels_with_nothing_changed() {
+            let others = [
+                (KeyCode::Char('n'), KeyModifiers::NONE),
+                (KeyCode::Char('Y'), KeyModifiers::NONE),
+                (KeyCode::Char('y'), KeyModifiers::CONTROL),
+                (KeyCode::Char('X'), KeyModifiers::NONE),
+                (KeyCode::Char('q'), KeyModifiers::NONE),
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Esc, KeyModifiers::NONE),
+            ];
+            for (code, modifiers) in others {
+                let mut rig = Rig::new();
+                rig.press(KeyCode::Char('X'));
+                rig.press_with(code, modifiers);
+                assert_eq!(rig.app.mode, Mode::Browse, "{code:?} {modifiers:?}");
+                assert!(rig.has(1));
+                assert!(!rig.app.should_quit, "{code:?} {modifiers:?}");
+                assert!(rig.host.calls().is_empty());
+                assert!(rig.signals.calls().is_empty());
+                assert!(rig.sink.saved().is_empty());
+                assert!(rig.app.stopping.is_empty());
+            }
+        }
+
+        #[test]
+        fn x_on_a_header_keeps_its_project_remove_meaning() {
+            let mut rig = Rig::new();
+            rig.app.selected = Some(Selected::Project(ProjectId(1)));
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Project);
+            assert_eq!(
+                rig.notice_text(),
+                "Cannot remove \"api\": it has 3 sessions. Nothing was changed. Delete its sessions first."
+            );
+        }
+
+        #[test]
+        fn a_project_is_removable_only_after_its_last_session_including_exited_is_deleted() {
+            let mut rig = Rig::new();
+            rig.app.sessions = sessions(&[(3, 1, "old", SessionStatus::Exited)]);
+            rig.app.selected = Some(Selected::Project(ProjectId(1)));
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.notice_text().contains("it has 1 session."));
+
+            rig.select(3);
+            rig.delete();
+            assert!(!rig.has(3));
+            rig.app.selected = Some(Selected::Project(ProjectId(1)));
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(rig.app.mode, Mode::ConfirmRemove(ProjectId(1)));
+            rig.press(KeyCode::Char('y'));
+            assert!(rig.app.projects.projects.is_empty());
+        }
+
+        #[test]
+        fn exited_with_the_handle_absent_is_removed_without_any_signal() {
+            let mut rig = Rig::new();
+            rig.select(3);
+            rig.delete();
+            assert!(!rig.has(3));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+            assert!(rig.signals.calls().is_empty());
+            assert!(rig.app.stopping.is_empty());
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert!(saved[0].sessions.iter().all(|stored| stored.id != 3));
+            // The counter is kept, so the id is never reused.
+            assert_eq!(saved[0].next_session_id, 4);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn exited_with_a_dead_leftover_is_removed_from_the_host_then_the_list() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(3, 103, true)])]);
+            rig.select(3);
+            rig.delete();
+            assert!(!rig.has(3));
+            assert_eq!(
+                rig.host.calls(),
+                [HostCall::Liveness, HostCall::Remove(handle(3))]
+            );
+            assert!(rig.signals.calls().is_empty());
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn exited_with_a_live_leftover_takes_the_stop_path_then_is_removed() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(3, 103, false)])]);
+            rig.select(3);
+            rig.delete();
+            assert_eq!(rig.signals.calls(), [(103, GroupSignal::Hangup)]);
+            let stopping = rig.app.stopping[&SessionId(3)];
+            assert_eq!(stopping.then, StopThen::Delete);
+            assert_eq!(stopping.phase, StopPhase::Requested);
+            // Nothing is written and nothing is removed until the agent has ended.
+            assert!(rig.has(3));
+            assert!(rig.sink.saved().is_empty());
+
+            rig.host
+                .script_liveness([listing(&[(1, 101, false), (2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(!rig.has(3));
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert_eq!(rig.host.calls().last(), Some(&HostCall::Liveness));
+        }
+
+        #[test]
+        fn running_hangs_up_then_removes_the_record_once_the_agent_has_ended() {
+            let mut rig = Rig::new();
+            rig.delete();
+            assert_eq!(rig.signals.calls(), [(101, GroupSignal::Hangup)]);
+            let stopping = rig.app.stopping[&SessionId(1)];
+            assert_eq!(stopping.then, StopThen::Delete);
+            assert_eq!(stopping.deadline, ms(5000));
+            assert!(rig.has(1));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(!rig.has(1));
+            assert!(rig.has(2));
+            assert!(rig.app.stopping.is_empty());
+            // The agent is gone from the listing, so there is nothing to remove from the host.
+            assert!(
+                !rig.host
+                    .calls()
+                    .iter()
+                    .any(|call| matches!(call, HostCall::Remove(_)))
+            );
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert_eq!(rig.signals.calls().len(), 1);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn a_dead_pane_left_in_the_host_is_removed_before_the_record() {
+            let mut rig = Rig::new();
+            rig.delete();
+            rig.host
+                .script_liveness([listing(&[(1, 101, true), (2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(!rig.has(1));
+            assert_eq!(rig.host.calls().last(), Some(&HostCall::Remove(handle(1))));
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn a_running_agent_that_ignores_the_hangup_is_killed_then_removed() {
+            let mut rig = Rig::new();
+            rig.delete();
+            rig.tick(ms(5000));
+            assert_eq!(
+                rig.signals.calls(),
+                [(101, GroupSignal::Hangup), (101, GroupSignal::Kill)]
+            );
+            assert_eq!(rig.app.stopping[&SessionId(1)].then, StopThen::Delete);
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(6000));
+            assert!(!rig.has(1));
+            assert!(rig.app.stopping.is_empty());
+        }
+
+        #[test]
+        fn selection_moves_to_the_next_visible_row_else_the_previous() {
+            let mut rig = Rig::new();
+            rig.select(1);
+            rig.delete();
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+
+            // The last row: the previous one is selected.
+            let mut rig = Rig::new();
+            rig.select(3);
+            rig.delete();
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+
+            // The only session: the project header.
+            let mut rig = Rig::new();
+            rig.app.sessions = sessions(&[(3, 1, "old", SessionStatus::Exited)]);
+            rig.select(3);
+            rig.delete();
+            assert_eq!(rig.app.selected, Some(Selected::Project(ProjectId(1))));
+        }
+
+        #[test]
+        fn a_selection_moved_away_while_the_agent_ends_is_kept() {
+            let mut rig = Rig::new();
+            rig.delete();
+            rig.select(2);
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(!rig.has(1));
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+        }
+
+        #[test]
+        fn a_kill_that_does_not_end_the_agent_keeps_the_record() {
+            let mut rig = Rig::new();
+            rig.delete();
+            rig.tick(ms(5000));
+            rig.tick(ms(7000));
+            assert!(rig.has(1));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.notice_text(), KILL_FAILED);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn a_failed_hangup_keeps_the_record_with_the_os_text() {
+            let mut rig = Rig::new();
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            rig.delete();
+            assert!(rig.has(1));
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(
+                rig.notice_text(),
+                format!("{KILL_FAILED}\nOperation not permitted")
+            );
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn a_group_that_is_already_gone_counts_as_ended_at_the_next_listing() {
+            let mut rig = Rig::new();
+            rig.signals.push_result(Ok(SignalOutcome::Gone));
+            rig.delete();
+            assert!(rig.has(1));
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(!rig.has(1));
+        }
+
+        #[test]
+        fn a_failed_write_keeps_the_record_and_says_so() {
+            let mut rig = Rig::over(MemorySink::failing(false, "No space left on device"));
+            rig.select(3);
+            rig.delete();
+            assert!(rig.has(3));
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::StateWrite);
+            let location = location();
+            assert_eq!(
+                rig.notice_text(),
+                format!(
+                    "Could not delete \"old\": saved state could not be written to {}. The session was kept and saved state was left unchanged. Free disk space or fix permissions on {}, then press X again.\nNo space left on device",
+                    location.state_file.display(),
+                    location.dir.display(),
+                )
+            );
+        }
+
+        #[test]
+        fn a_failed_write_after_the_agent_ended_shows_it_exited_with_one_notice() {
+            let mut rig = Rig::over(MemorySink::failing(false, "No space left on device"));
+            rig.delete();
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(rig.has(1));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.app.notices.len(), 1);
+            assert!(rig.notice_text().starts_with("Could not delete \"one\""));
+            // Pressing X again takes the Exited path and tries the write again.
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(rig.app.mode, Mode::ConfirmDelete(SessionId(1)));
+        }
+
+        #[test]
+        fn an_unknown_answer_keeps_the_record_and_sends_no_signal() {
+            for id in [1, 3] {
+                let mut rig = Rig::new();
+                rig.host.script_liveness([unknown("timed out after 2s")]);
+                rig.select(id);
+                rig.delete();
+                assert!(rig.has(id));
+                assert!(rig.signals.calls().is_empty());
+                assert!(rig.sink.saved().is_empty());
+                assert!(rig.app.stopping.is_empty());
+                assert_eq!(rig.app.notices.len(), 1);
+                assert_eq!(rig.app.notices[0].kind, NoticeKind::HostQuery);
+                assert!(rig.notice_text().ends_with("timed out after 2s"));
+            }
+        }
+
+        #[test]
+        fn delete_on_a_stopping_row_says_so_and_a_stale_confirmation_changes_nothing() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('S'));
+            rig.press(KeyCode::Char('y'));
+            rig.app.mode = Mode::ConfirmDelete(SessionId(1));
+            let signals = rig.signals.calls();
+            rig.press(KeyCode::Char('y'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.stopping[&SessionId(1)].then, StopThen::MarkExited);
+            assert_eq!(rig.signals.calls(), signals);
+            assert!(rig.has(1));
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(
+                rig.notice_text(),
+                "\"one\" is being stopped; wait until it shows Exited."
+            );
+        }
+
+        #[test]
+        fn a_confirmation_for_a_session_that_is_gone_cancels_quietly() {
+            let mut rig = Rig::new();
+            rig.app.mode = Mode::ConfirmDelete(SessionId(99));
+            rig.press(KeyCode::Char('y'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn quit_during_a_delete_drops_the_stop_and_removes_nothing() {
+            let mut rig = Rig::new();
+            rig.delete();
+            rig.press(KeyCode::Char('q'));
+            assert!(rig.app.should_quit);
+            assert!(rig.app.stopping.is_empty());
+            assert!(rig.has(1));
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn every_key_in_the_confirmation_and_a_big_paste_do_not_crash() {
+            let mut rig = Rig::new();
+            for code in [
+                KeyCode::Char('y'),
+                KeyCode::Char('X'),
+                KeyCode::Tab,
+                KeyCode::BackTab,
+                KeyCode::Backspace,
+                KeyCode::F(5),
+            ] {
+                rig.app.mode = Mode::ConfirmDelete(SessionId(3));
+                rig.press(code);
+                rig.app.should_quit = false;
+            }
+            rig.app.mode = Mode::ConfirmDelete(SessionId(1));
+            rig.app
+                .handle_event(&Event::Paste("x".repeat(1 << 20)), &mut rig.services);
+            assert_eq!(rig.app.mode, Mode::ConfirmDelete(SessionId(1)));
+            let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+            terminal
+                .draw(|frame| render::render(frame, &mut rig.app, &rig.services))
+                .unwrap();
+        }
     }
 }

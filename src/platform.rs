@@ -75,6 +75,7 @@ mod tests {
             home: home.map(Into::into),
             xdg_state_home: xdg.map(Into::into),
             launch_dir: None,
+            agent_env: Vec::new(),
         }
     }
 

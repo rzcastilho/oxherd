@@ -7,6 +7,10 @@ use super::AgentTool;
 pub struct Antigravity;
 
 impl AgentTool for Antigravity {
+    fn id(&self) -> &'static str {
+        "antigravity"
+    }
+
     fn display_name(&self) -> &'static str {
         "Antigravity"
     }

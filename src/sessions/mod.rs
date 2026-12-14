@@ -1,0 +1,465 @@
+//! Sessions: ids, status, and the session list with its pure operations.
+
+pub mod name;
+pub mod stop;
+
+use crate::projects::ProjectId;
+use crate::session_counts::{SessionCounts, StatusCounts};
+use crate::session_host::{AgentState, Handle, Liveness};
+
+/// Stable identifier of a session (data-model.md `Session.id`). Allocated from
+/// [`SessionList::next_id`], never 0, never reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionId(pub u64);
+
+/// The agent tool of a session (data-model.md `Session.tool`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolId {
+    ClaudeCode,
+}
+
+impl ToolId {
+    /// The stored value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude",
+        }
+    }
+
+    pub fn parse(stored: &str) -> Option<Self> {
+        match stored {
+            "claude" => Some(Self::ClaudeCode),
+            _ => None,
+        }
+    }
+
+    /// The name shown to the user.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+        }
+    }
+}
+
+/// Where a session is in its life (data-model.md `Session.status`). Starting, Waiting and Idle
+/// are not produced yet; an unknown status resolves to Working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStatus {
+    Working,
+    Exited,
+}
+
+impl SessionStatus {
+    /// The stored value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Exited => "exited",
+        }
+    }
+
+    pub fn parse(stored: &str) -> Option<Self> {
+        match stored {
+            "working" => Some(Self::Working),
+            "exited" => Some(Self::Exited),
+            _ => None,
+        }
+    }
+}
+
+/// One agent session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    /// `Session.id`: at least 1, unique, never reused.
+    pub id: SessionId,
+    /// `Session.project`: a registered project.
+    pub project: ProjectId,
+    /// `Session.name`: validated by [`name::validate_session_name`]; the typed case is kept.
+    pub name: String,
+    /// `Session.tool`.
+    pub tool: ToolId,
+    /// `Session.isolated`: always `false` in this version.
+    pub isolated: bool,
+    /// `Session.handle`: always `oxherd-<id>`.
+    pub handle: Handle,
+    /// `Session.status`.
+    pub status: SessionStatus,
+    /// `Session.created_at`: seconds since the Unix epoch, from the injected clock.
+    pub created_at: u64,
+}
+
+/// The sessions in order of creation (all projects mixed). Every operation returns a new list;
+/// none mutates, so the caller applies a result only after it is saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionList {
+    pub sessions: Vec<Session>,
+    /// The id the next session gets at least; greater than every id in `sessions`.
+    pub next_id: u64,
+}
+
+impl Default for SessionList {
+    fn default() -> Self {
+        Self {
+            sessions: Vec::new(),
+            next_id: 1,
+        }
+    }
+}
+
+impl SessionList {
+    /// The list with `session` at the end and the counter moved past its id.
+    pub fn with_added(&self, session: Session) -> Self {
+        let mut next = self.clone();
+        next.next_id = next.next_id.max(session.id.0.saturating_add(1));
+        next.sessions.push(session);
+        next
+    }
+
+    /// The list with every change applied at once. A change that would leave Exited is ignored
+    /// (FR-014); so is a change to an unknown id.
+    pub fn with_status(&self, changes: &[(SessionId, SessionStatus)]) -> Self {
+        let mut next = self.clone();
+        for session in &mut next.sessions {
+            if session.status == SessionStatus::Exited {
+                continue;
+            }
+            if let Some((_, status)) = changes.iter().find(|(id, _)| *id == session.id) {
+                session.status = *status;
+            }
+        }
+        next
+    }
+
+    /// The list without session `id`; the others keep their order and `next_id` stays.
+    pub fn without(&self, id: SessionId) -> Self {
+        let mut next = self.clone();
+        next.sessions.retain(|session| session.id != id);
+        next
+    }
+
+    pub fn get(&self, id: SessionId) -> Option<&Session> {
+        self.sessions.iter().find(|session| session.id == id)
+    }
+
+    /// The sessions of `project`, in creation order.
+    pub fn in_project(&self, project: ProjectId) -> impl Iterator<Item = &Session> {
+        self.sessions
+            .iter()
+            .filter(move |session| session.project == project)
+    }
+
+    /// How many sessions, in all projects, are not Exited (the limit, FR-006).
+    pub fn live_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|session| session.status != SessionStatus::Exited)
+            .count()
+    }
+
+    /// Whether `project` has a session that is not Exited (the shared-files warning, FR-007).
+    pub fn has_live_in(&self, project: ProjectId) -> bool {
+        self.in_project(project)
+            .any(|session| session.status != SessionStatus::Exited)
+    }
+
+    /// Every session of `project`, Exited included (the remove gate of 002).
+    pub fn total_in(&self, project: ProjectId) -> usize {
+        self.in_project(project).count()
+    }
+
+    /// The Working sessions the host says have ended (research S-09, S-18): handle absent, pane
+    /// dead, or no server. An `Unknown` answer ends none, and a handle of no record is never
+    /// looked at (FR-029).
+    pub fn ended_by(&self, liveness: &Liveness) -> Vec<SessionId> {
+        self.sessions
+            .iter()
+            .filter(|session| session.status == SessionStatus::Working)
+            .filter(|session| liveness.state_of(&session.handle) == AgentState::Ended)
+            .map(|session| session.id)
+            .collect()
+    }
+
+    /// The smallest id from `next_id` on for which `present` is false (research S-02): a handle
+    /// that already exists in the host is never reused.
+    pub fn first_free_id(&self, present: impl Fn(SessionId) -> bool) -> SessionId {
+        let mut id = self.next_id.max(1);
+        while present(SessionId(id)) {
+            id += 1;
+        }
+        SessionId(id)
+    }
+}
+
+impl SessionCounts for SessionList {
+    fn counts(&self, project: ProjectId) -> StatusCounts {
+        let mut counts = StatusCounts::default();
+        for session in self.in_project(project) {
+            match session.status {
+                SessionStatus::Working => counts.working += 1,
+                SessionStatus::Exited => counts.exited += 1,
+            }
+        }
+        counts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_host::{HostFailure, PaneInfo};
+    use std::collections::BTreeMap;
+
+    const API: ProjectId = ProjectId(1);
+    const NOTES: ProjectId = ProjectId(2);
+
+    fn session(id: u64, project: ProjectId, status: SessionStatus) -> Session {
+        Session {
+            id: SessionId(id),
+            project,
+            name: format!("s{id}"),
+            tool: ToolId::ClaudeCode,
+            isolated: false,
+            handle: Handle::of(SessionId(id)),
+            status,
+            created_at: 1_797_239_287,
+        }
+    }
+
+    fn list(sessions: &[(u64, ProjectId, SessionStatus)]) -> SessionList {
+        sessions
+            .iter()
+            .fold(SessionList::default(), |list, (id, project, status)| {
+                list.with_added(session(*id, *project, *status))
+            })
+    }
+
+    #[test]
+    fn stored_values() {
+        assert_eq!(ToolId::ClaudeCode.as_str(), "claude");
+        assert_eq!(ToolId::parse("claude"), Some(ToolId::ClaudeCode));
+        assert_eq!(ToolId::parse("antigravity"), None);
+        assert_eq!(ToolId::ClaudeCode.display_name(), "Claude Code");
+        assert_eq!(SessionStatus::Working.as_str(), "working");
+        assert_eq!(SessionStatus::Exited.as_str(), "exited");
+        assert_eq!(
+            SessionStatus::parse("working"),
+            Some(SessionStatus::Working)
+        );
+        assert_eq!(SessionStatus::parse("exited"), Some(SessionStatus::Exited));
+        assert_eq!(SessionStatus::parse("idle"), None);
+    }
+
+    #[test]
+    fn a_new_list_is_empty_and_counts_from_one() {
+        let list = SessionList::default();
+        assert!(list.sessions.is_empty());
+        assert_eq!(list.next_id, 1);
+    }
+
+    #[test]
+    fn with_added_appends_and_moves_the_counter_past_the_id() {
+        let list = list(&[(1, API, SessionStatus::Working)]);
+        assert_eq!(list.next_id, 2);
+        let list = list.with_added(session(5, NOTES, SessionStatus::Working));
+        assert_eq!(list.next_id, 6);
+        let ids: Vec<_> = list.sessions.iter().map(|s| s.id.0).collect();
+        assert_eq!(ids, [1, 5]);
+    }
+
+    #[test]
+    fn with_added_never_lowers_the_counter() {
+        let list = SessionList {
+            sessions: Vec::new(),
+            next_id: 10,
+        }
+        .with_added(session(3, API, SessionStatus::Working));
+        assert_eq!(list.next_id, 10);
+    }
+
+    #[test]
+    fn operations_leave_the_original_untouched() {
+        let before = list(&[(1, API, SessionStatus::Working)]);
+        let copy = before.clone();
+        let _ = before.with_added(session(2, API, SessionStatus::Working));
+        let _ = before.with_status(&[(SessionId(1), SessionStatus::Exited)]);
+        let _ = before.without(SessionId(1));
+        assert_eq!(before, copy);
+    }
+
+    #[test]
+    fn with_status_applies_every_change_at_once() {
+        let list = list(&[
+            (1, API, SessionStatus::Working),
+            (2, API, SessionStatus::Working),
+            (3, NOTES, SessionStatus::Working),
+        ]);
+        let next = list.with_status(&[
+            (SessionId(1), SessionStatus::Exited),
+            (SessionId(3), SessionStatus::Exited),
+        ]);
+        let statuses: Vec<_> = next.sessions.iter().map(|s| s.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                SessionStatus::Exited,
+                SessionStatus::Working,
+                SessionStatus::Exited
+            ]
+        );
+    }
+
+    #[test]
+    fn exited_never_returns_to_working() {
+        let list = list(&[(1, API, SessionStatus::Exited)]);
+        let next = list.with_status(&[(SessionId(1), SessionStatus::Working)]);
+        assert_eq!(next, list);
+    }
+
+    #[test]
+    fn with_status_ignores_an_unknown_id() {
+        let list = list(&[(1, API, SessionStatus::Working)]);
+        assert_eq!(
+            list.with_status(&[(SessionId(9), SessionStatus::Exited)]),
+            list
+        );
+    }
+
+    fn pane(id: u64, dead: bool) -> (String, PaneInfo) {
+        (
+            Handle::of(SessionId(id)).as_str().to_string(),
+            PaneInfo { pid: 7, dead },
+        )
+    }
+
+    #[test]
+    fn ended_by_names_working_sessions_whose_handle_is_absent_or_dead() {
+        let list = list(&[
+            (1, API, SessionStatus::Working),
+            (2, API, SessionStatus::Working),
+            (3, API, SessionStatus::Working),
+            (4, API, SessionStatus::Exited),
+        ]);
+        let listing = Liveness::Listing(BTreeMap::from([pane(1, false), pane(3, true)]));
+        assert_eq!(list.ended_by(&listing), [SessionId(2), SessionId(3)]);
+    }
+
+    #[test]
+    fn ended_by_with_no_server_names_every_working_session() {
+        let list = list(&[
+            (1, API, SessionStatus::Working),
+            (2, API, SessionStatus::Exited),
+        ]);
+        assert_eq!(list.ended_by(&Liveness::NoServer), [SessionId(1)]);
+    }
+
+    #[test]
+    fn ended_by_an_unknown_answer_names_none() {
+        let list = list(&[(1, API, SessionStatus::Working)]);
+        let unknown = Liveness::Unknown(HostFailure {
+            what: "list".to_string(),
+            detail: "timed out after 2s".to_string(),
+        });
+        assert!(list.ended_by(&unknown).is_empty());
+    }
+
+    #[test]
+    fn ended_by_ignores_listed_handles_without_a_record() {
+        let list = list(&[(1, API, SessionStatus::Working)]);
+        let listing = Liveness::Listing(BTreeMap::from([pane(1, false), pane(9, true)]));
+        assert!(list.ended_by(&listing).is_empty());
+    }
+
+    #[test]
+    fn without_removes_one_record_and_keeps_the_counter() {
+        let list = list(&[
+            (1, API, SessionStatus::Working),
+            (2, API, SessionStatus::Exited),
+        ]);
+        let next = list.without(SessionId(2));
+        let ids: Vec<_> = next.sessions.iter().map(|s| s.id.0).collect();
+        assert_eq!(ids, [1]);
+        assert_eq!(next.next_id, 3);
+        assert_eq!(list.without(SessionId(9)), list);
+    }
+
+    #[test]
+    fn in_project_keeps_creation_order() {
+        let list = list(&[
+            (1, API, SessionStatus::Working),
+            (2, NOTES, SessionStatus::Working),
+            (3, API, SessionStatus::Exited),
+        ]);
+        let ids: Vec<_> = list.in_project(API).map(|s| s.id.0).collect();
+        assert_eq!(ids, [1, 3]);
+        assert_eq!(list.in_project(ProjectId(9)).count(), 0);
+    }
+
+    #[test]
+    fn live_count_spans_projects_and_skips_exited() {
+        let list = list(&[
+            (1, API, SessionStatus::Working),
+            (2, NOTES, SessionStatus::Working),
+            (3, API, SessionStatus::Exited),
+        ]);
+        assert_eq!(list.live_count(), 2);
+        assert_eq!(SessionList::default().live_count(), 0);
+    }
+
+    #[test]
+    fn has_live_in_is_per_project() {
+        let list = list(&[
+            (1, API, SessionStatus::Working),
+            (2, NOTES, SessionStatus::Exited),
+        ]);
+        assert!(list.has_live_in(API));
+        assert!(!list.has_live_in(NOTES));
+        assert!(!list.has_live_in(ProjectId(9)));
+    }
+
+    #[test]
+    fn total_in_counts_exited_too() {
+        let list = list(&[
+            (1, API, SessionStatus::Working),
+            (2, API, SessionStatus::Exited),
+            (3, NOTES, SessionStatus::Exited),
+        ]);
+        assert_eq!(list.total_in(API), 2);
+        assert_eq!(list.total_in(NOTES), 1);
+        assert_eq!(list.total_in(ProjectId(9)), 0);
+    }
+
+    #[test]
+    fn counts_fill_working_and_exited_and_leave_the_rest_zero() {
+        let list = list(&[
+            (1, API, SessionStatus::Working),
+            (2, API, SessionStatus::Working),
+            (3, API, SessionStatus::Exited),
+            (4, NOTES, SessionStatus::Working),
+        ]);
+        assert_eq!(
+            list.counts(API),
+            StatusCounts {
+                starting: 0,
+                working: 2,
+                waiting: 0,
+                idle: 0,
+                exited: 1,
+            }
+        );
+        assert_eq!(list.counts(NOTES).working, 1);
+        assert_eq!(list.counts(ProjectId(9)), StatusCounts::default());
+    }
+
+    #[test]
+    fn first_free_id_starts_at_the_counter_and_skips_present_handles() {
+        let list = SessionList {
+            sessions: Vec::new(),
+            next_id: 3,
+        };
+        assert_eq!(list.first_free_id(|_| false), SessionId(3));
+        assert_eq!(
+            list.first_free_id(|id| matches!(id.0, 3 | 4 | 6)),
+            SessionId(5)
+        );
+    }
+}

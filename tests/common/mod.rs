@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Debug;
 use std::fs;
@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 use oxherd::launch::{FixedTerminalProbe, LaunchDeps, LaunchEnv, Launched, run_launch};
 use oxherd::platform::{Os, state_dir_for};
 use oxherd::projects::ProjectId;
-use oxherd::session_counts::{SessionCounts, StatusCounts};
+use oxherd::session_host::Handle;
+use oxherd::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use oxherd::ui::render::render;
-use oxherd::ui::{App, Services};
+use oxherd::ui::{App, Selected, Services};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -435,9 +436,9 @@ struct StateProject<'a> {
     folded: bool,
 }
 
-/// A version-2 `state.json` in the format of contracts/state-store.md: pretty, trailing newline.
-/// Each project is `(id, name, path, repository, folded)`.
-pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
+/// A version-2 `state.json` (no session fields): what an earlier build wrote. Pretty, trailing
+/// newline. Each project is `(id, name, path, repository, folded)`.
+pub fn state_json_v2(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
     let file = StateFile {
         version: 2,
         next_project_id,
@@ -457,6 +458,12 @@ pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool
     text
 }
 
+/// A version-3 `state.json` with no sessions, as this build writes it for projects alone.
+/// Each project is `(id, name, path, repository, folded)`.
+pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
+    state_json_v3(next_project_id, projects, 1, &[])
+}
+
 /// The state directory the binary resolves for `env`; the launch environment sets no `XDG_STATE_HOME`.
 pub fn state_dir(env: &TempEnv) -> PathBuf {
     let launch_env = LaunchEnv {
@@ -464,6 +471,7 @@ pub fn state_dir(env: &TempEnv) -> PathBuf {
         home: Some(env.home_value()),
         xdg_state_home: None,
         launch_dir: None,
+        agent_env: Vec::new(),
     };
     state_dir_for(Os::current(), &launch_env).unwrap()
 }
@@ -586,6 +594,11 @@ pub fn launch_env(env: &TempEnv, launch_dir: &Path) -> LaunchEnv {
         home: Some(env.home_value()),
         xdg_state_home: None,
         launch_dir: Some(launch_dir.to_path_buf()),
+        // What an agent inherits: enough for a fake `claude` script to find its tools.
+        agent_env: vec![
+            (OsString::from("PATH"), env.path_value()),
+            (OsString::from("HOME"), env.home_value()),
+        ],
     }
 }
 
@@ -624,13 +637,29 @@ pub fn restart(env: &TempEnv, launched: Launched) -> Launched {
     launch_in_process(env, &launch_dir)
 }
 
-/// Session counts from a table; a project that is not in it has no sessions.
-#[derive(Debug, Clone, Default)]
-pub struct FakeCounts(pub HashMap<ProjectId, StatusCounts>);
+/// `working` Working sessions of project `project`, named `session-1`, `session-2`, …, with the
+/// handles and ids a saved state would hold.
+pub fn working_sessions(project: u64, working: u64) -> SessionList {
+    (1..=working).fold(SessionList::default(), |list, id| {
+        list.with_added(Session {
+            id: SessionId(id),
+            project: ProjectId(project),
+            name: format!("session-{id}"),
+            tool: ToolId::ClaudeCode,
+            isolated: false,
+            handle: Handle::of(SessionId(id)),
+            status: SessionStatus::Working,
+            created_at: 1_797_239_287,
+        })
+    })
+}
 
-impl SessionCounts for FakeCounts {
-    fn counts(&self, project: ProjectId) -> StatusCounts {
-        self.0.get(&project).copied().unwrap_or_default()
+/// The index in `app.projects` of the selected header; `None` when nothing or a session is
+/// selected.
+pub fn selected_index(app: &App) -> Option<usize> {
+    match app.selected? {
+        Selected::Project(id) => app.projects.index_of(id),
+        Selected::Session(_) => None,
     }
 }
 
@@ -689,4 +718,377 @@ pub fn screen(width: usize, lines: &[&str]) -> Vec<String> {
             format!("{line}{}", " ".repeat(missing))
         })
         .collect()
+}
+
+// ---- session host helpers (003) ----
+
+/// Single-quotes `text` for `/bin/sh`.
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// A throwaway tmux server on socket `oxherd-t-<pid>-<n>`. On drop, also on panic, it kills the
+/// process group of every pane (a fake agent that ignores hang-up cannot outlive a failed test),
+/// then the server, then asserts the socket is gone. In-process tests use [`HostGuard::new`]
+/// and pass [`HostGuard::socket`] as `LaunchDeps.socket_name`; binary tests use
+/// [`HostGuard::with_tmux_tmpdir`] and run the binary with `TMUX_TMPDIR` set to
+/// [`HostGuard::tmux_tmpdir`].
+pub struct HostGuard {
+    socket: String,
+    tmux_tmpdir: Option<TempDir>,
+    /// Every pane pid this guard has listed; each is a process group leader. The no-residue check
+    /// covers exactly these, so it cannot be changed by processes of other tests or other hosts.
+    recorded: Mutex<BTreeSet<i32>>,
+}
+
+impl HostGuard {
+    fn next_socket() -> String {
+        let n = SERVER_COUNTER.fetch_add(1, Ordering::SeqCst);
+        format!("oxherd-t-{}-{}", std::process::id(), n)
+    }
+
+    /// A guard on the default tmux socket directory.
+    pub fn new() -> Self {
+        Self {
+            socket: Self::next_socket(),
+            tmux_tmpdir: None,
+            recorded: Mutex::default(),
+        }
+    }
+
+    /// A guard that owns a per-test `TMUX_TMPDIR`.
+    pub fn with_tmux_tmpdir() -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("oxherd-guard-")
+            .tempdir()
+            .unwrap();
+        Self {
+            socket: Self::next_socket(),
+            tmux_tmpdir: Some(dir),
+            recorded: Mutex::default(),
+        }
+    }
+
+    /// A guard for the built binary, which uses the socket `oxherd` (its default): the guard owns a
+    /// per-test `TMUX_TMPDIR` and addresses that socket in it.
+    pub fn for_binary() -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("oxherd-guard-")
+            .tempdir()
+            .unwrap();
+        Self {
+            socket: "oxherd".to_string(),
+            tmux_tmpdir: Some(dir),
+            recorded: Mutex::default(),
+        }
+    }
+
+    pub fn socket(&self) -> &str {
+        &self.socket
+    }
+
+    /// The `TMUX_TMPDIR` this guard owns, when it owns one.
+    pub fn tmux_tmpdir(&self) -> Option<&Path> {
+        self.tmux_tmpdir.as_ref().map(TempDir::path)
+    }
+
+    /// Where tmux creates the socket file.
+    pub fn socket_path(&self) -> PathBuf {
+        let base = match self.tmux_tmpdir() {
+            Some(dir) => dir.to_path_buf(),
+            None => {
+                std::env::var_os("TMUX_TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
+            }
+        };
+        base.join(format!("tmux-{}", rustix::process::getuid().as_raw()))
+            .join(&self.socket)
+    }
+
+    fn tmux_output(&self, args: &[&str]) -> std::process::Output {
+        let mut command = Command::new(real_tmux());
+        command.env_remove("TMUX");
+        if let Some(dir) = self.tmux_tmpdir() {
+            command.env("TMUX_TMPDIR", dir);
+        }
+        command
+            .arg("-L")
+            .arg(&self.socket)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    /// Runs `tmux -L <socket> <args>` and returns stdout; panics on a non-zero exit.
+    pub fn tmux(&self, args: &[&str]) -> String {
+        let output = self.tmux_output(args);
+        assert!(
+            output.status.success(),
+            "tmux {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// The pid of every pane of every session on this server; empty when there is no server.
+    /// Each pid is recorded for the no-residue check when the guard drops.
+    pub fn pane_pids(&self) -> Vec<i32> {
+        let output = self.tmux_output(&["list-panes", "-a", "-F", "#{pane_pid}"]);
+        if !output.status.success() {
+            return Vec::new();
+        }
+        let pids: Vec<i32> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect();
+        self.recorded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(pids.iter().copied().filter(|pid| *pid > 1));
+        pids
+    }
+
+    /// Every pane pid this guard has listed so far.
+    pub fn recorded_pids(&self) -> Vec<i32> {
+        self.recorded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect()
+    }
+}
+
+/// Whether no process of group `pid` exists any more (`ESRCH`).
+pub fn process_group_gone(pid: i32) -> bool {
+    match rustix::process::Pid::from_raw(pid) {
+        Some(pid) => matches!(
+            rustix::process::test_kill_process_group(pid),
+            Err(rustix::io::Errno::SRCH)
+        ),
+        None => false,
+    }
+}
+
+/// Waits for every process group of `pids` to be gone. Only the given pids are looked at: a
+/// host-wide scan (`pgrep`) would see the fake agents of tests running in parallel threads.
+pub fn wait_for_groups_gone(pids: &[i32]) {
+    for pid in pids {
+        wait_until(&format!("process group {pid} to be gone"), || {
+            process_group_gone(*pid)
+        });
+    }
+}
+
+impl Default for HostGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for HostGuard {
+    fn drop(&mut self) {
+        // Lists the panes, which records them; a pane that ended earlier was recorded when listed.
+        for raw in self.pane_pids() {
+            // Pid 0 and 1 would signal the caller's group or every process.
+            if raw <= 1 {
+                continue;
+            }
+            let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+                continue;
+            };
+            match rustix::process::kill_process_group(pid, rustix::process::Signal::KILL) {
+                Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+                Err(error) => eprintln!("HostGuard: kill of process group {raw} failed: {error}"),
+            }
+        }
+        let _ = self.tmux_output(&["kill-server"]);
+        let socket = self.socket_path();
+        // tmux leaves the socket file behind when its server exits, so "gone" means no server
+        // answers on it; the stale file is then removed here and must be gone afterwards.
+        let deadline = Instant::now() + LIVENESS_DEADLINE;
+        while self.tmux_output(&["list-sessions"]).status.success() && Instant::now() < deadline {
+            thread::sleep(POLL_INTERVAL);
+        }
+        let server_gone = !self.tmux_output(&["list-sessions"]).status.success();
+        let removed = match fs::remove_file(&socket) {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        // A second panic while unwinding aborts the test binary and hides the first failure.
+        if !thread::panicking() {
+            assert!(server_gone, "a server still answers on socket {socket:?}");
+            assert!(
+                removed && !socket.exists(),
+                "socket {socket:?} could not be removed"
+            );
+            wait_for_groups_gone(&self.recorded_pids());
+        }
+    }
+}
+
+/// A temp `PATH` directory named `oxherd-fake-agent-*` holding a fake `claude`, so the
+/// residue check (`pgrep -f oxherd-fake-agent`) sees every shell running one.
+pub struct FakeAgentDir {
+    dir: TempDir,
+}
+
+/// Keeps the script shell alive until it is signalled, whatever the signal disposition.
+const SLEEP_LOOP: &str = "while :; do sleep 1; done\n";
+
+impl FakeAgentDir {
+    pub fn new() -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("oxherd-fake-agent-")
+            .tempdir()
+            .unwrap();
+        Self { dir }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Value for `PATH`: this directory only.
+    pub fn path_value(&self) -> OsString {
+        self.path().as_os_str().to_owned()
+    }
+
+    pub fn claude(&self) -> PathBuf {
+        self.path().join("claude")
+    }
+
+    fn write_claude(&self, body: &str) -> PathBuf {
+        let path = self.claude();
+        serialized(|| {
+            fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        });
+        path
+    }
+
+    /// Runs until it is killed; ends on hang-up.
+    pub fn fake_agent_sleep(&self) -> PathBuf {
+        self.write_claude(SLEEP_LOOP)
+    }
+
+    /// Exits at once with status 0.
+    pub fn fake_agent_exit(&self) -> PathBuf {
+        self.write_claude("exit 0\n")
+    }
+
+    /// Ignores hang-up, so only `SIGKILL` ends it (research S-10).
+    pub fn fake_agent_ignore_hup(&self) -> PathBuf {
+        self.write_claude(&format!("trap '' HUP\n{SLEEP_LOOP}"))
+    }
+
+    /// Ignores hang-up like [`FakeAgentDir::fake_agent_ignore_hup`], and creates `ready` once it
+    /// does, so a test never sends the hang-up before the trap is in place.
+    pub fn fake_agent_ignore_hup_ready(&self, ready: &Path) -> PathBuf {
+        let ready = sh_quote(&ready.to_string_lossy());
+        self.write_claude(&format!("trap '' HUP\n: > {ready}\n{SLEEP_LOOP}"))
+    }
+
+    /// Records every byte it receives, `Ctrl+C` included, into `out`.
+    pub fn fake_agent_record(&self, out: &Path) -> PathBuf {
+        let out = sh_quote(&out.to_string_lossy());
+        self.write_claude(&format!("OUT={out}\nstty raw -echo\nexec cat > \"$OUT\"\n"))
+    }
+
+    /// Writes its environment to `out`, then sleeps.
+    pub fn fake_agent_env(&self, out: &Path) -> PathBuf {
+        let out = sh_quote(&out.to_string_lossy());
+        self.write_claude(&format!("env > {out}\n{SLEEP_LOOP}"))
+    }
+
+    /// Writes its working directory to `out`, then sleeps.
+    pub fn fake_agent_pwd(&self, out: &Path) -> PathBuf {
+        let out = sh_quote(&out.to_string_lossy());
+        self.write_claude(&format!("pwd > {out}\n{SLEEP_LOOP}"))
+    }
+}
+
+impl Default for FakeAgentDir {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Serialize)]
+struct StateFileV3<'a> {
+    version: u32,
+    next_project_id: u64,
+    projects: Vec<StateProject<'a>>,
+    next_session_id: u64,
+    sessions: Vec<StateSession<'a>>,
+}
+
+#[derive(Serialize)]
+struct StateSession<'a> {
+    id: u64,
+    project_id: u64,
+    name: &'a str,
+    tool: &'a str,
+    isolated: bool,
+    handle: String,
+    status: &'a str,
+    created_at: u64,
+}
+
+/// A version-3 `state.json` in the format of contracts/state-store.md: pretty, trailing newline.
+/// Each project is `(id, name, path, repository, folded)`; each session is
+/// `(id, project_id, name, status)` with tool `claude`, `isolated` false, handle `oxherd-<id>`
+/// and `created_at` `1797239287 + id`.
+pub fn state_json_v3(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[(u64, u64, &str, &str)],
+) -> String {
+    let file = StateFileV3 {
+        version: 3,
+        next_project_id,
+        projects: projects
+            .iter()
+            .map(|&(id, name, path, repository, folded)| StateProject {
+                id,
+                name,
+                path,
+                repository,
+                folded,
+            })
+            .collect(),
+        next_session_id,
+        sessions: sessions
+            .iter()
+            .map(|&(id, project_id, name, status)| StateSession {
+                id,
+                project_id,
+                name,
+                tool: "claude",
+                isolated: false,
+                handle: format!("oxherd-{id}"),
+                status,
+                created_at: 1_797_239_287 + id,
+            })
+            .collect(),
+    };
+    let mut text = serde_json::to_string_pretty(&file).unwrap();
+    text.push('\n');
+    text
+}
+
+/// Seeds a v3 `state.json` holding `projects` and `sessions` (shapes as in [`state_json_v3`]);
+/// both counters are one past the largest id.
+pub fn seed_sessions(
+    env: &TempEnv,
+    projects: &[(u64, &str, &str, bool, bool)],
+    sessions: &[(u64, u64, &str, &str)],
+) {
+    let next_project = projects.iter().map(|row| row.0).max().unwrap_or(0) + 1;
+    let next_session = sessions.iter().map(|row| row.0).max().unwrap_or(0) + 1;
+    seed_state(
+        env,
+        &state_json_v3(next_project, projects, next_session, sessions),
+    );
 }

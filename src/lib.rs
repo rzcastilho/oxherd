@@ -10,5 +10,6 @@ pub mod projects;
 pub mod search_path;
 pub mod session_counts;
 pub mod session_host;
+pub mod sessions;
 pub mod store;
 pub mod ui;

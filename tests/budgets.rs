@@ -5,21 +5,31 @@
 mod common;
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{Duration, Instant};
 
+use oxherd::adapters::ToolLookup;
+use oxherd::clock::SystemClock;
+use oxherd::launch::{FixedTerminalProbe, LaunchDeps, Launched, run_launch};
+use oxherd::process::{StdForegroundRunner, StdPollTimer, StdProcessRunner, SystemSignals};
 use oxherd::projects::probe::StdDirProbe;
-use oxherd::session_counts::NoSessions;
+use oxherd::session_host::TmuxGateway;
+use oxherd::sessions::stop::SessionTiming;
 use oxherd::store::{FileSink, StateLocation};
-use oxherd::ui::{App, PathContext, Services, run};
+use oxherd::ui::{App, EventSource, NoticeKind, PathContext, Services, run};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use common::{
-    SCREEN_40X7, SESSION, TempEnv, TmuxTestServer, env_with_both_tools, key, launch_in_process,
-    press, render_lines, seed_state, start_oxherd, state_json, wait_for_exit_file, wait_for_screen,
-    wait_until_observed,
+    FakeAgentDir, HostGuard, SCREEN_40X7, SESSION, TempEnv, TmuxTestServer, canonical,
+    env_with_both_tools, key, launch_env, launch_in_process, press, real_tmux, render_lines,
+    seed_sessions, seed_state, serialized, start_oxherd, state_json, wait_for_exit_file,
+    wait_for_screen, wait_until_observed,
 };
 
 /// SC-001: the interactive screen shows the hint within 1 s of the pane being spawned.
@@ -49,10 +59,25 @@ fn q_sets_quit_within_100_milliseconds() {
         sink: Box::new(FileSink::new(StateLocation::new(
             state_dir.path().to_path_buf(),
         ))),
-        counts: Box::new(NoSessions),
         dirs: Box::new(StdDirProbe),
         paths: PathContext::default(),
         location: StateLocation::new(state_dir.path().to_path_buf()),
+        host: Box::new(TmuxGateway::new(
+            Box::new(StdProcessRunner::new()),
+            Box::new(StdForegroundRunner),
+            PathBuf::from("tmux"),
+            "oxherd-t-budget-unused".to_string(),
+            Vec::new(),
+            Duration::from_secs(2),
+        )),
+        signals: Box::new(SystemSignals),
+        tools: ToolLookup::for_sessions(None),
+        timer: Box::<StdPollTimer>::default(),
+        clock: Box::new(SystemClock),
+        timing: SessionTiming::default(),
+        limit: 10,
+        agent_env_names: Vec::new(),
+        terminal_size: || (80, 24),
     };
     let mut events = VecDeque::from([Event::Key(KeyEvent::new_with_kind(
         KeyCode::Char('q'),
@@ -269,4 +294,202 @@ fn rename_with_50_projects_stays_within_100_milliseconds_per_event() {
     let slowest = slowest_event(&env, &events);
 
     assert!(slowest < Duration::from_millis(100), "took {slowest:?}");
+}
+
+// ---- SC-009: ten sessions ----
+
+/// How many sessions the budgets below run with: the limit of M-S-LIMIT.
+const TEN: u64 = 10;
+
+/// One project `api` with ten Working sessions whose agents are `sleep` panes in a real throwaway
+/// tmux host. Declare it before the [`Launched`] taken from it: fields drop in order, so the
+/// launch goes first, then the guard (which kills every agent), then the directories.
+struct TenSessions {
+    guard: HostGuard,
+    agents: FakeAgentDir,
+    env: TempEnv,
+}
+
+impl TenSessions {
+    fn new() -> Self {
+        let env = TempEnv::new();
+        let agents = FakeAgentDir::new();
+        agents.fake_agent_sleep();
+        let guard = HostGuard::new();
+        let project = canonical(&{
+            let dir = env.home().join("api");
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        });
+        let names: Vec<String> = (1..=TEN).map(|id| format!("session-{id}")).collect();
+        let sessions: Vec<(u64, u64, &str, &str)> = (1..=TEN)
+            .zip(&names)
+            .map(|(id, name)| (id, 1, name.as_str(), "working"))
+            .collect();
+        seed_sessions(
+            &env,
+            &[(1, "api", project.to_str().unwrap(), false, false)],
+            &sessions,
+        );
+        for id in 1..=TEN {
+            guard.tmux(&[
+                "new-session",
+                "-d",
+                "-s",
+                &format!("oxherd-{id}"),
+                "sleep",
+                "300",
+            ]);
+        }
+        Self { guard, agents, env }
+    }
+
+    /// `PATH` of the launch: the fake agents, the directory holding tmux, then the system ones.
+    fn path(&self) -> OsString {
+        let mut dirs = vec![self.agents.path().to_path_buf()];
+        dirs.extend(real_tmux().parent().map(Path::to_path_buf));
+        dirs.extend([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+        std::env::join_paths(dirs).unwrap()
+    }
+
+    /// `run_launch` in this process on this host, timed from inside the spawn lock so a wait for
+    /// another test thread is not counted.
+    fn launch(&self) -> (Launched, Instant) {
+        let mut env = launch_env(&self.env, &self.env.home());
+        env.path = Some(self.path());
+        // tmux prints the tabs of its listing as `_` to a client with no UTF-8 locale.
+        env.agent_env = vec![
+            (OsString::from("PATH"), self.path()),
+            (OsString::from("HOME"), self.env.home_value()),
+            (OsString::from("LANG"), OsString::from("C.UTF-8")),
+        ];
+        let deps = LaunchDeps {
+            terminal: Box::new(FixedTerminalProbe::INTERACTIVE),
+            socket_name: self.guard.socket().to_string(),
+            ..LaunchDeps::default()
+        };
+        let (launched, started) = serialized(|| {
+            let started = Instant::now();
+            (run_launch(&env, &deps), started)
+        });
+        let launched = launched.unwrap();
+        // The budgets are for a healthy host: a failed liveness query would leave the sessions
+        // unpolled and the measurements meaningless.
+        let notices: Vec<_> = launched
+            .app
+            .notices
+            .iter()
+            .filter(|notice| notice.kind != NoticeKind::MissingTools)
+            .collect();
+        assert!(notices.is_empty(), "{notices:?}");
+        (launched, started)
+    }
+}
+
+/// SC-009: with ten sessions the launch, up to and including the first draw, takes under 1 s.
+#[test]
+fn ten_sessions_launch_is_interactive_within_one_second() {
+    let rig = TenSessions::new();
+
+    let (mut launched, started) = rig.launch();
+    let rows = render_lines(&mut launched.app, &launched.services, 110, 14);
+    let elapsed = started.elapsed();
+
+    assert!(
+        rows.iter().any(|row| row.contains("session-10")),
+        "{rows:?}"
+    );
+    assert!(elapsed <= Duration::from_secs(1), "took {elapsed:?}");
+}
+
+/// SC-009: with ten sessions each key is handled and drawn in under 100 ms: navigation over every
+/// row and back, and a fold and unfold with their fsynced write.
+#[test]
+fn ten_sessions_key_feedback_within_100ms() {
+    let rig = TenSessions::new();
+    let (mut launched, _) = rig.launch();
+    let down = press(KeyCode::Down, KeyModifiers::NONE);
+    let up = press(KeyCode::Up, KeyModifiers::NONE);
+    let events: Vec<Event> = std::iter::repeat_n(down, TEN as usize)
+        .chain(std::iter::repeat_n(up, TEN as usize))
+        .chain([key('f'), key('f')])
+        .collect();
+
+    let mut slowest = Duration::ZERO;
+    for event in &events {
+        let started = Instant::now();
+        launched.app.handle_event(event, &mut launched.services);
+        render_lines(&mut launched.app, &launched.services, 110, 14);
+        slowest = slowest.max(started.elapsed());
+    }
+
+    assert!(slowest < Duration::from_millis(100), "took {slowest:?}");
+}
+
+/// An event source with no events: it waits out each timeout as the terminal would, then ends the
+/// run with a `q` once `window` has passed.
+struct IdleFor {
+    until: Instant,
+}
+
+impl EventSource for IdleFor {
+    fn next(&mut self, timeout: Option<Duration>) -> io::Result<Option<Event>> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(Some(key('q')));
+        }
+        thread::sleep(timeout.map_or(left, |timeout| timeout.min(left)));
+        Ok(None)
+    }
+}
+
+/// `utime + stime` in clock ticks of the calling thread. Tests of this binary run in parallel
+/// threads of one process, so `/proc/self/stat` would count their work too; the thread's own file
+/// has the same format and counts only this test's loop.
+#[cfg(target_os = "linux")]
+fn thread_cpu_ticks() -> u64 {
+    let stat = fs::read_to_string("/proc/thread-self/stat").unwrap();
+    let rest: Vec<&str> = stat[stat.rfind(')').unwrap() + 1..]
+        .split_whitespace()
+        .collect();
+    rest[11].parse::<u64>().unwrap() + rest[12].parse::<u64>().unwrap()
+}
+
+/// SC-009: with ten Working sessions, the run loop idling for 5 s (draws and host polls included)
+/// uses under 2% of one core.
+#[cfg(target_os = "linux")]
+#[test]
+fn ten_sessions_idle_cpu_under_two_percent() {
+    let rig = TenSessions::new();
+    let (mut launched, _) = rig.launch();
+    let mut terminal = Terminal::new(TestBackend::new(110, 14)).unwrap();
+    let window = Duration::from_secs(5);
+    let mut events = IdleFor {
+        until: Instant::now() + window,
+    };
+
+    let cpu_before = thread_cpu_ticks();
+    let started = Instant::now();
+    run(
+        &mut launched.app,
+        &mut launched.services,
+        &mut events,
+        &mut terminal,
+    )
+    .unwrap();
+    let elapsed_ticks = started.elapsed().as_secs_f64() * clock_ticks_per_second();
+    let cpu_used = (thread_cpu_ticks() - cpu_before) as f64;
+
+    assert!(launched.app.should_quit);
+    assert!(
+        cpu_used < elapsed_ticks * 0.02,
+        "used {cpu_used} ticks of {elapsed_ticks:.0}"
+    );
+}
+
+/// The idle CPU reading needs `/proc`.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn ten_sessions_idle_cpu_under_two_percent() {
+    eprintln!("skipped: process CPU time is read from /proc, which exists on Linux only");
 }

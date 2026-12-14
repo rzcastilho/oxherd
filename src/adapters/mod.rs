@@ -3,7 +3,7 @@
 pub mod antigravity;
 pub mod claude_code;
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
 use std::path::PathBuf;
 
@@ -14,6 +14,8 @@ use self::claude_code::ClaudeCode;
 
 /// What oxherd knows about one agent tool. Later slices add launch, readiness and status.
 pub trait AgentTool: Debug {
+    /// The value stored in saved state for sessions of this tool.
+    fn id(&self) -> &'static str;
     /// The name shown to the user.
     fn display_name(&self) -> &'static str;
     /// The executable looked up on `PATH`.
@@ -22,6 +24,9 @@ pub trait AgentTool: Debug {
 
 /// Every tool oxherd supports, in the order notices name them.
 pub const SUPPORTED_TOOLS: &[&dyn AgentTool] = &[&ClaudeCode, &Antigravity];
+
+/// The tools a session can be started with in this version.
+pub const SESSION_TOOLS: &[&dyn AgentTool] = &[&ClaudeCode];
 
 /// Whether one tool is installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +49,43 @@ pub fn detect(tools: &[&dyn AgentTool], path: Option<&OsStr>) -> Vec<ToolPresenc
         .collect()
 }
 
+/// Looks the session tools up on `PATH`. Nothing is cached: every call searches again, so a tool
+/// installed or removed while oxherd runs is seen at once (FR-002).
+#[derive(Debug, Clone)]
+pub struct ToolLookup {
+    tools: &'static [&'static dyn AgentTool],
+    path: Option<OsString>,
+}
+
+impl ToolLookup {
+    pub fn new(tools: &'static [&'static dyn AgentTool], path: Option<OsString>) -> Self {
+        Self { tools, path }
+    }
+
+    /// The session tools with the `PATH` value of the process.
+    pub fn for_sessions(path: Option<OsString>) -> Self {
+        Self::new(SESSION_TOOLS, path)
+    }
+
+    /// Every tool, in order, with the executable found now (or `None`).
+    pub fn lookup(&self) -> Vec<ToolPresence> {
+        detect(self.tools, self.path.as_deref())
+    }
+
+    /// Only the installed tools, in order.
+    pub fn installed(&self) -> Vec<ToolPresence> {
+        self.lookup()
+            .into_iter()
+            .filter(|presence| presence.found.is_some())
+            .collect()
+    }
+
+    /// The command names of every tool, for messages that say what was looked for.
+    pub fn commands(&self) -> Vec<&'static str> {
+        self.tools.iter().map(|tool| tool.command()).collect()
+    }
+}
+
 /// A tool with caller-chosen names, for tests.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
@@ -64,6 +106,10 @@ impl FakeTool {
 
 #[cfg(test)]
 impl AgentTool for FakeTool {
+    fn id(&self) -> &'static str {
+        self.command
+    }
+
     fn display_name(&self) -> &'static str {
         self.display_name
     }
@@ -174,6 +220,55 @@ mod tests {
     fn an_unset_path_finds_nothing() {
         let tools: [&dyn AgentTool; 1] = [&CLAUDE];
         assert_eq!(detect(&tools, None)[0].found, None);
+    }
+
+    const FAKE_SESSION_TOOLS: &[&dyn AgentTool] = &[&CLAUDE];
+
+    fn lookup_in(dir: &Path) -> ToolLookup {
+        ToolLookup::new(FAKE_SESSION_TOOLS, Some(dir.as_os_str().to_owned()))
+    }
+
+    #[test]
+    fn ids_are_the_stored_tool_values() {
+        assert_eq!(ClaudeCode.id(), "claude");
+        assert_eq!(Antigravity.id(), "antigravity");
+    }
+
+    #[test]
+    fn session_tools_are_claude_code_only() {
+        let ids: Vec<_> = SESSION_TOOLS.iter().map(|tool| tool.id()).collect();
+        assert_eq!(ids, ["claude"]);
+    }
+
+    #[test]
+    fn a_lookup_finds_an_installed_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        install(tmp.path(), "claude", 0o755);
+        let installed = lookup_in(tmp.path()).installed();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].found, Some(tmp.path().join("claude")));
+    }
+
+    #[test]
+    fn a_lookup_searches_again_on_every_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        install(tmp.path(), "claude", 0o755);
+        let lookup = lookup_in(tmp.path());
+        assert_eq!(lookup.installed().len(), 1);
+        fs::remove_file(tmp.path().join("claude")).unwrap();
+        assert!(lookup.installed().is_empty());
+        install(tmp.path(), "claude", 0o755);
+        assert_eq!(lookup.installed().len(), 1);
+    }
+
+    #[test]
+    fn a_lookup_with_no_installed_tool_is_empty_but_still_lists_what_it_looked_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lookup = lookup_in(tmp.path());
+        assert!(lookup.installed().is_empty());
+        assert_eq!(lookup.lookup().len(), 1);
+        assert_eq!(lookup.commands(), ["claude"]);
+        assert!(ToolLookup::for_sessions(None).installed().is_empty());
     }
 
     #[test]

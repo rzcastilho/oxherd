@@ -7,6 +7,10 @@ use super::AgentTool;
 pub struct ClaudeCode;
 
 impl AgentTool for ClaudeCode {
+    fn id(&self) -> &'static str {
+        "claude"
+    }
+
     fn display_name(&self) -> &'static str {
         "Claude Code"
     }

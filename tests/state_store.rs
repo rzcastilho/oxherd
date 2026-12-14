@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -40,6 +41,7 @@ impl Fixture {
             home: Some(env.home_value()),
             xdg_state_home: None,
             launch_dir: None,
+            agent_env: Vec::new(),
         };
         let dir = if cfg!(target_os = "macos") {
             env.home().join("Library/Application Support/oxherd")
@@ -91,12 +93,17 @@ impl Fixture {
     }
 }
 
-/// The version-2 default of contracts/state-store.md, byte for byte.
-const DEFAULT_TEXT: &str =
-    "{\n  \"version\": 2,\n  \"next_project_id\": 1,\n  \"projects\": []\n}\n";
+/// The version-3 default of contracts/state-store.md, byte for byte.
+const DEFAULT_TEXT: &str = "{\n  \"version\": 3,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": []\n}\n";
 
 fn default_state() -> serde_json::Value {
-    serde_json::json!({"version": 2, "next_project_id": 1, "projects": []})
+    serde_json::json!({
+        "version": 3,
+        "next_project_id": 1,
+        "projects": [],
+        "next_session_id": 1,
+        "sessions": []
+    })
 }
 
 fn parsed(path: &std::path::Path) -> serde_json::Value {
@@ -111,7 +118,7 @@ fn first_launch_creates_a_private_directory_and_the_default_state() {
 
     assert_eq!(fixture.mode(&fixture.dir), 0o700);
     assert_eq!(fixture.mode(&fixture.state_file()), 0o600);
-    // No credentials, prompts or tokens: the version and an empty project list (FR-016).
+    // No credentials, prompts or tokens: the version and empty lists (FR-016).
     assert_eq!(parsed(&fixture.state_file()), default_state());
     assert_eq!(
         fs::read_to_string(fixture.state_file()).unwrap(),
@@ -300,7 +307,7 @@ fn an_existing_damaged_copy_is_never_overwritten() {
 
 #[test]
 fn a_state_from_a_newer_version_stops_launch_and_is_left_alone() {
-    for bytes in [&b"{\"version\":3}"[..], &b"{\"version\":99,\"x\":1}"[..]] {
+    for bytes in [&b"{\"version\":4}"[..], &b"{\"version\":99,\"x\":1}"[..]] {
         let fixture = Fixture::new();
         fixture.create_dir();
         fs::write(fixture.state_file(), bytes).unwrap();
@@ -311,15 +318,15 @@ fn a_state_from_a_newer_version_stops_launch_and_is_left_alone() {
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found, supported: 2 }
-                    if *path == fixture.state_file() && [3, 99].contains(found)
+                LaunchError::StateFromNewerVersion { path, found, supported: 3 }
+                    if *path == fixture.state_file() && [4, 99].contains(found)
             ),
             "{err:?}"
         );
         assert!(
             err.user_message()
                 .render()
-                .contains("this build supports 2)"),
+                .contains("this build supports 3)"),
             "{err:?}"
         );
         // Bytes and names unchanged: no damaged copy, no temp file. Step 3 may add the lock
@@ -406,7 +413,7 @@ fn a_version_1_file_loads_without_notice_and_is_never_rewritten() {
 fn a_valid_version_2_file_with_projects_loads_and_is_not_rewritten() {
     let fixture = Fixture::new();
     fixture.create_dir();
-    let text = common::state_json(
+    let text = common::state_json_v2(
         3,
         &[
             (1, "api", "/home/dev/code/api", true, false),
@@ -439,22 +446,22 @@ fn every_broken_version_2_rule_is_damaged_with_its_exact_reason() {
     let cases: Vec<(&str, String, String)> = vec![
         (
             "next_project_id 0",
-            common::state_json(0, &[]),
+            common::state_json_v2(0, &[]),
             "\"next_project_id\" is 0".to_string(),
         ),
         (
             "id 0",
-            common::state_json(2, &[(0, "api", "/tmp/x/api", true, false)]),
+            common::state_json_v2(2, &[(0, "api", "/tmp/x/api", true, false)]),
             "projects[0]: \"id\" is 0".to_string(),
         ),
         (
             "id not below next_project_id",
-            common::state_json(3, &[(5, "api", "/tmp/x/api", true, false)]),
+            common::state_json_v2(3, &[(5, "api", "/tmp/x/api", true, false)]),
             "projects[0]: \"id\" 5 is not below \"next_project_id\" 3".to_string(),
         ),
         (
             "duplicate id",
-            common::state_json(
+            common::state_json_v2(
                 3,
                 &[
                     (1, "api", "/tmp/x/api", true, false),
@@ -465,12 +472,12 @@ fn every_broken_version_2_rule_is_damaged_with_its_exact_reason() {
         ),
         (
             "relative path",
-            common::state_json(2, &[(1, "api", "rel/api", true, false)]),
+            common::state_json_v2(2, &[(1, "api", "rel/api", true, false)]),
             "projects[0]: \"path\" is not absolute: rel/api".to_string(),
         ),
         (
             "duplicate path by case",
-            common::state_json(
+            common::state_json_v2(
                 3,
                 &[
                     (1, "api", "/tmp/x/api", true, false),
@@ -481,22 +488,22 @@ fn every_broken_version_2_rule_is_damaged_with_its_exact_reason() {
         ),
         (
             "empty name",
-            common::state_json(2, &[(1, "", "/tmp/x/api", true, false)]),
+            common::state_json_v2(2, &[(1, "", "/tmp/x/api", true, false)]),
             "projects[0]: \"name\" is empty".to_string(),
         ),
         (
             "control character in name",
-            common::state_json(2, &[(1, "a\u{0}b", "/tmp/x/api", true, false)]),
+            common::state_json_v2(2, &[(1, "a\u{0}b", "/tmp/x/api", true, false)]),
             "projects[0]: \"name\" contains control characters".to_string(),
         ),
         (
             "long name",
-            common::state_json(2, &[(1, &long_name, "/tmp/x/api", true, false)]),
+            common::state_json_v2(2, &[(1, &long_name, "/tmp/x/api", true, false)]),
             "projects[0]: \"name\" is longer than 255 characters".to_string(),
         ),
         (
             "padded name",
-            common::state_json(2, &[(1, " api ", "/tmp/x/api", true, false)]),
+            common::state_json_v2(2, &[(1, " api ", "/tmp/x/api", true, false)]),
             "projects[0]: \"name\" has surrounding whitespace".to_string(),
         ),
     ];
@@ -545,6 +552,285 @@ fn a_version_2_body_that_does_not_deserialize_is_damaged() {
         "{:?}",
         launched.app.notices[0].lines
     );
+}
+
+#[test]
+fn v2_file_loads_with_zero_sessions_and_is_not_rewritten() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    let text = common::state_json_v2(2, &[(1, "api", "/home/dev/code/api", true, false)]);
+    fs::write(fixture.state_file(), &text).unwrap();
+    let modified = fs::metadata(fixture.state_file())
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let launched = fixture.launch_ok();
+
+    assert!(launched.app.notices.is_empty());
+    assert!(launched.app.sessions.sessions.is_empty());
+    assert_eq!(launched.app.sessions.next_id, 1);
+    assert_eq!(launched.app.projects.projects.len(), 1);
+    assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), text);
+    assert_eq!(
+        fs::metadata(fixture.state_file())
+            .unwrap()
+            .modified()
+            .unwrap(),
+        modified
+    );
+    assert!(!fixture.damaged_path("").exists());
+}
+
+#[test]
+fn v1_file_loads_with_zero_sessions_and_is_not_rewritten() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    let bytes = b"{\"version\":1}";
+    fs::write(fixture.state_file(), bytes).unwrap();
+
+    let launched = fixture.launch_ok();
+
+    assert!(launched.app.notices.is_empty());
+    assert!(launched.app.sessions.sessions.is_empty());
+    assert_eq!(launched.app.sessions.next_id, 1);
+    assert_eq!(fs::read(fixture.state_file()).unwrap(), bytes);
+}
+
+#[test]
+fn a_valid_version_3_file_with_sessions_loads_and_is_not_rewritten() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    // Both records are Exited: a Working record is checked against the session host at launch
+    // (step 5b) and written back when its agent is gone, which `tests/sessions.rs` covers.
+    let text = common::state_json_v3(
+        2,
+        &[(1, "api", "/home/dev/code/api", true, false)],
+        3,
+        &[(1, 1, "fix-login", "exited"), (2, 1, "session-1", "exited")],
+    );
+    fs::write(fixture.state_file(), &text).unwrap();
+
+    let launched = fixture.launch_ok();
+
+    assert!(launched.app.notices.is_empty());
+    let sessions = &launched.app.sessions;
+    assert_eq!(sessions.next_id, 3);
+    assert_eq!(sessions.sessions.len(), 2);
+    assert_eq!(sessions.sessions[1].name, "session-1");
+    assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), text);
+    assert!(!fixture.damaged_path("").exists());
+}
+
+/// One session row of `state_json_v3` over the one project of `broken_session_cases`.
+const API_ROW: (u64, &str, &str, bool, bool) = (1, "api", "/tmp/x/api", true, false);
+
+#[test]
+fn every_broken_version_3_rule_is_damaged_with_its_exact_reason() {
+    let long_name = "x".repeat(41);
+    let v3 = |next: u64, sessions: &[(u64, u64, &str, &str)]| {
+        common::state_json_v3(2, &[API_ROW], next, sessions)
+    };
+    // `(label, file text, reason)`; the cases that need a field the builder fixes are edited
+    // from a valid text.
+    let valid = v3(2, &[(1, 1, "a", "working")]);
+    let edited = |from: &str, to: &str| {
+        assert!(valid.contains(from), "{from}");
+        valid.replacen(from, to, 1)
+    };
+    let cases: Vec<(&str, String, String)> = vec![
+        (
+            "next_session_id 0",
+            v3(0, &[]),
+            "\"next_session_id\" is 0".to_string(),
+        ),
+        (
+            "id 0",
+            v3(2, &[(0, 1, "a", "working")]),
+            "sessions[0]: \"id\" is 0".to_string(),
+        ),
+        (
+            "id not below the counter",
+            v3(3, &[(5, 1, "a", "working")]),
+            "sessions[0]: \"id\" 5 is not below \"next_session_id\" 3".to_string(),
+        ),
+        (
+            "duplicate id",
+            valid
+                .replace(
+                    "  ]\n}",
+                    "  ,{\"id\":1,\"project_id\":1,\"name\":\"b\",\"tool\":\"claude\",\"isolated\":false,\"handle\":\"oxherd-1\",\"status\":\"working\",\"created_at\":1}]\n}",
+                ),
+            "sessions[1]: \"id\" 1 is used twice".to_string(),
+        ),
+        (
+            "unknown project",
+            v3(2, &[(1, 9, "a", "working")]),
+            "sessions[0]: \"project_id\" 9 is not a registered project".to_string(),
+        ),
+        (
+            "empty name",
+            v3(2, &[(1, 1, "", "working")]),
+            "sessions[0]: \"name\" is invalid: Name is required.".to_string(),
+        ),
+        (
+            "long name",
+            v3(2, &[(1, 1, &long_name, "working")]),
+            "sessions[0]: \"name\" is invalid: Name must be at most 40 characters.".to_string(),
+        ),
+        (
+            "name characters",
+            v3(2, &[(1, 1, "a b", "working")]),
+            "sessions[0]: \"name\" is invalid: Name may contain only letters, digits, and hyphens."
+                .to_string(),
+        ),
+        (
+            "name first character",
+            v3(2, &[(1, 1, "-a", "working")]),
+            "sessions[0]: \"name\" is invalid: Name must start with a letter or a digit."
+                .to_string(),
+        ),
+        (
+            "duplicate name by case",
+            v3(3, &[(1, 1, "Fix", "working"), (2, 1, "fix", "exited")]),
+            "sessions[1]: \"name\" \"fix\" is used twice in project 1 (names ignore letter case)"
+                .to_string(),
+        ),
+        (
+            "tool",
+            edited("\"tool\": \"claude\"", "\"tool\": \"antigravity\""),
+            "sessions[0]: \"tool\" \"antigravity\" is not a supported tool".to_string(),
+        ),
+        (
+            "isolated",
+            edited("\"isolated\": false", "\"isolated\": true"),
+            "sessions[0]: \"isolated\" is true, which this version does not support".to_string(),
+        ),
+        (
+            "handle",
+            edited("\"handle\": \"oxherd-1\"", "\"handle\": \"oxherd-01\""),
+            "sessions[0]: \"handle\" \"oxherd-01\" is not \"oxherd-1\"".to_string(),
+        ),
+        (
+            "status",
+            v3(2, &[(1, 1, "a", "idle")]),
+            "sessions[0]: \"status\" \"idle\" is not \"working\" or \"exited\"".to_string(),
+        ),
+    ];
+
+    for (label, text, reason) in cases {
+        let fixture = Fixture::new();
+        fixture.create_dir();
+        fs::write(fixture.state_file(), &text).unwrap();
+
+        let launched = fixture.launch_ok();
+
+        assert_eq!(
+            fs::read_to_string(fixture.damaged_path("")).unwrap(),
+            text,
+            "{label}: the damaged copy holds the original bytes"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.state_file()).unwrap(),
+            DEFAULT_TEXT,
+            "{label}"
+        );
+        let notices = &launched.app.notices;
+        assert_eq!(notices.len(), 1, "{label}: {notices:?}");
+        assert_eq!(notices[0].kind, NoticeKind::DamagedState, "{label}");
+        assert!(
+            notices[0].lines[1..].contains(&reason),
+            "{label}: {:?} should contain {reason:?}",
+            notices[0].lines
+        );
+        assert!(launched.app.sessions.sessions.is_empty(), "{label}");
+    }
+}
+
+#[test]
+fn a_version_3_body_that_does_not_deserialize_is_damaged_with_the_serde_error() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    let text = "{\"version\":3,\"next_project_id\":1,\"projects\":[],\"sessions\":[]}";
+    fs::write(fixture.state_file(), text).unwrap();
+
+    let launched = fixture.launch_ok();
+
+    assert_eq!(fs::read_to_string(fixture.damaged_path("")).unwrap(), text);
+    assert!(
+        launched.app.notices[0].lines[1].starts_with("missing field `next_session_id`"),
+        "{:?}",
+        launched.app.notices[0].lines
+    );
+}
+
+#[test]
+fn a_session_write_leaves_a_private_file_with_the_sessions_in_the_exact_format() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    let seed = common::state_json_v3(
+        2,
+        &[(1, "api", "/tmp/x/api", true, false)],
+        3,
+        &[
+            (1, 1, "fix-login", "exited"),
+            (2, 1, "session-1", "working"),
+        ],
+    );
+    fs::write(fixture.state_file(), &seed).unwrap();
+    fs::set_permissions(fixture.state_file(), fs::Permissions::from_mode(0o640)).unwrap();
+    let mut launched = fixture.launch_ok();
+
+    // Folding is a write of both lists: the sessions are carried unchanged.
+    send(&mut launched, common::key('f'));
+
+    let expected = common::state_json_v3(
+        2,
+        &[(1, "api", "/tmp/x/api", true, true)],
+        3,
+        &[
+            (1, 1, "fix-login", "exited"),
+            (2, 1, "session-1", "working"),
+        ],
+    );
+    assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), expected);
+    assert_eq!(fixture.mode(&fixture.state_file()), 0o600);
+    assert_eq!(fixture.mode(&fixture.dir), 0o700);
+    assert!(!fixture.dir.join("state.json.tmp").exists());
+}
+
+#[test]
+fn a_sentinel_environment_value_never_appears_in_saved_state() {
+    const SENTINEL: &str = "oxherd-sentinel-4f1c9b7e";
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    let seed = common::state_json_v3(
+        2,
+        &[(1, "api", "/tmp/x/api", true, false)],
+        2,
+        &[(1, 1, "session-1", "working")],
+    );
+    fs::write(fixture.state_file(), seed).unwrap();
+    let launch_env = LaunchEnv {
+        agent_env: vec![(OsString::from("OXHERD_SENTINEL"), OsString::from(SENTINEL))],
+        ..fixture.launch_env.clone()
+    };
+    let mut launched = common::serialized(|| run_launch(&launch_env, &fixture.deps())).unwrap();
+
+    // Writes of both lists: a fold and an unfold.
+    send(&mut launched, common::key('f'));
+    send(&mut launched, common::key('f'));
+
+    let after = fs::read_to_string(fixture.state_file()).unwrap();
+    assert!(after.contains("session-1"), "the write happened");
+    for entry in fs::read_dir(&fixture.dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+            assert!(!text.contains(SENTINEL), "{path:?}");
+            assert!(!text.contains("OXHERD_SENTINEL"), "{path:?}");
+        }
+    }
 }
 
 // ---- files written by the project operations ----
