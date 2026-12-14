@@ -90,6 +90,7 @@ mod tests {
     use super::*;
     use crate::projects::ProjectList;
     use crate::sessions::SessionList;
+    use crate::settings::Settings;
     use crate::store::{LoadOutcome, load};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -110,7 +111,7 @@ mod tests {
         let list = ProjectList::default()
             .with_added("/tmp/x/api", true)
             .unwrap();
-        SavedState::from((&list, &SessionList::default()))
+        SavedState::from((&list, &SessionList::default(), &Settings::default()))
     }
 
     fn pretty(state: &SavedState) -> Vec<u8> {

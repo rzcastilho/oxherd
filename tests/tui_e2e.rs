@@ -218,7 +218,7 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
 }
 
 #[test]
-fn the_state_file_exists_with_version_5_before_quitting() {
+fn the_state_file_exists_with_version_6_before_quitting() {
     let env = env_with_both_tools();
     let server = TmuxTestServer::new(&env);
     start_oxherd(&env, &server, 40, 7);
@@ -230,11 +230,12 @@ fn the_state_file_exists_with_version_5_before_quitting() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 5,
+            "version": 6,
             "next_project_id": 1,
             "projects": [],
             "next_session_id": 1,
-            "sessions": []
+            "sessions": [],
+            "settings": { "bell_enabled": true }
         })
     );
     assert!(!exit_file(&env).exists());
@@ -627,6 +628,65 @@ fn attach_sends_every_key_but_detach_and_returns() {
     assert_eq!(run.server.display(SESSION, "#{alternate_on}"), "1");
     assert!(run.agent_runs(1));
     assert!(!exit_file(&run.env).exists());
+}
+
+/// `utime + stime` of a process, in clock ticks, from `/proc/<pid>/stat` (the fields count after
+/// the last `)`, as the command name may hold spaces and parentheses).
+#[cfg(target_os = "linux")]
+fn cpu_ticks(pid: u32) -> u64 {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let rest: Vec<&str> = stat[stat.rfind(')').unwrap() + 1..]
+        .split_whitespace()
+        .collect();
+    rest[11].parse::<u64>().unwrap() + rest[12].parse::<u64>().unwrap()
+}
+
+/// `getconf CLK_TCK`, the unit of `utime` and `stime`.
+#[cfg(target_os = "linux")]
+fn clock_ticks_per_second() -> f64 {
+    let output = std::process::Command::new("getconf")
+        .arg("CLK_TCK")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// The attached loop observes every half second and sleeps in between: over a 2 s window the
+/// manager uses under 2% of one core.
+#[cfg(target_os = "linux")]
+#[test]
+fn attached_idle_cpu_under_two_percent() {
+    let run = AttachRun::new(&[("api", "api")]);
+    run.agents.fake_agent_sleep();
+    run.start(120, 12, &[]);
+    run.wait_for_text("the project list", "Starting 0");
+    run.create_session("session-1");
+    run.attach("Ctrl+] Detach  session-1 · api");
+    let pane_pid: u32 = run.server.display(SESSION, "#{pane_pid}").parse().unwrap();
+    let manager = oxherd_pid(pane_pid).expect("the manager process");
+
+    let cpu_before = cpu_ticks(manager);
+    let window_start = Instant::now();
+    std::thread::sleep(Duration::from_secs(2));
+    let elapsed_ticks = window_start.elapsed().as_secs_f64() * clock_ticks_per_second();
+    let cpu_used = (cpu_ticks(manager) - cpu_before) as f64;
+
+    assert!(
+        cpu_used < elapsed_ticks * 0.02,
+        "used {cpu_used} ticks of {elapsed_ticks:.0}"
+    );
+    let detach = run.detach();
+    assert!(detach <= ATTACH_BUDGET, "detach took {detach:?}");
+}
+
+/// The attached CPU reading needs `/proc`.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn attached_idle_cpu_under_two_percent() {
+    eprintln!("skipped: process CPU time is read from /proc, which exists on Linux only");
 }
 
 #[test]

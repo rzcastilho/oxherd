@@ -93,16 +93,17 @@ impl Fixture {
     }
 }
 
-/// The version-5 default of contracts/state-store.md, byte for byte.
-const DEFAULT_TEXT: &str = "{\n  \"version\": 5,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": []\n}\n";
+/// The version-6 default of contracts/state-store.md, byte for byte.
+const DEFAULT_TEXT: &str = "{\n  \"version\": 6,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"bell_enabled\": true\n  }\n}\n";
 
 fn default_state() -> serde_json::Value {
     serde_json::json!({
-        "version": 5,
+        "version": 6,
         "next_project_id": 1,
         "projects": [],
         "next_session_id": 1,
-        "sessions": []
+        "sessions": [],
+        "settings": { "bell_enabled": true }
     })
 }
 
@@ -307,7 +308,7 @@ fn an_existing_damaged_copy_is_never_overwritten() {
 
 #[test]
 fn a_state_from_a_newer_version_stops_launch_and_is_left_alone() {
-    for bytes in [&b"{\"version\":6}"[..], &b"{\"version\":99,\"x\":1}"[..]] {
+    for bytes in [&b"{\"version\":7}"[..], &b"{\"version\":99,\"x\":1}"[..]] {
         let fixture = Fixture::new();
         fixture.create_dir();
         fs::write(fixture.state_file(), bytes).unwrap();
@@ -318,15 +319,15 @@ fn a_state_from_a_newer_version_stops_launch_and_is_left_alone() {
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found, supported: 5 }
-                    if *path == fixture.state_file() && [6, 99].contains(found)
+                LaunchError::StateFromNewerVersion { path, found, supported: 6 }
+                    if *path == fixture.state_file() && [7, 99].contains(found)
             ),
             "{err:?}"
         );
         assert!(
             err.user_message()
                 .render()
-                .contains("this build supports 5)"),
+                .contains("this build supports 6)"),
             "{err:?}"
         );
         // Bytes and names unchanged: no damaged copy, no temp file. Step 3 may add the lock
@@ -785,7 +786,7 @@ fn a_session_write_leaves_a_private_file_with_the_sessions_in_the_exact_format()
     // Folding is a write of both lists: the sessions are carried unchanged.
     send(&mut launched, common::key('f'));
 
-    let expected = common::state_json_v5(
+    let expected = common::state_json_v6(
         2,
         &[(1, "api", "/tmp/x/api", true, true)],
         3,
@@ -793,6 +794,7 @@ fn a_session_write_leaves_a_private_file_with_the_sessions_in_the_exact_format()
             (1, 1, "fix-login", "exited", None, None),
             (2, 1, "session-1", "working", None, None),
         ],
+        true,
     );
     assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), expected);
     assert_eq!(fixture.mode(&fixture.state_file()), 0o600);
@@ -1010,7 +1012,7 @@ fn v3_file_loads_with_zero_isolated_sessions_and_is_not_rewritten() {
     send(&mut launched, common::key('f'));
     assert_eq!(
         fs::read_to_string(fixture.state_file()).unwrap(),
-        common::state_json_v5(
+        common::state_json_v6(
             2,
             &[(1, "api", "/home/dev/code/api", true, true)],
             3,
@@ -1018,6 +1020,7 @@ fn v3_file_loads_with_zero_isolated_sessions_and_is_not_rewritten() {
                 (1, 1, "fix-login", "exited", None, None),
                 (2, 1, "notes", "exited", None, None)
             ],
+            true
         )
     );
 }
@@ -1052,7 +1055,7 @@ fn a_valid_version_4_file_round_trips_an_isolated_session() {
     let written = fs::read_to_string(fixture.state_file()).unwrap();
     assert_eq!(
         written,
-        common::state_json_v5(
+        common::state_json_v6(
             2,
             &[(1, "api", "/home/dev/code/api", true, true)],
             3,
@@ -1067,6 +1070,7 @@ fn a_valid_version_4_file_round_trips_an_isolated_session() {
                     Some(workspace_row("fix-login"))
                 ),
             ],
+            true
         )
     );
     // Nothing derived from git or the screen is ever written (FR-025).
@@ -1081,30 +1085,6 @@ fn a_valid_version_4_file_round_trips_an_isolated_session() {
     }
     assert_eq!(fixture.mode(&fixture.state_file()), 0o600);
     assert_eq!(fixture.mode(&fixture.dir), 0o700);
-}
-
-#[test]
-fn a_version_6_file_is_newer_with_supported_5_and_left_untouched() {
-    let fixture = Fixture::new();
-    fixture.create_dir();
-    let bytes = b"{\"version\":6,\"next_project_id\":1}";
-    fs::write(fixture.state_file(), bytes).unwrap();
-
-    let err = fixture.launch().unwrap_err();
-
-    assert!(
-        matches!(
-            &err,
-            LaunchError::StateFromNewerVersion {
-                found: 6,
-                supported: 5,
-                ..
-            }
-        ),
-        "{err:?}"
-    );
-    assert_eq!(fs::read(fixture.state_file()).unwrap(), bytes);
-    assert!(!fixture.damaged_path("").exists());
 }
 
 #[test]
@@ -1205,18 +1185,19 @@ fn v5_text(sessions: &[(u64, &str, &str, Option<u64>)]) -> String {
     common::state_json_v5(2, &[V4_API], next, &rows)
 }
 
-/// The version-5 text a fold of `V4_API` writes over sessions that are all non-isolated.
+/// The version-6 text a fold of `V4_API` writes over sessions that are all non-isolated.
 fn v5_text_folded(sessions: &[(u64, &str, &str, Option<u64>)]) -> String {
     let next = sessions.iter().map(|row| row.0).max().unwrap_or(0) + 1;
     let rows: Vec<_> = sessions
         .iter()
         .map(|(id, name, status, since)| (*id, 1, *name, *status, *since, None))
         .collect();
-    common::state_json_v5(
+    common::state_json_v6(
         2,
         &[(1, "api", "/home/dev/code/api", true, true)],
         next,
         &rows,
+        true,
     )
 }
 
@@ -1395,4 +1376,258 @@ fn v5_status_since_round_trips_including_null() {
         fs::read_to_string(fixture.state_file()).unwrap(),
         v5_text_folded(&rows)
     );
+}
+
+// ---- version 6: the attention-bell setting ----
+
+/// Every version from 1 to 5, each valid by its own rules, as `(label, text)`.
+fn old_versions() -> Vec<(&'static str, String)> {
+    vec![
+        ("v1", "{\"version\":1}".to_string()),
+        ("v2", common::state_json_v2(2, &[V4_API])),
+        (
+            "v3",
+            common::state_json_v3(2, &[V4_API], 2, &[(1, 1, "a", "exited")]),
+        ),
+        ("v4", v4_text(&[(1, "a", "exited", None)])),
+        ("v5", v5_text(&[(1, "a", "exited", Some(1_797_239_300))])),
+    ]
+}
+
+#[test]
+fn v1_to_v5_load_with_bell_on() {
+    for (label, text) in old_versions() {
+        let fixture = Fixture::new();
+        fixture.create_dir();
+        fs::write(fixture.state_file(), &text).unwrap();
+
+        let LoadOutcome::Valid(state) = store::load(&fixture.state_file()) else {
+            panic!("{label}: not Valid");
+        };
+        assert!(state.settings.bell_enabled, "{label}");
+
+        let launched = fixture.launch_ok();
+
+        assert!(launched.app.settings.bell_enabled, "{label}");
+        assert!(launched.app.notices.is_empty(), "{label}");
+        assert_eq!(
+            fs::read_to_string(fixture.state_file()).unwrap(),
+            text,
+            "{label}: not rewritten at load"
+        );
+    }
+}
+
+#[test]
+fn v6_round_trips_both_values() {
+    for bell_enabled in [true, false] {
+        let fixture = Fixture::new();
+        fixture.create_dir();
+        let text = common::state_json_v6(2, &[V4_API], 1, &[], bell_enabled);
+        fs::write(fixture.state_file(), &text).unwrap();
+
+        let launched = fixture.launch_ok();
+
+        assert_eq!(launched.app.settings.bell_enabled, bell_enabled);
+        assert!(launched.app.notices.is_empty());
+        assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), text);
+    }
+}
+
+#[test]
+fn v6_missing_settings_is_damaged() {
+    let text = common::state_json_with_raw_settings(6, None);
+    assert!(!text.contains("settings"));
+    assert_damaged_with(&text, "missing field `settings`");
+}
+
+#[test]
+fn v6_bad_bell_enabled_is_damaged() {
+    use serde_json::json;
+    let cases = [
+        ("absent", json!({}), "missing field `bell_enabled`"),
+        (
+            "string",
+            json!({ "bell_enabled": "yes" }),
+            "invalid type: string \"yes\", expected a boolean",
+        ),
+        (
+            "number",
+            json!({ "bell_enabled": 1 }),
+            "invalid type: integer `1`, expected a boolean",
+        ),
+        (
+            "null",
+            json!({ "bell_enabled": null }),
+            "invalid type: null, expected a boolean",
+        ),
+        (
+            "settings is not an object",
+            json!(true),
+            "invalid type: boolean `true`, expected struct StoredSettings",
+        ),
+    ];
+    for (label, settings, reason) in cases {
+        let text = common::state_json_with_raw_settings(6, Some(settings));
+        let fixture = Fixture::new();
+        fixture.create_dir();
+        fs::write(fixture.state_file(), &text).unwrap();
+
+        let launched = fixture.launch_ok();
+
+        assert_eq!(
+            fs::read_to_string(fixture.damaged_path("")).unwrap(),
+            text,
+            "{label}: copy kept aside"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.state_file()).unwrap(),
+            DEFAULT_TEXT,
+            "{label}: defaults loaded"
+        );
+        assert!(launched.app.settings.bell_enabled, "{label}");
+        let notices = &launched.app.notices;
+        assert_eq!(notices.len(), 1, "{label}: {notices:?}");
+        assert_eq!(notices[0].kind, NoticeKind::DamagedState, "{label}");
+        assert!(
+            notices[0].lines[1..]
+                .iter()
+                .any(|line| line.starts_with(reason)),
+            "{label}: {:?} should start with {reason:?}",
+            notices[0].lines
+        );
+    }
+}
+
+#[test]
+fn v6_unknown_settings_fields_are_ignored_and_not_written_back() {
+    let env = TempEnv::new();
+    let api = env.home().join("api");
+    fs::create_dir_all(&api).unwrap();
+    let api_path = common::canonical(&api).to_str().unwrap().to_string();
+    common::seed_state(
+        &env,
+        &common::state_json_with_raw_settings(
+            6,
+            Some(serde_json::json!({ "bell_enabled": false, "volume": 3 })),
+        ),
+    );
+    let mut launched = common::launch_in_process(&env, &env.home());
+
+    assert!(launched.app.notices.is_empty());
+    assert!(!launched.app.settings.bell_enabled);
+    add(&mut launched, &api_path);
+
+    assert_state_on_disk(
+        &env,
+        &common::state_json_v6(2, &[(1, "api", &api_path, false, false)], 1, &[], false),
+        "add",
+    );
+}
+
+#[test]
+fn writes_keep_the_loaded_bell_setting() {
+    let env = TempEnv::new();
+    let api = env.home().join("api");
+    let notes = env.home().join("notes");
+    fs::create_dir_all(&api).unwrap();
+    fs::create_dir_all(&notes).unwrap();
+    let api_path = common::canonical(&api).to_str().unwrap().to_string();
+    let notes_path = common::canonical(&notes).to_str().unwrap().to_string();
+    common::seed_state(&env, &common::state_json_v6(1, &[], 1, &[], false));
+    let mut launched = common::launch_in_process(&env, &env.home());
+    assert!(!launched.app.settings.bell_enabled);
+    let both = |notes_name: &str, notes_folded: bool| {
+        common::state_json_v6(
+            3,
+            &[
+                (1, "api", &api_path, false, false),
+                (2, notes_name, &notes_path, false, notes_folded),
+            ],
+            1,
+            &[],
+            false,
+        )
+    };
+
+    add(&mut launched, &api_path);
+    add(&mut launched, &notes_path);
+    assert_state_on_disk(&env, &both("notes", false), "add");
+
+    send(&mut launched, common::key('f'));
+    assert_state_on_disk(&env, &both("notes", true), "fold");
+
+    send(&mut launched, common::key('r'));
+    for _ in 0.."notes".len() {
+        send(
+            &mut launched,
+            common::press(KeyCode::Backspace, KeyModifiers::NONE),
+        );
+    }
+    for c in "memo".chars() {
+        send(&mut launched, common::key(c));
+    }
+    send(
+        &mut launched,
+        common::press(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    assert_state_on_disk(&env, &both("memo", true), "rename");
+
+    send(&mut launched, common::key('X'));
+    send(&mut launched, common::key('y'));
+    assert_state_on_disk(
+        &env,
+        &common::state_json_v6(3, &[(1, "api", &api_path, false, false)], 1, &[], false),
+        "remove",
+    );
+}
+
+#[test]
+fn version_7_is_newer() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    let bytes =
+        common::state_json_v6(1, &[], 1, &[], true).replacen("\"version\": 6", "\"version\": 7", 1);
+    fs::write(fixture.state_file(), &bytes).unwrap();
+
+    let err = fixture.launch().unwrap_err();
+
+    assert!(
+        matches!(
+            &err,
+            LaunchError::StateFromNewerVersion {
+                found: 7,
+                supported: 6,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(
+        err.user_message()
+            .render()
+            .contains("this build supports 6)")
+    );
+    assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), bytes);
+    assert!(!fixture.damaged_path("").exists());
+}
+
+#[test]
+fn written_state_has_only_bell_enabled_in_settings() {
+    let fixture = Fixture::new();
+
+    let mut launched = fixture.launch_ok();
+    send(&mut launched, common::key('f'));
+
+    for text in [
+        DEFAULT_TEXT.to_string(),
+        fs::read_to_string(fixture.state_file()).unwrap(),
+    ] {
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let settings = value["settings"].as_object().unwrap();
+        assert_eq!(settings.keys().collect::<Vec<_>>(), ["bell_enabled"]);
+        assert_eq!(settings["bell_enabled"], true);
+        // The bell leaves nothing else behind: no last-bell time, interval, or attach state.
+        assert_eq!(text.matches("bell").count(), 1, "{text}");
+    }
 }

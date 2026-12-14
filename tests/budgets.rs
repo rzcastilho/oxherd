@@ -18,8 +18,10 @@ use oxherd::launch::{FixedTerminalProbe, LaunchDeps, Launched, run_launch};
 use oxherd::process::{StdForegroundRunner, StdPollTimer, StdProcessRunner, SystemSignals};
 use oxherd::projects::probe::StdDirProbe;
 use oxherd::session_host::TmuxGateway;
+use oxherd::sessions::SessionId;
 use oxherd::sessions::stop::SessionTiming;
 use oxherd::store::{FileSink, StateLocation};
+use oxherd::ui::terminal::RecordingBell;
 use oxherd::ui::{App, EventSource, NoticeKind, PathContext, Services, run};
 use oxherd::workspace::GitWorkspaces;
 use ratatui::Terminal;
@@ -81,6 +83,7 @@ fn q_sets_quit_within_100_milliseconds() {
         agent_env_names: Vec::new(),
         terminal_size: || (80, 24),
         adapter: oxherd::sessions::ToolId::adapter,
+        bell: Box::<RecordingBell>::default(),
     };
     let mut events = VecDeque::from([Event::Key(KeyEvent::new_with_kind(
         KeyCode::Char('q'),
@@ -500,22 +503,44 @@ fn ten_sessions_key_feedback_within_100ms() {
     assert!(slowest < Duration::from_millis(100), "took {slowest:?}");
 }
 
-/// SC-001, FR-004 (constitution Technology Stack budget clause): from replacing the screen of a
-/// real throwaway tmux agent to the row showing the new status takes at most 2 s, for Idle,
-/// Working, and Waiting.
+/// SC-001, FR-004, SC-010 (constitution Technology Stack budget clause): from replacing the screen
+/// of a real throwaway tmux agent to the row showing the new status takes at most 2 s, for Idle,
+/// Working, and Waiting, and a Working → Idle or Waiting change has sounded its one bell by the
+/// time the row shows it.
 #[test]
 fn status_change_visible_within_two_seconds() {
     let rig = SessionRig::with_screens(1);
     let (mut launched, _) = rig.launch();
+    let bell = RecordingBell::default();
+    launched.services.bell = Box::new(bell.clone());
+    // No interval, so the count below does not depend on how far apart the rows appear.
+    launched.services.timing.coalesce = Duration::ZERO;
     set_screen(rig.screens(), "working-thinking");
     tick_until_rows("the row to show Working", &mut launched, 14, |rows| {
         rows.iter().any(|row| row.contains("Working  session-1"))
     });
+    assert_eq!(bell.rings(), 0, "Starting to Working never rings");
+    // A session saved as Working is news only once this run has confirmed that it is Working.
+    wait_until_observed(
+        "the Working baseline to be decided",
+        || {
+            launched
+                .app
+                .tick(launched.services.timer.now(), &mut launched.services);
+            launched
+                .app
+                .observations
+                .get(&SessionId(1))
+                .is_some_and(|observation| observation.decided)
+        },
+        |decided| *decided,
+    );
+    assert_eq!(bell.rings(), 0, "a steady Working never rings");
 
-    for (sample, shown) in [
-        ("idle-empty", "Idle  session-1"),
-        ("working-thinking", "Working  session-1"),
-        ("waiting-permission-bash", "Waiting  session-1"),
+    for (sample, shown, rings) in [
+        ("idle-empty", "Idle  session-1", 1),
+        ("working-thinking", "Working  session-1", 1),
+        ("waiting-permission-bash", "Waiting  session-1", 2),
     ] {
         let started = Instant::now();
         set_screen(rig.screens(), sample);
@@ -528,6 +553,7 @@ fn status_change_visible_within_two_seconds() {
             elapsed <= Duration::from_secs(2),
             "{shown}: took {elapsed:?}"
         );
+        assert_eq!(bell.rings(), rings, "{shown}: rings by the time of the row");
     }
 }
 

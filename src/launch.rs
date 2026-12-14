@@ -23,7 +23,9 @@ use crate::session_host::{
 };
 use crate::sessions::stop::SessionTiming;
 use crate::sessions::{SessionList, SessionStatus};
+use crate::settings::Settings;
 use crate::store::{self, FileSink, InstanceGuard, SavedState, StateLocation, StateSink};
+use crate::ui::terminal::TerminalBell;
 use crate::ui::{App, Notice, Services};
 use crate::workspace::GitWorkspaces;
 
@@ -273,11 +275,12 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
     // Step 5a: a directory may have become (or stopped being) a repository since the last run.
     // A failed save never fails the launch: the new flags are used for this run only.
     let mut sink = (deps.sink)(&location);
+    let settings = Settings::from(&loaded.state.settings);
     let sessions = SessionList::from(&loaded.state);
     let (projects, changed) =
         ProjectList::from(&loaded.state).with_rechecked_flags(deps.dirs.as_ref());
     let recheck_notice = if changed {
-        match sink.save(&SavedState::from((&projects, &sessions))) {
+        match sink.save(&SavedState::from((&projects, &sessions, &settings))) {
             Ok(()) => None,
             // The new file is in place but the directory flush failed.
             Err(error) if error.committed => {
@@ -304,6 +307,7 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
     let (sessions, reconcile_notices) = reconcile_sessions(
         &projects,
         sessions,
+        &settings,
         host.as_ref(),
         sink.as_mut(),
         &location,
@@ -324,6 +328,7 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         .collect();
     let mut app = App::with_projects(notices, projects);
     app.sessions = sessions;
+    app.settings = settings;
     let services = Services {
         sink,
         dirs: Box::new(Arc::clone(&deps.dirs)),
@@ -341,6 +346,7 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         agent_env_names: env.agent_env.iter().map(|(name, _)| name.clone()).collect(),
         terminal_size: crate::ui::terminal_size,
         adapter: crate::sessions::ToolId::adapter,
+        bell: Box::new(TerminalBell),
     };
     Ok(Launched {
         location,
@@ -361,6 +367,7 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
 fn reconcile_sessions(
     projects: &ProjectList,
     sessions: SessionList,
+    settings: &Settings,
     host: &dyn SessionGateway,
     sink: &mut dyn StateSink,
     location: &StateLocation,
@@ -383,7 +390,7 @@ fn reconcile_sessions(
     }
     let sessions = sessions.with_displayed(&changes);
     let notice = sink
-        .save(&SavedState::from((projects, &sessions)))
+        .save(&SavedState::from((projects, &sessions, settings)))
         .err()
         .map(|error| Notice::save_status_failed(location, &error.source));
     (sessions, notice.into_iter().collect())
@@ -926,7 +933,8 @@ mod tests {
             saves(),
             [crate::store::SavedState::from((
                 &launched.app.projects,
-                &launched.app.sessions
+                &launched.app.sessions,
+                &launched.app.settings
             ))]
         );
         assert_eq!(saves()[0].projects.len(), 2);
@@ -1028,7 +1036,7 @@ mod tests {
         let state = fs::read_to_string(launched.location.state_file).unwrap();
         assert_eq!(
             state,
-            "{\n  \"version\": 5,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": []\n}\n"
+            "{\n  \"version\": 6,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"bell_enabled\": true\n  }\n}\n"
         );
     }
 
@@ -1055,7 +1063,7 @@ mod tests {
     #[test]
     fn a_state_from_a_newer_version_stops_launch_at_step_5() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":6}");
+        write_state(&machine, b"{\"version\":7}");
 
         let err = run_launch(&machine.env, &interactive()).unwrap_err();
 
@@ -1063,8 +1071,8 @@ mod tests {
             matches!(
                 err,
                 LaunchError::StateFromNewerVersion {
-                    found: 6,
-                    supported: 5,
+                    found: 7,
+                    supported: 6,
                     ..
                 }
             ),

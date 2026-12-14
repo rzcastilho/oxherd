@@ -9,12 +9,15 @@ pub mod screens;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
+use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::error::{HostUnavailableReason, probe_detail};
-use crate::process::{ChildEnv, ForegroundRunner, ProcessOutput, ProcessRunner, RunError};
+use crate::process::{
+    ChildEnv, ForegroundChild, ForegroundRunner, ProcessOutput, ProcessRunner, RunError,
+};
 use crate::search_path::find_executable;
 use crate::sessions::SessionId;
 
@@ -172,6 +175,24 @@ impl<'a> SessionHost<'a> {
 }
 
 /// What the manager asks of the session host (contracts/session-host.md).
+/// The tmux client of an attach, running with the terminal of this process.
+pub trait AttachClient: Debug {
+    /// `Ok(true)` once the client has exited, whatever its status; never blocks.
+    fn try_wait(&mut self) -> io::Result<bool>;
+    /// Blocks until the client exits.
+    fn wait(&mut self) -> io::Result<()>;
+}
+
+impl AttachClient for Box<dyn ForegroundChild> {
+    fn try_wait(&mut self) -> io::Result<bool> {
+        self.as_mut().try_wait()
+    }
+
+    fn wait(&mut self) -> io::Result<()> {
+        self.as_mut().wait()
+    }
+}
+
 pub trait SessionGateway: Debug {
     /// `list-panes -a` (S-09). Never fails: failures are [`Liveness::Unknown`].
     fn liveness(&self) -> Liveness;
@@ -179,9 +200,9 @@ pub trait SessionGateway: Debug {
     fn create(&self, request: &CreateRequest) -> Result<Created, HostFailure>;
     /// `kill-session` of exactly this handle. A handle that is already gone counts as `Ok`.
     fn remove(&self, handle: &Handle) -> Result<(), HostFailure>;
-    /// The configuration chain, the hint, and `attach-session`, in the foreground with inherited
-    /// stdio. Returns when the client exits, whatever its status.
-    fn attach(&self, handle: &Handle, hint: &str) -> Result<(), HostFailure>;
+    /// The configuration chain, the hint, and `attach-session`, started with inherited stdio.
+    /// Returns as soon as the client runs; the caller waits for it through the handle.
+    fn attach(&self, handle: &Handle, hint: &str) -> Result<Box<dyn AttachClient>, HostFailure>;
     /// The visible screen of each handle, in one host call. Never fails: failures are
     /// [`Screens::Failed`]. An empty `handles` returns `Captured(empty)` without running tmux.
     fn screens(&self, handles: &[Handle]) -> Screens;
@@ -375,7 +396,7 @@ impl SessionGateway for TmuxGateway {
         }
     }
 
-    fn attach(&self, handle: &Handle, hint: &str) -> Result<(), HostFailure> {
+    fn attach(&self, handle: &Handle, hint: &str) -> Result<Box<dyn AttachClient>, HostFailure> {
         let mut args = words(&["-f", "/dev/null"]);
         args.extend(config::HOST_CONFIG.iter().map(OsString::from));
         args.push(OsString::from(config::SEPARATOR));
@@ -389,8 +410,8 @@ impl SessionGateway for TmuxGateway {
         let argv = self.argv(&args);
         let args: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
         self.foreground
-            .run_foreground(&self.program, &args, &self.child_env())
-            .map(|_| ())
+            .spawn_foreground(&self.program, &args, &self.child_env())
+            .map(|child| Box::new(child) as Box<dyn AttachClient>)
             .map_err(|error| HostFailure {
                 what: ATTACH_WHAT.to_string(),
                 detail: error.to_string(),
@@ -1026,12 +1047,16 @@ mod tests {
     }
 
     #[test]
-    fn attach_runs_the_chain_the_hint_and_attach_in_the_foreground() {
+    fn attach_spawns_the_same_argv() {
         let rig = rig_with(&[(0, "", "")]);
 
-        rig.gateway
+        let mut client = rig
+            .gateway
             .attach(&Handle::of(SessionId(7)), "Ctrl+] Detach  fix-login · api")
             .unwrap();
+        // The client is returned as it runs; the scripted one has already exited.
+        assert!(client.try_wait().unwrap());
+        client.wait().unwrap();
 
         let expected = chain_with(
             &["-L", SOCKET, "-f", "/dev/null"],

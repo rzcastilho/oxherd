@@ -14,6 +14,12 @@ pub struct SessionTiming {
     pub grace: Duration,
     /// From the kill to the failure report.
     pub kill_wait: Duration,
+    /// The closed interval in which a second qualifying change does not ring again.
+    pub coalesce: Duration,
+    /// How long after the list returns from an attach the attached session stays quiet.
+    pub detach_quiet: Duration,
+    /// The longest sleep of the attached loop between two checks of the tmux client.
+    pub attach_check: Duration,
 }
 
 impl Default for SessionTiming {
@@ -22,6 +28,9 @@ impl Default for SessionTiming {
             poll: Duration::from_millis(500),
             grace: Duration::from_secs(5),
             kill_wait: Duration::from_secs(2),
+            coalesce: Duration::from_secs(1),
+            detach_quiet: Duration::from_secs(1),
+            attach_check: Duration::from_millis(50),
         }
     }
 }
@@ -121,6 +130,9 @@ mod tests {
         poll: Duration::from_millis(10),
         grace: Duration::from_millis(50),
         kill_wait: Duration::from_millis(20),
+        coalesce: Duration::from_secs(1),
+        detach_quiet: Duration::from_secs(1),
+        attach_check: Duration::from_millis(50),
     };
 
     fn ms(n: u64) -> Duration {

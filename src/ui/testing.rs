@@ -22,7 +22,7 @@ use crate::sessions::stop::SessionTiming;
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::store::{SaveError, SavedState, StateLocation, StateSink};
 
-use super::terminal::Screen;
+use super::terminal::{RecordingBell, Screen};
 use super::{App, EventSource, Selected, Services};
 
 #[derive(Debug, Default)]
@@ -300,6 +300,7 @@ pub(crate) fn services_full(
         agent_env_names: Vec::new(),
         terminal_size: || (80, 24),
         adapter: scripted_adapter,
+        bell: Box::<RecordingBell>::default(),
     }
 }
 
@@ -324,10 +325,28 @@ pub(crate) fn services() -> Services {
     services_with(MemorySink::default())
 }
 
+/// [`services`] with a [`RecordingBell`] whose clone the test keeps to read the rings.
+pub(crate) fn services_with_bell() -> (Services, RecordingBell) {
+    let bell = RecordingBell::default();
+    let services = Services {
+        bell: Box::new(bell.clone()),
+        ..services()
+    };
+    (services, bell)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session_counts::{SessionCounts, StatusCounts};
+
+    #[test]
+    fn services_with_bell_hands_back_a_clone_that_counts_the_rings() {
+        let (services, bell) = services_with_bell();
+        assert_eq!(bell.rings(), 0);
+        services.bell.ring();
+        assert_eq!(bell.rings(), 1);
+    }
 
     #[test]
     fn seeded_sessions_count_by_project_and_move_the_counter() {

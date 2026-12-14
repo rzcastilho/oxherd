@@ -21,6 +21,7 @@ use oxherd::projects::ProjectId;
 use oxherd::session_host::Handle;
 use oxherd::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use oxherd::ui::render::render;
+use oxherd::ui::terminal::RecordingBell;
 use oxherd::ui::{App, Selected, Services};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -464,10 +465,10 @@ pub fn state_json_v2(next_project_id: u64, projects: &[(u64, &str, &str, bool, b
     text
 }
 
-/// A version-5 `state.json` with no sessions, as this build writes it for projects alone.
-/// Each project is `(id, name, path, repository, folded)`.
+/// A version-6 `state.json` with no sessions and the bell on, as this build writes it for
+/// projects alone. Each project is `(id, name, path, repository, folded)`.
 pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
-    state_json_v5(next_project_id, projects, 1, &[])
+    state_json_v6(next_project_id, projects, 1, &[], true)
 }
 
 /// The state directory the binary resolves for `env`; the launch environment sets no `XDG_STATE_HOME`.
@@ -633,6 +634,17 @@ pub fn launch_in_process(env: &TempEnv, launch_dir: &Path) -> Launched {
         ..LaunchDeps::default()
     };
     serialized(|| run_launch(&launch_env(env, launch_dir), &deps)).unwrap()
+}
+
+/// `services` with a [`RecordingBell`] in place of the terminal bell, and a clone of it to read
+/// the rings from.
+pub fn with_recording_bell(services: Services) -> (Services, RecordingBell) {
+    let bell = RecordingBell::default();
+    let services = Services {
+        bell: Box::new(bell.clone()),
+        ..services
+    };
+    (services, bell)
 }
 
 /// Drops the instance guard of `launched` and launches again on the same environment and launch
@@ -1463,6 +1475,9 @@ struct StateFileV5<'a> {
     projects: Vec<StateProject<'a>>,
     next_session_id: u64,
     sessions: Vec<StateSessionV5<'a>>,
+    /// Version 6 and later; version 5 has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settings: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -1499,8 +1514,52 @@ pub fn state_json_v5(
     next_session_id: u64,
     sessions: &[SessionRowV5],
 ) -> String {
+    state_json_with_settings(
+        5,
+        None,
+        next_project_id,
+        projects,
+        next_session_id,
+        sessions,
+    )
+}
+
+/// A version-6 `state.json` of contracts/state-store.md holding `"settings": {"bell_enabled": …}`
+/// last. Projects and sessions as in [`state_json_v5`].
+pub fn state_json_v6(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[SessionRowV5],
+    bell_enabled: bool,
+) -> String {
+    state_json_with_settings(
+        6,
+        Some(serde_json::json!({ "bell_enabled": bell_enabled })),
+        next_project_id,
+        projects,
+        next_session_id,
+        sessions,
+    )
+}
+
+/// An empty state of any `version` whose `settings` value is `settings` verbatim, or absent for
+/// `None`: the damaged and newer files of contracts/state-store.md "Load classification".
+pub fn state_json_with_raw_settings(version: u32, settings: Option<serde_json::Value>) -> String {
+    state_json_with_settings(version, settings, 1, &[], 1, &[])
+}
+
+fn state_json_with_settings(
+    version: u32,
+    settings: Option<serde_json::Value>,
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[SessionRowV5],
+) -> String {
     let file = StateFileV5 {
-        version: 5,
+        version,
+        settings,
         next_project_id,
         projects: projects
             .iter()

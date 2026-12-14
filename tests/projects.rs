@@ -669,6 +669,7 @@ fn projects_added_in_order_come_back_after_a_restart() {
             next_project_id: 3,
             next_session_id: 1,
             sessions: Vec::new(),
+            settings: Default::default(),
             projects: vec![
                 stored(1, "api", &canonical(&api), true),
                 stored(
@@ -1563,7 +1564,11 @@ fn a_write_stopped_after_any_step_leaves_a_loadable_file_and_a_consistent_list()
                 assert_ne!(rig.launched.app.projects, old_list, "{context}");
                 assert_eq!(
                     on_disk,
-                    SavedState::from((&rig.launched.app.projects, &rig.launched.app.sessions)),
+                    SavedState::from((
+                        &rig.launched.app.projects,
+                        &rig.launched.app.sessions,
+                        &rig.launched.app.settings,
+                    )),
                     "{context}"
                 );
                 assert!(rig.launched.app.notices.contains(&unconfirmed), "{context}");

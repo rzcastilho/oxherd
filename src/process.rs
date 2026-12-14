@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
 use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -56,14 +56,23 @@ pub trait ProcessRunner: Debug {
     ) -> Result<ProcessOutput, RunError>;
 }
 
-/// Runs one program with the terminal of this process and waits for it, with no deadline.
+/// A child that runs with the terminal of this process.
+pub trait ForegroundChild: Debug {
+    /// `Ok(true)` once the child has exited (its status is not used); never blocks.
+    fn try_wait(&mut self) -> io::Result<bool>;
+    /// Blocks until the child exits.
+    fn wait(&mut self) -> io::Result<()>;
+}
+
+/// Starts one program with the terminal of this process and returns at once.
 pub trait ForegroundRunner: Debug {
-    fn run_foreground(
+    /// Spawns `program` with stdin, stdout and stderr inherited and `env` applied.
+    fn spawn_foreground(
         &self,
         program: &Path,
         args: &[&OsStr],
         env: &ChildEnv,
-    ) -> io::Result<ExitStatus>;
+    ) -> io::Result<Box<dyn ForegroundChild>>;
 }
 
 /// Spawns real foreground children: stdin, stdout and stderr are inherited.
@@ -71,12 +80,12 @@ pub trait ForegroundRunner: Debug {
 pub struct StdForegroundRunner;
 
 impl ForegroundRunner for StdForegroundRunner {
-    fn run_foreground(
+    fn spawn_foreground(
         &self,
         program: &Path,
         args: &[&OsStr],
         env: &ChildEnv,
-    ) -> io::Result<ExitStatus> {
+    ) -> io::Result<Box<dyn ForegroundChild>> {
         let mut command = Command::new(program);
         command
             .args(args)
@@ -84,7 +93,20 @@ impl ForegroundRunner for StdForegroundRunner {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
         env.apply(&mut command);
-        command.spawn()?.wait()
+        Ok(Box::new(StdForegroundChild(command.spawn()?)))
+    }
+}
+
+#[derive(Debug)]
+struct StdForegroundChild(Child);
+
+impl ForegroundChild for StdForegroundChild {
+    fn try_wait(&mut self) -> io::Result<bool> {
+        self.0.try_wait().map(|status| status.is_some())
+    }
+
+    fn wait(&mut self) -> io::Result<()> {
+        self.0.wait().map(|_| ())
     }
 }
 
@@ -379,8 +401,9 @@ impl ProcessRunner for std::rc::Rc<ScriptedRunner> {
     }
 }
 
-/// A foreground runner for unit tests of its callers: it returns `outcome` and records each
-/// call (program, arguments, environment).
+/// A foreground runner for unit tests of its callers: it answers `outcome` (an error fails the
+/// spawn, an exit status gives a child that has already exited) and records each call (program,
+/// arguments, environment).
 #[cfg(test)]
 #[derive(Clone)]
 pub struct ScriptedForeground {
@@ -420,18 +443,34 @@ impl Debug for ScriptedForeground {
 
 #[cfg(test)]
 impl ForegroundRunner for ScriptedForeground {
-    fn run_foreground(
+    fn spawn_foreground(
         &self,
         program: &Path,
         args: &[&OsStr],
         env: &ChildEnv,
-    ) -> io::Result<ExitStatus> {
+    ) -> io::Result<Box<dyn ForegroundChild>> {
         self.calls.borrow_mut().push((
             program.to_path_buf(),
             args.iter().map(|arg| (*arg).to_owned()).collect(),
             env.clone(),
         ));
-        (self.outcome)()
+        (self.outcome)().map(|_| Box::new(ExitedChild) as Box<dyn ForegroundChild>)
+    }
+}
+
+/// A scripted child that has already exited.
+#[cfg(test)]
+#[derive(Debug)]
+struct ExitedChild;
+
+#[cfg(test)]
+impl ForegroundChild for ExitedChild {
+    fn try_wait(&mut self) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    fn wait(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -669,17 +708,45 @@ mod tests {
     }
 
     #[test]
-    fn a_foreground_child_reports_its_exit_status() {
+    fn spawn_foreground_try_wait_then_exit() {
         let dir = tempfile::tempdir().unwrap();
-        let path = script(dir.path(), "exit 3");
-        let status = StdForegroundRunner
-            .run_foreground(
+
+        // (a) held on a gate file: still running until the file exists.
+        let gate = dir.path().join("gate");
+        let gated = format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done; exit 3",
+            gate.display()
+        );
+        let mut child = StdForegroundRunner
+            .spawn_foreground(
                 Path::new("/bin/sh"),
-                &[path.as_os_str()],
+                &[OsStr::new("-c"), OsStr::new(&gated)],
                 &ChildEnv::Inherit,
             )
             .unwrap();
-        assert_eq!(status.code(), Some(3));
+        assert!(!child.try_wait().unwrap());
+        assert!(!child.try_wait().unwrap());
+        fs::write(&gate, "").unwrap();
+        while !child.try_wait().unwrap() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        child.wait().unwrap();
+
+        // (b) exits at once: only the final answer is asserted.
+        let mut child = StdForegroundRunner
+            .spawn_foreground(
+                Path::new("/bin/sh"),
+                &[OsStr::new("-c"), OsStr::new("exit 3")],
+                &ChildEnv::Inherit,
+            )
+            .unwrap();
+        let mut answer = child.try_wait().unwrap();
+        while !answer {
+            thread::sleep(Duration::from_millis(10));
+            answer = child.try_wait().unwrap();
+        }
+        assert!(answer);
+        child.wait().unwrap();
     }
 
     #[test]
@@ -691,17 +758,17 @@ mod tests {
             &format!("echo \"$A|$HOME\" > '{}'", out.display()),
         );
         let env = ChildEnv::Exactly(vec![(OsString::from("A"), OsString::from("one"))]);
-        let status = StdForegroundRunner
-            .run_foreground(Path::new("/bin/sh"), &[path.as_os_str()], &env)
+        let mut child = StdForegroundRunner
+            .spawn_foreground(Path::new("/bin/sh"), &[path.as_os_str()], &env)
             .unwrap();
-        assert!(status.success());
+        child.wait().unwrap();
         assert_eq!(fs::read_to_string(out).unwrap(), "one|\n");
     }
 
     #[test]
     fn a_missing_foreground_program_is_an_io_error() {
         let error = StdForegroundRunner
-            .run_foreground(
+            .spawn_foreground(
                 Path::new("/nonexistent/oxherd-test"),
                 &[],
                 &ChildEnv::Inherit,

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use oxherd::launch::{FixedTerminalProbe, LaunchDeps, Launched, run_launch};
 use oxherd::sessions::{SessionId, SessionStatus};
 use oxherd::ui::Selected;
+use oxherd::ui::terminal::RecordingBell;
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
 use common::{
@@ -643,15 +644,15 @@ fn relaunch_shows_current_screens() {
     );
     assert_eq!(rig.statuses(&names)[1].1, "10m");
     let saved = saved_state(&rig._env);
-    assert_eq!(saved["version"], 5);
+    assert_eq!(saved["version"], 6);
     assert_eq!(saved["sessions"][0]["status"], "waiting");
     assert_eq!(saved["sessions"][2]["status"], "exited");
 }
 
 /// US6-4: a version-4 `state.json` (no `status_since`) loads and shows live statuses; the file
-/// stays as it is until the first change, then reports version 5.
+/// stays as it is until the first change, then reports version 6.
 #[test]
-fn v4_state_loads_and_is_saved_as_v5_after_the_first_change() {
+fn v4_state_loads_and_is_saved_as_v6_after_the_first_change() {
     let mut rig = Rig::new();
     set_screen_of(&rig.screens, 1, "working-thinking");
     set_screen_of(&rig.screens, 2, "waiting-permission-bash");
@@ -701,7 +702,7 @@ fn v4_state_loads_and_is_saved_as_v5_after_the_first_change() {
         ],
     );
     let saved = saved_state(&rig._env);
-    assert_eq!(saved["version"], 5);
+    assert_eq!(saved["version"], 6);
     assert!(saved["sessions"][0]["status_since"].is_u64());
     assert!(saved["sessions"][1]["status_since"].is_null());
 }
@@ -784,4 +785,113 @@ fn agent_output_never_written() {
     );
     assert_eq!(sessions[0]["status"], "working");
     assert!(sessions[0]["status_since"].is_u64());
+}
+
+/// Quickstart §3.1: a detached session whose agent goes from Working to Idle sounds one bell, and
+/// its first Starting → Working change sounds none.
+#[test]
+fn detached_working_to_idle_rings_once() {
+    let mut rig = Rig::new();
+    let bell = RecordingBell::default();
+    rig.launched.services.bell = Box::new(bell.clone());
+    set_screen(&rig.screens, "working-thinking");
+    rig.create("alpha");
+
+    rig.wait_for_row(
+        "the row to show Working",
+        "alpha",
+        ">     ● Working  alpha  Claude Code  project dir",
+        "Starting 0  Working 1  Waiting 0  Idle 0  Exited 0",
+    );
+    assert_eq!(bell.rings(), 0, "Starting to Working never rings");
+
+    set_screen(&rig.screens, "idle-empty");
+    rig.wait_for_row(
+        "the row to show Idle",
+        "alpha",
+        ">     ◇ Idle  alpha  Claude Code  project dir",
+        "Starting 0  Working 0  Waiting 0  Idle 1  Exited 0",
+    );
+    assert_eq!(bell.rings(), 1);
+}
+
+/// Quickstart §3.2: four agents that finish together sound one bell, and every row still shows
+/// Idle with its own time in status. The interval is set to 60 s so the count does not depend on
+/// how far apart in real time the ticks display the rows.
+#[test]
+fn four_sessions_finishing_together_ring_once() {
+    let mut rig = Rig::new();
+    let bell = RecordingBell::default();
+    rig.launched.services.bell = Box::new(bell.clone());
+    rig.launched.services.timing.coalesce = Duration::from_secs(60);
+    let names = ["alpha", "beta", "gamma", "delta"];
+    for (index, name) in names.iter().enumerate() {
+        set_screen_of(&rig.screens, index as u64 + 1, "working-thinking");
+        rig.create(name);
+    }
+    rig.wait_for_statuses(
+        "four Working rows",
+        &names,
+        &[
+            "● Working  alpha  Claude Code  project dir",
+            "● Working  beta  Claude Code  project dir",
+            "● Working  gamma  Claude Code  project dir",
+            "● Working  delta  Claude Code  project dir",
+        ],
+    );
+    assert_eq!(bell.rings(), 0, "Starting to Working never rings");
+
+    for index in 1..=names.len() as u64 {
+        set_screen_of(&rig.screens, index, "idle-empty");
+    }
+    rig.wait_for_statuses(
+        "four Idle rows",
+        &names,
+        &[
+            "◇ Idle  alpha  Claude Code  project dir",
+            "◇ Idle  beta  Claude Code  project dir",
+            "◇ Idle  gamma  Claude Code  project dir",
+            "◇ Idle  delta  Claude Code  project dir",
+        ],
+    );
+    assert_eq!(bell.rings(), 1);
+    let sessions = &rig.launched.app.sessions.sessions;
+    assert_eq!(sessions.len(), names.len());
+    for session in sessions {
+        assert!(session.status_since.is_some(), "{}", session.name);
+    }
+    for (_, time) in rig.statuses(&names) {
+        assert!(!time.is_empty(), "each row shows its time in status");
+    }
+}
+
+/// Quickstart §3.3: a session saved as Working whose agent finished while no manager ran shows
+/// Idle after the launch without a bell: the first status this run decides is no news.
+#[test]
+fn relaunch_rings_nothing() {
+    let mut rig = Rig::new();
+    set_screen(&rig.screens, "working-thinking");
+    rig.create("alpha");
+    rig.wait_for_row(
+        "the row to show Working",
+        "alpha",
+        ">     ● Working  alpha  Claude Code  project dir",
+        "Starting 0  Working 1  Waiting 0  Idle 0  Exited 0",
+    );
+
+    // While the manager is closed the agent finishes.
+    set_screen(&rig.screens, "idle-empty");
+    let mut rig = rig.relaunch();
+    let bell = RecordingBell::default();
+    rig.launched.services.bell = Box::new(bell.clone());
+
+    rig.wait_for_row(
+        "the row to show Idle",
+        "alpha",
+        "      ◇ Idle  alpha  Claude Code  project dir",
+        "Starting 0  Working 0  Waiting 0  Idle 1  Exited 0",
+    );
+    assert_eq!(bell.rings(), 0);
+    rig.tick();
+    assert_eq!(bell.rings(), 0, "nothing new on a later tick either");
 }

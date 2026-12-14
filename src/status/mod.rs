@@ -2,6 +2,7 @@
 //! cleans it, the time in status, and the tracker that decides what a row shows. Later slices add
 //! the preview.
 
+pub mod bell;
 pub mod elapsed;
 pub mod preview;
 pub mod sanitize;
@@ -52,6 +53,11 @@ pub struct Observation {
     /// The wall second of the first observation of this run: the time in status of a session
     /// that has no saved `status_since`.
     pub first_observed: Option<u64>,
+    /// How many observations in a row agreed with the displayed status; saturating.
+    pub agreeing: u8,
+    /// Whether the baseline of this session was decided in this run: it held `HOLD` agreeing
+    /// observations, or a change of its row was applied. Never goes back to `false`.
+    pub decided: bool,
 }
 
 impl Observation {
@@ -59,6 +65,22 @@ impl Observation {
     /// in time, means the equal observations before it no longer count (FR-009).
     pub fn forget_pending(&mut self) {
         self.pending = None;
+        self.agreeing = 0;
+    }
+
+    /// Takes the outcome of one [`step`]: keeps its pending verdict and counts the observation
+    /// that agreed with the display. Call it after reading `decided` for the bell, since a change
+    /// applied here decides the baseline (FR-012).
+    pub fn advance(&mut self, next: Step) {
+        self.pending = next.pending;
+        if next.pending.is_none() && next.change.is_none() {
+            self.agreeing = self.agreeing.saturating_add(1);
+        } else {
+            self.agreeing = 0;
+        }
+        if self.agreeing >= HOLD || next.change.is_some() {
+            self.decided = true;
+        }
     }
 }
 
@@ -563,6 +585,104 @@ mod tests {
         assert_eq!(small, large);
         let bound = 8 * 1000 * 4; // 8 lines of 1000 characters, 4 bytes at most per character
         assert!(large > 0 && large <= bound, "{large} bytes");
+    }
+
+    /// Feeds `observed` to `observation` as the app does: one `step`, then `advance`.
+    fn observe_once(
+        observation: &mut Observation,
+        displayed: Displayed,
+        observed: Observed,
+        now: u64,
+    ) -> Step {
+        let next = step(displayed, observation.pending, observed, now);
+        observation.advance(next);
+        next
+    }
+
+    #[test]
+    fn agreeing_counts_observations_that_match_the_display() {
+        let mut observation = Observation::default();
+        assert_eq!((observation.agreeing, observation.decided), (0, false));
+        let working = shown(SessionStatus::Working);
+        observe_once(&mut observation, working, WORKING, 1);
+        assert_eq!((observation.agreeing, observation.decided), (1, false));
+        observe_once(&mut observation, working, WORKING, 2);
+        assert_eq!((observation.agreeing, observation.decided), (2, true));
+    }
+
+    #[test]
+    fn agreeing_saturates() {
+        let mut observation = Observation::default();
+        for second in 0..300 {
+            observe_once(&mut observation, shown(SessionStatus::Idle), IDLE, second);
+        }
+        assert_eq!(observation.agreeing, u8::MAX);
+        assert!(observation.decided);
+    }
+
+    #[test]
+    fn agreeing_restarts_on_pending() {
+        let mut observation = Observation::default();
+        let working = shown(SessionStatus::Working);
+        observe_once(&mut observation, working, WORKING, 1);
+        observe_once(&mut observation, working, IDLE, 2);
+        assert_eq!(observation.agreeing, 0);
+        assert!(observation.pending.is_some());
+        assert!(
+            !observation.decided,
+            "one agreeing observation is not a hold"
+        );
+    }
+
+    #[test]
+    fn agreeing_restarts_on_change_and_the_change_decides() {
+        let mut observation = Observation::default();
+        let working = shown(SessionStatus::Working);
+        observe_once(&mut observation, working, IDLE, 1);
+        assert!(!observation.decided);
+        let next = observe_once(&mut observation, working, IDLE, 2);
+        assert!(next.change.is_some());
+        assert_eq!(observation.agreeing, 0);
+        assert!(
+            observation.decided,
+            "an applied change decides the baseline"
+        );
+    }
+
+    #[test]
+    fn agreeing_restarts_on_forget_pending_but_decided_stays() {
+        let mut observation = Observation::default();
+        let working = shown(SessionStatus::Working);
+        observe_once(&mut observation, working, WORKING, 1);
+        observe_once(&mut observation, working, WORKING, 2);
+        assert!(observation.decided);
+        observe_once(&mut observation, working, WORKING, 3);
+        observation.forget_pending();
+        assert_eq!(observation.agreeing, 0);
+        assert!(observation.decided, "decided is never cleared");
+    }
+
+    #[test]
+    fn decided_needs_the_agreeing_count_after_a_failure() {
+        let mut observation = Observation::default();
+        let working = shown(SessionStatus::Working);
+        observe_once(&mut observation, working, WORKING, 1);
+        observation.forget_pending();
+        observe_once(&mut observation, working, WORKING, 2);
+        assert_eq!(observation.agreeing, 1);
+        assert!(
+            !observation.decided,
+            "the sighting before the failure is forgotten"
+        );
+        observe_once(&mut observation, working, WORKING, 3);
+        assert!(observation.decided);
+    }
+
+    #[test]
+    fn a_new_record_starts_undecided() {
+        let observation = Observation::default();
+        assert_eq!(observation.agreeing, 0);
+        assert!(!observation.decided);
     }
 
     #[test]

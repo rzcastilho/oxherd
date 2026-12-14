@@ -29,11 +29,13 @@ use crate::projects::probe::DirProbe;
 use crate::projects::{Duplicate, Project, ProjectId, ProjectList};
 use crate::session_host::config::hint_text;
 use crate::session_host::{
-    AgentState, CreateRequest, Handle, HostFailure, Liveness, Screens, SessionGateway,
+    AgentState, AttachClient, CreateRequest, Handle, HostFailure, Liveness, Screens, SessionGateway,
 };
 use crate::sessions::name::{propose_name, validate_session_name};
 use crate::sessions::stop::{SessionTiming, StopStep, StopThen, Stopping, step};
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
+use crate::settings::Settings;
+use crate::status::bell::{BellState, Candidate, qualifies};
 use crate::status::{Displayed, Observation, Observed, Preview};
 use crate::store::{DamagedCopy, SaveError, SavedState, StateLocation, StateSink};
 use crate::workspace::{
@@ -44,7 +46,7 @@ use crate::workspace::{
 use self::form::{FormFocus, FormIsolation, SessionForm, ToolChoice};
 use self::input::TextInput;
 use self::keys::{Action, KeyBindings, is_force_quit};
-use self::terminal::{CrosstermControl, NoScreen, Screen, TerminalSession};
+use self::terminal::{BellOutput, CrosstermControl, NoScreen, Screen, TerminalSession};
 
 /// What a notice reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -876,6 +878,10 @@ pub struct App {
     /// The wall second of the previous observation tick: a long gap since it means the machine
     /// slept, and no verdict seen before it still counts (FR-009).
     pub last_tick_wall: Option<u64>,
+    /// The saved settings, carried unchanged by every write of saved state.
+    pub settings: Settings,
+    /// What the attention bell remembers between ticks; never saved.
+    pub bell: BellState,
 }
 
 /// The collaborators the main screen acts through, injected so tests can fake each of them
@@ -910,6 +916,8 @@ pub struct Services {
     pub terminal_size: fn() -> (u16, u16),
     /// The adapter that reads the screen of a session's tool: the only way a screen is classified.
     pub adapter: fn(ToolId) -> &'static dyn AgentTool,
+    /// The attention bell: the only way a bell reaches the terminal.
+    pub bell: Box<dyn BellOutput>,
 }
 
 /// What [`App::commit`] did with a change.
@@ -922,6 +930,24 @@ pub enum CommitOutcome {
     AppliedUnconfirmed(Notice),
     /// Not saved, so not applied.
     NotApplied(SaveError),
+}
+
+/// A displayed status change of one session in one tick, as the attention bell sees it.
+#[derive(Clone, Copy)]
+struct Transition {
+    id: SessionId,
+    from: SessionStatus,
+    to: SessionStatus,
+    /// Whether the session's baseline was decided before this change (FR-012).
+    decided: bool,
+}
+
+/// What one observation found: the displayed statuses that changed, with the wall second each
+/// began, and every such change as a [`Transition`], for the attention bell.
+#[derive(Default)]
+struct TickChanges {
+    displayed: Vec<(SessionId, SessionStatus, u64)>,
+    transitions: Vec<Transition>,
 }
 
 impl App {
@@ -952,7 +978,7 @@ impl App {
     pub fn commit(&mut self, services: &mut Services, next: ProjectList) -> CommitOutcome {
         match services
             .sink
-            .save(&SavedState::from((&next, &self.sessions)))
+            .save(&SavedState::from((&next, &self.sessions, &self.settings)))
         {
             Ok(()) => {
                 self.projects = next;
@@ -1047,7 +1073,9 @@ impl App {
             .iter()
             .map(|id| (*id, SessionStatus::Exited, wall))
             .collect();
-        changes.extend(self.observe(&liveness, &ended, wall, services));
+        let seen = self.observe(&liveness, &ended, wall, services);
+        changes.extend(seen.displayed);
+        self.ring_bell(&seen.transitions, now, services);
         if !changes.is_empty() {
             self.apply_displayed(&changes, &removed, services);
         }
@@ -1075,17 +1103,41 @@ impl App {
             .sum()
     }
 
+    /// One decision of the attention bell for the tick's `transitions`, taken between the
+    /// observation and the write of the changes: at most one bell, rung here and never in a draw
+    /// (`contracts/bell.md`). The rows, counts, and saved state do not depend on it (FR-010).
+    fn ring_bell(&mut self, transitions: &[Transition], now: Duration, services: &mut Services) {
+        let candidates: Vec<Candidate> = transitions
+            .iter()
+            .map(|transition| Candidate {
+                id: transition.id,
+                qualifies: qualifies(transition.from, transition.to),
+                decided: transition.decided,
+                stopping: self.stopping.contains_key(&transition.id),
+            })
+            .collect();
+        let ring = self.bell.decide(
+            &candidates,
+            now,
+            self.settings.bell_enabled,
+            services.timing.coalesce,
+        );
+        if ring {
+            services.bell.ring();
+        }
+    }
+
     /// Classifies the screen of every live session the listing shows alive, with one capture call
     /// (research L-01, L-02), and returns the displayed statuses that changed with the wall
-    /// second they began. A screen equal to the last one reuses its verdict (research L-03). An
-    /// ended session loses its observation.
+    /// second they began, and the status each of them changed from. A screen equal to the last
+    /// one reuses its verdict (research L-03). An ended session loses its observation.
     fn observe(
         &mut self,
         liveness: &Liveness,
         ended: &[SessionId],
         wall: u64,
         services: &mut Services,
-    ) -> Vec<(SessionId, SessionStatus, u64)> {
+    ) -> TickChanges {
         self.observations.retain(|id, _| {
             !ended.contains(id)
                 && self
@@ -1102,7 +1154,7 @@ impl App {
             .map(|session| (session.id, session.tool, session.handle.clone()))
             .collect();
         if alive.is_empty() {
-            return Vec::new();
+            return TickChanges::default();
         }
         let handles: Vec<Handle> = alive.iter().map(|(_, _, handle)| handle.clone()).collect();
         let mut screens = match services.host.screens(&handles) {
@@ -1114,10 +1166,10 @@ impl App {
                 if !alive.iter().any(|(id, ..)| self.stopping.contains_key(id)) {
                     self.raise_screens_failed(&failure);
                 }
-                return Vec::new();
+                return TickChanges::default();
             }
         };
-        let mut changes = Vec::new();
+        let mut seen = TickChanges::default();
         for (id, tool, handle) in alive {
             let Some(screen) = screens.remove(&handle) else {
                 if let Some(observation) = self.observations.get_mut(&id) {
@@ -1147,20 +1199,30 @@ impl App {
                     ..
                 }) => Observed::Undecidable,
             };
+            let from = session.status;
             let displayed = Displayed {
-                status: session.status,
+                status: from,
                 low_confidence: observation.low_confidence,
             };
             let next = crate::status::step(displayed, observation.pending, observed, wall);
-            observation.pending = next.pending;
+            // Read before `advance`: the change that decides the baseline is checked against the
+            // baseline as it was.
+            let decided = observation.decided;
+            observation.advance(next);
             if let Some(change) = next.change {
                 observation.low_confidence = change.shown.low_confidence;
                 if let Some(since) = change.since {
-                    changes.push((id, change.shown.status, since));
+                    seen.displayed.push((id, change.shown.status, since));
+                    seen.transitions.push(Transition {
+                        id,
+                        from,
+                        to: change.shown.status,
+                        decided,
+                    });
                 }
             }
         }
-        changes
+        seen
     }
 
     /// Settles `unobserved` against one listing: a session shown alive, a session that is being
@@ -1959,7 +2021,7 @@ impl App {
         };
         match services
             .sink
-            .save(&SavedState::from((&projects, &sessions)))
+            .save(&SavedState::from((&projects, &sessions, &self.settings)))
         {
             Ok(()) => {}
             Err(error) if error.committed => self
@@ -2176,7 +2238,7 @@ impl App {
         }
         let rows = self.visible_rows();
         let next = self.sessions.without(id);
-        let state = SavedState::from((&self.projects, &next));
+        let state = SavedState::from((&self.projects, &next, &self.settings));
         if let Err(error) = services.sink.save(&state) {
             self.sessions = self.sessions.with_displayed(&[(
                 id,
@@ -2326,7 +2388,7 @@ impl App {
         for id in removed {
             self.sessions = self.sessions.with_workspace_removed(*id);
         }
-        let state = SavedState::from((&self.projects, &self.sessions));
+        let state = SavedState::from((&self.projects, &self.sessions, &self.settings));
         if let Err(error) = services.sink.save(&state) {
             self.notices.push(Notice::save_status_failed(
                 &services.location,
@@ -2540,9 +2602,34 @@ where
     }
 }
 
+/// Waits for the tmux client of an attach in small steps and keeps observing meanwhile, so the
+/// other sessions still ring (`contracts/session-host.md`). No event is read and nothing is
+/// drawn. A failed check does not take the terminal back early: it falls back to a blocking
+/// wait.
+fn wait_for_client(client: &mut dyn AttachClient, app: &mut App, services: &mut Services) {
+    loop {
+        match client.try_wait() {
+            Ok(true) => return,
+            Err(_) => {
+                let _ = client.wait();
+                return;
+            }
+            Ok(false) => {
+                let now = services.timer.now();
+                app.tick(now, services);
+                let check = services.timing.attach_check;
+                services
+                    .timer
+                    .sleep(app.next_wake(now).map_or(check, |wake| wake.min(check)));
+            }
+        }
+    }
+}
+
 /// Does what `effect` asks. An attach hands the terminal to the host's client: suspend, attach,
-/// resume, clear, then one question to the host. No event is read in between, so the manager
-/// consumes no input while the agent has the terminal (research S-13).
+/// wait for the client while observing, resume, clear, then one question to the host. No event is
+/// read in between, so the manager consumes no input while the agent has the terminal (research
+/// S-13).
 fn perform<B>(
     effect: Effect,
     app: &mut App,
@@ -2564,12 +2651,18 @@ where
         .index_of(session.project)
         .map_or("", |index| app.projects.projects[index].name.as_str());
     let hint = hint_text(&session.name, project_name);
+    app.bell.attach_started(id);
     screen.suspend()?;
     // A client that could not even start leaves the user on the list; the question to the host
     // below says whether the agent still runs.
-    let _ = services.host.attach(&handle, &hint);
+    if let Ok(mut client) = services.host.attach(&handle, &hint) {
+        wait_for_client(client.as_mut(), app, services);
+    }
     screen.resume()?;
     terminal.clear().map_err(io::Error::other)?;
+    // Also after a client that did not start: the quiet window is the same.
+    app.bell
+        .detached(id, services.timer.now() + services.timing.detach_quiet);
     let liveness = services.host.liveness();
     app.after_attach(id, liveness, services);
     Ok(())
@@ -3017,7 +3110,8 @@ mod tests {
             sink.saved(),
             [SavedState::from((
                 &list_with_api(),
-                &SessionList::default()
+                &SessionList::default(),
+                &Settings::default()
             ))]
         );
     }
@@ -3348,7 +3442,11 @@ mod tests {
         assert_eq!(selected_index(&app), Some(2));
         assert_eq!(
             sink.saved(),
-            [SavedState::from((&app.projects, &app.sessions))]
+            [SavedState::from((
+                &app.projects,
+                &app.sessions,
+                &app.settings
+            ))]
         );
     }
 
@@ -3552,7 +3650,11 @@ mod tests {
         assert_eq!(selected_index(&app), Some(1));
         assert_eq!(
             sink.saved(),
-            [SavedState::from((&app.projects, &app.sessions))]
+            [SavedState::from((
+                &app.projects,
+                &app.sessions,
+                &app.settings
+            ))]
         );
 
         app.handle_event(&char_key('f'), &mut services);
@@ -3719,7 +3821,11 @@ mod tests {
         assert_eq!(selected_index(&app), Some(1));
         assert_eq!(
             sink.saved(),
-            [SavedState::from((&app.projects, &app.sessions))]
+            [SavedState::from((
+                &app.projects,
+                &app.sessions,
+                &app.settings
+            ))]
         );
     }
 
@@ -3912,7 +4018,11 @@ mod tests {
         assert!(!app.projects.projects[1].folded);
         assert_eq!(
             sink.saved(),
-            [SavedState::from((&app.projects, &app.sessions))]
+            [SavedState::from((
+                &app.projects,
+                &app.sessions,
+                &app.settings
+            ))]
         );
         // A project that is already unfolded is not saved again.
         app.selected = sess(1);
@@ -4073,7 +4183,11 @@ mod tests {
         assert!(!app.projects.projects[1].folded);
         assert_eq!(
             sink.saved(),
-            [SavedState::from((&app.projects, &app.sessions))]
+            [SavedState::from((
+                &app.projects,
+                &app.sessions,
+                &app.settings
+            ))]
         );
         assert_eq!(
             sink.saved()[0].sessions.len(),
@@ -4611,7 +4725,11 @@ mod tests {
         assert_eq!(app.projects.next_id, 4);
         assert_eq!(
             sink.saved(),
-            [SavedState::from((&app.projects, &app.sessions))]
+            [SavedState::from((
+                &app.projects,
+                &app.sessions,
+                &app.settings
+            ))]
         );
     }
 
@@ -7751,6 +7869,1053 @@ mod tests {
             assert!(rig.app.should_quit);
             assert!(rig.host.calls().is_empty());
             assert!(rig.sink.saved().is_empty());
+        }
+    }
+
+    mod bell {
+        use super::*;
+
+        use crate::process::RecordingSignals;
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_counts::{SessionCounts, StatusCounts};
+        use crate::session_host::fake::{ScriptedHost, listing};
+        use crate::ui::terminal::{BellOutput, RecordingBell};
+        use crate::ui::testing::{FakeTimer, put_screen, services_full, sessions};
+
+        struct Rig {
+            app: App,
+            services: Services,
+            host: ScriptedHost,
+            bell: RecordingBell,
+        }
+
+        impl Rig {
+            /// One project `/work/api` with `one` Working and `old` Exited; the first poll is
+            /// due at 500 ms.
+            fn new() -> Self {
+                Self::starting_as(SessionStatus::Working)
+            }
+
+            /// [`Rig::new`] with `one` saved as `status`.
+            fn starting_as(status: SessionStatus) -> Self {
+                let host = ScriptedHost::new();
+                let bell = RecordingBell::default();
+                let mut services = services_full(
+                    MemorySink::default(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    RecordingSignals::new(),
+                    FakeTimer::default(),
+                );
+                services.bell = Box::new(bell.clone());
+                let mut app = app_over(&["/work/api"]);
+                app.sessions =
+                    sessions(&[(1, 1, "one", status), (2, 1, "old", SessionStatus::Exited)]);
+                app.next_poll = Some(ms(500));
+                host.script_liveness([listing(&[(1, 7, false)])]);
+                Self {
+                    app,
+                    services,
+                    host,
+                    bell,
+                }
+            }
+
+            /// The screen of `one` starts with `first_row` from now on.
+            fn show(&self, first_row: &str) {
+                put_screen(&self.host, 1, first_row);
+            }
+
+            /// One observation tick at `at`; returns the rings it made.
+            fn tick(&mut self, at: u64) -> usize {
+                let before = self.bell.rings();
+                self.app.tick(ms(at), &mut self.services);
+                self.bell.rings() - before
+            }
+
+            fn status(&self) -> SessionStatus {
+                self.app.sessions.get(SessionId(1)).unwrap().status
+            }
+
+            /// Two ticks (500 ms and 1.0 s) that agree with what `one` shows, so its baseline is
+            /// decided and a later change is a real one.
+            fn settle(&mut self, screen: &str) {
+                self.show(screen);
+                assert_eq!(self.tick(500), 0);
+                assert_eq!(self.tick(1000), 0);
+                assert!(self.app.observations[&SessionId(1)].decided);
+            }
+        }
+
+        #[test]
+        fn bell_rings_on_the_tick_that_displays_idle() {
+            for (screen, shown) in [
+                ("idle", SessionStatus::Idle),
+                ("waiting", SessionStatus::Waiting),
+            ] {
+                let mut rig = Rig::new();
+                rig.settle("working");
+                rig.show(screen);
+                assert_eq!(rig.tick(1500), 0, "{screen}: first sighting only");
+                assert_eq!(rig.status(), SessionStatus::Working);
+                assert_eq!(rig.tick(2000), 1, "{screen}: the tick that shows the row");
+                assert_eq!(rig.status(), shown);
+                assert_eq!(rig.tick(2500), 0, "{screen}: nothing new");
+                assert_eq!(rig.tick(3000), 0, "{screen}: nothing new");
+                assert_eq!(rig.bell.rings(), 1);
+            }
+        }
+
+        #[test]
+        fn working_waiting_working_idle_rings_twice() {
+            let mut rig = Rig::new();
+            rig.settle("working");
+            let mut rung_at = Vec::new();
+            for (screen, ticks) in [
+                ("waiting", [1500, 2000]),
+                ("working", [2500, 3000]),
+                ("idle", [3500, 4000]),
+            ] {
+                rig.show(screen);
+                for at in ticks {
+                    if rig.tick(at) > 0 {
+                        rung_at.push(at);
+                    }
+                }
+            }
+            assert_eq!(rung_at, [2000, 4000]);
+            assert_eq!(rig.status(), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn working_with_the_marker_to_idle_rings() {
+            let mut rig = Rig::new();
+            rig.show("undecidable");
+            assert_eq!(rig.tick(500), 0);
+            assert_eq!(rig.tick(1000), 0, "gaining the marker is not a change");
+            assert_eq!(rig.status(), SessionStatus::Working);
+            assert!(rig.app.observations[&SessionId(1)].low_confidence);
+            rig.show("idle");
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.tick(2000), 1);
+            assert_eq!(rig.status(), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn first_decision_after_launch_is_silent() {
+            // Saved Working; while no manager ran the agent finished. The first held verdict is
+            // the first look at the session in this run, so it is no news.
+            for (screen, shown) in [
+                ("idle", SessionStatus::Idle),
+                ("waiting", SessionStatus::Waiting),
+            ] {
+                let mut rig = Rig::new();
+                rig.show(screen);
+                assert_eq!(rig.tick(500), 0, "{screen}");
+                assert_eq!(rig.tick(1000), 0, "{screen}: the first held verdict");
+                assert_eq!(rig.status(), shown);
+                assert_eq!(
+                    rig.app.bell.last_rung, None,
+                    "{screen}: no interval started"
+                );
+                // The baseline is decided now: working again and finishing again is news.
+                rig.show("working");
+                assert_eq!(rig.tick(1500), 0);
+                assert_eq!(rig.tick(2000), 0);
+                rig.show(screen);
+                assert_eq!(rig.tick(2500), 0);
+                assert_eq!(rig.tick(3000), 1, "{screen}: a change after the baseline");
+            }
+        }
+
+        #[test]
+        fn confirmed_saved_working_then_idle_rings() {
+            // Saved Working and seen Working for a hold: the baseline is confirmed (B-02).
+            let mut rig = Rig::new();
+            rig.settle("working");
+            rig.show("idle");
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.tick(2000), 1);
+            assert_eq!(rig.status(), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn no_bell_while_stopping() {
+            for then in [StopThen::MarkExited, StopThen::Delete] {
+                let mut rig = Rig::new();
+                rig.settle("working");
+                let mut stop = stopping(1, ms(60_000));
+                stop.then = then;
+                rig.app.stopping.insert(SessionId(1), stop);
+                rig.show("idle");
+                assert_eq!(rig.tick(1500), 0, "{then:?}");
+                assert_eq!(rig.tick(2000), 0, "{then:?}");
+                assert_eq!(rig.status(), SessionStatus::Idle);
+                assert_eq!(
+                    rig.app.bell.last_rung, None,
+                    "{then:?}: no interval touched"
+                );
+            }
+        }
+
+        #[test]
+        fn flicker_never_rings() {
+            let mut rig = Rig::new();
+            rig.settle("working");
+            for step in 0..12 {
+                rig.show(if step % 2 == 0 { "idle" } else { "working" });
+                assert_eq!(rig.tick(1500 + 500 * step), 0);
+            }
+            assert_eq!(rig.status(), SessionStatus::Working);
+        }
+
+        #[test]
+        fn failed_capture_rings_nothing_and_restarts_baseline_count() {
+            let mut rig = Rig::new();
+            rig.show("working");
+            assert_eq!(rig.tick(500), 0);
+            assert_eq!(rig.app.observations[&SessionId(1)].agreeing, 1);
+            // A capture that fails: nothing rings, and the sighting before it no longer counts.
+            rig.host.script_screens([Screens::Failed(HostFailure {
+                what: "read the screens".to_string(),
+                detail: "no server running".to_string(),
+            })]);
+            assert_eq!(rig.tick(1000), 0);
+            assert_eq!(rig.app.observations[&SessionId(1)].agreeing, 0);
+            assert!(!rig.app.observations[&SessionId(1)].decided);
+            // One agreeing observation is not a baseline: the next held change is still silent.
+            rig.show("working");
+            assert_eq!(rig.tick(1500), 0);
+            rig.show("idle");
+            assert_eq!(rig.tick(2000), 0);
+            assert_eq!(rig.tick(2500), 0, "shown, but its baseline was not decided");
+            assert_eq!(rig.status(), SessionStatus::Idle);
+            assert_eq!(rig.bell.rings(), 0);
+        }
+
+        #[test]
+        fn every_other_change_is_silent() {
+            use SessionStatus::{Idle, Starting, Waiting, Working};
+            // (saved status, screen that settles the baseline, screen that changes the row,
+            // status shown after it). Starting stays Starting on an undecidable screen.
+            for (from, baseline, next, to) in [
+                (Starting, "undecidable", "idle", Idle),
+                (Starting, "undecidable", "working", Working),
+                (Starting, "undecidable", "waiting", Waiting),
+                (Waiting, "waiting", "idle", Idle),
+                (Idle, "idle", "waiting", Waiting),
+                (Waiting, "waiting", "working", Working),
+                (Idle, "idle", "working", Working),
+            ] {
+                let mut rig = Rig::starting_as(from);
+                rig.settle(baseline);
+                rig.show(next);
+                assert_eq!(rig.tick(1500), 0, "{from:?} to {to:?}");
+                assert_eq!(rig.tick(2000), 0, "{from:?} to {to:?}");
+                assert_eq!(rig.status(), to, "{from:?} to {to:?}");
+                assert_eq!(rig.bell.rings(), 0, "{from:?} to {to:?}");
+            }
+        }
+
+        #[test]
+        fn gaining_or_losing_the_marker_is_silent() {
+            let mut rig = Rig::new();
+            rig.settle("working");
+            rig.show("undecidable");
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.tick(2000), 0, "the marker appears");
+            assert!(rig.app.observations[&SessionId(1)].low_confidence);
+            rig.show("working");
+            assert_eq!(rig.tick(2500), 0);
+            assert_eq!(rig.tick(3000), 0, "the marker goes");
+            assert!(!rig.app.observations[&SessionId(1)].low_confidence);
+            assert_eq!(rig.status(), SessionStatus::Working);
+            assert_eq!(rig.bell.rings(), 0);
+        }
+
+        #[test]
+        fn exiting_is_silent_from_every_path() {
+            // The listing no longer shows the agent: the tick marks it Exited.
+            let mut rig = Rig::new();
+            rig.settle("working");
+            rig.host.script_liveness([listing(&[])]);
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.status(), SessionStatus::Exited);
+
+            // An explicit mark.
+            let mut rig = Rig::new();
+            rig.settle("working");
+            rig.app.mark_exited(&[SessionId(1)], &mut rig.services);
+            assert_eq!(rig.status(), SessionStatus::Exited);
+            assert_eq!(rig.bell.rings(), 0);
+
+            // Back from an attach whose agent ended.
+            let mut rig = Rig::new();
+            rig.settle("working");
+            rig.app
+                .after_attach(SessionId(1), listing(&[]), &mut rig.services);
+            assert_eq!(rig.status(), SessionStatus::Exited);
+            assert_eq!(rig.bell.rings(), 0);
+        }
+
+        /// `n` Working sessions (ids 1 to `n`) of one project, all alive, polled every `poll`.
+        /// Two ticks with every screen working settle the baseline first, so a later change is a
+        /// real one; those ticks end at `2 * poll`.
+        struct Fleet {
+            app: App,
+            services: Services,
+            host: ScriptedHost,
+            bell: RecordingBell,
+            poll: Duration,
+        }
+
+        impl Fleet {
+            fn new(n: u64, poll: Duration) -> Self {
+                let host = ScriptedHost::new();
+                let bell = RecordingBell::default();
+                let mut services = services_full(
+                    MemorySink::default(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    RecordingSignals::new(),
+                    FakeTimer::default(),
+                );
+                services.bell = Box::new(bell.clone());
+                services.timing.poll = poll;
+                let rows: Vec<_> = (1..=n)
+                    .map(|id| (id, 1, "agent", SessionStatus::Working))
+                    .collect();
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions(&rows);
+                app.next_poll = Some(poll);
+                let alive: Vec<_> = (1..=n).map(|id| (id, 6 + id as u32, false)).collect();
+                host.script_liveness([listing(&alive)]);
+                let mut fleet = Self {
+                    app,
+                    services,
+                    host,
+                    bell,
+                    poll,
+                };
+                for id in 1..=n {
+                    fleet.show(id, "working");
+                }
+                fleet.tick(1);
+                fleet.tick(2);
+                assert_eq!(fleet.bell.rings(), 0);
+                fleet
+            }
+
+            fn show(&self, id: u64, first_row: &str) {
+                put_screen(&self.host, id, first_row);
+            }
+
+            /// The observation tick number `n` (at `n * poll`); returns the rings it made.
+            fn tick(&mut self, n: u32) -> usize {
+                let before = self.bell.rings();
+                self.app.tick(self.poll * n, &mut self.services);
+                self.bell.rings() - before
+            }
+
+            fn status(&self, id: u64) -> SessionStatus {
+                self.app.sessions.get(SessionId(id)).unwrap().status
+            }
+
+            fn counts(&self) -> StatusCounts {
+                self.app.sessions.counts(ProjectId(1))
+            }
+        }
+
+        #[test]
+        fn four_sessions_ring_once() {
+            let mut fleet = Fleet::new(4, ms(500));
+            fleet.show(1, "idle");
+            fleet.show(2, "idle");
+            assert_eq!(fleet.tick(3), 0, "first sighting of A and B");
+            fleet.show(3, "idle");
+            fleet.show(4, "idle");
+            assert_eq!(fleet.tick(4), 1, "A and B shown: one bell for both");
+            assert_eq!(fleet.counts().idle, 2);
+            assert_eq!(fleet.tick(5), 0, "C and D shown 500 ms later: absorbed");
+            assert_eq!(fleet.counts().idle, 4);
+            assert_eq!(fleet.counts().working, 0);
+            assert_eq!(fleet.tick(6), 0);
+            assert_eq!(fleet.bell.rings(), 1);
+        }
+
+        #[test]
+        fn coalesced_rows_update_individually() {
+            let run = |bell_enabled: bool| {
+                let mut fleet = Fleet::new(4, ms(500));
+                fleet.app.settings.bell_enabled = bell_enabled;
+                fleet.show(1, "idle");
+                fleet.show(2, "waiting");
+                fleet.tick(3);
+                fleet.show(3, "idle");
+                fleet.show(4, "waiting");
+                fleet.tick(4);
+                fleet.tick(5);
+                fleet
+            };
+            let heard = run(true);
+            let silent = run(false);
+
+            assert_eq!(heard.bell.rings(), 1);
+            assert_eq!(silent.bell.rings(), 0);
+            let shown: Vec<_> = (1..=4).map(|id| heard.status(id)).collect();
+            assert_eq!(
+                shown,
+                [
+                    SessionStatus::Idle,
+                    SessionStatus::Waiting,
+                    SessionStatus::Idle,
+                    SessionStatus::Waiting
+                ]
+            );
+            // Rows (status and time in status), counts, and previews do not depend on the bell.
+            assert_eq!(heard.app.sessions, silent.app.sessions);
+            assert_eq!(heard.counts(), silent.counts());
+            for id in 1..=4 {
+                assert_eq!(
+                    heard.app.preview_lines(SessionId(id)),
+                    silent.app.preview_lines(SessionId(id)),
+                    "preview of {id}"
+                );
+            }
+        }
+
+        #[test]
+        fn exactly_one_second_is_absorbed_and_later_rings() {
+            // A is shown at 1.0 s after the baseline ticks; B follows 1.0 s or 1.5 s later.
+            for (later, rings) in [(2, 1), (3, 2)] {
+                let mut fleet = Fleet::new(2, ms(500));
+                fleet.show(1, "idle");
+                assert_eq!(fleet.tick(3), 0);
+                assert_eq!(fleet.tick(4), 1, "A is shown");
+                for tick in 5..=(4 + later) {
+                    if tick == 3 + later {
+                        fleet.show(2, "idle");
+                    }
+                    fleet.tick(tick);
+                }
+                assert_eq!(fleet.status(2), SessionStatus::Idle);
+                assert_eq!(
+                    fleet.bell.rings(),
+                    rings,
+                    "B shown {} ms after A",
+                    later * 500
+                );
+            }
+        }
+
+        #[test]
+        fn a_stream_of_changes_every_400ms_rings_at_most_once_a_second() {
+            const SESSIONS: u64 = 25;
+            let mut fleet = Fleet::new(SESSIONS, ms(400));
+            let mut rung_at = Vec::new();
+            // One session goes idle on each of the 25 ticks of 10 s; each is shown one tick later.
+            for tick in 3..=(3 + SESSIONS as u32) {
+                if tick - 3 < SESSIONS as u32 {
+                    fleet.show(u64::from(tick - 2), "idle");
+                }
+                let idle_before = fleet.counts().idle;
+                let rings = fleet.tick(tick);
+                assert!(rings <= 1, "at most one bell a tick");
+                if rings == 1 {
+                    assert!(
+                        fleet.counts().idle > idle_before,
+                        "tick {tick} rang without showing a change"
+                    );
+                    rung_at.push(fleet.poll * tick);
+                }
+            }
+            assert_eq!(fleet.counts().idle, SESSIONS as u32);
+            assert!(rung_at.len() >= 3, "{rung_at:?}");
+            for pair in rung_at.windows(2) {
+                assert!(pair[1] - pair[0] > ms(1000), "{rung_at:?}");
+            }
+        }
+
+        /// Everything the screen is built from, to compare two runs.
+        fn shown(
+            app: &App,
+            ids: impl Iterator<Item = u64>,
+        ) -> (SessionList, StatusCounts, Vec<Option<Vec<String>>>) {
+            (
+                app.sessions.clone(),
+                app.sessions.counts(ProjectId(1)),
+                ids.map(|id| app.preview_lines(SessionId(id)).map(<[String]>::to_vec))
+                    .collect(),
+            )
+        }
+
+        #[test]
+        fn bell_off_never_rings() {
+            // US1 and US4: Working to Idle and to Waiting, a marker, and back.
+            let single = |bell_enabled: bool| {
+                let mut rig = Rig::new();
+                rig.app.settings.bell_enabled = bell_enabled;
+                rig.settle("working");
+                for (screen, ticks) in [
+                    ("idle", [1500, 2000]),
+                    ("working", [2500, 3000]),
+                    ("waiting", [3500, 4000]),
+                    ("working", [4500, 5000]),
+                    ("undecidable", [5500, 6000]),
+                    ("idle", [6500, 7000]),
+                ] {
+                    rig.show(screen);
+                    for at in ticks {
+                        rig.tick(at);
+                    }
+                }
+                rig
+            };
+            // US3: four agents finishing together, then a later one.
+            let many = |bell_enabled: bool| {
+                let mut fleet = Fleet::new(4, ms(500));
+                fleet.app.settings.bell_enabled = bell_enabled;
+                fleet.show(1, "idle");
+                fleet.show(2, "waiting");
+                fleet.tick(3);
+                fleet.show(3, "idle");
+                fleet.show(4, "waiting");
+                for n in 4..=8 {
+                    fleet.tick(n);
+                }
+                fleet
+            };
+
+            let (heard, silent) = (single(true), single(false));
+            assert!(
+                heard.bell.rings() >= 2,
+                "the scenario rings when the bell is on"
+            );
+            assert_eq!(silent.bell.rings(), 0);
+            assert_eq!(shown(&heard.app, 1..=2), shown(&silent.app, 1..=2));
+            assert_eq!(heard.status(), SessionStatus::Idle);
+
+            let (heard, silent) = (many(true), many(false));
+            assert_eq!(heard.bell.rings(), 1);
+            assert_eq!(silent.bell.rings(), 0);
+            assert_eq!(shown(&heard.app, 1..=4), shown(&silent.app, 1..=4));
+            assert_eq!(silent.counts().idle, 2);
+            assert_eq!(silent.counts().waiting, 2);
+            // Nothing else about the interval moves either: a turned-off bell starts none.
+            assert_eq!(silent.app.bell.last_rung, None);
+        }
+
+        #[test]
+        fn discarded_bell_changes_nothing() {
+            /// What a terminal that throws the byte away looks like from here: `ring` has no
+            /// effect and no way to report one.
+            #[derive(Debug)]
+            struct Discarded;
+
+            impl BellOutput for Discarded {
+                fn ring(&self) {}
+            }
+
+            let run = |discard: bool| {
+                let mut fleet = Fleet::new(4, ms(500));
+                if discard {
+                    fleet.services.bell = Box::new(Discarded);
+                }
+                fleet.show(1, "idle");
+                fleet.show(2, "waiting");
+                fleet.tick(3);
+                fleet.show(3, "idle");
+                fleet.show(4, "idle");
+                for n in 4..=8 {
+                    fleet.tick(n);
+                }
+                fleet
+            };
+            let (heard, discarded) = (run(false), run(true));
+
+            assert_eq!(heard.bell.rings(), 1);
+            assert_eq!(shown(&heard.app, 1..=4), shown(&discarded.app, 1..=4));
+            assert_eq!(heard.app.notices, discarded.app.notices);
+            for fleet in [&heard, &discarded] {
+                for notice in &fleet.app.notices {
+                    for line in &notice.lines {
+                        assert!(!line.to_lowercase().contains("bell"), "{line}");
+                    }
+                }
+            }
+        }
+
+        /// Four agents finishing in two steps: the same ticks, with the bell on or off.
+        fn finished(bell_enabled: bool) -> Fleet {
+            let mut fleet = Fleet::new(4, ms(500));
+            fleet.app.settings.bell_enabled = bell_enabled;
+            fleet.show(1, "idle");
+            fleet.show(2, "waiting");
+            fleet.tick(3);
+            fleet.show(3, "idle");
+            fleet.show(4, "waiting");
+            for n in 4..=8 {
+                fleet.tick(n);
+            }
+            fleet
+        }
+
+        fn screenshot(fleet: &Fleet) -> ratatui::buffer::Buffer {
+            let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+            let mut app = fleet.app.clone();
+            terminal
+                .draw(|frame| crate::ui::render::render(frame, &mut app, &fleet.services))
+                .unwrap();
+            terminal.backend().buffer().clone()
+        }
+
+        #[test]
+        fn snapshot_identical_with_and_without_bell() {
+            let (heard, silent) = (finished(true), finished(false));
+            assert_eq!(heard.bell.rings(), 1);
+            assert_eq!(silent.bell.rings(), 0);
+            assert_eq!(screenshot(&heard), screenshot(&silent));
+        }
+
+        #[test]
+        fn bell_keeps_open_form_and_selection() {
+            let form = Mode::NewSession(SessionForm::new(
+                ProjectId(1),
+                vec![form::ToolChoice {
+                    id: ToolId::ClaudeCode,
+                    display_name: "Claude Code",
+                }],
+                "typed-name".to_string(),
+                false,
+            ));
+            let typing = Mode::Input(Prompt::add_path());
+            for mode in [form, typing] {
+                let mut fleet = Fleet::new(4, ms(500));
+                fleet.app.selected = Some(Selected::Session(SessionId(3)));
+                fleet.app.mode = mode.clone();
+                fleet.show(1, "idle");
+                fleet.show(2, "idle");
+                assert_eq!(fleet.tick(3), 0);
+                assert_eq!(fleet.tick(4), 1, "the bell rings over the open input");
+                assert_eq!(fleet.status(1), SessionStatus::Idle);
+                assert_eq!(fleet.app.mode, mode);
+                assert_eq!(fleet.app.selected, Some(Selected::Session(SessionId(3))));
+            }
+        }
+
+        #[test]
+        fn bell_adds_no_host_call() {
+            let (heard, silent) = (finished(true), finished(false));
+            assert_eq!(heard.bell.rings(), 1);
+            assert_eq!(silent.bell.rings(), 0);
+            assert_eq!(heard.host.calls(), silent.host.calls());
+        }
+
+        #[test]
+        fn keys_answer_after_a_ring() {
+            let mut fleet = Fleet::new(2, ms(500));
+            fleet.app.selected = Some(Selected::Project(ProjectId(1)));
+            fleet.show(1, "idle");
+            assert_eq!(fleet.tick(3), 0);
+            assert_eq!(fleet.tick(4), 1);
+
+            fleet
+                .app
+                .handle_event(&key(KeyCode::Down, KeyModifiers::NONE), &mut fleet.services);
+            assert_eq!(fleet.app.selected, Some(Selected::Session(SessionId(1))));
+            fleet.app.handle_event(&char_key('a'), &mut fleet.services);
+            assert_eq!(fleet.app.mode, Mode::Input(Prompt::add_path()));
+            fleet
+                .app
+                .handle_event(&key(KeyCode::Esc, KeyModifiers::NONE), &mut fleet.services);
+            fleet.app.handle_event(&char_key('q'), &mut fleet.services);
+            assert!(fleet.app.should_quit);
+            assert_eq!(fleet.bell.rings(), 1, "keys ring nothing");
+        }
+    }
+
+    mod attached {
+        use super::*;
+
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use ratatui::backend::{ClearType, TestBackend, WindowSize};
+        use ratatui::buffer::Cell as BufferCell;
+        use ratatui::layout::{Position, Size};
+
+        use crate::process::RecordingSignals;
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::Screens;
+        use crate::session_host::fake::{HostCall, ScriptedClient, ScriptedHost, listing};
+        use crate::status::bell::Attached;
+        use crate::status::screen::ScreenText;
+        use crate::ui::terminal::RecordingBell;
+        use crate::ui::testing::{
+            FakeTimer, RecordingScreen, ScriptedEvents, Step, services_full, sessions,
+        };
+
+        /// A backend that counts the frames drawn on it.
+        struct CountingBackend {
+            inner: TestBackend,
+            draws: Rc<Cell<usize>>,
+        }
+
+        impl Backend for CountingBackend {
+            type Error = <TestBackend as Backend>::Error;
+
+            fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+            where
+                I: Iterator<Item = (u16, u16, &'a BufferCell)>,
+            {
+                self.draws.set(self.draws.get() + 1);
+                self.inner.draw(content)
+            }
+
+            fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+                self.inner.hide_cursor()
+            }
+
+            fn show_cursor(&mut self) -> Result<(), Self::Error> {
+                self.inner.show_cursor()
+            }
+
+            fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
+                self.inner.get_cursor_position()
+            }
+
+            fn set_cursor_position<P: Into<Position>>(
+                &mut self,
+                position: P,
+            ) -> Result<(), Self::Error> {
+                self.inner.set_cursor_position(position)
+            }
+
+            fn clear(&mut self) -> Result<(), Self::Error> {
+                self.inner.clear()
+            }
+
+            fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
+                self.inner.clear_region(clear_type)
+            }
+
+            fn size(&self) -> Result<Size, Self::Error> {
+                self.inner.size()
+            }
+
+            fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
+                self.inner.window_size()
+            }
+
+            fn flush(&mut self) -> Result<(), Self::Error> {
+                self.inner.flush()
+            }
+        }
+
+        struct Rig {
+            app: App,
+            services: Services,
+            host: ScriptedHost,
+            bell: RecordingBell,
+            timer: FakeTimer,
+            sink: MemorySink,
+        }
+
+        impl Rig {
+            /// One project `/work/api` with `one` (id 1, selected) and `two` (id 2) Working and
+            /// both agents alive; the first poll is due at 500 ms.
+            fn new() -> Self {
+                let host = ScriptedHost::new();
+                let bell = RecordingBell::default();
+                let timer = FakeTimer::default();
+                let sink = MemorySink::default();
+                let mut services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    RecordingSignals::new(),
+                    timer.clone(),
+                );
+                services.bell = Box::new(bell.clone());
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions(&[
+                    (1, 1, "one", SessionStatus::Working),
+                    (2, 1, "two", SessionStatus::Working),
+                ]);
+                app.selected = Some(Selected::Session(SessionId(1)));
+                app.next_poll = Some(ms(500));
+                host.script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+                Self {
+                    app,
+                    services,
+                    host,
+                    bell,
+                    timer,
+                    sink,
+                }
+            }
+
+            /// The screens of the next observation, one answer per tick that asks.
+            fn script(&self, answers: &[(&str, &str)]) {
+                self.host.script_screens(answers.iter().map(|(one, two)| {
+                    Screens::Captured(
+                        [
+                            (Handle::of(SessionId(1)), ScreenText::from_rows(&[one])),
+                            (Handle::of(SessionId(2)), ScreenText::from_rows(&[two])),
+                        ]
+                        .into(),
+                    )
+                }));
+            }
+
+            /// Enter on `one`, then `steps`, then quit.
+            fn run(&mut self, steps: &[Step]) -> (ScriptedEvents, RecordingScreen, usize) {
+                let screen = RecordingScreen::over(&self.host);
+                let mut script = vec![Step::Event(key(KeyCode::Enter, KeyModifiers::NONE))];
+                script.extend(steps.iter().cloned());
+                script.push(Step::Event(key(KeyCode::Char('q'), KeyModifiers::NONE)));
+                let mut events = ScriptedEvents::new(&self.timer, script);
+                let draws = Rc::new(Cell::new(0));
+                let mut terminal = Terminal::new(CountingBackend {
+                    inner: TestBackend::new(60, 8),
+                    draws: draws.clone(),
+                })
+                .unwrap();
+                run_with_screen(
+                    &mut self.app,
+                    &mut self.services,
+                    &mut events,
+                    &mut terminal,
+                    &screen,
+                )
+                .unwrap();
+                (events, screen, draws.get())
+            }
+
+            fn status(&self, id: u64) -> SessionStatus {
+                self.app.sessions.get(SessionId(id)).unwrap().status
+            }
+        }
+
+        fn wait(millis: u64) -> Step {
+            Step::Timeout(ms(millis))
+        }
+
+        #[test]
+        fn attached_session_is_silent_and_detach_adds_none() {
+            let mut rig = Rig::new();
+            // `one` is first seen idle at 500 ms, the last tick of the attach (11 checks of
+            // 50 ms: the client exits at 550 ms); the tick that shows it comes after the list is
+            // back, inside the quiet window.
+            rig.script(&[("idle", "working")]);
+            rig.host.push_attach(Ok(ScriptedClient::after(11)));
+
+            rig.run(&[wait(450)]);
+
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.bell.rings(), 0);
+        }
+
+        #[test]
+        fn other_session_rings_while_attached() {
+            let mut rig = Rig::new();
+            // `one` is shown idle at 1.0 s (silent: it is attached); `two` is shown idle at
+            // 2.0 s (heard).
+            rig.script(&[
+                ("idle", "working"),
+                ("idle", "working"),
+                ("idle", "idle"),
+                ("idle", "idle"),
+            ]);
+            rig.host.push_attach(Ok(ScriptedClient::after(50)));
+
+            rig.run(&[]);
+
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.status(2), SessionStatus::Idle);
+            // No tick ran after the attach: the ring was made inside the attached loop.
+            assert_eq!(rig.bell.rings(), 1);
+        }
+
+        #[test]
+        fn attached_loop_reads_no_event_and_draws_nothing() {
+            let mut rig = Rig::new();
+            rig.script(&[
+                ("working", "working"),
+                ("working", "working"),
+                ("working", "idle"),
+                ("working", "idle"),
+            ]);
+            rig.host.push_attach(Ok(ScriptedClient::after(45)));
+
+            let (events, screen, draws) = rig.run(&[]);
+
+            // One read for Enter and one for the quit key: none inside the attach, so no key
+            // press is consumed while the agent has the terminal.
+            assert_eq!(events.timeouts.len(), 2);
+            // The first frame, and the one after the list is back: nothing in between.
+            assert_eq!(draws, 2);
+            assert_eq!(screen.calls().len(), 2);
+            // The list after the detach shows what `two` did meanwhile.
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.status(2), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn detached_session_rings_after_the_window() {
+            // The list is back at 10.0 s: a change shown at 11.0 s is quiet, one shown at 11.5 s
+            // is heard.
+            for (second_look, rings) in [(500, 0), (1000, 1)] {
+                let mut rig = Rig::new();
+                // 19 observation ticks fall inside the attach (500 ms to 9.5 s) and show
+                // `one` working; the first look after the attach sees it idle.
+                let mut answers = vec![("working", "working"); 19];
+                answers.push(("idle", "working"));
+                rig.script(&answers);
+                rig.host.push_attach(Ok(ScriptedClient::after(200)));
+
+                rig.run(&[wait(500), wait(second_look)]);
+
+                assert_eq!(rig.timer.now(), ms(10_500 + second_look));
+                assert_eq!(rig.status(1), SessionStatus::Idle, "{second_look}");
+                assert_eq!(rig.bell.rings(), rings, "shown at {}", 10_500 + second_look);
+            }
+        }
+
+        #[test]
+        fn attached_change_does_not_touch_the_interval() {
+            // Two baseline ticks (to 1.0 s) with both agents working, then `one` (attached) goes
+            // idle. `two` follows in the same tick, or one tick later.
+            for (script, last_rung) in [
+                (
+                    [
+                        ("working", "working"),
+                        ("working", "working"),
+                        ("idle", "idle"),
+                        ("idle", "idle"),
+                    ],
+                    ms(2000),
+                ),
+                (
+                    [
+                        ("working", "working"),
+                        ("working", "working"),
+                        ("idle", "working"),
+                        ("idle", "idle"),
+                    ],
+                    ms(2500),
+                ),
+            ] {
+                let mut rig = Rig::new();
+                let mut answers = script.to_vec();
+                answers.extend([("idle", "idle"); 2]);
+                rig.script(&answers);
+                rig.host.push_attach(Ok(ScriptedClient::after(60)));
+
+                rig.run(&[]);
+
+                assert_eq!(rig.status(1), SessionStatus::Idle);
+                assert_eq!(rig.status(2), SessionStatus::Idle);
+                // One bell, for `two`: the attached `one` did not start an interval.
+                assert_eq!(rig.bell.rings(), 1, "{script:?}");
+                assert_eq!(rig.app.bell.last_rung, Some(last_rung), "{script:?}");
+            }
+        }
+
+        #[test]
+        fn try_wait_error_falls_back_to_wait() {
+            let mut rig = Rig::new();
+            rig.script(&[("working", "working")]);
+            // The 22nd check fails, at 1.05 s: two observation ticks have run before it.
+            rig.host.push_attach(Ok(ScriptedClient::failing_after(21)));
+
+            let (_, screen, _) = rig.run(&[]);
+
+            // The terminal is not taken back before the call to `wait` returns.
+            assert_eq!(
+                screen.calls(),
+                ["suspend after 0 host calls", "resume after 5 host calls"]
+            );
+            // The host is asked during the attach, in order, after the attach itself.
+            let calls = rig.host.calls();
+            assert!(matches!(calls[0], HostCall::Attach { .. }), "{calls:?}");
+            let screens =
+                HostCall::Screens(vec![Handle::of(SessionId(1)), Handle::of(SessionId(2))]);
+            assert_eq!(
+                calls[1..5],
+                [
+                    HostCall::Liveness,
+                    screens.clone(),
+                    HostCall::Liveness,
+                    screens
+                ]
+            );
+        }
+
+        #[test]
+        fn a_failed_attach_start_still_opens_the_quiet_window() {
+            let mut rig = Rig::new();
+            // `one` is first seen idle at 500 ms and shown at 1.0 s, the end of the window.
+            rig.script(&[("idle", "working")]);
+            rig.host.push_attach(Err(HostFailure {
+                what: "attach to the session".to_string(),
+                detail: "No such file or directory (os error 2)".to_string(),
+            }));
+
+            rig.run(&[wait(500), wait(500)]);
+
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.bell.rings(), 0);
+            assert_eq!(
+                rig.app.bell.attached,
+                Attached::Until(SessionId(1), ms(1000))
+            );
+        }
+
+        #[test]
+        fn bell_off_never_rings_in_the_attached_loop() {
+            // The `other_session_rings_while_attached` scenario, once with the bell on and once off.
+            let run = |bell_enabled: bool| {
+                let mut rig = Rig::new();
+                rig.app.settings.bell_enabled = bell_enabled;
+                rig.script(&[
+                    ("idle", "working"),
+                    ("idle", "working"),
+                    ("idle", "idle"),
+                    ("idle", "idle"),
+                ]);
+                rig.host.push_attach(Ok(ScriptedClient::after(50)));
+                rig.run(&[]);
+                rig
+            };
+            let (heard, silent) = (run(true), run(false));
+
+            assert_eq!(heard.bell.rings(), 1);
+            assert_eq!(silent.bell.rings(), 0);
+            for id in [1, 2] {
+                assert_eq!(silent.status(id), SessionStatus::Idle);
+                assert_eq!(heard.status(id), silent.status(id));
+            }
+            assert_eq!(heard.app.sessions, silent.app.sessions);
+        }
+
+        #[test]
+        fn the_loaded_bell_setting_is_written_by_session_changes() {
+            // A status change writes saved state; the write holds the setting the app loaded.
+            for bell_enabled in [true, false] {
+                let mut rig = Rig::new();
+                rig.app.settings.bell_enabled = bell_enabled;
+                let mut answers = vec![("working", "working")];
+                answers.extend([("idle", "working"); 4]);
+                rig.script(&answers);
+                rig.host.push_attach(Ok(ScriptedClient::after(60)));
+                rig.run(&[]);
+                let saved = rig.sink.saved();
+                assert!(!saved.is_empty(), "a status change was saved");
+                for state in saved {
+                    assert_eq!(state.settings.bell_enabled, bell_enabled);
+                }
+            }
         }
     }
 

@@ -248,6 +248,34 @@ fn adapters_named_only_where_allowed() {
     }
 }
 
+/// The bell byte is written in one place (FR-020, B-11): production code spells BEL only in
+/// `ui/terminal.rs`. `status/sanitize.rs` also names it, but to recognise it as the end of a
+/// terminal string while cleaning captured screens; it writes nothing.
+#[test]
+fn bell_byte_written_only_in_ui_terminal() {
+    let spellings = ["0x07", "\\x07", "\\u{7}", "\\u{07}", "\\u{007}"];
+    for (rel, code) in production_sources() {
+        if rel == "ui/terminal.rs" || rel == "status/sanitize.rs" {
+            continue;
+        }
+        for spelling in spellings {
+            assert!(
+                !code.contains(spelling),
+                "the BEL byte (`{spelling}`) may be written only in src/ui/terminal.rs, found in src/{rel}"
+            );
+        }
+    }
+    let terminal = production_sources()
+        .into_iter()
+        .find(|(rel, _)| rel == "ui/terminal.rs")
+        .unwrap()
+        .1;
+    assert!(
+        terminal.contains("0x07"),
+        "src/ui/terminal.rs no longer writes the BEL byte"
+    );
+}
+
 #[test]
 fn scanner_helpers_behave() {
     assert_eq!(strip_line_comments("a // b\nc"), "a \nc");

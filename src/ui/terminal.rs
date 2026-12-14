@@ -1,9 +1,10 @@
 //! Terminal lifecycle guard.
 
+use std::fmt::Debug;
 use std::io::{self, Write};
 use std::panic;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ratatui::crossterm::cursor::{Hide, Show};
 use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
@@ -59,6 +60,49 @@ impl TerminalControl for CrosstermControl {
 
     fn disable_bracketed_paste(&self) -> io::Result<()> {
         execute!(io::stdout(), DisableBracketedPaste)
+    }
+}
+
+/// The one place the attention bell reaches the terminal (contracts/bell.md "Output").
+pub trait BellOutput: Debug {
+    /// Rings once. A failed write is not retried and raises nothing (FR-017).
+    fn ring(&self);
+}
+
+/// `BellOutput` that writes a single BEL byte to standard output.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TerminalBell;
+
+impl BellOutput for TerminalBell {
+    fn ring(&self) {
+        ring_on(&mut io::stdout());
+    }
+}
+
+/// Writes exactly `0x07` and flushes; both results are ignored.
+fn ring_on(out: &mut impl Write) {
+    let _ = out.write_all(&[0x07]);
+    let _ = out.flush();
+}
+
+/// A bell that only counts. Clones share one count, so a test keeps a clone and reads
+/// [`RecordingBell::rings`]. It writes nothing anywhere, so it also stands for a terminal that
+/// discards the bell.
+#[derive(Debug, Clone, Default)]
+pub struct RecordingBell {
+    rings: Arc<AtomicUsize>,
+}
+
+impl RecordingBell {
+    /// How many times any clone has rung.
+    pub fn rings(&self) -> usize {
+        self.rings.load(Ordering::SeqCst)
+    }
+}
+
+impl BellOutput for RecordingBell {
+    fn ring(&self) {
+        self.rings.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -474,5 +518,74 @@ mod tests {
             assert_eq!(error.to_string(), "paste on");
             assert_eq!(recorder.calls(), [OPEN, RESTORE].concat());
         });
+    }
+
+    /// A writer that fails `write` or `flush` and records what it was given.
+    #[derive(Default)]
+    struct FailingWriter {
+        fail_write: bool,
+        fail_flush: bool,
+        written: Vec<u8>,
+        flushed: bool,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail_write {
+                return Err(io::Error::other("write"));
+            }
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushed = true;
+            if self.fail_flush {
+                return Err(io::Error::other("flush"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn terminal_bell_writes_nothing_but_bel() {
+        let mut out = Vec::new();
+        ring_on(&mut out);
+        assert_eq!(out, [0x07]);
+    }
+
+    #[test]
+    fn terminal_bell_flushes_after_the_byte() {
+        let mut out = FailingWriter::default();
+        ring_on(&mut out);
+        assert_eq!(out.written, [0x07]);
+        assert!(out.flushed);
+    }
+
+    #[test]
+    fn terminal_bell_ignores_write_errors() {
+        let mut failing_write = FailingWriter {
+            fail_write: true,
+            ..FailingWriter::default()
+        };
+        ring_on(&mut failing_write);
+        assert!(failing_write.written.is_empty());
+
+        let mut failing_flush = FailingWriter {
+            fail_flush: true,
+            ..FailingWriter::default()
+        };
+        ring_on(&mut failing_flush);
+        assert_eq!(failing_flush.written, [0x07]);
+    }
+
+    #[test]
+    fn recording_bell_clones_share_one_count() {
+        let bell = RecordingBell::default();
+        let boxed: Box<dyn BellOutput> = Box::new(bell.clone());
+        assert_eq!(bell.rings(), 0);
+        boxed.ring();
+        boxed.ring();
+        assert_eq!(bell.rings(), 2);
     }
 }

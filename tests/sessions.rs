@@ -317,7 +317,7 @@ fn confirm_starts_the_agent_in_the_project_dir_and_selects_the_row() {
     assert_eq!(read_text(&out).trim_end(), rig.project.to_str().unwrap());
 
     let state = rig.state();
-    assert_eq!(state["version"], 5);
+    assert_eq!(state["version"], 6);
     assert_eq!(state["next_session_id"], 2);
     let session = &state["sessions"][0];
     assert_eq!(session["handle"], "oxherd-1");
@@ -830,6 +830,7 @@ fn stop_escalates_for_an_agent_ignoring_hangup() {
         poll: Duration::from_millis(50),
         grace,
         kill_wait: Duration::from_secs(5),
+        ..SessionTiming::default()
     });
     let ready = rig.out_file("ignoring-hangup");
     rig.agents.fake_agent_ignore_hup_ready(&ready);

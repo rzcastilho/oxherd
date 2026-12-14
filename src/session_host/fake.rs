@@ -2,10 +2,12 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
+use std::io;
 use std::rc::Rc;
 
 use super::{
-    CreateRequest, Created, Handle, HostFailure, Liveness, PaneInfo, Screens, SessionGateway,
+    AttachClient, CreateRequest, Created, Handle, HostFailure, Liveness, PaneInfo, Screens,
+    SessionGateway,
 };
 use crate::sessions::SessionId;
 use crate::status::screen::ScreenText;
@@ -20,6 +22,47 @@ pub enum HostCall {
     Screens(Vec<Handle>),
 }
 
+/// The tmux client of a scripted attach: `try_wait` answers `Ok(false)` for the first `polls`
+/// calls, then `Ok(true)`, or an error when it was made with [`ScriptedClient::failing_after`]
+/// (`wait` returns either way).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptedClient {
+    polls: usize,
+    fails: bool,
+}
+
+impl ScriptedClient {
+    /// Exits after `polls` calls of `try_wait`.
+    pub fn after(polls: usize) -> Self {
+        Self {
+            polls,
+            fails: false,
+        }
+    }
+
+    /// Answers `try_wait` with an error instead of exiting, after `polls` calls.
+    pub fn failing_after(polls: usize) -> Self {
+        Self { polls, fails: true }
+    }
+}
+
+impl AttachClient for ScriptedClient {
+    fn try_wait(&mut self) -> io::Result<bool> {
+        if self.polls > 0 {
+            self.polls -= 1;
+            Ok(false)
+        } else if self.fails {
+            Err(io::Error::other("scripted try_wait failure"))
+        } else {
+            Ok(true)
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The pid an unscripted `create` answers with.
 pub const DEFAULT_PID: u32 = 4242;
 
@@ -29,7 +72,7 @@ struct Script {
     liveness: VecDeque<Liveness>,
     create: VecDeque<Result<Created, HostFailure>>,
     remove: VecDeque<Result<(), HostFailure>>,
-    attach: VecDeque<Result<(), HostFailure>>,
+    attach: VecDeque<Result<ScriptedClient, HostFailure>>,
     /// Answers of `screens`, in order; the last one repeats. Empty: `Captured(empty)`.
     screens: VecDeque<Screens>,
     calls: Vec<HostCall>,
@@ -134,8 +177,9 @@ impl ScriptedHost {
         self.script.borrow_mut().remove.push_back(answer);
     }
 
-    /// Queues the answer of the next unanswered `attach`.
-    pub fn push_attach(&self, answer: Result<(), HostFailure>) {
+    /// Queues the answer of the next unanswered `attach`; an unscripted one is
+    /// `ScriptedClient::after(0)`, a client that exits at once.
+    pub fn push_attach(&self, answer: Result<ScriptedClient, HostFailure>) {
         self.script.borrow_mut().attach.push_back(answer);
     }
 
@@ -194,13 +238,17 @@ impl SessionGateway for ScriptedHost {
         .unwrap_or_else(|| Screens::Captured(BTreeMap::new()))
     }
 
-    fn attach(&self, handle: &Handle, hint: &str) -> Result<(), HostFailure> {
+    fn attach(&self, handle: &Handle, hint: &str) -> Result<Box<dyn AttachClient>, HostFailure> {
         let mut script = self.script.borrow_mut();
         script.calls.push(HostCall::Attach {
             handle: handle.clone(),
             hint: hint.to_string(),
         });
-        script.attach.pop_front().unwrap_or(Ok(()))
+        script
+            .attach
+            .pop_front()
+            .unwrap_or_else(|| Ok(ScriptedClient::after(0)))
+            .map(|client| Box::new(client) as Box<dyn AttachClient>)
     }
 }
 
@@ -254,8 +302,22 @@ mod tests {
         assert_eq!(host.create(&request()), Ok(Created { pid: DEFAULT_PID }));
         assert_eq!(host.remove(&handle(1)), Err(failure.clone()));
         assert_eq!(host.remove(&handle(1)), Ok(()));
-        assert_eq!(host.attach(&handle(1), "h"), Err(failure));
-        assert_eq!(host.attach(&handle(1), "h"), Ok(()));
+        assert_eq!(host.attach(&handle(1), "h").unwrap_err(), failure);
+        assert!(host.attach(&handle(1), "h").unwrap().try_wait().unwrap());
+    }
+
+    #[test]
+    fn a_scripted_client_exits_or_fails_after_its_polls() {
+        let mut client = ScriptedClient::after(2);
+        assert!(!client.try_wait().unwrap());
+        assert!(!client.try_wait().unwrap());
+        assert!(client.try_wait().unwrap());
+        client.wait().unwrap();
+
+        let mut client = ScriptedClient::failing_after(1);
+        assert!(!client.try_wait().unwrap());
+        assert!(client.try_wait().is_err());
+        client.wait().unwrap();
     }
 
     #[test]
