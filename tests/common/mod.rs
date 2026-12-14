@@ -465,10 +465,10 @@ pub fn state_json_v2(next_project_id: u64, projects: &[(u64, &str, &str, bool, b
     text
 }
 
-/// A version-6 `state.json` with no sessions and the bell on, as this build writes it for
+/// A version-7 `state.json` with no sessions and the bell on, as this build writes it for
 /// projects alone. Each project is `(id, name, path, repository, folded)`.
 pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
-    state_json_v6(next_project_id, projects, 1, &[], true)
+    state_json_v7(next_project_id, projects, 1, &[], true)
 }
 
 /// The state directory the binary resolves for `env`; the launch environment sets no `XDG_STATE_HOME`.
@@ -670,6 +670,7 @@ pub fn working_sessions(project: u64, working: u64) -> SessionList {
             status: SessionStatus::Working,
             status_since: None,
             created_at: 1_797_239_287,
+            pending_prompt: None,
         })
     })
 }
@@ -1054,9 +1055,16 @@ pub fn fake_agent_with_screens(env: &TempEnv, name: &str) -> PathBuf {
     let dir = screen_dir(env);
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("current"), "").unwrap();
-    let script = format!(
-        r#"#!/bin/sh
-SCREEN_DIR={dir}
+    let script = format!("#!/bin/sh\n{}", screens_shell(&dir));
+    env.write_script(name, &script, 0o755);
+    dir
+}
+
+/// The shell of the screen-drawing agent of [`fake_agent_with_screens`]: the helpers, the first
+/// draw, and the poll loop, which ends once the `exit` file appears.
+fn screens_shell(dir: &Path) -> String {
+    format!(
+        r#"SCREEN_DIR={dir}
 NAME=$(tmux display-message -p -t "$TMUX_PANE" '#{{session_name}}' 2>/dev/null)
 screen() {{
   if [ -n "$NAME" ] && [ -e "$SCREEN_DIR/current.$NAME" ]; then
@@ -1081,6 +1089,34 @@ while [ ! -e "$SCREEN_DIR/exit" ]; do
 done
 "#,
         dir = sh_quote(&dir.to_string_lossy())
+    )
+}
+
+/// Like [`fake_agent_with_screens`], and it also records every byte typed into its pane, verbatim,
+/// by appending them to `out` (007 research Q-15). With `bracketed` it first turns bracketed paste
+/// on (`ESC[?2004h`) as Claude Code does, so tmux wraps a paste in `ESC[200~ … ESC[201~`.
+///
+/// The screens are drawn from a background loop; the foreground sets the terminal raw and
+/// records. A test that sends input waits until `out` exists, which is after `stty` ran. The
+/// agent ends, killing the recorder, once `exit` exists in the returned screen directory.
+pub fn fake_agent_screens_recording(
+    env: &TempEnv,
+    name: &str,
+    out: &Path,
+    bracketed: bool,
+) -> PathBuf {
+    let dir = screen_dir(env);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("current"), "").unwrap();
+    let bracketed = if bracketed {
+        "printf '\\033[?2004h'\n"
+    } else {
+        ""
+    };
+    let script = format!(
+        "#!/bin/sh\nOUT={out}\n{bracketed}(\n{screens}kill $$\n) &\n: >> \"$OUT\"\nstty raw -echo\nexec cat >> \"$OUT\"\n",
+        out = sh_quote(&out.to_string_lossy()),
+        screens = screens_shell(&dir),
     );
     env.write_script(name, &script, 0o755);
     dir
@@ -1541,6 +1577,125 @@ pub fn state_json_v6(
         next_session_id,
         sessions,
     )
+}
+
+#[derive(Serialize)]
+struct StateFileV7<'a> {
+    version: u32,
+    next_project_id: u64,
+    projects: Vec<StateProject<'a>>,
+    next_session_id: u64,
+    sessions: Vec<StateSessionV7<'a>>,
+    settings: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct StateSessionV7<'a> {
+    id: u64,
+    project_id: u64,
+    name: &'a str,
+    tool: &'a str,
+    isolated: bool,
+    workspace: Option<&'a WorkspaceRow>,
+    handle: String,
+    status: &'a str,
+    status_since: Option<u64>,
+    created_at: u64,
+    pending_prompt: Option<&'a str>,
+}
+
+/// `(id, project_id, name, status, status_since, workspace, pending_prompt)`, one session of
+/// [`state_json_v7_with_prompts`].
+pub type SessionRowV7<'a> = (
+    u64,
+    u64,
+    &'a str,
+    &'a str,
+    Option<u64>,
+    Option<WorkspaceRow>,
+    Option<&'a str>,
+);
+
+/// A version-7 `state.json` of contracts/state-store.md, which is what every write of this build
+/// holds: as [`state_json_v6`], with `"pending_prompt": null` last in every session.
+pub fn state_json_v7(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[SessionRowV5],
+    bell_enabled: bool,
+) -> String {
+    let sessions: Vec<SessionRowV7> = sessions
+        .iter()
+        .map(|(id, project_id, name, status, since, workspace)| {
+            (
+                *id,
+                *project_id,
+                *name,
+                *status,
+                *since,
+                workspace.clone(),
+                None,
+            )
+        })
+        .collect();
+    state_json_v7_with_prompts(
+        next_project_id,
+        projects,
+        next_session_id,
+        &sessions,
+        bell_enabled,
+    )
+}
+
+/// Like [`state_json_v7`], with the `pending_prompt` of each session given: `Some(text)` writes
+/// the string verbatim, `None` writes `null`.
+pub fn state_json_v7_with_prompts(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[SessionRowV7],
+    bell_enabled: bool,
+) -> String {
+    let file = StateFileV7 {
+        version: 7,
+        next_project_id,
+        projects: projects
+            .iter()
+            .map(|&(id, name, path, repository, folded)| StateProject {
+                id,
+                name,
+                path,
+                repository,
+                folded,
+            })
+            .collect(),
+        next_session_id,
+        sessions: sessions
+            .iter()
+            .map(
+                |(id, project_id, name, status, status_since, workspace, pending_prompt)| {
+                    StateSessionV7 {
+                        id: *id,
+                        project_id: *project_id,
+                        name,
+                        tool: "claude",
+                        isolated: workspace.is_some(),
+                        workspace: workspace.as_ref(),
+                        handle: format!("oxherd-{id}"),
+                        status,
+                        status_since: *status_since,
+                        created_at: 1_797_239_287 + id,
+                        pending_prompt: *pending_prompt,
+                    }
+                },
+            )
+            .collect(),
+        settings: serde_json::json!({ "bell_enabled": bell_enabled }),
+    };
+    let mut text = serde_json::to_string_pretty(&file).unwrap();
+    text.push('\n');
+    text
 }
 
 /// An empty state of any `version` whose `settings` value is `settings` verbatim, or absent for

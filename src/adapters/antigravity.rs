@@ -24,4 +24,9 @@ impl AgentTool for Antigravity {
     fn classify(&self, _screen: &ScreenText) -> Option<Classification> {
         None
     }
+
+    /// No detection, so no selection dialog is ever recognized.
+    fn is_selection_dialog(&self, _screen: &ScreenText) -> bool {
+        false
+    }
 }

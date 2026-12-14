@@ -218,7 +218,7 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
 }
 
 #[test]
-fn the_state_file_exists_with_version_6_before_quitting() {
+fn the_state_file_exists_with_version_7_before_quitting() {
     let env = env_with_both_tools();
     let server = TmuxTestServer::new(&env);
     start_oxherd(&env, &server, 40, 7);
@@ -230,7 +230,7 @@ fn the_state_file_exists_with_version_6_before_quitting() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 6,
+            "version": 7,
             "next_project_id": 1,
             "projects": [],
             "next_session_id": 1,
@@ -340,7 +340,7 @@ const SCREEN_110X8_EMPTY: [&str; 8] = [
 ];
 
 const SUMMARY_BROWSE: &str =
-    "a Add project  n New session  ↑↓ Select  f Fold  r Rename  X Remove  q Quit";
+    "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  q Quit";
 
 const API_HEADER: &str =
     "▾ api  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session";
@@ -410,7 +410,7 @@ const LOCALE: &str = "C.UTF-8";
 
 /// The key summary while a Working session is selected.
 const SUMMARY_WORKING: &str =
-    "n New session  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  q Quit";
+    "n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  q Quit";
 
 /// A binary run for attach tests: its own private session host (per-test `TMUX_TMPDIR`), a
 /// directory of fake agents plus the real `tmux` on `PATH`, and projects seeded into saved state.

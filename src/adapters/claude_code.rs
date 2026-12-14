@@ -1,7 +1,7 @@
 //! Claude Code adapter: launch, and the reading of its screen (contracts/tool-adapter.md "Claude
 //! Code classification"). Every cue about how Claude Code looks lives in this file.
 
-use super::{AgentTool, Classification};
+use super::{AgentTool, Classification, Confidence, DetectedStatus, Verdict};
 use crate::status::screen::{ScreenText, is_blank_row};
 
 /// Anthropic's Claude Code command-line agent.
@@ -50,6 +50,18 @@ impl AgentTool for ClaudeCode {
             // No cue at all, or cues that contradict each other.
             _ => Classification::undecidable(),
         })
+    }
+
+    /// The numbered-choice cue of `classify` (research Q-05): a confident Waiting verdict.
+    fn is_selection_dialog(&self, screen: &ScreenText) -> bool {
+        matches!(
+            self.classify(screen),
+            Some(Classification {
+                verdict: Verdict::Detected(DetectedStatus::Waiting),
+                confidence: Confidence::Confident,
+                ..
+            })
+        )
     }
 }
 

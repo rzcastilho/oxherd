@@ -16,8 +16,9 @@ use ratatui::crossterm::event::Event;
 use crate::projects::ProjectId;
 use crate::projects::path::PathContext;
 use crate::projects::probe::fake::ScriptedProbe;
-use crate::session_host::Handle;
 use crate::session_host::fake::ScriptedHost;
+use crate::session_host::{Handle, HostFailure};
+use crate::sessions::prompt::PromptText;
 use crate::sessions::stop::SessionTiming;
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::store::{SaveError, SavedState, StateLocation, StateSink};
@@ -51,6 +52,24 @@ impl MemorySink {
     /// Every state saved so far, oldest first (a committed failure counts as saved).
     pub(crate) fn saved(&self) -> Vec<SavedState> {
         self.inner.borrow().saved.clone()
+    }
+
+    /// From now on every save works again (a disk that was full has room).
+    pub(crate) fn heal(&self) {
+        self.inner.borrow_mut().failure = None;
+    }
+
+    /// The `pending_prompt` of session `id` in the newest saved state: `None` when nothing was
+    /// saved or the session is not in it, `Some(None)` when it is saved with no prompt.
+    pub(crate) fn saved_prompt(&self, id: u64) -> Option<Option<String>> {
+        let inner = self.inner.borrow();
+        inner
+            .saved
+            .last()?
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .map(|session| session.pending_prompt.clone())
     }
 }
 
@@ -199,19 +218,21 @@ pub(crate) fn session(id: u64, project: u64, name: &str, status: SessionStatus) 
         status,
         status_since: Some(NOW_SECONDS),
         created_at: NOW_SECONDS,
+        pending_prompt: None,
     }
 }
 
 /// The first rows the scripted tool answers for: `working`, `waiting` (no question row),
 /// `waiting question` (the question is row 0), `idle`, and `undecidable`; any other first row is
-/// `Undecidable` too.
+/// `Undecidable` too. `waiting` and `waiting question` are selection dialogs.
 static SCRIPTED_TOOL: ScriptedTool = ScriptedTool::new(&[
     ("working", Some(Classification::working())),
     ("waiting", Some(Classification::waiting(None))),
     ("waiting question", Some(Classification::waiting(Some(0)))),
     ("idle", Some(Classification::idle())),
     ("undecidable", Some(Classification::undecidable())),
-]);
+])
+.with_selections(&["waiting", "waiting question"]);
 
 static TOOL_WITHOUT_DETECTION: ScriptedTool = ScriptedTool::WITHOUT_DETECTION;
 
@@ -226,6 +247,35 @@ fn adapter_without_detection(_: ToolId) -> &'static dyn AgentTool {
 /// Makes the screen of session `id` in `host` show `first_row` (a key of the scripted tool) alone.
 pub(crate) fn put_screen(host: &ScriptedHost, id: u64, first_row: &str) {
     host.set_screen(&Handle::of(SessionId(id)), &[first_row]);
+}
+
+/// The prompt of a test: `text` held as a [`PromptText`].
+pub(crate) fn prompt(text: &str) -> PromptText {
+    PromptText::parse(text).unwrap_or_else(|error| panic!("test prompt {text:?}: {error}"))
+}
+
+/// What the session host answers when it cannot send a prompt, with `detail` as its error text.
+pub(crate) fn send_failure(detail: &str) -> HostFailure {
+    HostFailure {
+        what: "send the prompt".to_string(),
+        detail: detail.to_string(),
+    }
+}
+
+/// A list of `(id, project id, name, status, held prompt)` in order, like [`sessions`].
+pub(crate) fn sessions_holding(
+    rows: &[(u64, u64, &str, SessionStatus, Option<&str>)],
+) -> SessionList {
+    rows.iter().fold(
+        SessionList::default(),
+        |list, &(id, project, name, status, held)| {
+            let list = list.with_added(session(id, project, name, status));
+            match held {
+                Some(text) => list.with_pending(SessionId(id), Some(prompt(text))),
+                None => list,
+            }
+        },
+    )
 }
 
 /// A list of `(id, project id, name, status)` in order; the counter is one past the largest id.
@@ -302,6 +352,27 @@ pub(crate) fn services_full(
         adapter: scripted_adapter,
         bell: Box::<RecordingBell>::default(),
     }
+}
+
+/// [`services_full`] over `host`, with the answers of its next sends queued (`push_send`, in
+/// order; a send with no answer left succeeds) and a probe that accepts everything. The test keeps
+/// its clone of `host`, `sink`, and `timer` to read what was sent, saved, and the time.
+pub(crate) fn services_sending(
+    sink: MemorySink,
+    host: ScriptedHost,
+    timer: FakeTimer,
+    answers: impl IntoIterator<Item = Result<(), HostFailure>>,
+) -> Services {
+    for answer in answers {
+        host.push_send(answer);
+    }
+    services_full(
+        sink,
+        ScriptedProbe::ok("/work/api"),
+        host,
+        RecordingSignals::new(),
+        timer,
+    )
 }
 
 /// [`services`] whose tool has no detection: every screen classifies as `None`.

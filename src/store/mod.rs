@@ -15,6 +15,7 @@ use crate::projects::name::{NameError, validate_name};
 use crate::projects::{PathKey, Project, ProjectId, ProjectList};
 use crate::session_host::Handle;
 use crate::sessions::name::validate_session_name;
+use crate::sessions::prompt::PromptText;
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::settings::Settings;
 use crate::workspace::{ObjectId, Workspace, workspace_path};
@@ -28,7 +29,7 @@ pub use guard::InstanceGuard;
 pub use sink::{FileSink, SaveError, StateSink};
 
 /// The saved-state format this build reads and writes.
-pub const CURRENT_VERSION: u32 = 6;
+pub const CURRENT_VERSION: u32 = 7;
 
 /// The contents of `state.json`. Fields this build does not know are ignored when loading.
 ///
@@ -36,8 +37,8 @@ pub const CURRENT_VERSION: u32 = 6;
 /// as no projects (version 1) or their projects (version 2), with no sessions and
 /// `next_session_id = 1`; a version-3 file loads with every session non-isolated
 /// (contracts/state-store.md "Load classification"); a version-3 or version-4 file loads with every
-/// `status_since` null; a file of version 1 to 5 loads with the bell on (contracts/state-store.md
-/// "Load classification"). `version` holds the number of the file that was read; every write is
+/// `status_since` null; a file of version 1 to 5 loads with the bell on; a file of version 3 to 6
+/// loads with no pending prompt (contracts/state-store.md "Load classification"). `version` holds the number of the file that was read; every write is
 /// version [`CURRENT_VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedState {
@@ -117,6 +118,10 @@ pub struct StoredSession {
     #[serde(deserialize_with = "present_or_null")]
     pub status_since: Option<u64>,
     pub created_at: u64,
+    /// Required in version 7 (`null` when nothing is held); a file of version 3 to 6 has none. A
+    /// string is prompt text: the only place where it is ever written (FR-020).
+    #[serde(deserialize_with = "present_or_null")]
+    pub pending_prompt: Option<String>,
 }
 
 /// The workspace of an isolated session as `state.json` holds it (data-model.md `Workspace`).
@@ -200,6 +205,10 @@ impl From<(&ProjectList, &SessionList, &Settings)> for SavedState {
                     status: session.status.as_str().to_string(),
                     status_since: session.status_since,
                     created_at: session.created_at,
+                    pending_prompt: session
+                        .pending_prompt
+                        .as_ref()
+                        .map(|prompt| prompt.as_str().to_string()),
                 })
                 .collect(),
             settings: StoredSettings::from(settings),
@@ -244,6 +253,13 @@ impl From<&SavedState> for SessionList {
                         }),
                         None => None,
                     };
+                    let status = SessionStatus::parse(&stored.status)?;
+                    // A prompt held on an Exited session is never delivered: dropped here, and
+                    // gone from the file at the next write. Validation made `parse` succeed.
+                    let pending_prompt = match (&stored.pending_prompt, status) {
+                        (Some(text), status) if status.is_live() => PromptText::parse(text).ok(),
+                        _ => None,
+                    };
                     Some(Session {
                         id: SessionId(stored.id),
                         project: ProjectId(stored.project_id),
@@ -252,9 +268,10 @@ impl From<&SavedState> for SessionList {
                         isolated: stored.isolated,
                         workspace,
                         handle: Handle::of(SessionId(stored.id)),
-                        status: SessionStatus::parse(&stored.status)?,
+                        status,
                         status_since: stored.status_since,
                         created_at: stored.created_at,
+                        pending_prompt,
                     })
                 })
                 .collect(),
@@ -331,7 +348,7 @@ impl SavedState {
         Ok(())
     }
 
-    /// The first broken rule of the session fields (versions 3 to 5).
+    /// The first broken rule of the session fields (versions 3 to 7).
     fn validate_sessions(&self) -> Result<(), String> {
         let next = self.next_session_id;
         if next == 0 {
@@ -397,6 +414,13 @@ impl SavedState {
                     "sessions[{i}]: \"status\" \"{}\" is not \"starting\", \"working\", \"waiting\", \"idle\" or \"exited\"",
                     session.status
                 ));
+            }
+            // Checked as strictly as typed input: a hand-edited value would otherwise be typed
+            // into an agent. The reason never quotes the value.
+            if let Some(text) = &session.pending_prompt
+                && let Err(reason) = PromptText::parse(text)
+            {
+                return Err(format!("sessions[{i}]: \"pending_prompt\" {reason}"));
             }
         }
         Ok(())
@@ -534,11 +558,12 @@ pub fn load(state_file: &Path) -> LoadOutcome {
             }
             Err(err) => damaged(err.to_string()),
         },
-        // Version 3 predates workspaces, version 4 live status, and version 5 settings: every
-        // session loads without the first two (`workspace` and `status_since` null), every file
-        // loads with the bell on, and the file stays as it is until the first change writes the
+        // Version 3 predates workspaces, version 4 live status, version 5 settings, and version 6
+        // pending prompts: every session loads without the first two (`workspace` and
+        // `status_since` null) and without a pending prompt (null), a file older than 6 loads
+        // with the bell on, and the file stays as it is until the first change writes the
         // current version.
-        3..=5 => {
+        3..=6 => {
             let mut value = value;
             if let Some(sessions) = value.get_mut("sessions").and_then(|v| v.as_array_mut()) {
                 for session in sessions.iter_mut().filter_map(|v| v.as_object_mut()) {
@@ -548,9 +573,10 @@ pub fn load(state_file: &Path) -> LoadOutcome {
                     if found <= 4 {
                         session.insert("status_since".to_string(), serde_json::Value::Null);
                     }
+                    session.insert("pending_prompt".to_string(), serde_json::Value::Null);
                 }
             }
-            if let Some(object) = value.as_object_mut() {
+            if let Some(object) = value.as_object_mut().filter(|_| found <= 5) {
                 object.insert(
                     "settings".to_string(),
                     serde_json::json!({ "bell_enabled": true }),
@@ -856,8 +882,8 @@ mod tests {
     #[test]
     fn a_newer_version_is_newer_whatever_else_the_file_holds() {
         assert_eq!(
-            load_bytes(b"{\"version\":7}"),
-            LoadOutcome::Newer { found: 7 }
+            load_bytes(b"{\"version\":8}"),
+            LoadOutcome::Newer { found: 8 }
         );
         assert_eq!(
             load_bytes(b"{\"version\":99,\"x\":1}"),
@@ -924,7 +950,7 @@ mod tests {
     const FIXED_TIMESTAMP: &str = "20261214T090807Z";
 
     /// contracts/state-store.md "Default".
-    const DEFAULT_TEXT: &str = "{\n  \"version\": 6,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"bell_enabled\": true\n  }\n}\n";
+    const DEFAULT_TEXT: &str = "{\n  \"version\": 7,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"bell_enabled\": true\n  }\n}\n";
 
     fn clock() -> FixedClock {
         FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_287))
@@ -1040,21 +1066,21 @@ mod tests {
     fn a_newer_file_fails_launch_and_stays_exactly_as_it_was() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
-        fs::write(&location.state_file, b"{\"version\":7,\"x\":1}").unwrap();
+        fs::write(&location.state_file, b"{\"version\":8,\"x\":1}").unwrap();
 
         let err = load_or_create(&location, &clock()).unwrap_err();
 
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found: 7, supported: 6 }
+                LaunchError::StateFromNewerVersion { path, found: 8, supported: 7 }
                     if *path == location.state_file
             ),
             "{err:?}"
         );
         assert_eq!(
             fs::read(&location.state_file).unwrap(),
-            b"{\"version\":7,\"x\":1}"
+            b"{\"version\":8,\"x\":1}"
         );
         let names: Vec<_> = fs::read_dir(&location.dir).unwrap().collect();
         assert_eq!(names.len(), 1, "{names:?}");
@@ -1328,7 +1354,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&list, &sessions, &Settings::default())),
             SavedState {
-                version: 6,
+                version: 7,
                 ..state
             }
         );
@@ -1357,7 +1383,7 @@ mod tests {
             &SessionList::from(&loaded),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 6);
+        assert_eq!(written.version, 7);
     }
 
     // ---- version 3 ----
@@ -1374,6 +1400,7 @@ mod tests {
             status: "working".to_string(),
             status_since: None,
             created_at: 1_797_239_287,
+            pending_prompt: None,
         }
     }
 
@@ -1762,7 +1789,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&ProjectList::from(&state), &list, &Settings::default())),
             SavedState {
-                version: 6,
+                version: 7,
                 ..state
             }
         );
@@ -1827,7 +1854,7 @@ mod tests {
         assert_eq!(
             written,
             SavedState {
-                version: 6,
+                version: 7,
                 ..state_v5(3, state.sessions.clone())
             }
         );
@@ -2031,10 +2058,10 @@ mod tests {
     }
 
     #[test]
-    fn a_version_7_file_is_newer() {
+    fn a_version_8_file_is_newer() {
         assert_eq!(
-            load_bytes(b"{\"version\":7,\"x\":1}"),
-            LoadOutcome::Newer { found: 7 }
+            load_bytes(b"{\"version\":8,\"x\":1}"),
+            LoadOutcome::Newer { found: 8 }
         );
     }
 
@@ -2123,7 +2150,7 @@ mod tests {
     #[test]
     fn the_default_state_carries_the_bell_on() {
         let state = SavedState::default();
-        assert_eq!(state.version, 6);
+        assert_eq!(state.version, 7);
         assert!(state.settings.bell_enabled);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
     }
@@ -2134,7 +2161,7 @@ mod tests {
             let settings = Settings { bell_enabled };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 6);
+            assert_eq!(state.version, 7);
             assert_eq!(state.settings.bell_enabled, bell_enabled);
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -2190,6 +2217,194 @@ mod tests {
                 damaged_error(text.as_bytes()).starts_with(reason),
                 "{reason}"
             );
+        }
+    }
+
+    // ---- version 7: pending prompts ----
+
+    fn state_v7(sessions: Vec<StoredSession>) -> SavedState {
+        SavedState {
+            version: 7,
+            next_session_id: sessions.len() as u64 + 1,
+            sessions,
+            ..state_v6(true)
+        }
+    }
+
+    fn held(id: u64, name: &str, prompt: &str) -> StoredSession {
+        StoredSession {
+            pending_prompt: Some(prompt.to_string()),
+            ..stored_session(id, 1, name)
+        }
+    }
+
+    fn v7_value(sessions: Vec<StoredSession>) -> serde_json::Value {
+        serde_json::to_value(state_v7(sessions)).unwrap()
+    }
+
+    #[test]
+    fn v7_round_trips_a_pending_prompt() {
+        let state = state_v7(vec![
+            held(1, "a", "run the tests\n\tand fix what fails  "),
+            stored_session(2, 1, "b"),
+        ]);
+        let text = serde_json::to_string_pretty(&state).unwrap();
+        assert!(text.contains("\"pending_prompt\": \"run the tests\\n\\tand fix what fails  \""));
+        assert!(text.contains("\"pending_prompt\": null"));
+
+        let LoadOutcome::Valid(loaded) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+        assert_eq!(loaded, state);
+        let list = SessionList::from(&loaded);
+        assert_eq!(
+            list.sessions[0]
+                .pending_prompt
+                .as_ref()
+                .map(PromptText::as_str),
+            Some("run the tests\n\tand fix what fails  ")
+        );
+        assert_eq!(list.sessions[1].pending_prompt, None);
+    }
+
+    #[test]
+    fn v7_writes_the_pending_prompt_after_created_at() {
+        let sessions = SessionList::from(&state_v7(vec![held(1, "a", "hello")]));
+        let state = SavedState::from((
+            &ProjectList::from(&state_v7(Vec::new())),
+            &sessions,
+            &Settings::default(),
+        ));
+        assert_eq!(state.version, 7);
+        assert_eq!(state.sessions[0].pending_prompt.as_deref(), Some("hello"));
+        let text = serde_json::to_string(&state.sessions[0]).unwrap();
+        let created = text.find("\"created_at\"").unwrap();
+        let pending = text.find("\"pending_prompt\"").unwrap();
+        assert!(created < pending, "{text}");
+        assert!(text.ends_with("\"pending_prompt\":\"hello\"}"), "{text}");
+    }
+
+    #[test]
+    fn v7_missing_pending_prompt_is_damaged() {
+        let mut value = v7_value(vec![stored_session(1, 1, "a")]);
+        value["sessions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("pending_prompt");
+        let text = serde_json::to_string(&value).unwrap();
+        assert_eq!(
+            damaged_error(text.as_bytes()),
+            "missing field `pending_prompt`"
+        );
+    }
+
+    #[test]
+    fn v7_pending_prompt_of_another_type_is_damaged_with_serde_text() {
+        let mut value = v7_value(vec![stored_session(1, 1, "a")]);
+        value["sessions"][0]["pending_prompt"] = serde_json::json!(5);
+        let text = serde_json::to_string(&value).unwrap();
+        assert!(
+            damaged_error(text.as_bytes())
+                .starts_with("invalid type: integer `5`, expected a string"),
+        );
+    }
+
+    #[test]
+    fn v7_invalid_pending_prompt_is_damaged_and_the_reason_never_quotes_it() {
+        let long = "x".repeat(50_001);
+        for (prompt, reason) in [
+            ("", "is empty"),
+            (" \n\t", "is empty"),
+            (long.as_str(), "is longer than 50000 characters"),
+            ("secret\u{1b}[31m", "contains a control character"),
+            ("secret\r\nsecret", "contains a control character"),
+            ("secret\n", "ends with a line break"),
+            ("secret \n  ", "ends with a line break"),
+        ] {
+            let text = serde_json::to_string(&v7_value(vec![
+                stored_session(1, 1, "a"),
+                held(2, "b", prompt),
+            ]))
+            .unwrap();
+            let error = damaged_error(text.as_bytes());
+            assert_eq!(error, format!("sessions[1]: \"pending_prompt\" {reason}"));
+            assert!(!error.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn v7_exited_with_prompt_drops_it() {
+        let exited = StoredSession {
+            status: "exited".to_string(),
+            ..held(1, "a", "never delivered")
+        };
+        let state = state_v7(vec![exited, held(2, "b", "kept")]);
+        let text = serde_json::to_string(&state).unwrap();
+
+        let LoadOutcome::Valid(loaded) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+
+        let list = SessionList::from(&loaded);
+        assert_eq!(list.sessions[0].status, SessionStatus::Exited);
+        assert_eq!(list.sessions[0].pending_prompt, None);
+        assert_eq!(
+            list.sessions[1]
+                .pending_prompt
+                .as_ref()
+                .map(PromptText::as_str),
+            Some("kept")
+        );
+        // The next write removes the dropped prompt from the file.
+        let written = SavedState::from((&ProjectList::from(&loaded), &list, &Settings::default()));
+        assert_eq!(written.sessions[0].pending_prompt, None);
+        assert_eq!(written.sessions[1].pending_prompt.as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn v7_invalid_prompt_on_an_exited_session_is_still_damaged() {
+        let exited = StoredSession {
+            status: "exited".to_string(),
+            ..held(1, "a", "ends with a break\n")
+        };
+        let text = serde_json::to_string(&state_v7(vec![exited])).unwrap();
+        assert_eq!(
+            damaged_error(text.as_bytes()),
+            "sessions[0]: \"pending_prompt\" ends with a line break"
+        );
+    }
+
+    #[test]
+    fn versions_3_to_6_load_with_null_pending_prompts_and_keep_their_version() {
+        for version in 3..=6u32 {
+            let mut value = serde_json::to_value(SavedState {
+                version,
+                ..state_v6(false)
+            })
+            .unwrap();
+            for session in value["sessions"].as_array_mut().unwrap() {
+                let session = session.as_object_mut().unwrap();
+                session.remove("pending_prompt");
+                if version == 3 {
+                    session.remove("workspace");
+                }
+                if version <= 4 {
+                    session.remove("status_since");
+                }
+            }
+            if version <= 5 {
+                value.as_object_mut().unwrap().remove("settings");
+            }
+            let text = serde_json::to_string(&value).unwrap();
+            assert!(!text.contains("pending_prompt"));
+
+            let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+                panic!("expected Valid for version {version}");
+            };
+
+            assert_eq!(state.version, version);
+            assert!(state.sessions.iter().all(|s| s.pending_prompt.is_none()));
+            assert_eq!(state.settings.bell_enabled, version <= 5);
         }
     }
 }

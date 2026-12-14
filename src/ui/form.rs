@@ -2,6 +2,7 @@
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use super::editor::{PromptEditor, TooLong};
 use super::input::TextInput;
 use crate::projects::ProjectId;
 use crate::sessions::ToolId;
@@ -21,6 +22,8 @@ pub enum FormFocus {
     Tool,
     Name,
     Isolated,
+    /// The optional first prompt of the new session.
+    Prompt,
 }
 
 /// What the live check found when the form opened (data-model.md `Session form.isolation`).
@@ -69,6 +72,9 @@ pub struct SessionForm {
     pub shared_warning: bool,
     /// `Session form.errors`: the inline lines of the last confirm that failed.
     pub errors: Vec<String>,
+    /// `Session form.prompt`: the initial prompt, empty by default. A confirm that fails leaves it
+    /// as typed, and `CreateFailure` keeps it with the rest of the form.
+    pub prompt: PromptEditor,
 }
 
 impl SessionForm {
@@ -90,7 +96,14 @@ impl SessionForm {
             isolated: false,
             shared_warning,
             errors: Vec::new(),
+            prompt: PromptEditor::new(),
         }
+    }
+
+    /// The form with the keys going to `focus` first (`p` on a header opens it on the prompt).
+    pub fn with_focus(mut self, focus: FormFocus) -> Self {
+        self.focus = focus;
+        self
     }
 
     /// The form with the result of the live check: the switch is on when isolation is available
@@ -113,9 +126,10 @@ impl SessionForm {
 
     /// A key press that is neither `Enter` nor `Esc` (the caller handles those). `Tab` and
     /// `Shift+Tab` move the focus through the enabled fields, the arrows cycle the tool while it
-    /// is focused, `Space` toggles the switch while it is focused, and text editing applies to
-    /// the name while it is focused. Anything else does nothing.
-    pub fn handle_key(&mut self, key: &KeyEvent) {
+    /// is focused, `Space` toggles the switch while it is focused, text editing applies to the
+    /// name while it is focused, and the prompt editor's keys apply to the prompt while it is
+    /// focused. Anything else does nothing. `Err` is a prompt key that would pass the limit.
+    pub fn handle_key(&mut self, key: &KeyEvent) -> Result<(), TooLong> {
         match key.code {
             KeyCode::Tab => self.move_focus(true),
             KeyCode::BackTab => self.move_focus(false),
@@ -123,24 +137,31 @@ impl SessionForm {
             KeyCode::Right if self.focus == FormFocus::Tool => self.cycle_tool(true),
             KeyCode::Char(' ') if self.focus == FormFocus::Isolated => self.toggle_isolated(),
             _ if self.focus == FormFocus::Name => self.edit_name(key),
+            _ if self.focus == FormFocus::Prompt => return self.prompt.apply_key(*key),
             _ => {}
         }
+        Ok(())
     }
 
-    /// A paste goes into the name; with the tool focused it is ignored.
-    pub fn paste(&mut self, text: &str) {
-        if self.focus == FormFocus::Name {
-            self.name.insert_str(text);
+    /// A paste goes into the focused text field, the name or the prompt; with the tool or the
+    /// switch focused it is ignored. `Err` is a paste that would pass the prompt limit.
+    pub fn paste(&mut self, text: &str) -> Result<(), TooLong> {
+        match self.focus {
+            FormFocus::Name => self.name.insert_str(text),
+            FormFocus::Prompt => return self.prompt.insert_str(text),
+            FormFocus::Tool | FormFocus::Isolated => {}
         }
+        Ok(())
     }
 
-    /// The next (or previous) field of Tool, Name, Isolated, skipping the switch while it is
-    /// disabled.
+    /// The next (or previous) field of Tool, Name, Isolated, Prompt, skipping the switch while it
+    /// is disabled.
     fn move_focus(&mut self, forward: bool) {
         let mut order = vec![FormFocus::Tool, FormFocus::Name];
         if self.isolation_enabled() {
             order.push(FormFocus::Isolated);
         }
+        order.push(FormFocus::Prompt);
         let at = order
             .iter()
             .position(|field| *field == self.focus)
@@ -216,15 +237,19 @@ mod tests {
     }
 
     #[test]
-    fn tab_and_back_tab_toggle_the_focus() {
+    fn tab_and_back_tab_cycle_tool_name_prompt() {
         let mut form = form(vec![choice("Claude Code")]);
-        form.handle_key(&press(KeyCode::Tab));
+        form.handle_key(&press(KeyCode::Tab)).unwrap();
+        assert_eq!(form.focus, FormFocus::Prompt);
+        form.handle_key(&press(KeyCode::Tab)).unwrap();
         assert_eq!(form.focus, FormFocus::Tool);
-        form.handle_key(&press(KeyCode::BackTab));
+        form.handle_key(&press(KeyCode::Tab)).unwrap();
         assert_eq!(form.focus, FormFocus::Name);
-        form.handle_key(&press(KeyCode::BackTab));
+        form.handle_key(&press(KeyCode::BackTab)).unwrap();
         assert_eq!(form.focus, FormFocus::Tool);
-        form.handle_key(&press(KeyCode::Tab));
+        form.handle_key(&press(KeyCode::BackTab)).unwrap();
+        assert_eq!(form.focus, FormFocus::Prompt);
+        form.handle_key(&press(KeyCode::BackTab)).unwrap();
         assert_eq!(form.focus, FormFocus::Name);
     }
 
@@ -232,7 +257,7 @@ mod tests {
     fn q_and_other_printable_keys_are_text_in_the_name() {
         let mut form = form(vec![choice("Claude Code")]);
         for c in ['q', 'X', '-'] {
-            form.handle_key(&press(KeyCode::Char(c)));
+            form.handle_key(&press(KeyCode::Char(c))).unwrap();
         }
         assert_eq!(form.name.text, "session-1qX-");
     }
@@ -240,11 +265,11 @@ mod tests {
     #[test]
     fn the_name_is_edited_with_backspace_and_the_arrows() {
         let mut form = form(vec![choice("Claude Code")]);
-        form.handle_key(&press(KeyCode::Backspace));
-        form.handle_key(&press(KeyCode::Left));
-        form.handle_key(&press(KeyCode::Char('x')));
+        form.handle_key(&press(KeyCode::Backspace)).unwrap();
+        form.handle_key(&press(KeyCode::Left)).unwrap();
+        form.handle_key(&press(KeyCode::Char('x'))).unwrap();
         assert_eq!(form.name.text, "sessionx-");
-        form.handle_key(&press(KeyCode::Right));
+        form.handle_key(&press(KeyCode::Right)).unwrap();
         assert_eq!(form.name.cursor, 9);
     }
 
@@ -252,7 +277,8 @@ mod tests {
     fn control_and_alt_chords_insert_nothing() {
         let mut form = form(vec![choice("Claude Code")]);
         for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
-            form.handle_key(&KeyEvent::new(KeyCode::Char('z'), modifiers));
+            form.handle_key(&KeyEvent::new(KeyCode::Char('z'), modifiers))
+                .unwrap();
         }
         assert_eq!(form.name.text, "session-1");
     }
@@ -260,13 +286,13 @@ mod tests {
     #[test]
     fn the_arrows_on_the_tool_cycle_the_tools_and_leave_the_name_alone() {
         let mut form = form(vec![choice("One"), choice("Two"), choice("Three")]);
-        form.handle_key(&press(KeyCode::Tab));
-        form.handle_key(&press(KeyCode::Right));
+        form.handle_key(&press(KeyCode::BackTab)).unwrap();
+        form.handle_key(&press(KeyCode::Right)).unwrap();
         assert_eq!(form.tool, 1);
-        form.handle_key(&press(KeyCode::Right));
-        form.handle_key(&press(KeyCode::Right));
+        form.handle_key(&press(KeyCode::Right)).unwrap();
+        form.handle_key(&press(KeyCode::Right)).unwrap();
         assert_eq!(form.tool, 0);
-        form.handle_key(&press(KeyCode::Left));
+        form.handle_key(&press(KeyCode::Left)).unwrap();
         assert_eq!(form.tool, 2);
         assert_eq!(form.name.text, "session-1");
         assert_eq!(form.name.cursor, 9);
@@ -275,19 +301,19 @@ mod tests {
     #[test]
     fn with_one_tool_the_arrows_change_nothing() {
         let mut form = form(vec![choice("Claude Code")]);
-        form.handle_key(&press(KeyCode::Tab));
-        form.handle_key(&press(KeyCode::Right));
-        form.handle_key(&press(KeyCode::Left));
+        form.handle_key(&press(KeyCode::BackTab)).unwrap();
+        form.handle_key(&press(KeyCode::Right)).unwrap();
+        form.handle_key(&press(KeyCode::Left)).unwrap();
         assert_eq!(form.tool, 0);
     }
 
     #[test]
     fn text_keys_do_nothing_while_the_tool_is_focused() {
         let mut form = form(vec![choice("Claude Code")]);
-        form.handle_key(&press(KeyCode::Tab));
-        form.handle_key(&press(KeyCode::Char('a')));
-        form.handle_key(&press(KeyCode::Backspace));
-        form.paste("zz");
+        form.handle_key(&press(KeyCode::BackTab)).unwrap();
+        form.handle_key(&press(KeyCode::Char('a'))).unwrap();
+        form.handle_key(&press(KeyCode::Backspace)).unwrap();
+        form.paste("zz").unwrap();
         assert_eq!(form.name.text, "session-1");
     }
 
@@ -312,43 +338,49 @@ mod tests {
     }
 
     #[test]
-    fn tab_and_back_tab_cycle_tool_name_isolated() {
+    fn prompt_field_is_last_in_tab_cycle() {
         let mut form = isolated_form();
         assert_eq!(form.focus, FormFocus::Name);
-        form.handle_key(&press(KeyCode::Tab));
-        assert_eq!(form.focus, FormFocus::Isolated);
-        form.handle_key(&press(KeyCode::Tab));
-        assert_eq!(form.focus, FormFocus::Tool);
-        form.handle_key(&press(KeyCode::Tab));
-        assert_eq!(form.focus, FormFocus::Name);
-        form.handle_key(&press(KeyCode::BackTab));
-        assert_eq!(form.focus, FormFocus::Tool);
-        form.handle_key(&press(KeyCode::BackTab));
-        assert_eq!(form.focus, FormFocus::Isolated);
-        form.handle_key(&press(KeyCode::BackTab));
-        assert_eq!(form.focus, FormFocus::Name);
+        for expected in [
+            FormFocus::Isolated,
+            FormFocus::Prompt,
+            FormFocus::Tool,
+            FormFocus::Name,
+        ] {
+            form.handle_key(&press(KeyCode::Tab)).unwrap();
+            assert_eq!(form.focus, expected);
+        }
+        for expected in [
+            FormFocus::Tool,
+            FormFocus::Prompt,
+            FormFocus::Isolated,
+            FormFocus::Name,
+        ] {
+            form.handle_key(&press(KeyCode::BackTab)).unwrap();
+            assert_eq!(form.focus, expected);
+        }
     }
 
     #[test]
     fn a_disabled_switch_is_skipped_by_tab() {
         let mut form = form(vec![choice("Claude Code")])
             .with_isolation(FormIsolation::Unavailable(Unavailable::NotTopFolder));
-        form.handle_key(&press(KeyCode::Tab));
-        assert_eq!(form.focus, FormFocus::Tool);
-        form.handle_key(&press(KeyCode::BackTab));
+        form.handle_key(&press(KeyCode::Tab)).unwrap();
+        assert_eq!(form.focus, FormFocus::Prompt);
+        form.handle_key(&press(KeyCode::BackTab)).unwrap();
         assert_eq!(form.focus, FormFocus::Name);
-        form.handle_key(&press(KeyCode::BackTab));
+        form.handle_key(&press(KeyCode::BackTab)).unwrap();
         assert_eq!(form.focus, FormFocus::Tool);
     }
 
     #[test]
     fn space_toggles_the_switch_while_it_is_focused() {
         let mut form = isolated_form();
-        form.handle_key(&press(KeyCode::Tab));
+        form.handle_key(&press(KeyCode::Tab)).unwrap();
         assert_eq!(form.focus, FormFocus::Isolated);
-        form.handle_key(&press(KeyCode::Char(' ')));
+        form.handle_key(&press(KeyCode::Char(' '))).unwrap();
         assert!(!form.isolated);
-        form.handle_key(&press(KeyCode::Char(' ')));
+        form.handle_key(&press(KeyCode::Char(' '))).unwrap();
         assert!(form.isolated);
         assert_eq!(form.name.text, "session-1");
     }
@@ -356,7 +388,7 @@ mod tests {
     #[test]
     fn space_on_the_name_types_a_space_and_leaves_the_switch_alone() {
         let mut form = isolated_form();
-        form.handle_key(&press(KeyCode::Char(' ')));
+        form.handle_key(&press(KeyCode::Char(' '))).unwrap();
         assert_eq!(form.name.text, "session-1 ");
         assert!(form.isolated);
     }
@@ -364,10 +396,10 @@ mod tests {
     #[test]
     fn other_keys_and_pastes_do_nothing_while_the_switch_is_focused() {
         let mut form = isolated_form();
-        form.handle_key(&press(KeyCode::Tab));
-        form.handle_key(&press(KeyCode::Char('x')));
-        form.handle_key(&press(KeyCode::Backspace));
-        form.paste("zz");
+        form.handle_key(&press(KeyCode::Tab)).unwrap();
+        form.handle_key(&press(KeyCode::Char('x'))).unwrap();
+        form.handle_key(&press(KeyCode::Backspace)).unwrap();
+        form.paste("zz").unwrap();
         assert_eq!(form.name.text, "session-1");
         assert!(form.isolated);
     }
@@ -375,7 +407,47 @@ mod tests {
     #[test]
     fn a_paste_goes_into_the_name_at_the_cursor() {
         let mut form = form(vec![choice("Claude Code")]);
-        form.paste("-x");
+        form.paste("-x").unwrap();
         assert_eq!(form.name.text, "session-1-x");
+    }
+
+    #[test]
+    fn paste_goes_to_focused_text_field() {
+        let mut form = isolated_form();
+        form.paste("-x").unwrap();
+        assert_eq!(form.name.text, "session-1-x");
+        assert!(form.prompt.is_empty());
+
+        form.focus = FormFocus::Prompt;
+        form.paste("one\r\ntwo").unwrap();
+        assert_eq!(form.name.text, "session-1-x");
+        assert_eq!(form.prompt.submission().unwrap().as_str(), "one\ntwo");
+
+        // The tool and the switch ignore it.
+        for focus in [FormFocus::Tool, FormFocus::Isolated] {
+            form.focus = focus;
+            form.paste("zz").unwrap();
+        }
+        assert_eq!(form.name.text, "session-1-x");
+        assert_eq!(form.prompt.submission().unwrap().as_str(), "one\ntwo");
+    }
+
+    #[test]
+    fn the_prompt_field_takes_the_editor_keys_and_reports_the_limit() {
+        let mut form = form(vec![choice("Claude Code")]).with_focus(FormFocus::Prompt);
+        assert_eq!(form.focus, FormFocus::Prompt);
+        form.handle_key(&press(KeyCode::Char('a'))).unwrap();
+        form.handle_key(&KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL))
+            .unwrap();
+        form.handle_key(&press(KeyCode::Char('b'))).unwrap();
+        form.handle_key(&press(KeyCode::Up)).unwrap();
+        form.handle_key(&press(KeyCode::Char('c'))).unwrap();
+        assert_eq!(form.prompt.submission().unwrap().as_str(), "ac\nb");
+        // The name is not touched.
+        assert_eq!(form.name.text, "session-1");
+
+        let big = "x".repeat(crate::sessions::prompt::PROMPT_LIMIT);
+        assert_eq!(form.paste(&big), Err(TooLong));
+        assert_eq!(form.prompt.submission().unwrap().as_str(), "ac\nb");
     }
 }

@@ -27,6 +27,9 @@ pub trait AgentTool: Debug {
     fn command(&self) -> &'static str;
     /// Classification of one sanitized visible screen. `None`: this tool has no detection.
     fn classify(&self, screen: &ScreenText) -> Option<Classification>;
+    /// Whether `screen` asks the user to pick one of several options rather than to type text.
+    /// Pure: reads only `screen`, never sends input, never reads files or the environment.
+    fn is_selection_dialog(&self, screen: &ScreenText) -> bool;
 }
 
 /// The status a screen shows (Starting is a lifecycle state and Exited comes from liveness, so an
@@ -210,6 +213,10 @@ impl AgentTool for FakeTool {
     fn classify(&self, _screen: &ScreenText) -> Option<Classification> {
         None
     }
+
+    fn is_selection_dialog(&self, _screen: &ScreenText) -> bool {
+        false
+    }
 }
 
 /// A tool whose answers are scripted by the first row of the screen, for tests: the answer of the
@@ -219,6 +226,7 @@ impl AgentTool for FakeTool {
 pub struct FakeDetection {
     answers: &'static [(&'static str, Option<Classification>)],
     unknown: Option<Classification>,
+    selections: &'static [&'static str],
 }
 
 impl FakeDetection {
@@ -227,13 +235,20 @@ impl FakeDetection {
         Self {
             answers,
             unknown: Some(Classification::undecidable()),
+            selections: &[],
         }
+    }
+
+    /// The first rows whose screens are selection dialogs.
+    pub const fn with_selections(self, selections: &'static [&'static str]) -> Self {
+        Self { selections, ..self }
     }
 
     /// A tool without detection: answers `None` for every screen.
     pub const WITHOUT_DETECTION: Self = Self {
         answers: &[],
         unknown: None,
+        selections: &[],
     };
 }
 
@@ -255,6 +270,13 @@ impl AgentTool for FakeDetection {
         first
             .and_then(|row| self.answers.iter().find(|(text, _)| *text == row))
             .map_or(self.unknown, |(_, answer)| *answer)
+    }
+
+    fn is_selection_dialog(&self, screen: &ScreenText) -> bool {
+        screen
+            .rows
+            .first()
+            .is_some_and(|row| self.selections.contains(&row.as_str()))
     }
 }
 
@@ -455,6 +477,29 @@ mod tests {
                 "{rows:?}"
             );
         }
+    }
+
+    static SELECTING: ScriptedTool = ScriptedTool::new(&[
+        ("asking", Some(Classification::waiting(Some(1)))),
+        ("ready", Some(Classification::idle())),
+    ])
+    .with_selections(&["asking"]);
+
+    #[test]
+    fn fake_detection_scripts_selection() {
+        let tool: &'static dyn AgentTool = &SELECTING;
+        assert!(tool.is_selection_dialog(&screen(&["asking", "1. Yes"])));
+        // Only the first row counts, and only a listed one.
+        assert!(!tool.is_selection_dialog(&screen(&["ready"])));
+        assert!(!tool.is_selection_dialog(&screen(&["x", "asking"])));
+        assert!(!tool.is_selection_dialog(&screen(&[])));
+        // No list, no selection; a tool without detection never selects.
+        let tool: &'static dyn AgentTool = &SCRIPT;
+        assert!(!tool.is_selection_dialog(&screen(&["asking"])));
+        static NONE: ScriptedTool = ScriptedTool::WITHOUT_DETECTION;
+        let tool: &'static dyn AgentTool = &NONE;
+        assert!(!tool.is_selection_dialog(&screen(&["asking"])));
+        assert!(!Antigravity.is_selection_dialog(&screen(&["asking"])));
     }
 
     #[test]

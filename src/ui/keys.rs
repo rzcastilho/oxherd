@@ -16,6 +16,7 @@ pub enum Action {
     Attach,
     Stop,
     NextWaiting,
+    QuickPrompt,
 }
 
 impl Action {
@@ -32,6 +33,7 @@ impl Action {
             Self::Attach => "Attach",
             Self::Stop => "Stop",
             Self::NextWaiting => "Next waiting",
+            Self::QuickPrompt => "Quick prompt",
         }
     }
 }
@@ -49,10 +51,14 @@ pub enum SummaryState {
     BrowseExited,
     /// A text input is open (add or rename).
     Input,
+    /// The Quick prompt input is open.
+    QuickPrompt,
     /// The new-session form is open and isolation is unavailable.
     NewSession,
     /// The new-session form is open and the isolated-workspace switch can be used.
     NewSessionIsolated,
+    /// The new-session form is open with the focus on the initial prompt.
+    NewSessionPrompt,
     /// Waiting for the answer to the remove confirmation.
     ConfirmRemove,
     /// Waiting for the answer to the stop confirmation.
@@ -118,6 +124,7 @@ impl Default for KeyBindings {
                 (plain(KeyCode::Char('X')), Action::Remove),
                 (shifted('X'), Action::Remove),
                 (plain(KeyCode::Char('n')), Action::NewSession),
+                (plain(KeyCode::Char('p')), Action::QuickPrompt),
                 (plain(KeyCode::Enter), Action::Attach),
                 (plain(KeyCode::Char('w')), Action::NextWaiting),
                 (plain(KeyCode::Char('S')), Action::Stop),
@@ -149,9 +156,10 @@ impl KeyBindings {
                 )
             }
             SummaryState::Browse => format!(
-                "{}  {}  ↑↓ {}  {}  {}  {}  {}",
+                "{}  {}  {}  ↑↓ {}  {}  {}  {}  {}",
                 self.pair(Action::AddProject),
                 self.pair(Action::NewSession),
+                self.pair(Action::QuickPrompt),
                 Action::SelectUp.label(),
                 self.pair(Action::Fold),
                 self.pair(Action::Rename),
@@ -159,8 +167,9 @@ impl KeyBindings {
                 self.pair(Action::Quit),
             ),
             SummaryState::BrowseRunning => format!(
-                "{}  {}  {}  X Delete  ↑↓ {}  {}  {}",
+                "{}  {}  {}  {}  X Delete  ↑↓ {}  {}  {}",
                 self.pair(Action::NewSession),
+                self.pair(Action::QuickPrompt),
                 self.pair(Action::Attach),
                 self.pair(Action::Stop),
                 Action::SelectUp.label(),
@@ -175,9 +184,13 @@ impl KeyBindings {
                 self.pair(Action::Quit),
             ),
             SummaryState::Input => "Enter Confirm  Esc Cancel".to_string(),
+            SummaryState::QuickPrompt => "Enter Send  Ctrl+J New line  Esc Cancel".to_string(),
             SummaryState::NewSession => "Enter Create  Tab Next field  Esc Cancel".to_string(),
             SummaryState::NewSessionIsolated => {
                 "Enter Create  Tab Next field  Space Toggle isolation  Esc Cancel".to_string()
+            }
+            SummaryState::NewSessionPrompt => {
+                "Enter Create  Ctrl+J New line  Tab Next field  Esc Cancel".to_string()
             }
             SummaryState::ConfirmRemove => "y Remove  any other key Cancel".to_string(),
             SummaryState::ConfirmStop => "y Stop  any other key Cancel".to_string(),
@@ -256,6 +269,7 @@ mod tests {
             (KeyCode::Char('f'), Action::Fold),
             (KeyCode::Char('r'), Action::Rename),
             (KeyCode::Char('n'), Action::NewSession),
+            (KeyCode::Char('p'), Action::QuickPrompt),
             (KeyCode::Enter, Action::Attach),
             (KeyCode::Char('q'), Action::Quit),
         ];
@@ -309,7 +323,7 @@ mod tests {
 
     #[test]
     fn a_modified_binding_is_not_the_action() {
-        for code in ['a', 'f', 'r', 'n', 'j', 'k'] {
+        for code in ['a', 'f', 'r', 'n', 'p', 'j', 'k'] {
             assert_eq!(action(KeyCode::Char(code), KeyModifiers::CONTROL), None);
             assert_eq!(action(KeyCode::Char(code), KeyModifiers::ALT), None);
         }
@@ -325,11 +339,11 @@ mod tests {
         );
         assert_eq!(
             bindings.summary_for(SummaryState::Browse, false),
-            "a Add project  n New session  ↑↓ Select  f Fold  r Rename  X Remove  q Quit"
+            "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseRunning, false),
-            "n New session  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  q Quit"
+            "n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseExited, false),
@@ -344,8 +358,16 @@ mod tests {
             "Enter Create  Tab Next field  Space Toggle isolation  Esc Cancel"
         );
         assert_eq!(
+            bindings.summary_for(SummaryState::NewSessionPrompt, false),
+            "Enter Create  Ctrl+J New line  Tab Next field  Esc Cancel"
+        );
+        assert_eq!(
             bindings.summary_for(SummaryState::Input, false),
             "Enter Confirm  Esc Cancel"
+        );
+        assert_eq!(
+            bindings.summary_for(SummaryState::QuickPrompt, false),
+            "Enter Send  Ctrl+J New line  Esc Cancel"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::ConfirmRemove, false),
@@ -418,13 +440,15 @@ mod tests {
         }
         assert_eq!(
             bindings.summary_for(SummaryState::Browse, true),
-            "w Next waiting  a Add project  n New session  ↑↓ Select  f Fold  r Rename  X Remove  q Quit"
+            "w Next waiting  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  q Quit"
         );
         // Every other state is the same whatever waits.
         for state in [
             SummaryState::BrowseEmpty,
             SummaryState::Input,
+            SummaryState::QuickPrompt,
             SummaryState::NewSession,
+            SummaryState::NewSessionPrompt,
             SummaryState::ConfirmStop,
             SummaryState::CreateFailed,
         ] {
@@ -491,8 +515,10 @@ mod tests {
             SummaryState::BrowseRunning,
             SummaryState::BrowseExited,
             SummaryState::Input,
+            SummaryState::QuickPrompt,
             SummaryState::NewSession,
             SummaryState::NewSessionIsolated,
+            SummaryState::NewSessionPrompt,
             SummaryState::ConfirmRemove,
             SummaryState::ConfirmStop,
             SummaryState::ConfirmDelete,
@@ -501,7 +527,7 @@ mod tests {
             SummaryState::CreateFailed,
         ] {
             assert!(
-                !bindings.summary_for(state, true).contains("Ctrl"),
+                !bindings.summary_for(state, true).contains("Ctrl+C"),
                 "{state:?}"
             );
         }

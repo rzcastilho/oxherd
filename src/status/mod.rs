@@ -44,6 +44,9 @@ pub struct Observation {
     pub hash: Option<u64>,
     /// The verdict of that screen, reused while the hash stays the same.
     pub last: Option<Classification>,
+    /// Whether that screen asks the user to pick an option (`AgentTool::is_selection_dialog`).
+    /// Never saved; `false` while there is no screen.
+    pub selection: bool,
     /// A verdict not displayed yet.
     pub pending: Option<Pending>,
     /// The displayed `?` marker; only with Working.

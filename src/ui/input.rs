@@ -51,37 +51,9 @@ impl TextInput {
 
     /// The part of the text to draw in `width` columns, and the cursor's column inside it.
     ///
-    /// The window starts as far left as it can while the cursor stays on a column of its own
-    /// (`column < width`), so the cursor is always visible. A character that is wider than the
-    /// room left is not split: the slice ends before it.
+    /// See [`window_line`].
     pub fn window(&self, width: usize) -> (String, usize) {
-        if width == 0 {
-            return (String::new(), 0);
-        }
-        let chars: Vec<(char, usize)> = self
-            .text
-            .chars()
-            .map(|c| (c, Span::raw(c.to_string()).width()))
-            .collect();
-        let cursor = self.cursor.min(chars.len());
-
-        let mut start = 0;
-        let mut column: usize = chars[..cursor].iter().map(|(_, w)| w).sum();
-        while column >= width && start < cursor {
-            column -= chars[start].1;
-            start += 1;
-        }
-
-        let mut visible = String::new();
-        let mut used = 0;
-        for &(c, w) in &chars[start..] {
-            if used + w > width {
-                break;
-            }
-            visible.push(c);
-            used += w;
-        }
-        (visible, column)
+        window_line(&self.text, self.cursor, width)
     }
 
     /// Byte offset of the character at index `chars` (the end of the text when past it).
@@ -91,6 +63,41 @@ impl TextInput {
             .nth(chars)
             .map_or(self.text.len(), |(index, _)| index)
     }
+}
+
+/// The part of one line of `text` to draw in `width` columns, and the cursor's column inside it.
+/// `cursor` counts characters before the cursor.
+///
+/// The window starts as far left as it can while the cursor stays on a column of its own
+/// (`column < width`), so the cursor is always visible. A character that is wider than the
+/// room left is not split: the slice ends before it.
+pub fn window_line(text: &str, cursor: usize, width: usize) -> (String, usize) {
+    if width == 0 {
+        return (String::new(), 0);
+    }
+    let chars: Vec<(char, usize)> = text
+        .chars()
+        .map(|c| (c, Span::raw(c.to_string()).width()))
+        .collect();
+    let cursor = cursor.min(chars.len());
+
+    let mut start = 0;
+    let mut column: usize = chars[..cursor].iter().map(|(_, w)| w).sum();
+    while column >= width && start < cursor {
+        column -= chars[start].1;
+        start += 1;
+    }
+
+    let mut visible = String::new();
+    let mut used = 0;
+    for &(c, w) in &chars[start..] {
+        if used + w > width {
+            break;
+        }
+        visible.push(c);
+        used += w;
+    }
+    (visible, column)
 }
 
 #[cfg(test)]

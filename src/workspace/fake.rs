@@ -61,6 +61,7 @@ struct RunnerState {
     calls: Vec<Vec<String>>,
     envs: Vec<ChildEnv>,
     programs: Vec<PathBuf>,
+    inputs: Vec<Vec<u8>>,
 }
 
 /// A [`ProcessRunner`] that answers each call with the next scripted [`Answer`] and records the
@@ -96,6 +97,11 @@ impl ScriptedGitRunner {
         self.state.borrow().programs.clone()
     }
 
+    /// The stdin input of every call so far: empty for a call made with `run`.
+    pub fn inputs(&self) -> Vec<Vec<u8>> {
+        self.state.borrow().inputs.clone()
+    }
+
     /// How many scripted answers no call has used yet.
     pub fn unused(&self) -> usize {
         self.state.borrow().answers.len()
@@ -118,6 +124,7 @@ impl ProcessRunner for ScriptedGitRunner {
         state.programs.push(program.to_path_buf());
         state.envs.push(env.clone());
         state.calls.push(args.clone());
+        state.inputs.push(Vec::new());
         match state.answers.pop_front() {
             Some(Answer::Exit {
                 code,
@@ -134,6 +141,21 @@ impl ProcessRunner for ScriptedGitRunner {
             Some(Answer::TimedOut) => Err(RunError::TimedOut),
             None => panic!("no scripted answer left for the git call {args:?}"),
         }
+    }
+
+    fn run_with_input(
+        &self,
+        program: &Path,
+        args: &[&OsStr],
+        env: &ChildEnv,
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<ProcessOutput, RunError> {
+        let result = self.run(program, args, env, timeout);
+        if let Some(last) = self.state.borrow_mut().inputs.last_mut() {
+            *last = input.to_vec();
+        }
+        result
     }
 }
 

@@ -347,3 +347,32 @@ fn raw_samples_sanitize_to_their_screen() {
         assert_eq!(raw.screen().hash, twin.screen().hash, "{}", raw.name());
     }
 }
+
+#[test]
+fn selection_dialog_matches_waiting_samples() {
+    let all = samples();
+    for sample in &all {
+        assert_eq!(
+            ClaudeCode.is_selection_dialog(&sample.screen()),
+            sample.expect.as_deref() == Some("waiting"),
+            "{}: is_selection_dialog",
+            sample.name()
+        );
+    }
+    // The contract names these answers (contracts/tool-adapter.md §3), so a renamed sample cannot
+    // make the loop above vacuous.
+    for name in [
+        "waiting-permission-bash.screen",
+        "waiting-permission-bash.raw",
+        "waiting-permission-edit.screen",
+        "waiting-question.screen",
+        "waiting-choice-plan.screen",
+        "starting-trust.screen",
+    ] {
+        let sample = all
+            .iter()
+            .find(|sample| sample.name() == name)
+            .unwrap_or_else(|| panic!("{name} is missing"));
+        assert!(ClaudeCode.is_selection_dialog(&sample.screen()), "{name}");
+    }
+}

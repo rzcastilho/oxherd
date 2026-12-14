@@ -4,16 +4,17 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Borders, Paragraph};
 
 use std::path::Path;
 
+use super::editor::{FORM_PROMPT_LINES, INPUT_LINES};
 use super::form::{FormFocus, FormIsolation, SessionForm};
 use super::keys::{Action, KeyBindings, SummaryState};
 use super::{
-    App, DeleteDecision, Mode, Notice, NoticeKind, Prompt, Selected, Services, confirm_clean_line,
-    confirm_delete_line, confirm_remove_line, confirm_stop_line, dirty_line, unverified_lines,
-    wall_seconds,
+    App, DeleteDecision, Mode, Notice, NoticeKind, Prompt, QuickPrompt, Selected, Services,
+    confirm_clean_line, confirm_delete_line, confirm_remove_line, confirm_stop_line, dirty_line,
+    prompt_selection_line, unverified_lines, wall_seconds,
 };
 use crate::projects::{Project, ProjectId};
 use crate::session_counts::{SessionCounts, StatusCounts};
@@ -21,11 +22,17 @@ use crate::sessions::{Location, Session, SessionId, SessionStatus};
 use crate::status::elapsed::{format_elapsed, slow_start};
 use crate::status::sanitize::sanitize;
 
+/// The list rows kept visible above the Quick prompt panel while the window has room for them.
+const PANEL_LIST_ROWS: u16 = 3;
+
 /// Shown in the middle of the empty list.
 const HINT: &str = "Add a project to begin";
 
 /// The columns a preview line is indented by.
 const PREVIEW_INDENT: usize = 8;
+
+/// The columns the lines of the form's initial prompt are indented by.
+const PROMPT_INDENT: usize = 2;
 
 /// Draws the main screen: the list area, the notice area, the input area, and the key summary on
 /// the last row. No colors or text styles are used in this slice. Everything shown comes from
@@ -37,6 +44,16 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
     // Input modes: error lines above the input row, then the row itself. A removal waiting for
     // `y`: the question only. Nothing while browsing.
     let mut form_cursor = None;
+    let panel = match &app.mode {
+        Mode::QuickPrompt(quick) => {
+            let warning = app
+                .observations
+                .get(&quick.target)
+                .is_some_and(|observation| observation.selection);
+            Some(panel_layout(quick, warning, area, notice_height))
+        }
+        _ => None,
+    };
     let input_lines = match &app.mode {
         Mode::Input(prompt) => wrapped_error_lines(prompt, area.width),
         Mode::ConfirmRemove(id) => wrapped_confirm_lines(app, *id, area.width),
@@ -52,7 +69,7 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
             form_cursor = cursor;
             lines
         }
-        Mode::Browse => Vec::new(),
+        Mode::QuickPrompt(_) | Mode::Browse => Vec::new(),
     };
     let input_height = match &app.mode {
         Mode::Input(_) => u16::try_from(input_lines.len() + 1).unwrap_or(u16::MAX),
@@ -61,6 +78,7 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
         | Mode::ConfirmDelete(_)
         | Mode::CreateFailed(_)
         | Mode::NewSession(_) => u16::try_from(input_lines.len()).unwrap_or(u16::MAX),
+        Mode::QuickPrompt(_) => panel.as_ref().map_or(0, |panel| panel.height),
         Mode::Browse => 0,
     };
 
@@ -92,6 +110,11 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
             input,
         ),
         Mode::NewSession(_) => render_form(frame, input, input_lines, form_cursor),
+        Mode::QuickPrompt(quick) => {
+            if let Some(panel) = panel {
+                render_quick_prompt(frame, input, quick, panel);
+            }
+        }
         Mode::Browse => {}
     }
     let any_waiting = app
@@ -103,6 +126,94 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
         Paragraph::new(app.bindings.summary_for(summary_state(app), any_waiting)),
         summary,
     );
+}
+
+/// How tall the Quick prompt panel is and what goes in it (contracts/main-screen.md §2).
+struct PanelLayout {
+    /// The selection warning of the session, shown on the first line inside the border.
+    warning: Option<String>,
+    /// The in-input messages, wrapped inside the border.
+    errors: Vec<String>,
+    /// The lines of the text area: [`INPUT_LINES`], fewer when the window has no room, never
+    /// below one.
+    text_height: u16,
+    /// The whole panel, borders included.
+    height: u16,
+}
+
+/// The size of the panel for a window `area`, under `notice_height` rows of notices: the borders,
+/// the warning line when `warning` is set, the text area, and the error lines. The text area gives
+/// way first, so the list keeps [`PANEL_LIST_ROWS`] rows while the window has them to spare
+/// (research Q-13).
+fn panel_layout(quick: &QuickPrompt, warning: bool, area: Rect, notice_height: u16) -> PanelLayout {
+    let inner_width = usize::from(area.width.saturating_sub(2));
+    let errors: Vec<String> = quick
+        .errors
+        .iter()
+        .flat_map(|line| wrap(line, inner_width))
+        .collect();
+    let chrome = 2 + u16::from(warning) + u16::try_from(errors.len()).unwrap_or(u16::MAX);
+    let below_list = 1 + notice_height;
+    let room = area
+        .height
+        .saturating_sub(below_list + PANEL_LIST_ROWS + chrome);
+    let text_height = room.clamp(1, INPUT_LINES);
+    PanelLayout {
+        height: chrome
+            .saturating_add(text_height)
+            .min(area.height.saturating_sub(below_list)),
+        warning: warning.then(|| prompt_selection_line(&quick.name)),
+        errors,
+        text_height,
+    }
+}
+
+/// The Quick prompt panel: a border titled `Prompt to "<name>"`, the text area under it, and the
+/// error lines below that. Nothing wraps; the terminal cursor goes on the editor's cursor.
+fn render_quick_prompt(frame: &mut Frame, area: Rect, quick: &QuickPrompt, panel: PanelLayout) {
+    // The title sits in the top border, between its corners.
+    let room = usize::from(area.width.saturating_sub(2));
+    let fixed = Span::raw("Prompt to \"\"").width();
+    let name = truncate_name(&quick.name, room.saturating_sub(fixed));
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .title(format!("Prompt to \"{name}\""));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
+        return;
+    }
+    // The warning is one line, clipped at the border (a `Paragraph` does not wrap by default).
+    let warning_height = u16::from(panel.warning.is_some()).min(inner.height);
+    if let Some(warning) = panel.warning {
+        frame.render_widget(
+            Paragraph::new(Line::from(warning)),
+            Rect::new(inner.x, inner.y, inner.width, warning_height),
+        );
+    }
+    let text_top = inner.y + warning_height;
+    let below_warning = inner.height - warning_height;
+    let text_height = panel.text_height.min(below_warning);
+    let view = quick
+        .editor
+        .view(usize::from(inner.width), usize::from(text_height));
+    frame.render_widget(
+        Paragraph::new(view.lines.into_iter().map(Line::from).collect::<Vec<_>>()),
+        Rect::new(inner.x, text_top, inner.width, text_height),
+    );
+    frame.render_widget(
+        Paragraph::new(panel.errors.into_iter().map(Line::from).collect::<Vec<_>>()),
+        Rect::new(
+            inner.x,
+            text_top + text_height,
+            inner.width,
+            below_warning - text_height,
+        ),
+    );
+    let (row, column) = view.cursor;
+    if row < text_height && column < inner.width {
+        frame.set_cursor_position(Position::new(inner.x + column, text_top + row));
+    }
 }
 
 /// The inline error lines of `prompt`, wrapped to `width`.
@@ -205,7 +316,7 @@ fn form_block(app: &App, form: &SessionForm, width: u16) -> (Vec<String>, Option
     let label = format!("{}Name: ", marker(FormFocus::Name));
     let label_width = Span::raw(label.as_str()).width();
     let (visible, column) = form.name.window(width.saturating_sub(label_width));
-    let cursor = (form.focus == FormFocus::Name).then_some((lines.len(), label_width + column));
+    let mut cursor = (form.focus == FormFocus::Name).then_some((lines.len(), label_width + column));
     lines.push(format!("{label}{visible}"));
     let path = project.map_or("", |project| project.path.as_str());
     let switch = if form.isolated { "on" } else { "off" };
@@ -232,6 +343,25 @@ fn form_block(app: &App, form: &SessionForm, width: u16) -> (Vec<String>, Option
             width,
         ));
     }
+    lines.push(format!(
+        "{}Initial prompt (optional):",
+        marker(FormFocus::Prompt)
+    ));
+    let view = form.prompt.view(
+        width.saturating_sub(PROMPT_INDENT),
+        usize::from(FORM_PROMPT_LINES),
+    );
+    if form.focus == FormFocus::Prompt {
+        cursor = Some((
+            lines.len() + usize::from(view.cursor.0),
+            PROMPT_INDENT + usize::from(view.cursor.1),
+        ));
+    }
+    lines.extend(
+        view.lines
+            .into_iter()
+            .map(|line| format!("{}{line}", " ".repeat(PROMPT_INDENT))),
+    );
     lines.extend(form.errors.iter().flat_map(|line| wrap(line, width)));
     (lines, cursor)
 }
@@ -266,6 +396,8 @@ pub(super) fn summary_state(app: &App) -> SummaryState {
             _ => SummaryState::Browse,
         },
         Mode::Input(_) => SummaryState::Input,
+        Mode::QuickPrompt(_) => SummaryState::QuickPrompt,
+        Mode::NewSession(form) if form.focus == FormFocus::Prompt => SummaryState::NewSessionPrompt,
         Mode::NewSession(form) if form.isolation_enabled() => SummaryState::NewSessionIsolated,
         Mode::NewSession(_) => SummaryState::NewSession,
         Mode::ConfirmRemove(_) => SummaryState::ConfirmRemove,
@@ -987,10 +1119,9 @@ mod tests {
 
     // ---- group headers ----
 
-    const SUMMARY_BROWSE: &str =
-        "a Add project  n New session  ↑↓ Select  f Fold  r Rename  X Remove  q Quit";
+    const SUMMARY_BROWSE: &str = "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  q Quit";
     const SUMMARY_WORKING: &str =
-        "n New session  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  q Quit";
+        "n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  q Quit";
     const SUMMARY_EXITED: &str = "n New session  X Delete  ↑↓ Select  f Fold  q Quit";
     const SUMMARY_FORM: &str = "Enter Create  Tab Next field  Esc Cancel";
 
@@ -1067,7 +1198,7 @@ mod tests {
             &[
                 "> ▸ web  Starting 0  Working 0  Waiting 0  Idle 0  Exited 2",
                 "",
-                SUMMARY_BROWSE,
+                "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Rem",
             ],
         ));
     }
@@ -1328,7 +1459,7 @@ mod tests {
             80,
             &[
                 "> ▾ …  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New s",
-                SUMMARY_BROWSE,
+                "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Rem",
             ],
         ));
     }
@@ -1344,7 +1475,7 @@ mod tests {
             88,
             &[
                 "> ▾ web  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session",
-                SUMMARY_BROWSE,
+                "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  q Q",
             ],
         ));
     }
@@ -2113,10 +2244,46 @@ mod tests {
     }
 
     #[test]
+    fn form_prompt_field_three_lines() {
+        let mut app = form_app(false);
+        let form = form_mut(&mut app);
+        form.focus = FormFocus::Prompt;
+        form.prompt
+            .insert_str("one\ntwo\nthree\nfour\nfive")
+            .unwrap();
+
+        let mut terminal = draw(&app, 110, 12);
+
+        // The field shows its last three lines, the cursor's line at the bottom, and the key
+        // summary is the one for the prompt field.
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "  Name: session-1",
+                "  Isolated workspace: off",
+                "Isolation unavailable: git was not found on the search path.",
+                "> Initial prompt (optional):",
+                "  three",
+                "  four",
+                "  five",
+                "Enter Create  Ctrl+J New line  Tab Next field  Esc Cancel",
+            ],
+        ));
+        // The cursor is at the end of `five`: two columns of indent and four characters.
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(6, 10));
+    }
+
+    #[test]
     fn the_plain_form_at_110x8() {
         let app = form_app(false);
 
-        let terminal = draw(&app, 110, 8);
+        let terminal = draw(&app, 110, 10);
 
         terminal.backend().assert_buffer_lines(screen(
             110,
@@ -2128,6 +2295,8 @@ mod tests {
                 "> Name: session-1",
                 "  Isolated workspace: off",
                 "Isolation unavailable: git was not found on the search path.",
+                "  Initial prompt (optional):",
+                "",
                 SUMMARY_FORM,
             ],
         ));
@@ -2135,7 +2304,7 @@ mod tests {
 
     #[test]
     fn the_terminal_cursor_is_in_the_name_text() {
-        let mut terminal = draw(&form_app(false), 110, 8);
+        let mut terminal = draw(&form_app(false), 110, 10);
 
         // Row 4 holds the name; `> Name: ` is 8 columns and `session-1` 9 more.
         terminal
@@ -2148,7 +2317,7 @@ mod tests {
         let mut app = form_app(false);
         form_mut(&mut app).focus = FormFocus::Tool;
 
-        let mut terminal = draw(&app, 110, 8);
+        let mut terminal = draw(&app, 110, 10);
 
         terminal.backend().assert_buffer_lines(screen(
             110,
@@ -2160,6 +2329,8 @@ mod tests {
                 "  Name: session-1",
                 "  Isolated workspace: off",
                 "Isolation unavailable: git was not found on the search path.",
+                "  Initial prompt (optional):",
+                "",
                 SUMMARY_FORM,
             ],
         ));
@@ -2173,7 +2344,7 @@ mod tests {
     fn the_shared_files_warning_is_the_line_after_the_isolated_line() {
         let app = form_app(true);
 
-        let terminal = draw(&app, 110, 9);
+        let terminal = draw(&app, 110, 11);
 
         terminal.backend().assert_buffer_lines(screen(
             110,
@@ -2186,6 +2357,8 @@ mod tests {
                 "  Isolated workspace: off",
                 "Isolation unavailable: git was not found on the search path.",
                 "Another agent is running in /home/dev/code/api; both agents will share its files.",
+                "  Initial prompt (optional):",
+                "",
                 SUMMARY_FORM,
             ],
         ));
@@ -2199,7 +2372,7 @@ mod tests {
         let first = "long ".repeat(22);
         let second = "long ".repeat(8);
 
-        let terminal = draw(&app, 110, 11);
+        let terminal = draw(&app, 110, 13);
 
         terminal.backend().assert_buffer_lines(screen(
             110,
@@ -2211,6 +2384,8 @@ mod tests {
                 "> Name: session-1",
                 "  Isolated workspace: off",
                 "Isolation unavailable: git was not found on the search path.",
+                "  Initial prompt (optional):",
+                "",
                 "Name is required.",
                 first.trim_end(),
                 second.trim_end(),
@@ -2224,7 +2399,7 @@ mod tests {
         let mut app = form_app(false);
         form_mut(&mut app).name = TextInput::with_text("n".repeat(60));
 
-        let mut terminal = draw(&app, 30, 8);
+        let mut terminal = draw(&app, 30, 10);
 
         // `> Name: ` leaves 22 columns; the window ends at the cursor, which has a column of its own.
         terminal.backend().assert_buffer_lines(screen(
@@ -2237,6 +2412,8 @@ mod tests {
                 "  Isolated workspace: off",
                 "Isolation unavailable: git was",
                 "not found on the search path.",
+                "  Initial prompt (optional):",
+                "",
                 "Enter Create  Tab Next field",
             ],
         ));
@@ -2427,7 +2604,7 @@ mod tests {
     fn the_form_with_the_switch_on_has_its_own_key_summary() {
         let app = isolation_form(Some(false), true, false);
 
-        let terminal = draw(&app, 110, 8);
+        let terminal = draw(&app, 110, 10);
 
         terminal.backend().assert_buffer_lines(screen(
             110,
@@ -2439,6 +2616,8 @@ mod tests {
                 "  Tool: Claude Code",
                 "> Name: session-1",
                 "  Isolated workspace: on",
+                "  Initial prompt (optional):",
+                "",
                 SUMMARY_FORM_ISOLATED,
             ],
         ));
@@ -2448,7 +2627,7 @@ mod tests {
     fn the_form_with_the_switch_off_shows_it_off_and_no_note() {
         let app = isolation_form(Some(true), false, false);
 
-        let terminal = draw(&app, 110, 8);
+        let terminal = draw(&app, 110, 10);
 
         terminal.backend().assert_buffer_lines(screen(
             110,
@@ -2460,6 +2639,8 @@ mod tests {
                 "  Tool: Claude Code",
                 "> Name: session-1",
                 "  Isolated workspace: off",
+                "  Initial prompt (optional):",
+                "",
                 SUMMARY_FORM_ISOLATED,
             ],
         ));
@@ -2468,7 +2649,7 @@ mod tests {
     #[test]
     fn the_uncommitted_note_shows_only_with_the_switch_on_and_changes_found() {
         let note = "Uncommitted changes in /home/dev/code/api are not carried into the workspace.";
-        let with_note = draw(&isolation_form(Some(true), true, false), 110, 9);
+        let with_note = draw(&isolation_form(Some(true), true, false), 110, 11);
         with_note.backend().assert_buffer_lines(screen(
             110,
             &[
@@ -2480,14 +2661,16 @@ mod tests {
                 "> Name: session-1",
                 "  Isolated workspace: on",
                 note,
+                "  Initial prompt (optional):",
+                "",
                 SUMMARY_FORM_ISOLATED,
             ],
         ));
         // No changes, or a check that failed: no note.
         for uncommitted in [Some(false), None] {
-            let terminal = draw(&isolation_form(uncommitted, true, false), 110, 9);
+            let terminal = draw(&isolation_form(uncommitted, true, false), 110, 11);
             let buffer = terminal.backend().buffer();
-            let text: String = (0..9u16)
+            let text: String = (0..11u16)
                 .flat_map(|y| (0..110u16).map(move |x| (x, y)))
                 .map(|position| buffer[position].symbol())
                 .collect();
@@ -2498,16 +2681,16 @@ mod tests {
     #[test]
     fn the_shared_files_warning_is_hidden_while_the_new_session_would_be_isolated() {
         let isolated = isolation_form(Some(false), true, true);
-        let terminal = draw(&isolated, 110, 8);
+        let terminal = draw(&isolated, 110, 10);
         let buffer = terminal.backend().buffer();
-        let text: String = (0..8u16)
+        let text: String = (0..10u16)
             .flat_map(|y| (0..110u16).map(move |x| (x, y)))
             .map(|position| buffer[position].symbol())
             .collect();
         assert!(!text.contains("Another agent"));
 
         let shared = isolation_form(Some(false), false, true);
-        let terminal = draw(&shared, 110, 9);
+        let terminal = draw(&shared, 110, 11);
         terminal.backend().assert_buffer_lines(screen(
             110,
             &[
@@ -2519,6 +2702,8 @@ mod tests {
                 "> Name: session-1",
                 "  Isolated workspace: off",
                 "Another agent is running in /home/dev/code/api; both agents will share its files.",
+                "  Initial prompt (optional):",
+                "",
                 SUMMARY_FORM_ISOLATED,
             ],
         ));
@@ -2529,7 +2714,7 @@ mod tests {
         let mut app = isolation_form(Some(false), true, false);
         form_mut(&mut app).focus = FormFocus::Isolated;
 
-        let mut terminal = draw(&app, 110, 8);
+        let mut terminal = draw(&app, 110, 10);
 
         terminal.backend().assert_buffer_lines(screen(
             110,
@@ -2541,6 +2726,8 @@ mod tests {
                 "  Tool: Claude Code",
                 "  Name: session-1",
                 "> Isolated workspace: on",
+                "  Initial prompt (optional):",
+                "",
                 SUMMARY_FORM_ISOLATED,
             ],
         ));
@@ -2555,7 +2742,7 @@ mod tests {
         let mut app = form_app(false);
         form_mut(&mut app).isolation = FormIsolation::Unavailable(Unavailable::NoCommits);
 
-        let terminal = draw(&app, 110, 8);
+        let terminal = draw(&app, 110, 10);
 
         terminal.backend().assert_buffer_lines(screen(
             110,
@@ -2567,6 +2754,8 @@ mod tests {
                 "> Name: session-1",
                 "  Isolated workspace: off",
                 "Isolation unavailable: the repository has no commits yet.",
+                "  Initial prompt (optional):",
+                "",
                 SUMMARY_FORM,
             ],
         ));
@@ -2601,8 +2790,14 @@ mod tests {
         for (reason, line) in lines {
             let app = unavailable_form(reason, false);
             assert_eq!(
-                bottom_rows(&app, 110, 3),
-                ["  Isolated workspace: off", line, SUMMARY_FORM],
+                bottom_rows(&app, 110, 5),
+                [
+                    "  Isolated workspace: off",
+                    line,
+                    "  Initial prompt (optional):",
+                    "",
+                    SUMMARY_FORM
+                ],
                 "{reason:?}"
             );
         }
@@ -2646,7 +2841,7 @@ mod tests {
             let app = unavailable_form(reason, false);
             let mut expected = vec!["  Isolated workspace: off"];
             expected.extend_from_slice(reason_rows);
-            expected.push(SUMMARY_FORM);
+            expected.extend(["  Initial prompt (optional):", "", SUMMARY_FORM]);
             assert_eq!(
                 bottom_rows(&app, 40, expected.len()),
                 expected,
@@ -2659,7 +2854,7 @@ mod tests {
     fn the_shared_files_warning_follows_the_reason_line_and_the_003_key_summary_stays() {
         let app = unavailable_form(Unavailable::NoCommits, true);
         assert_eq!(
-            bottom_rows(&app, 40, 7),
+            bottom_rows(&app, 40, 9),
             [
                 "  Isolated workspace: off",
                 "Isolation unavailable: the repository",
@@ -2667,6 +2862,8 @@ mod tests {
                 "Another agent is running in",
                 "/home/dev/code/api; both agents will",
                 "share its files.",
+                "  Initial prompt (optional):",
+                "",
                 SUMMARY_FORM,
             ]
         );
@@ -3739,7 +3936,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "w Next waiting  n New session  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold",
+                "w Next waiting  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑",
             ]
         );
         // The paragraph clips the long row at the edge: no row is wider than the screen.
@@ -3803,5 +4000,300 @@ mod tests {
         let rows = screen_rows(&app, 80, 10);
         assert_eq!(rows[2], "        ask?");
         assert_eq!(rows[3], "        1. yes");
+    }
+
+    /// An app over `/home/dev/code/api` with `fix-login` (id 1, `status`) selected, and the Quick
+    /// prompt input open on it holding `text`, the cursor at its end.
+    fn quick_prompt_app(status: SessionStatus, text: &str) -> App {
+        let mut app = api_app();
+        app.sessions = sessions(&[(1, 1, "fix-login", status)]);
+        app.selected = Some(Selected::Session(SessionId(1)));
+        let mut quick = QuickPrompt::new(SessionId(1), "fix-login".to_string());
+        quick.editor.insert_str(text).unwrap();
+        app.mode = Mode::QuickPrompt(quick);
+        app
+    }
+
+    /// `text` as a row of the 80-column panel: between the side borders.
+    fn panel_row(text: &str) -> String {
+        format!("│{text:<78}│")
+    }
+
+    #[test]
+    fn quick_prompt_panel_80x24_snapshot() {
+        let app = quick_prompt_app(
+            SessionStatus::Waiting,
+            "first line of the prompt\nsecond line",
+        );
+
+        let terminal = draw(&app, 80, 24);
+
+        let mut lines = vec![
+            "  ▾ api  Starting 0  Working 0  Waiting 1  Idle 0  Exited 0".to_string(),
+            ">     ◆ Waiting  fix-login  Claude Code  project dir  0s".to_string(),
+        ];
+        lines.resize(16, String::new());
+        lines.extend([
+            format!("┌Prompt to \"fix-login\"{}┐", "─".repeat(57)),
+            panel_row("first line of the prompt"),
+            panel_row("second line"),
+            panel_row(""),
+            panel_row(""),
+            panel_row(""),
+            format!("└{}┘", "─".repeat(78)),
+            "Enter Send  Ctrl+J New line  Esc Cancel".to_string(),
+        ]);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        terminal.backend().assert_buffer_lines(screen(80, &lines));
+        // The cursor is after the last character typed: row 2 of the text area.
+        assert!(terminal.backend().cursor_visible());
+        terminal
+            .backend()
+            .clone()
+            .assert_cursor_position(Position::new(12, 18));
+    }
+
+    #[test]
+    fn quick_prompt_panel_with_a_two_line_error_still_fits_at_80x24() {
+        let mut app = quick_prompt_app(SessionStatus::Working, "text");
+        if let Mode::QuickPrompt(quick) = &mut app.mode {
+            quick.errors = vec![
+                "Could not send to \"fix-login\": can't find pane: oxherd-1. Nothing was sent; your text is still here. Try again, or Esc to discard it."
+                    .to_string(),
+            ];
+        }
+
+        let terminal = draw(&app, 80, 24);
+
+        let rows: Vec<String> = (0..24)
+            .map(|y| {
+                (0..80)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        // Borders, five text lines, two error lines, and the summary: ten rows from the bottom.
+        assert!(
+            rows[14].starts_with("┌Prompt to \"fix-login\""),
+            "{rows:#?}"
+        );
+        assert!(rows[15].starts_with("│text"));
+        assert_eq!(
+            rows[20],
+            panel_row(
+                "Could not send to \"fix-login\": can't find pane: oxherd-1. Nothing was sent;"
+            )
+        );
+        assert_eq!(
+            rows[21],
+            panel_row("your text is still here. Try again, or Esc to discard it.")
+        );
+        assert!(rows[22].starts_with('└'));
+        assert_eq!(
+            rows[23].trim_end(),
+            "Enter Send  Ctrl+J New line  Esc Cancel"
+        );
+        // The list above keeps its header and its session row.
+        assert!(rows[0].starts_with("  ▾ api"));
+        assert!(rows[1].contains("Working  fix-login"));
+    }
+
+    /// `app` with the latest screen of session 1 a selection dialog (or not).
+    fn with_selection(mut app: App, selection: bool) -> App {
+        app.observations.insert(
+            SessionId(1),
+            crate::status::Observation {
+                selection,
+                ..Default::default()
+            },
+        );
+        app
+    }
+
+    /// The text of row `y` of `terminal`, `width` columns wide.
+    fn row_text(terminal: &Terminal<TestBackend>, width: u16, y: u16) -> String {
+        (0..width)
+            .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+            .collect()
+    }
+
+    #[test]
+    fn quick_prompt_panel_with_a_selection_warning_80x24_snapshot() {
+        let app = with_selection(
+            quick_prompt_app(
+                SessionStatus::Waiting,
+                "first line of the prompt\nsecond line",
+            ),
+            true,
+        );
+
+        let terminal = draw(&app, 80, 24);
+
+        // The warning is one line at the top of the panel, clipped at the right border.
+        let warning: String = prompt_selection_line("fix-login")
+            .chars()
+            .take(78)
+            .collect();
+        assert!(warning.ends_with("Esc, then"), "{warning}");
+        let mut lines = vec![
+            "  ▾ api  Starting 0  Working 0  Waiting 1  Idle 0  Exited 0".to_string(),
+            ">     ◆ Waiting  fix-login  Claude Code  project dir  0s".to_string(),
+        ];
+        lines.resize(15, String::new());
+        lines.extend([
+            format!("┌Prompt to \"fix-login\"{}┐", "─".repeat(57)),
+            panel_row(&warning),
+            panel_row("first line of the prompt"),
+            panel_row("second line"),
+            panel_row(""),
+            panel_row(""),
+            panel_row(""),
+            format!("└{}┘", "─".repeat(78)),
+            "Enter Send  Ctrl+J New line  Esc Cancel".to_string(),
+        ]);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        terminal.backend().assert_buffer_lines(screen(80, &lines));
+        // The cursor still follows the text, one row lower than without the warning.
+        terminal
+            .backend()
+            .clone()
+            .assert_cursor_position(Position::new(12, 18));
+    }
+
+    #[test]
+    fn selection_warning_shows_only_while_the_selection_is_observed() {
+        let observed = with_selection(quick_prompt_app(SessionStatus::Waiting, "text"), true);
+        let gone = with_selection(quick_prompt_app(SessionStatus::Waiting, "text"), false);
+        let never = quick_prompt_app(SessionStatus::Waiting, "text");
+
+        let shown = |app: &App| {
+            let terminal = draw(app, 80, 24);
+            (0..24).any(|y| row_text(&terminal, 80, y).contains("is asking for a selection"))
+        };
+
+        assert!(shown(&observed));
+        assert!(!shown(&gone));
+        assert!(!shown(&never));
+        // Another session's selection is not this input's warning.
+        let mut other = quick_prompt_app(SessionStatus::Waiting, "text");
+        other.observations.insert(
+            SessionId(2),
+            crate::status::Observation {
+                selection: true,
+                ..Default::default()
+            },
+        );
+        assert!(!shown(&other));
+        // The text is the same with and without the warning.
+        let terminal = draw(&observed, 80, 24);
+        assert!((0..24).any(|y| row_text(&terminal, 80, y) == panel_row("text")));
+    }
+
+    #[test]
+    fn selection_warning_with_a_two_line_error_still_fits_at_80x24() {
+        let mut app = with_selection(quick_prompt_app(SessionStatus::Waiting, "text"), true);
+        if let Mode::QuickPrompt(quick) = &mut app.mode {
+            quick.errors = vec![
+                "Could not send to \"fix-login\": can't find pane: oxherd-1. Nothing was sent; your text is still here. Try again, or Esc to discard it."
+                    .to_string(),
+            ];
+        }
+
+        let terminal = draw(&app, 80, 24);
+
+        let rows: Vec<String> = (0..24).map(|y| row_text(&terminal, 80, y)).collect();
+        // Borders, the warning, five text lines, two error lines, and the summary.
+        assert!(rows[13].starts_with("┌Prompt to"), "{rows:#?}");
+        assert!(rows[14].contains("is asking for a selection"), "{rows:#?}");
+        assert!(rows[15].starts_with("│text"), "{rows:#?}");
+        assert!(rows[20].contains("Could not send to"), "{rows:#?}");
+        assert!(rows[21].contains("your text is still here"), "{rows:#?}");
+        assert!(rows[22].starts_with('└'), "{rows:#?}");
+        assert_eq!(
+            rows[23].trim_end(),
+            "Enter Send  Ctrl+J New line  Esc Cancel"
+        );
+        // The list above keeps its header and its session row.
+        assert!(rows[0].starts_with("  ▾ api"));
+        assert!(rows[1].contains("Waiting  fix-login"));
+    }
+
+    #[test]
+    fn selection_warning_in_a_narrow_or_short_window_is_clipped_not_wrapped() {
+        let app = with_selection(quick_prompt_app(SessionStatus::Waiting, "x"), true);
+
+        let terminal = draw(&app, 40, 24);
+        let warning: String = prompt_selection_line("fix-login")
+            .chars()
+            .take(38)
+            .collect();
+        assert!(
+            (0..24).any(|y| row_text(&terminal, 40, y) == format!("│{warning}│")),
+            "clipped at the border"
+        );
+
+        // A window with almost no room still draws the panel, the warning, and the summary.
+        let terminal = draw(&app, 40, 7);
+        let rows: Vec<String> = (0..7).map(|y| row_text(&terminal, 40, y)).collect();
+        assert!(rows[6].starts_with("Enter Send"), "{rows:#?}");
+        assert!(
+            rows.iter().any(|row| row.contains("is asking for a")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn panel_scrolls_vertically_and_horizontally() {
+        // Eight lines: the view keeps the cursor's line (the last) visible as the bottom one.
+        let text = (1..=8)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let app = quick_prompt_app(SessionStatus::Idle, &text);
+        let terminal = draw(&app, 80, 24);
+        let buffer = terminal.backend().buffer();
+        let row = |y: u16| -> String { (0..80).map(|x| buffer[(x, y)].symbol()).collect() };
+        for (y, n) in (17..=21).zip(4..=8) {
+            assert_eq!(row(y), panel_row(&format!("line {n}")), "row {y}");
+        }
+        terminal
+            .backend()
+            .clone()
+            .assert_cursor_position(Position::new(7, 21));
+
+        // A line wider than the panel is windowed, not wrapped: the cursor at its end stays on a
+        // column of its own, 38 columns inside the 40-column panel.
+        let line = "0123456789".repeat(5);
+        let app = quick_prompt_app(SessionStatus::Idle, &line);
+        let terminal = draw(&app, 40, 24);
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..40).map(|x| buffer[(x, 17)].symbol()).collect();
+        assert_eq!(row, format!("│{:<38}│", &line[13..]));
+        terminal
+            .backend()
+            .clone()
+            .assert_cursor_position(Position::new(38, 17));
+    }
+
+    #[test]
+    fn quick_prompt_panel_title_cuts_a_long_name_and_the_panel_fits_a_small_window() {
+        let mut app = quick_prompt_app(SessionStatus::Idle, "x");
+        if let Mode::QuickPrompt(quick) = &mut app.mode {
+            quick.name = "n".repeat(60);
+        }
+        let terminal = draw(&app, 40, 24);
+        let buffer = terminal.backend().buffer();
+        let top: String = (0..40).map(|x| buffer[(x, 16)].symbol()).collect();
+        // The title takes the 38 columns between the corners: `Prompt to "` and `"` around the
+        // name, cut to the 26 columns left.
+        assert_eq!(top, format!("┌Prompt to \"{}…\"┐", "n".repeat(25)));
+
+        // A window too small for the list rows still draws the panel and the summary.
+        let terminal = draw(&app, 40, 7);
+        let buffer = terminal.backend().buffer();
+        let last: String = (0..40).map(|x| buffer[(x, 6)].symbol()).collect();
+        assert!(last.starts_with("Enter Send"), "{last}");
+        let first_panel: String = (0..40).map(|x| buffer[(x, 3)].symbol()).collect();
+        assert!(first_panel.starts_with("┌Prompt to"), "{first_panel}");
     }
 }

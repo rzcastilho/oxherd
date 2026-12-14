@@ -10,6 +10,7 @@ use super::{
     SessionGateway,
 };
 use crate::sessions::SessionId;
+use crate::sessions::prompt::PromptText;
 use crate::status::screen::ScreenText;
 
 /// One call the code under test made.
@@ -20,6 +21,7 @@ pub enum HostCall {
     Remove(Handle),
     Attach { handle: Handle, hint: String },
     Screens(Vec<Handle>),
+    SendText { handle: Handle, text: String },
 }
 
 /// The tmux client of a scripted attach: `try_wait` answers `Ok(false)` for the first `polls`
@@ -75,6 +77,10 @@ struct Script {
     attach: VecDeque<Result<ScriptedClient, HostFailure>>,
     /// Answers of `screens`, in order; the last one repeats. Empty: `Captured(empty)`.
     screens: VecDeque<Screens>,
+    /// Answers of `send_text`, in order; empty: `Ok(())`.
+    send: VecDeque<Result<(), HostFailure>>,
+    /// The sends that were answered `Ok`.
+    sent: Vec<(Handle, String)>,
     calls: Vec<HostCall>,
 }
 
@@ -95,6 +101,8 @@ impl Default for ScriptedHost {
                 remove: VecDeque::new(),
                 attach: VecDeque::new(),
                 screens: VecDeque::new(),
+                send: VecDeque::new(),
+                sent: Vec::new(),
                 calls: Vec::new(),
             })),
         }
@@ -183,6 +191,16 @@ impl ScriptedHost {
         self.script.borrow_mut().attach.push_back(answer);
     }
 
+    /// Queues the answer of the next unanswered `send_text`; an unscripted one is `Ok(())`.
+    pub fn push_send(&self, answer: Result<(), HostFailure>) {
+        self.script.borrow_mut().send.push_back(answer);
+    }
+
+    /// The handle and text of every `send_text` that answered `Ok`, in order.
+    pub fn sent(&self) -> Vec<(Handle, String)> {
+        self.script.borrow().sent.clone()
+    }
+
     /// Every call so far, in order.
     pub fn calls(&self) -> Vec<HostCall> {
         self.script.borrow().calls.clone()
@@ -238,6 +256,21 @@ impl SessionGateway for ScriptedHost {
         .unwrap_or_else(|| Screens::Captured(BTreeMap::new()))
     }
 
+    fn send_text(&self, handle: &Handle, text: &PromptText) -> Result<(), HostFailure> {
+        let mut script = self.script.borrow_mut();
+        script.calls.push(HostCall::SendText {
+            handle: handle.clone(),
+            text: text.as_str().to_string(),
+        });
+        let answer = script.send.pop_front().unwrap_or(Ok(()));
+        if answer.is_ok() {
+            script
+                .sent
+                .push((handle.clone(), text.as_str().to_string()));
+        }
+        answer
+    }
+
     fn attach(&self, handle: &Handle, hint: &str) -> Result<Box<dyn AttachClient>, HostFailure> {
         let mut script = self.script.borrow_mut();
         script.calls.push(HostCall::Attach {
@@ -271,6 +304,35 @@ mod tests {
 
     fn handle(id: u64) -> Handle {
         Handle::of(SessionId(id))
+    }
+
+    #[test]
+    fn send_text_records_every_call_and_lists_the_successes() {
+        let host = ScriptedHost::new();
+        let failure = HostFailure {
+            what: "send the prompt".to_string(),
+            detail: "boom".to_string(),
+        };
+        host.push_send(Err(failure.clone()));
+        let text = PromptText::parse("hello\nworld").unwrap();
+
+        assert_eq!(host.send_text(&handle(1), &text), Err(failure));
+        assert_eq!(host.send_text(&handle(2), &text), Ok(()));
+
+        assert_eq!(
+            host.calls(),
+            [
+                HostCall::SendText {
+                    handle: handle(1),
+                    text: "hello\nworld".to_string()
+                },
+                HostCall::SendText {
+                    handle: handle(2),
+                    text: "hello\nworld".to_string()
+                },
+            ]
+        );
+        assert_eq!(host.sent(), [(handle(2), "hello\nworld".to_string())]);
     }
 
     #[test]

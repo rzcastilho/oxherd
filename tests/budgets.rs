@@ -19,10 +19,11 @@ use oxherd::process::{StdForegroundRunner, StdPollTimer, StdProcessRunner, Syste
 use oxherd::projects::probe::StdDirProbe;
 use oxherd::session_host::TmuxGateway;
 use oxherd::sessions::SessionId;
+use oxherd::sessions::prompt::PROMPT_LIMIT;
 use oxherd::sessions::stop::SessionTiming;
 use oxherd::store::{FileSink, StateLocation};
 use oxherd::ui::terminal::RecordingBell;
-use oxherd::ui::{App, EventSource, NoticeKind, PathContext, Services, run};
+use oxherd::ui::{App, EventSource, Mode, NoticeKind, PathContext, Services, run};
 use oxherd::workspace::GitWorkspaces;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -684,4 +685,69 @@ fn isolated_form_open_within_key_budget() {
         "the uncommitted check is not shown: {rows:#?}"
     );
     assert!(elapsed <= Duration::from_millis(100), "took {elapsed:?}");
+}
+
+/// SC-009, Q-17: with ten sessions and a 50,000-character prompt in the Quick prompt input, each
+/// key is handled and drawn in under 100 ms on an 80×24 screen: Right, Down, End, a typed
+/// character, and `Ctrl+J`. The editor starts two characters under the limit, so the two keys
+/// that add text are accepted and end at the limit rather than being refused.
+#[test]
+fn prompt_keys_within_100ms() {
+    let rig = SessionRig::with_screens(TEN);
+    let (mut launched, _) = rig.launch();
+    set_screen(rig.screens(), "idle-empty");
+    tick_until_rows("ten Idle sessions", &mut launched, 24, |rows| {
+        rows[0].contains("Idle 10")
+    });
+    let down = press(KeyCode::Down, KeyModifiers::NONE);
+    for _ in 0..2 {
+        if matches!(launched.app.mode, Mode::QuickPrompt(_)) {
+            break;
+        }
+        launched.app.handle_event(&down, &mut launched.services);
+        launched.app.handle_event(&key('p'), &mut launched.services);
+    }
+    assert!(
+        matches!(launched.app.mode, Mode::QuickPrompt(_)),
+        "the input is not open: {:?}",
+        launched.app.mode
+    );
+
+    // 20 lines of about 2,500 characters: Down and End have somewhere to go, and every draw has
+    // to window a long line.
+    let line = format!("{}\n", "x".repeat(2_499));
+    let text = line.repeat((PROMPT_LIMIT - 2) / line.len());
+    let text = format!("{text}{}", "x".repeat(PROMPT_LIMIT - 2 - text.len()));
+    launched
+        .app
+        .handle_event(&Event::Paste(text), &mut launched.services);
+    for _ in 0..30 {
+        launched.app.handle_event(
+            &press(KeyCode::Up, KeyModifiers::NONE),
+            &mut launched.services,
+        );
+    }
+
+    let events = [
+        press(KeyCode::Right, KeyModifiers::NONE),
+        press(KeyCode::Down, KeyModifiers::NONE),
+        press(KeyCode::End, KeyModifiers::NONE),
+        key('y'),
+        press(KeyCode::Char('j'), KeyModifiers::CONTROL),
+    ];
+    for event in &events {
+        let started = Instant::now();
+        launched.app.handle_event(event, &mut launched.services);
+        let rows = render_lines(&mut launched.app, &launched.services, 80, 24);
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(launched.app.mode, Mode::QuickPrompt(_)),
+            "{event:?} closed the input: {rows:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "{event:?} took {elapsed:?}"
+        );
+    }
 }

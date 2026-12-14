@@ -208,7 +208,8 @@ fn files_are_deleted_only_under_src_store_and_workspace_fs() {
 }
 
 /// Detection reads only the screens the host hands over (L-05, L-08, FR-007): no file, environment,
-/// or tool-configuration access in `src/adapters/` and `src/status/`, and no input sent to a pane.
+/// or tool-configuration access in `src/adapters/` and `src/status/`. That no input is sent from
+/// there is part of [`input_is_sent_only_by_session_host_send`] (007 Q-03).
 #[test]
 fn detection_reads_only_screens() {
     for (rel, code) in production_sources() {
@@ -228,8 +229,23 @@ fn detection_reads_only_screens() {
             );
         }
     }
-    let found = files_containing("send-keys");
-    assert!(found.is_empty(), "`send-keys` found in: {found:?}");
+}
+
+/// Input reaches a pane in one audited file (007 Q-03, constitution III): the tmux commands that
+/// write input appear in `src/` only in `src/session_host/send.rs`, test modules included.
+#[test]
+fn input_is_sent_only_by_session_host_send() {
+    for command in ["send-keys", "paste-buffer", "load-buffer", "delete-buffer"] {
+        assert_only_in(command, "session_host/send.rs");
+    }
+    // The file itself must exist and use them, so the guard cannot pass on an empty tree.
+    for command in ["send-keys", "paste-buffer", "load-buffer", "delete-buffer"] {
+        assert_eq!(
+            files_containing(command),
+            ["session_host/send.rs"],
+            "`{command}` must be named in src/session_host/send.rs"
+        );
+    }
 }
 
 /// The tool names are known only to the adapters and to `ToolId` (L-05, FR-008).

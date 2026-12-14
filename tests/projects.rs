@@ -24,7 +24,7 @@ use common::{
 };
 
 const SUMMARY_BROWSE: &str =
-    "a Add project  n New session  ↑↓ Select  f Fold  r Rename  X Remove  q Quit";
+    "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  q Quit";
 const SUMMARY_INPUT: &str = "Enter Confirm  Esc Cancel";
 const SUMMARY_EMPTY: &str = "a Add project  q Quit";
 const SUMMARY_CONFIRM: &str = "y Remove  any other key Cancel";

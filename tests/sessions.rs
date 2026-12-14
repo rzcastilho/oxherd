@@ -317,7 +317,7 @@ fn confirm_starts_the_agent_in_the_project_dir_and_selects_the_row() {
     assert_eq!(read_text(&out).trim_end(), rig.project.to_str().unwrap());
 
     let state = rig.state();
-    assert_eq!(state["version"], 6);
+    assert_eq!(state["version"], 7);
     assert_eq!(state["next_session_id"], 2);
     let session = &state["sessions"][0];
     assert_eq!(session["handle"], "oxherd-1");
@@ -370,6 +370,22 @@ impl ProcessRunner for RecordingRunner {
             .unwrap_or_else(PoisonError::into_inner)
             .extend(args.iter().map(|arg| arg.to_os_string()));
         self.inner.run(program, args, env, timeout)
+    }
+
+    fn run_with_input(
+        &self,
+        program: &Path,
+        args: &[&OsStr],
+        env: &ChildEnv,
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<ProcessOutput, RunError> {
+        self.argv
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(args.iter().map(|arg| arg.to_os_string()));
+        self.inner
+            .run_with_input(program, args, env, input, timeout)
     }
 }
 

@@ -1,6 +1,7 @@
 //! Sessions: ids, status, and the session list with its pure operations.
 
 pub mod name;
+pub mod prompt;
 pub mod stop;
 
 use crate::adapters::AgentTool;
@@ -9,6 +10,8 @@ use crate::projects::ProjectId;
 use crate::session_counts::{SessionCounts, StatusCounts};
 use crate::session_host::{AgentState, Handle, Liveness};
 use crate::workspace::Workspace;
+
+use self::prompt::PromptText;
 
 /// Stable identifier of a session (data-model.md `Session.id`). Allocated from
 /// [`SessionList::next_id`], never 0, never reused.
@@ -117,6 +120,9 @@ pub struct Session {
     pub status_since: Option<u64>,
     /// `Session.created_at`: seconds since the Unix epoch, from the injected clock.
     pub created_at: u64,
+    /// `Session.pending_prompt`: a prompt held for delivery at the first Idle. `Some` only from a
+    /// hold on a Starting session or a creation with an initial prompt; never on an Exited one.
+    pub pending_prompt: Option<PromptText>,
 }
 
 /// Where a session runs, as its row shows it (data-model.md "Display location").
@@ -168,8 +174,8 @@ impl SessionList {
     }
 
     /// The list with every `(id, status, since)` change applied at once. A change that would
-    /// leave Exited is ignored (FR-014); so is a change to an unknown id. The order of the
-    /// sessions never changes (FR-006).
+    /// leave Exited is ignored (FR-014); so is a change to an unknown id. A session that becomes
+    /// Exited loses its pending prompt (FR-011). The order of the sessions never changes (FR-006).
     pub fn with_displayed(&self, changes: &[(SessionId, SessionStatus, u64)]) -> Self {
         let mut next = self.clone();
         for session in &mut next.sessions {
@@ -179,7 +185,20 @@ impl SessionList {
             if let Some((_, status, since)) = changes.iter().find(|(id, _, _)| *id == session.id) {
                 session.status = *status;
                 session.status_since = Some(*since);
+                if *status == SessionStatus::Exited {
+                    session.pending_prompt = None;
+                }
             }
+        }
+        next
+    }
+
+    /// The list with the pending prompt of session `id` set to `prompt`; an unknown id leaves the
+    /// list as it is.
+    pub fn with_pending(&self, id: SessionId, prompt: Option<PromptText>) -> Self {
+        let mut next = self.clone();
+        if let Some(session) = next.sessions.iter_mut().find(|session| session.id == id) {
+            session.pending_prompt = prompt;
         }
         next
     }
@@ -304,7 +323,12 @@ mod tests {
             status,
             status_since: None,
             created_at: 1_797_239_287,
+            pending_prompt: None,
         }
+    }
+
+    fn prompt(text: &str) -> PromptText {
+        PromptText::parse(text).unwrap()
     }
 
     fn workspace(name: &str, removed: bool) -> Workspace {
@@ -456,6 +480,56 @@ mod tests {
         ] {
             assert_eq!(list.with_displayed(&[(SessionId(1), status, 9)]), list);
         }
+    }
+
+    #[test]
+    fn with_pending_sets_and_clears_only_that_session() {
+        let list = SessionList::default()
+            .with_added(session(1, API, SessionStatus::Starting))
+            .with_added(session(2, API, SessionStatus::Starting));
+
+        let held = list.with_pending(SessionId(2), Some(prompt("run the tests")));
+        assert_eq!(held.get(SessionId(1)).unwrap().pending_prompt, None);
+        assert_eq!(
+            held.get(SessionId(2)).unwrap().pending_prompt,
+            Some(prompt("run the tests"))
+        );
+        // The source list is unchanged.
+        assert_eq!(list.get(SessionId(2)).unwrap().pending_prompt, None);
+
+        // A second hold replaces the first: at most one prompt per session.
+        let replaced = held.with_pending(SessionId(2), Some(prompt("other")));
+        assert_eq!(
+            replaced.get(SessionId(2)).unwrap().pending_prompt,
+            Some(prompt("other"))
+        );
+
+        let cleared = held.with_pending(SessionId(2), None);
+        assert_eq!(cleared, list);
+
+        // An unknown id changes nothing.
+        assert_eq!(held.with_pending(SessionId(9), None), held);
+    }
+
+    #[test]
+    fn with_displayed_clears_the_pending_prompt_when_a_session_becomes_exited() {
+        let list = SessionList::default()
+            .with_added(session(1, API, SessionStatus::Starting))
+            .with_added(session(2, API, SessionStatus::Starting))
+            .with_pending(SessionId(1), Some(prompt("a")))
+            .with_pending(SessionId(2), Some(prompt("b")));
+
+        let next = list.with_displayed(&[
+            (SessionId(1), SessionStatus::Exited, 50),
+            (SessionId(2), SessionStatus::Waiting, 50),
+        ]);
+
+        assert_eq!(next.get(SessionId(1)).unwrap().pending_prompt, None);
+        // Any other status keeps the prompt until it is delivered or discarded.
+        assert_eq!(
+            next.get(SessionId(2)).unwrap().pending_prompt,
+            Some(prompt("b"))
+        );
     }
 
     #[test]

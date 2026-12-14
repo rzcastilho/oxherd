@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
@@ -52,6 +52,17 @@ pub trait ProcessRunner: Debug {
         program: &Path,
         args: &[&OsStr],
         env: &ChildEnv,
+        timeout: Duration,
+    ) -> Result<ProcessOutput, RunError>;
+
+    /// Like [`run`](Self::run), but the child's stdin is a pipe that carries `input` and then
+    /// ends. A write error (the child closed stdin early) is ignored: the exit status decides.
+    fn run_with_input(
+        &self,
+        program: &Path,
+        args: &[&OsStr],
+        env: &ChildEnv,
+        input: &[u8],
         timeout: Duration,
     ) -> Result<ProcessOutput, RunError>;
 }
@@ -231,14 +242,52 @@ impl ProcessRunner for StdProcessRunner {
         env: &ChildEnv,
         timeout: Duration,
     ) -> Result<ProcessOutput, RunError> {
+        self.run_child(program, args, env, None, timeout)
+    }
+
+    fn run_with_input(
+        &self,
+        program: &Path,
+        args: &[&OsStr],
+        env: &ChildEnv,
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<ProcessOutput, RunError> {
+        self.run_child(program, args, env, Some(input), timeout)
+    }
+}
+
+impl StdProcessRunner {
+    /// `run` and `run_with_input`: the same spawn, capture, deadline, and kill. Without `input`
+    /// stdin is null.
+    fn run_child(
+        &self,
+        program: &Path,
+        args: &[&OsStr],
+        env: &ChildEnv,
+        input: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<ProcessOutput, RunError> {
         let mut command = Command::new(program);
         command
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         env.apply(&mut command);
         let mut child = command.spawn().map_err(RunError::Spawn)?;
+        if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+            // Written on its own thread so a child that does not read cannot block this one.
+            // A write error is ignored by design; the thread ends when the pipe closes.
+            let input = input.to_vec();
+            thread::spawn(move || {
+                let _ = stdin.write_all(&input);
+            });
+        }
         let stdout = child.stdout.take().map(drain);
         let stderr = child.stderr.take().map(drain);
 
@@ -295,6 +344,7 @@ pub struct ScriptedRunner {
     outcome: Box<dyn Fn() -> Result<ProcessOutput, RunError>>,
     calls: std::cell::RefCell<Vec<(std::path::PathBuf, Vec<std::ffi::OsString>)>>,
     envs: std::cell::RefCell<Vec<ChildEnv>>,
+    inputs: std::cell::RefCell<Vec<Vec<u8>>>,
 }
 
 #[cfg(test)]
@@ -304,6 +354,7 @@ impl ScriptedRunner {
             outcome: Box::new(outcome),
             calls: std::cell::RefCell::new(Vec::new()),
             envs: std::cell::RefCell::new(Vec::new()),
+            inputs: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -344,6 +395,11 @@ impl ScriptedRunner {
         self.envs.borrow().clone()
     }
 
+    /// The stdin input of every call so far, in call order: empty for a call made with `run`.
+    pub fn inputs(&self) -> Vec<Vec<u8>> {
+        self.inputs.borrow().clone()
+    }
+
     /// The program and arguments of every call so far.
     pub fn calls(&self) -> Vec<(std::path::PathBuf, Vec<std::ffi::OsString>)> {
         self.calls.borrow().clone()
@@ -371,7 +427,23 @@ impl ProcessRunner for ScriptedRunner {
             program.to_path_buf(),
             args.iter().map(|arg| (*arg).to_owned()).collect(),
         ));
+        self.inputs.borrow_mut().push(Vec::new());
         (self.outcome)()
+    }
+
+    fn run_with_input(
+        &self,
+        program: &Path,
+        args: &[&OsStr],
+        env: &ChildEnv,
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<ProcessOutput, RunError> {
+        let result = self.run(program, args, env, timeout);
+        if let Some(last) = self.inputs.borrow_mut().last_mut() {
+            *last = input.to_vec();
+        }
+        result
     }
 }
 
@@ -398,6 +470,18 @@ impl ProcessRunner for std::rc::Rc<ScriptedRunner> {
         timeout: Duration,
     ) -> Result<ProcessOutput, RunError> {
         self.as_ref().run(program, args, env, timeout)
+    }
+
+    fn run_with_input(
+        &self,
+        program: &Path,
+        args: &[&OsStr],
+        env: &ChildEnv,
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<ProcessOutput, RunError> {
+        self.as_ref()
+            .run_with_input(program, args, env, input, timeout)
     }
 }
 
@@ -579,6 +663,72 @@ mod tests {
         // `cat` ends at once only when stdin is at end of file.
         let output = run_script("cat; echo done", LONG).unwrap();
         assert_eq!(output.stdout, "done\n");
+    }
+
+    #[test]
+    fn run_with_input_feeds_stdin_and_ignores_broken_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // The child reads all of its stdin: the bytes arrive whole, binary-safe, then EOF.
+        let path = script(dir.path(), "cat");
+        let input = "line one\nline \u{e9}\u{65e5}\n\u{1b}[200~raw";
+        let output = StdProcessRunner::new()
+            .run_with_input(
+                Path::new("/bin/sh"),
+                &[path.as_os_str()],
+                &ChildEnv::Inherit,
+                input.as_bytes(),
+                LONG,
+            )
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, input);
+
+        // The child closes stdin without reading, and the input is larger than a pipe buffer:
+        // the write fails with a broken pipe, which is ignored, and the exit status decides.
+        let path = script(dir.path(), "exec 0<&-; echo closed; exit 4");
+        let big = vec![b'x'; 300_000];
+        let output = StdProcessRunner::new()
+            .run_with_input(
+                Path::new("/bin/sh"),
+                &[path.as_os_str()],
+                &ChildEnv::Inherit,
+                &big,
+                LONG,
+            )
+            .unwrap();
+        assert_eq!(output.status.code(), Some(4));
+        assert_eq!(output.stdout, "closed\n");
+
+        // `head -c 0` exits at once without reading.
+        let output = StdProcessRunner::new()
+            .run_with_input(
+                Path::new("/bin/sh"),
+                &[OsStr::new("-c"), OsStr::new("head -c 0; echo done")],
+                &ChildEnv::Inherit,
+                &big,
+                LONG,
+            )
+            .unwrap();
+        assert_eq!(output.stdout, "done\n");
+    }
+
+    #[test]
+    fn scripted_runner_records_inputs_in_call_order() {
+        let runner = ScriptedRunner::exits(0, "", "");
+        let program = Path::new("/bin/prog");
+        runner
+            .run_with_input(program, &[], &ChildEnv::Inherit, b"first", LONG)
+            .unwrap();
+        runner.run(program, &[], &ChildEnv::Inherit, LONG).unwrap();
+        runner
+            .run_with_input(program, &[], &ChildEnv::Inherit, b"third", LONG)
+            .unwrap();
+        assert_eq!(
+            runner.inputs(),
+            [b"first".to_vec(), Vec::new(), b"third".to_vec()]
+        );
+        assert_eq!(runner.calls().len(), 3);
     }
 
     #[test]

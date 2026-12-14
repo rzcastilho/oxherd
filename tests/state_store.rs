@@ -93,12 +93,12 @@ impl Fixture {
     }
 }
 
-/// The version-6 default of contracts/state-store.md, byte for byte.
-const DEFAULT_TEXT: &str = "{\n  \"version\": 6,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"bell_enabled\": true\n  }\n}\n";
+/// The version-7 default of contracts/state-store.md, byte for byte.
+const DEFAULT_TEXT: &str = "{\n  \"version\": 7,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"bell_enabled\": true\n  }\n}\n";
 
 fn default_state() -> serde_json::Value {
     serde_json::json!({
-        "version": 6,
+        "version": 7,
         "next_project_id": 1,
         "projects": [],
         "next_session_id": 1,
@@ -308,7 +308,7 @@ fn an_existing_damaged_copy_is_never_overwritten() {
 
 #[test]
 fn a_state_from_a_newer_version_stops_launch_and_is_left_alone() {
-    for bytes in [&b"{\"version\":7}"[..], &b"{\"version\":99,\"x\":1}"[..]] {
+    for bytes in [&b"{\"version\":8}"[..], &b"{\"version\":99,\"x\":1}"[..]] {
         let fixture = Fixture::new();
         fixture.create_dir();
         fs::write(fixture.state_file(), bytes).unwrap();
@@ -319,15 +319,15 @@ fn a_state_from_a_newer_version_stops_launch_and_is_left_alone() {
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found, supported: 6 }
-                    if *path == fixture.state_file() && [7, 99].contains(found)
+                LaunchError::StateFromNewerVersion { path, found, supported: 7 }
+                    if *path == fixture.state_file() && [8, 99].contains(found)
             ),
             "{err:?}"
         );
         assert!(
             err.user_message()
                 .render()
-                .contains("this build supports 6)"),
+                .contains("this build supports 7)"),
             "{err:?}"
         );
         // Bytes and names unchanged: no damaged copy, no temp file. Step 3 may add the lock
@@ -786,7 +786,7 @@ fn a_session_write_leaves_a_private_file_with_the_sessions_in_the_exact_format()
     // Folding is a write of both lists: the sessions are carried unchanged.
     send(&mut launched, common::key('f'));
 
-    let expected = common::state_json_v6(
+    let expected = common::state_json_v7(
         2,
         &[(1, "api", "/tmp/x/api", true, true)],
         3,
@@ -1012,7 +1012,7 @@ fn v3_file_loads_with_zero_isolated_sessions_and_is_not_rewritten() {
     send(&mut launched, common::key('f'));
     assert_eq!(
         fs::read_to_string(fixture.state_file()).unwrap(),
-        common::state_json_v6(
+        common::state_json_v7(
             2,
             &[(1, "api", "/home/dev/code/api", true, true)],
             3,
@@ -1055,7 +1055,7 @@ fn a_valid_version_4_file_round_trips_an_isolated_session() {
     let written = fs::read_to_string(fixture.state_file()).unwrap();
     assert_eq!(
         written,
-        common::state_json_v6(
+        common::state_json_v7(
             2,
             &[(1, "api", "/home/dev/code/api", true, true)],
             3,
@@ -1185,14 +1185,14 @@ fn v5_text(sessions: &[(u64, &str, &str, Option<u64>)]) -> String {
     common::state_json_v5(2, &[V4_API], next, &rows)
 }
 
-/// The version-6 text a fold of `V4_API` writes over sessions that are all non-isolated.
+/// The version-7 text a fold of `V4_API` writes over sessions that are all non-isolated.
 fn v5_text_folded(sessions: &[(u64, &str, &str, Option<u64>)]) -> String {
     let next = sessions.iter().map(|row| row.0).max().unwrap_or(0) + 1;
     let rows: Vec<_> = sessions
         .iter()
         .map(|(id, name, status, since)| (*id, 1, *name, *status, *since, None))
         .collect();
-    common::state_json_v6(
+    common::state_json_v7(
         2,
         &[(1, "api", "/home/dev/code/api", true, true)],
         next,
@@ -1520,7 +1520,7 @@ fn v6_unknown_settings_fields_are_ignored_and_not_written_back() {
 
     assert_state_on_disk(
         &env,
-        &common::state_json_v6(2, &[(1, "api", &api_path, false, false)], 1, &[], false),
+        &common::state_json_v7(2, &[(1, "api", &api_path, false, false)], 1, &[], false),
         "add",
     );
 }
@@ -1538,7 +1538,7 @@ fn writes_keep_the_loaded_bell_setting() {
     let mut launched = common::launch_in_process(&env, &env.home());
     assert!(!launched.app.settings.bell_enabled);
     let both = |notes_name: &str, notes_folded: bool| {
-        common::state_json_v6(
+        common::state_json_v7(
             3,
             &[
                 (1, "api", &api_path, false, false),
@@ -1577,17 +1577,17 @@ fn writes_keep_the_loaded_bell_setting() {
     send(&mut launched, common::key('y'));
     assert_state_on_disk(
         &env,
-        &common::state_json_v6(3, &[(1, "api", &api_path, false, false)], 1, &[], false),
+        &common::state_json_v7(3, &[(1, "api", &api_path, false, false)], 1, &[], false),
         "remove",
     );
 }
 
 #[test]
-fn version_7_is_newer() {
+fn version_8_is_newer() {
     let fixture = Fixture::new();
     fixture.create_dir();
     let bytes =
-        common::state_json_v6(1, &[], 1, &[], true).replacen("\"version\": 6", "\"version\": 7", 1);
+        common::state_json_v7(1, &[], 1, &[], true).replacen("\"version\": 7", "\"version\": 8", 1);
     fs::write(fixture.state_file(), &bytes).unwrap();
 
     let err = fixture.launch().unwrap_err();
@@ -1596,8 +1596,8 @@ fn version_7_is_newer() {
         matches!(
             &err,
             LaunchError::StateFromNewerVersion {
-                found: 7,
-                supported: 6,
+                found: 8,
+                supported: 7,
                 ..
             }
         ),
@@ -1606,7 +1606,7 @@ fn version_7_is_newer() {
     assert!(
         err.user_message()
             .render()
-            .contains("this build supports 6)")
+            .contains("this build supports 7)")
     );
     assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), bytes);
     assert!(!fixture.damaged_path("").exists());
@@ -1630,4 +1630,235 @@ fn written_state_has_only_bell_enabled_in_settings() {
         // The bell leaves nothing else behind: no last-bell time, interval, or attach state.
         assert_eq!(text.matches("bell").count(), 1, "{text}");
     }
+}
+
+// ---- version 7: pending prompts ----
+
+/// The state loaded: no damaged-state notice. A session that is not Exited also makes launch ask
+/// the fake tmux which agents run, and that answer is not a listing, so a host notice may show.
+fn assert_loaded(launched: &Launched) {
+    assert!(
+        launched
+            .app
+            .notices
+            .iter()
+            .all(|notice| notice.kind != NoticeKind::DamagedState),
+        "{:?}",
+        launched.app.notices
+    );
+}
+
+/// A version-7 file over `V4_API` with the sessions `(id, name, status, pending_prompt)`.
+fn v7_text(sessions: &[(u64, &str, &str, Option<&str>)]) -> String {
+    let next = sessions.iter().map(|row| row.0).max().unwrap_or(0) + 1;
+    let rows: Vec<_> = sessions
+        .iter()
+        .map(|(id, name, status, prompt)| {
+            (*id, 1, *name, *status, Some(1_797_239_300), None, *prompt)
+        })
+        .collect();
+    common::state_json_v7_with_prompts(2, &[V4_API], next, &rows, true)
+}
+
+/// The version-7 text a fold of `V4_API` writes over the same sessions.
+fn v7_text_folded(sessions: &[(u64, &str, &str, Option<&str>)]) -> String {
+    v7_text(sessions).replacen("\"folded\": false", "\"folded\": true", 1)
+}
+
+#[test]
+fn v3_to_v6_load_without_pending_prompts_not_rewritten() {
+    let version_3 = common::state_json_v3(2, &[V4_API], 2, &[(1, 1, "alpha", "working")]);
+    let version_4 = common::state_json_v4(2, &[V4_API], 2, &[(1, 1, "alpha", "working", None)]);
+    let session = [(1, 1, "alpha", "working", Some(1_797_239_300), None)];
+    let version_5 = common::state_json_v5(2, &[V4_API], 2, &session);
+    let version_6 = common::state_json_v6(2, &[V4_API], 2, &session, true);
+
+    for (label, text) in [
+        ("v3", version_3),
+        ("v4", version_4),
+        ("v5", version_5),
+        ("v6", version_6),
+    ] {
+        assert!(!text.contains("pending_prompt"), "{label}");
+        let fixture = Fixture::new();
+        fixture.create_dir();
+        fs::write(fixture.state_file(), &text).unwrap();
+
+        let mut launched = fixture.launch_ok();
+
+        assert_loaded(&launched);
+        let sessions = &launched.app.sessions.sessions;
+        assert_eq!(sessions.len(), 1, "{label}");
+        assert_eq!(sessions[0].pending_prompt, None, "{label}");
+        assert_eq!(
+            fs::read_to_string(fixture.state_file()).unwrap(),
+            text,
+            "{label}: not rewritten at load"
+        );
+
+        // The first change writes version 7, with `"pending_prompt": null` on the session.
+        send(&mut launched, common::key('f'));
+        let written: serde_json::Value = parsed(&fixture.state_file());
+        assert_eq!(written["version"], 7, "{label}");
+        assert!(
+            written["sessions"][0]["pending_prompt"].is_null(),
+            "{label}"
+        );
+        assert!(
+            written["sessions"][0]
+                .as_object()
+                .unwrap()
+                .contains_key("pending_prompt"),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn v7_round_trips_pending_prompt() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    let rows = [
+        (
+            1,
+            "alpha",
+            "starting",
+            Some("run the tests\n\tand fix what fails  "),
+        ),
+        (2, "beta", "working", None),
+    ];
+    let text = v7_text(&rows);
+    assert!(text.contains("\"pending_prompt\": \"run the tests\\n\\tand fix what fails  \""));
+    assert!(text.contains("\"pending_prompt\": null"));
+    fs::write(fixture.state_file(), &text).unwrap();
+
+    let mut launched = fixture.launch_ok();
+
+    assert_loaded(&launched);
+    let sessions = &launched.app.sessions.sessions;
+    assert_eq!(
+        sessions[0].pending_prompt.as_ref().map(|p| p.as_str()),
+        Some("run the tests\n\tand fix what fails  ")
+    );
+    assert_eq!(sessions[1].pending_prompt, None);
+    assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), text);
+
+    // A write keeps the held prompt, byte for byte.
+    send(&mut launched, common::key('f'));
+    assert_eq!(
+        fs::read_to_string(fixture.state_file()).unwrap(),
+        v7_text_folded(&rows)
+    );
+}
+
+#[test]
+fn v7_missing_pending_prompt_is_damaged() {
+    let valid = v7_text(&[(1, "alpha", "working", None)]);
+    let text = valid.replacen("      \"pending_prompt\": null\n", "", 1);
+    assert_ne!(text, valid);
+    // The previous key now ends the object: drop its trailing comma.
+    let text = text.replacen(
+        "\"created_at\": 1797239288,",
+        "\"created_at\": 1797239288",
+        1,
+    );
+    assert_damaged_with(&text, "missing field `pending_prompt`");
+}
+
+#[test]
+fn v7_pending_prompt_of_the_wrong_type_is_damaged_with_the_serde_error() {
+    let valid = v7_text(&[(1, "alpha", "working", None)]);
+    let text = valid.replacen("\"pending_prompt\": null", "\"pending_prompt\": 5", 1);
+    assert_ne!(text, valid);
+    assert_damaged_with(&text, "invalid type: integer `5`, expected a string");
+}
+
+#[test]
+fn v7_invalid_pending_prompt_is_damaged() {
+    let long = "x".repeat(50_001);
+    for (prompt, reason) in [
+        ("", "is empty"),
+        (" \\n\\t", "is empty"),
+        (long.as_str(), "is longer than 50000 characters"),
+        ("sentinel\\u001b[31m", "contains a control character"),
+        ("sentinel\\r\\nsentinel", "contains a control character"),
+        ("sentinel\\n", "ends with a line break"),
+    ] {
+        // The prompt is written as JSON, so the escapes above reach the loader as the characters.
+        let valid = v7_text(&[(1, "alpha", "working", None)]);
+        let text = valid.replacen(
+            "\"pending_prompt\": null",
+            &format!("\"pending_prompt\": \"{prompt}\""),
+            1,
+        );
+        assert_ne!(text, valid);
+        let expected = format!("sessions[0]: \"pending_prompt\" {reason}");
+
+        let fixture = Fixture::new();
+        fixture.create_dir();
+        fs::write(fixture.state_file(), &text).unwrap();
+
+        let launched = fixture.launch_ok();
+
+        // Preserved aside, replaced by the default, and nothing sent: the prompt is lost.
+        assert_eq!(fs::read_to_string(fixture.damaged_path("")).unwrap(), text);
+        assert_eq!(
+            fs::read_to_string(fixture.state_file()).unwrap(),
+            DEFAULT_TEXT
+        );
+        let notices = &launched.app.notices;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].kind, NoticeKind::DamagedState);
+        assert!(
+            notices[0].lines[1..]
+                .iter()
+                .any(|line| line.starts_with(&expected)),
+            "{:?} should start with {expected:?}",
+            notices[0].lines
+        );
+        assert!(
+            notices[0]
+                .lines
+                .iter()
+                .all(|line| !line.contains("sentinel")),
+            "the reason never quotes the prompt: {:?}",
+            notices[0].lines
+        );
+        // Nothing is held, so nothing can be sent: the prompt in the damaged copy is lost.
+        assert!(launched.app.sessions.sessions.is_empty());
+    }
+}
+
+#[test]
+fn v7_exited_with_prompt_drops_it() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    let text = v7_text(&[
+        (1, "alpha", "exited", Some("never delivered")),
+        (2, "beta", "working", Some("kept")),
+    ]);
+    fs::write(fixture.state_file(), &text).unwrap();
+
+    let mut launched = fixture.launch_ok();
+
+    // Valid, not damaged: the leftover is dropped in memory and the file is untouched until a write.
+    assert_loaded(&launched);
+    let sessions = &launched.app.sessions.sessions;
+    assert_eq!(sessions[0].pending_prompt, None);
+    assert_eq!(
+        sessions[1].pending_prompt.as_ref().map(|p| p.as_str()),
+        Some("kept")
+    );
+    assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), text);
+    assert!(!fixture.damaged_path("").exists());
+
+    // The next write removes it from the file.
+    send(&mut launched, common::key('f'));
+    assert_eq!(
+        fs::read_to_string(fixture.state_file()).unwrap(),
+        v7_text_folded(&[
+            (1, "alpha", "exited", None),
+            (2, "beta", "working", Some("kept")),
+        ])
+    );
 }

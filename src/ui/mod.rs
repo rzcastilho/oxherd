@@ -1,5 +1,6 @@
 //! Main screen state and event loop.
 
+pub mod editor;
 pub mod form;
 pub mod input;
 pub mod keys;
@@ -32,6 +33,7 @@ use crate::session_host::{
     AgentState, AttachClient, CreateRequest, Handle, HostFailure, Liveness, Screens, SessionGateway,
 };
 use crate::sessions::name::{propose_name, validate_session_name};
+use crate::sessions::prompt::PromptText;
 use crate::sessions::stop::{SessionTiming, StopStep, StopThen, Stopping, step};
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::settings::Settings;
@@ -43,6 +45,7 @@ use crate::workspace::{
     Workspace, WorkspaceGateway,
 };
 
+use self::editor::{PromptEditor, TooLong};
 use self::form::{FormFocus, FormIsolation, SessionForm, ToolChoice};
 use self::input::TextInput;
 use self::keys::{Action, KeyBindings, is_force_quit};
@@ -217,9 +220,7 @@ impl Notice {
 
     /// M-S-STOPPING: Attach, Stop, or Delete on a session whose agent is being ended.
     pub fn session_stopping(name: &str) -> Self {
-        Self::session(vec![format!(
-            "\"{name}\" is being stopped; wait until it shows Exited."
-        )])
+        Self::session(vec![session_stopping_line(name)])
     }
 
     /// M-S-KILL-FAILED: the agent could not be ended, so the session was left running. `detail` is
@@ -338,6 +339,32 @@ impl Notice {
         Self::state_write(with_os_lines(summary, source))
     }
 
+    /// FR-025 sent: a Quick prompt reached the session host. The text is never repeated.
+    pub fn prompt_sent(name: &str) -> Self {
+        Self::session(vec![format!("Prompt sent to \"{name}\".")])
+    }
+
+    /// FR-025 held: a Quick prompt to a Starting session is kept until the agent is ready.
+    pub fn prompt_held(name: &str) -> Self {
+        Self::session(vec![format!(
+            "Prompt held for \"{name}\"; it will be sent when the agent is ready."
+        )])
+    }
+
+    /// FR-025 held prompt delivered: the observation tick sent it.
+    pub fn held_prompt_sent(name: &str) -> Self {
+        Self::session(vec![format!("Held prompt sent to \"{name}\".")])
+    }
+
+    /// FR-025 held prompt delivery failure, raised once per prompt. `failure.detail` is the
+    /// host's text, verbatim.
+    pub fn held_prompt_failed(name: &str, failure: &HostFailure) -> Self {
+        Self::session(vec![format!(
+            "Could not send the held prompt to \"{name}\": {}. It stays held and will be retried; attach to check the agent.",
+            failure.detail
+        )])
+    }
+
     fn session(lines: Vec<String>) -> Self {
         Self {
             kind: NoticeKind::Session,
@@ -364,6 +391,43 @@ pub fn save_failed_lines(location: &StateLocation, source: &io::Error) -> Vec<St
         location.dir.display(),
     );
     with_os_lines(summary, source)
+}
+
+/// M-S-STOPPING: the one text of the notice and of the Quick prompt input (003 verbatim).
+pub fn session_stopping_line(name: &str) -> String {
+    format!("\"{name}\" is being stopped; wait until it shows Exited.")
+}
+
+/// FR-025 second pending refused: the input stays open.
+pub fn prompt_already_held_line(name: &str) -> String {
+    format!(
+        "\"{name}\" already has a held prompt; this one was not sent. Your text is still here; Esc discards it."
+    )
+}
+
+/// FR-025 exited during input: the input stays open.
+pub fn prompt_exited_line(name: &str) -> String {
+    format!("\"{name}\" has exited; nothing was sent. Your text is still here; Esc discards it.")
+}
+
+/// FR-025 delivery failure: the input stays open. `detail` is the host's text, verbatim.
+pub fn prompt_send_failed_line(name: &str, detail: &str) -> String {
+    format!(
+        "Could not send to \"{name}\": {detail}. Nothing was sent; your text is still here. Try again, or Esc to discard it."
+    )
+}
+
+/// FR-025 selection warning, shown inside the input while the agent asks for a selection.
+pub fn prompt_selection_line(name: &str) -> String {
+    format!(
+        "\"{name}\" is asking for a selection; typed text may not answer it. Esc, then Enter on the session to attach."
+    )
+}
+
+/// FR-025 limit refused, in the input or in the form.
+pub fn prompt_limit_line() -> String {
+    "Text is limited to 50,000 characters; that addition was not inserted. Shorten the text or paste a smaller part."
+        .to_string()
 }
 
 fn with_os_lines(summary: String, source: &io::Error) -> Vec<String> {
@@ -694,6 +758,52 @@ impl Prompt {
     }
 }
 
+/// The open Quick prompt input: the session it is for, and the text not yet sent (data-model.md
+/// §3). Its `Debug` output never shows the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickPrompt {
+    /// The session that was selected when the input opened. It never changes.
+    pub target: SessionId,
+    /// The session's name when the input opened, for the title and the messages.
+    pub name: String,
+    pub editor: PromptEditor,
+    /// In-input messages; the next key that changes the text or the cursor clears them.
+    pub errors: Vec<String>,
+}
+
+impl QuickPrompt {
+    fn new(target: SessionId, name: String) -> Self {
+        Self {
+            target,
+            name,
+            editor: PromptEditor::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// Applies a key to the text. A key that changes nothing keeps the messages; one that
+    /// would pass the limit leaves the text as it was and shows the limit message.
+    fn edit(&mut self, key: KeyEvent) {
+        let before = (!self.errors.is_empty()).then(|| self.editor.clone());
+        match self.editor.apply_key(key) {
+            Ok(()) => {
+                if before.is_some_and(|before| before != self.editor) {
+                    self.errors.clear();
+                }
+            }
+            Err(TooLong) => self.errors = vec![prompt_limit_line()],
+        }
+    }
+
+    /// Inserts pasted text at the cursor, or refuses it whole with the limit message.
+    fn paste(&mut self, text: &str) {
+        match self.editor.insert_str(text) {
+            Ok(()) => self.errors.clear(),
+            Err(TooLong) => self.errors = vec![prompt_limit_line()],
+        }
+    }
+}
+
 /// What the keyboard is doing right now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -706,6 +816,8 @@ pub enum Mode {
     ConfirmRemove(ProjectId),
     /// The new-session form is open.
     NewSession(SessionForm),
+    /// Typing a prompt for the agent of a session.
+    QuickPrompt(QuickPrompt),
     /// Waiting for `y` to stop the agent of the session; any other key cancels.
     ConfirmStop(SessionId),
     /// Waiting for the answer to the delete question of this decision; any key that is not one of
@@ -882,6 +994,9 @@ pub struct App {
     pub settings: Settings,
     /// What the attention bell remembers between ticks; never saved.
     pub bell: BellState,
+    /// The sessions whose held prompt already got its one failure notice (FR-013). A session
+    /// leaves when its prompt is delivered or discarded; never saved.
+    pub held_failures: BTreeSet<SessionId>,
 }
 
 /// The collaborators the main screen acts through, injected so tests can fake each of them
@@ -950,6 +1065,14 @@ struct TickChanges {
     transitions: Vec<Transition>,
 }
 
+/// A held prompt that is due for delivery in this tick.
+struct DuePrompt {
+    id: SessionId,
+    name: String,
+    handle: Handle,
+    prompt: PromptText,
+}
+
 impl App {
     pub fn new(notices: Vec<Notice>) -> Self {
         Self {
@@ -986,6 +1109,28 @@ impl App {
             }
             Err(error) if error.committed => {
                 self.projects = next;
+                CommitOutcome::AppliedUnconfirmed(Notice::save_unconfirmed(
+                    &services.location,
+                    &error.source,
+                ))
+            }
+            Err(error) => CommitOutcome::NotApplied(error),
+        }
+    }
+
+    /// [`App::commit`] for the session list: writes `next` and shows it only if the write
+    /// committed (Q-10). A failure before the rename leaves the sessions as they were.
+    fn commit_sessions(&mut self, services: &mut Services, next: SessionList) -> CommitOutcome {
+        match services
+            .sink
+            .save(&SavedState::from((&self.projects, &next, &self.settings)))
+        {
+            Ok(()) => {
+                self.sessions = next;
+                CommitOutcome::Applied
+            }
+            Err(error) if error.committed => {
+                self.sessions = next;
                 CommitOutcome::AppliedUnconfirmed(Notice::save_unconfirmed(
                     &services.location,
                     &error.source,
@@ -1049,7 +1194,8 @@ impl App {
     /// One observation tick (research L-02): one liveness query, then one screen capture of every
     /// live agent. Every stop in progress takes its next step, and every live session whose agent
     /// ended becomes Exited. The statuses that changed, the Exited ones included, are written
-    /// once, with no notice (the user is in the list and sees the row change). An isolated
+    /// once, with no notice (the user is in the list and sees the row change). A held prompt
+    /// whose session now shows Idle is delivered, save first (see [`App::apply_tick`]). An isolated
     /// session that ended before any listing showed it alive and left its workspace untouched has
     /// the workspace removed, in the same write (research W-12). A failed query changes no status
     /// and raises the host-query notice; a stop counts the agent as still running (research
@@ -1076,9 +1222,7 @@ impl App {
         let seen = self.observe(&liveness, &ended, wall, services);
         changes.extend(seen.displayed);
         self.ring_bell(&seen.transitions, now, services);
-        if !changes.is_empty() {
-            self.apply_displayed(&changes, &removed, services);
-        }
+        self.apply_tick(&changes, &removed, &liveness, services);
     }
 
     /// The preview lines of session `id` for its displayed status: the question of a Waiting
@@ -1153,6 +1297,12 @@ impl App {
             .filter(|session| matches!(liveness.state_of(&session.handle), AgentState::Alive(_)))
             .map(|session| (session.id, session.tool, session.handle.clone()))
             .collect();
+        // A selection is claimed only for a screen seen in this tick.
+        for (id, observation) in &mut self.observations {
+            if !alive.iter().any(|(alive_id, ..)| alive_id == id) {
+                observation.selection = false;
+            }
+        }
         if alive.is_empty() {
             return TickChanges::default();
         }
@@ -1161,6 +1311,9 @@ impl App {
             Screens::Captured(screens) => screens,
             Screens::Failed(failure) => {
                 self.forget_pending();
+                for observation in self.observations.values_mut() {
+                    observation.selection = false;
+                }
                 // A stop in progress ends its agent on purpose, and the last agent's end takes
                 // the host server with it, so a capture that fails then is no news (FR-027).
                 if !alive.iter().any(|(id, ..)| self.stopping.contains_key(id)) {
@@ -1174,6 +1327,7 @@ impl App {
             let Some(screen) = screens.remove(&handle) else {
                 if let Some(observation) = self.observations.get_mut(&id) {
                     observation.forget_pending();
+                    observation.selection = false;
                 }
                 continue;
             };
@@ -1184,7 +1338,9 @@ impl App {
             observation.first_observed.get_or_insert(wall);
             if observation.hash != Some(screen.hash) {
                 observation.hash = Some(screen.hash);
-                observation.last = (services.adapter)(tool).classify(&screen);
+                let adapter = (services.adapter)(tool);
+                observation.last = adapter.classify(&screen);
+                observation.selection = adapter.is_selection_dialog(&screen);
                 observation.preview =
                     Preview::from_screen(&screen, observation.last.and_then(|last| last.question));
             }
@@ -1338,7 +1494,12 @@ impl App {
             Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key, services),
             Event::Paste(text) => match &mut self.mode {
                 Mode::Input(prompt) => prompt.input.insert_str(text),
-                Mode::NewSession(form) => form.paste(text),
+                Mode::NewSession(form) => {
+                    if form.paste(text).is_err() {
+                        form.errors = vec![prompt_limit_line()];
+                    }
+                }
+                Mode::QuickPrompt(quick) => quick.paste(text),
                 _ => {}
             },
             _ => {}
@@ -1363,6 +1524,7 @@ impl App {
                 match action {
                     Some(Action::AddProject) => self.mode = Mode::Input(Prompt::add_path()),
                     Some(Action::NewSession) => self.open_new_session(services),
+                    Some(Action::QuickPrompt) => self.open_quick_prompt(services),
                     Some(Action::Attach) => self.request_attach(),
                     Some(Action::Stop) => self.request_stop(),
                     Some(Action::Rename) => self.open_rename(),
@@ -1381,6 +1543,10 @@ impl App {
             Mode::NewSession(_) => {
                 self.dismiss_notices();
                 self.handle_form_key(key, services);
+            }
+            Mode::QuickPrompt(_) => {
+                self.dismiss_notices();
+                self.handle_quick_prompt_key(key, services);
             }
             Mode::ConfirmRemove(id) => {
                 let id = *id;
@@ -1785,6 +1951,14 @@ impl App {
     /// `n`: opens the form for the project of the selected row, or says why not: no tool is
     /// installed (FR-002), or the limit is reached (FR-006). With no projects nothing happens.
     fn open_new_session(&mut self, services: &Services) {
+        self.open_session_form(services, FormFocus::Name, false);
+    }
+
+    /// The form of `n` and of `p` on a header: the refusals in the order of
+    /// contracts/main-screen.md §1, then the form with the keys going to `focus`. With
+    /// `check_dir` the project directory is checked too, as `p` has no later chance to say so
+    /// before the user has typed a task.
+    fn open_session_form(&mut self, services: &Services, focus: FormFocus, check_dir: bool) {
         let Some((project, path)) = self
             .selected_project()
             .map(|project| (project.id, PathBuf::from(&project.path)))
@@ -1803,6 +1977,17 @@ impl App {
                 .push(Notice::session_limit(live, services.limit));
             return;
         }
+        if check_dir {
+            let lines = match services.dirs.metadata_is_dir(&path) {
+                Ok(true) => None,
+                Ok(false) => Some(no_dir_lines(&path.to_string_lossy(), None)),
+                Err(error) => Some(no_dir_lines(&path.to_string_lossy(), Some(&error))),
+            };
+            if let Some(lines) = lines {
+                self.notices.push(Notice::session(lines));
+                return;
+            }
+        }
         let proposal = propose_name(
             self.sessions
                 .in_project(project)
@@ -1811,8 +1996,160 @@ impl App {
         let shared = self.sessions.shares_project_dir(project);
         let isolation = form_isolation(services, &path);
         self.mode = Mode::NewSession(
-            SessionForm::new(project, tools, proposal, shared).with_isolation(isolation),
+            SessionForm::new(project, tools, proposal, shared)
+                .with_isolation(isolation)
+                .with_focus(focus),
         );
+    }
+
+    /// `p` on a project header: the new-session form with the focus on the initial prompt. On a
+    /// session row that is not Exited: opens the Quick prompt input for it, empty. With no
+    /// projects, nothing happens.
+    fn open_quick_prompt(&mut self, services: &Services) {
+        let Some(Selected::Session(id)) = self.selected else {
+            if matches!(self.selected, Some(Selected::Project(_))) {
+                self.open_session_form(services, FormFocus::Prompt, true);
+            }
+            return;
+        };
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        if !session.status.is_live() {
+            self.notices.push(Notice::session_exited(&session.name));
+            return;
+        }
+        if self.is_being_stopped(id) {
+            self.notices.push(Notice::session_stopping(&session.name));
+            return;
+        }
+        let quick = QuickPrompt::new(id, session.name.clone());
+        self.mode = Mode::QuickPrompt(quick);
+    }
+
+    /// Whether session `id` has a Stop or a Delete in progress.
+    fn is_being_stopped(&self, id: SessionId) -> bool {
+        self.stopping.contains_key(&id) || self.pending_delete.contains_key(&id)
+    }
+
+    /// A key press while the Quick prompt input is open: `Esc` drops the text, `Enter` sends it,
+    /// and everything else edits it. `Tab` and the other chords the editor ignores do nothing.
+    fn handle_quick_prompt_key(&mut self, key: &KeyEvent, services: &mut Services) {
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Browse,
+            KeyCode::Enter if key.modifiers.is_empty() => self.confirm_quick_prompt(services),
+            _ => {
+                if let Mode::QuickPrompt(quick) = &mut self.mode {
+                    quick.edit(*key);
+                }
+            }
+        }
+    }
+
+    /// Enter in the Quick prompt input (contracts/main-screen.md §4). An empty text closes the
+    /// input with nothing sent and no notice. A Starting session holds the text until its agent
+    /// is ready. A Working, Waiting, or Idle session is sent the text at once: on success the
+    /// input closes, the target is selected, and the notice says so; on failure the input stays
+    /// open with the text and the host's error.
+    fn confirm_quick_prompt(&mut self, services: &mut Services) {
+        let Mode::QuickPrompt(quick) = &self.mode else {
+            return;
+        };
+        let Some(prompt) = quick.editor.submission() else {
+            self.mode = Mode::Browse;
+            return;
+        };
+        let (target, name) = (quick.target, quick.name.clone());
+        if let Err(line) = self.check_prompt_target(target, &name, services) {
+            self.quick_prompt_errors(vec![line]);
+            return;
+        }
+        let Some(session) = self.sessions.get(target) else {
+            return;
+        };
+        if session.status == SessionStatus::Starting {
+            self.hold_quick_prompt(target, &name, prompt, services);
+            return;
+        }
+        match services.host.send_text(&session.handle, &prompt) {
+            Ok(()) => self.close_quick_prompt(target, Notice::prompt_sent(&name)),
+            Err(failure) => {
+                self.quick_prompt_errors(vec![prompt_send_failed_line(&name, &failure.detail)]);
+            }
+        }
+    }
+
+    /// Rows 2 to 4 of contracts/main-screen.md §4: the line that refuses the send, or `Ok` when
+    /// the target may be written to. The host is asked once and nothing is written (research
+    /// Q-12): an ended pane, no server, an Exited row, or a vanished session is "exited", and a
+    /// listing that failed is a host failure with the host's own text.
+    fn check_prompt_target(
+        &self,
+        target: SessionId,
+        name: &str,
+        services: &Services,
+    ) -> Result<(), String> {
+        if self.is_being_stopped(target) {
+            return Err(session_stopping_line(name));
+        }
+        let Some(session) = self.sessions.get(target) else {
+            return Err(prompt_exited_line(name));
+        };
+        if session.status == SessionStatus::Exited {
+            return Err(prompt_exited_line(name));
+        }
+        match services.host.liveness() {
+            Liveness::Unknown(failure) => Err(prompt_send_failed_line(name, &failure.detail)),
+            liveness => match liveness.state_of(&session.handle) {
+                AgentState::Alive(_) => Ok(()),
+                AgentState::Ended | AgentState::Unknown => Err(prompt_exited_line(name)),
+            },
+        }
+    }
+
+    /// Rows 5 and 6 of contracts/main-screen.md §4: a prompt for a Starting session becomes its
+    /// pending prompt, saved before it is announced (Q-10). A second one is refused, and a save
+    /// that did not commit holds nothing; both keep the input open with the text.
+    fn hold_quick_prompt(
+        &mut self,
+        target: SessionId,
+        name: &str,
+        prompt: PromptText,
+        services: &mut Services,
+    ) {
+        let already = self
+            .sessions
+            .get(target)
+            .is_some_and(|session| session.pending_prompt.is_some());
+        if already {
+            self.quick_prompt_errors(vec![prompt_already_held_line(name)]);
+            return;
+        }
+        let next = self.sessions.with_pending(target, Some(prompt));
+        match self.commit_sessions(services, next) {
+            CommitOutcome::Applied => {}
+            CommitOutcome::AppliedUnconfirmed(notice) => self.notices.push(notice),
+            CommitOutcome::NotApplied(error) => {
+                self.quick_prompt_errors(save_failed_lines(&services.location, &error.source));
+                return;
+            }
+        }
+        self.close_quick_prompt(target, Notice::prompt_held(name));
+    }
+
+    /// Closes the Quick prompt input after a send or a hold: the target is selected, the list has
+    /// the focus, and `notice` says what happened.
+    fn close_quick_prompt(&mut self, target: SessionId, notice: Notice) {
+        self.mode = Mode::Browse;
+        self.selected = Some(Selected::Session(target));
+        self.notices.push(notice);
+    }
+
+    /// Shows `lines` in the open Quick prompt input, which keeps its text.
+    fn quick_prompt_errors(&mut self, lines: Vec<String>) {
+        if let Mode::QuickPrompt(quick) = &mut self.mode {
+            quick.errors = lines;
+        }
     }
 
     /// A key press while the new-session form is open: `Esc` closes it and writes nothing,
@@ -1823,7 +2160,13 @@ impl App {
             KeyCode::Enter => self.confirm_session(services),
             _ => {
                 if let Mode::NewSession(form) = &mut self.mode {
-                    form.handle_key(key);
+                    // The limit message goes at the next key, which may add it again.
+                    if form.errors == [prompt_limit_line()] {
+                        form.errors.clear();
+                    }
+                    if form.handle_key(key).is_err() {
+                        form.errors = vec![prompt_limit_line()];
+                    }
                 }
             }
         }
@@ -1942,7 +2285,7 @@ impl App {
             None
         };
         let workspace = made.as_ref().map(|(workspace, _)| workspace);
-        match self.start_agent(&tool, program, project, name, workspace, services) {
+        match self.start_agent(form, program, project, name, workspace, services) {
             Ok(()) => Ok(()),
             Err(failure) => Err(StartError::Inline(match made {
                 None => failure.lines,
@@ -1967,17 +2310,21 @@ impl App {
     }
 
     /// Steps 5 to 8 of S-03: the host is asked for a free id, the agent is started in the
-    /// workspace folder (or the project directory), and the record is saved. A save that did not
-    /// commit ends the agent again.
+    /// workspace folder (or the project directory), and the record is saved, with the form's
+    /// initial prompt held when it has one. A save that did not commit ends the agent again.
     fn start_agent(
         &mut self,
-        tool: &ToolChoice,
+        form: &SessionForm,
         program: PathBuf,
         project: &Project,
         name: &str,
         workspace: Option<&Workspace>,
         services: &mut Services,
     ) -> Result<(), StartFailure> {
+        let tool = form
+            .chosen_tool()
+            .ok_or_else(|| StartFailure::ended(start_tool_lines(name)))?;
+        let pending_prompt = form.prompt.submission();
         let id = match services.host.liveness() {
             Liveness::Unknown(failure) => {
                 return Err(StartFailure::ended(start_query_lines(name, &failure)));
@@ -2012,6 +2359,8 @@ impl App {
             status: SessionStatus::Starting,
             status_since: Some(created_at),
             created_at,
+            // Held in the same save that adds the session: a failed save holds nothing (Q-12).
+            pending_prompt,
         };
         let sessions = self.sessions.with_added(session);
         let projects = if project.folded {
@@ -2185,6 +2534,7 @@ impl App {
                     );
                     self.pending_delete.insert(id, intent);
                     self.stopping.insert(id, stopping);
+                    self.discard_held_prompt(id, services);
                 }
                 Err(error) => self
                     .notices
@@ -2254,6 +2604,7 @@ impl App {
         }
         self.sessions = next;
         self.observations.remove(&id);
+        self.held_failures.remove(&id);
         if self.selected == Some(Selected::Session(id)) {
             let position = rows.iter().position(|row| *row == Selected::Session(id));
             let rows = self.visible_rows();
@@ -2317,6 +2668,7 @@ impl App {
                         StopThen::MarkExited,
                     );
                     self.stopping.insert(id, stopping);
+                    self.discard_held_prompt(id, services);
                 }
                 Err(error) => self
                     .notices
@@ -2372,28 +2724,126 @@ impl App {
         for id in ids {
             self.observations.remove(id);
         }
-        self.apply_displayed(&changes, removed, services);
+        // Not an observation: no agent counts as alive here, so no held prompt is delivered.
+        self.apply_tick(&changes, removed, &Liveness::NoServer, services);
     }
 
     /// Shows `changes` (status and start of the time in status), records the workspaces of
-    /// `removed` as removed, and writes the lists once. A write that fails leaves the statuses
-    /// shown and says so; they are written with the next change.
-    fn apply_displayed(
+    /// `removed` as removed, delivers the held prompts that are due, and writes the lists once.
+    /// A write that fails leaves the statuses shown and says so; they are written with the next
+    /// change.
+    ///
+    /// Delivery is at most once (contracts/delivery.md, research Q-09). A session is due when it
+    /// holds a prompt, now displays Idle, `liveness` shows its agent alive, and no stop or delete
+    /// of it is under way. The due prompts are cleared in the state that is saved, in the same
+    /// write as the changes, and only after that write succeeded is each sent. A write that fails
+    /// sends nothing; the prompts stay held and are tried again at the next observation. A send
+    /// that fails puts its prompt back, saves again, and says so once per prompt. A tick with no
+    /// change and nothing due writes nothing.
+    fn apply_tick(
         &mut self,
         changes: &[(SessionId, SessionStatus, u64)],
         removed: &[SessionId],
+        liveness: &Liveness,
         services: &mut Services,
     ) {
-        self.sessions = self.sessions.with_displayed(changes);
+        let mut shown = self.sessions.with_displayed(changes);
         for id in removed {
-            self.sessions = self.sessions.with_workspace_removed(*id);
+            shown = shown.with_workspace_removed(*id);
         }
+        // A prompt that is gone (Exited, delivered, discarded) is no longer waiting for its notice.
+        self.held_failures.retain(|id| {
+            shown
+                .get(*id)
+                .is_some_and(|session| session.pending_prompt.is_some())
+        });
+        let due = self.due_prompts(&shown, liveness);
+        if changes.is_empty() && due.is_empty() {
+            return;
+        }
+        // Whatever the write does, the statuses are shown and the prompts are still held.
+        self.sessions = shown.clone();
+        let cleared = due
+            .iter()
+            .fold(shown, |list, due| list.with_pending(due.id, None));
+        let state = SavedState::from((&self.projects, &cleared, &self.settings));
+        if let Err(error) = services.sink.save(&state) {
+            self.raise_save_status_failed(services, &error.source);
+            return;
+        }
+        self.sessions = cleared;
+        let mut failed = false;
+        for due in due {
+            match services.host.send_text(&due.handle, &due.prompt) {
+                Ok(()) => {
+                    self.held_failures.remove(&due.id);
+                    self.notices.push(Notice::held_prompt_sent(&due.name));
+                }
+                Err(failure) => {
+                    failed = true;
+                    self.sessions = self.sessions.with_pending(due.id, Some(due.prompt));
+                    if self.held_failures.insert(due.id) {
+                        self.notices
+                            .push(Notice::held_prompt_failed(&due.name, &failure));
+                    }
+                }
+            }
+        }
+        if failed {
+            let state = SavedState::from((&self.projects, &self.sessions, &self.settings));
+            if let Err(error) = services.sink.save(&state) {
+                self.raise_save_status_failed(services, &error.source);
+            }
+        }
+    }
+
+    /// The held prompts of `sessions` that [`App::apply_tick`] may deliver now, in session order.
+    fn due_prompts(&self, sessions: &SessionList, liveness: &Liveness) -> Vec<DuePrompt> {
+        sessions
+            .sessions
+            .iter()
+            .filter(|session| session.status == SessionStatus::Idle)
+            .filter(|session| matches!(liveness.state_of(&session.handle), AgentState::Alive(_)))
+            .filter(|session| {
+                !self.stopping.contains_key(&session.id)
+                    && !self.pending_delete.contains_key(&session.id)
+            })
+            .filter_map(|session| {
+                Some(DuePrompt {
+                    id: session.id,
+                    name: session.name.clone(),
+                    handle: session.handle.clone(),
+                    prompt: session.pending_prompt.clone()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Raises M-S-SAVE-STATUS unless the same notice is showing already: a write that keeps
+    /// failing is tried at every observation, and must not stack a notice each time.
+    fn raise_save_status_failed(&mut self, services: &Services, source: &io::Error) {
+        let notice = Notice::save_status_failed(&services.location, source);
+        if !self.notices.contains(&notice) {
+            self.notices.push(notice);
+        }
+    }
+
+    /// Discards the held prompt of session `id` and forgets its failure notice (research Q-14):
+    /// a Stop or a Delete has begun. The change is written once; a write that fails leaves the
+    /// prompt discarded in memory and says so.
+    fn discard_held_prompt(&mut self, id: SessionId, services: &mut Services) {
+        self.held_failures.remove(&id);
+        if self
+            .sessions
+            .get(id)
+            .is_none_or(|session| session.pending_prompt.is_none())
+        {
+            return;
+        }
+        self.sessions = self.sessions.with_pending(id, None);
         let state = SavedState::from((&self.projects, &self.sessions, &self.settings));
         if let Err(error) = services.sink.save(&state) {
-            self.notices.push(Notice::save_status_failed(
-                &services.location,
-                &error.source,
-            ));
+            self.raise_save_status_failed(services, &error.source);
         }
     }
 
@@ -2682,7 +3132,7 @@ pub fn run_main_screen(app: &mut App, services: &mut Services) -> io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::testing::{
-        MemorySink, location, select_index, selected_index, services, services_with,
+        MemorySink, location, select_index, selected_index, send_failure, services, services_with,
     };
     use super::*;
     use ratatui::backend::TestBackend;
@@ -2785,6 +3235,112 @@ mod tests {
     fn a_multi_line_error_keeps_each_line() {
         let notice = Notice::damaged_state(&damaged_copy("first\nsecond\n"));
         assert_eq!(&notice.lines[1..], ["first", "second"]);
+    }
+
+    #[test]
+    fn messages_are_exact() {
+        // Notices: one line each, the 003 notice rules (shown until the next non-quit key).
+        for (notice, text) in [
+            (
+                Notice::prompt_sent("fix-login"),
+                "Prompt sent to \"fix-login\".",
+            ),
+            (
+                Notice::prompt_held("fix-login"),
+                "Prompt held for \"fix-login\"; it will be sent when the agent is ready.",
+            ),
+            (
+                Notice::held_prompt_sent("fix-login"),
+                "Held prompt sent to \"fix-login\".",
+            ),
+            (
+                Notice::held_prompt_failed(
+                    "fix-login",
+                    &send_failure("no server running on /tmp/x"),
+                ),
+                "Could not send the held prompt to \"fix-login\": no server running on /tmp/x. It stays held and will be retried; attach to check the agent.",
+            ),
+        ] {
+            assert_eq!(notice.kind, NoticeKind::Session);
+            assert_eq!(notice.dismiss, Dismiss::OnNextNonQuitKey);
+            assert_eq!(notice.lines, [text]);
+        }
+
+        // In-input and in-form lines.
+        assert_eq!(
+            prompt_already_held_line("fix-login"),
+            "\"fix-login\" already has a held prompt; this one was not sent. Your text is still here; Esc discards it."
+        );
+        assert_eq!(
+            prompt_exited_line("fix-login"),
+            "\"fix-login\" has exited; nothing was sent. Your text is still here; Esc discards it."
+        );
+        assert_eq!(
+            prompt_send_failed_line("fix-login", "can't find pane: oxherd-3"),
+            "Could not send to \"fix-login\": can't find pane: oxherd-3. Nothing was sent; your text is still here. Try again, or Esc to discard it."
+        );
+        assert_eq!(
+            prompt_selection_line("fix-login"),
+            "\"fix-login\" is asking for a selection; typed text may not answer it. Esc, then Enter on the session to attach."
+        );
+        assert_eq!(
+            prompt_limit_line(),
+            "Text is limited to 50,000 characters; that addition was not inserted. Shorten the text or paste a smaller part."
+        );
+
+        // The being-stopped and exited texts are the 003 ones, in the notice and in the input.
+        assert_eq!(
+            session_stopping_line("fix-login"),
+            "\"fix-login\" is being stopped; wait until it shows Exited."
+        );
+        assert_eq!(
+            Notice::session_stopping("fix-login").lines,
+            [session_stopping_line("fix-login")]
+        );
+        assert_eq!(
+            Notice::session_exited("fix-login").lines,
+            ["\"fix-login\" has exited; only Delete (X) is available."]
+        );
+    }
+
+    #[test]
+    fn no_message_contains_prompt_text() {
+        use super::editor::PromptEditor;
+        use crate::sessions::prompt::PromptText;
+
+        // A message constructor takes a name and a host failure, never a `PromptText` or a
+        // `PromptEditor` (data-model.md §11). The sentinel is the prompt; it is held where a
+        // constructor could never reach it, and every message built around it stays clean.
+        let sentinel = "SENTINEL-prompt-text-7f3a";
+        let mut editor = PromptEditor::new();
+        editor.insert_str(sentinel).unwrap();
+        let held = PromptText::parse(sentinel).unwrap();
+        let failure = send_failure("host says no");
+
+        let mut messages = vec![
+            prompt_already_held_line("s"),
+            prompt_exited_line("s"),
+            prompt_send_failed_line("s", &failure.detail),
+            prompt_selection_line("s"),
+            prompt_limit_line(),
+            session_stopping_line("s"),
+        ];
+        for notice in [
+            Notice::prompt_sent("s"),
+            Notice::prompt_held("s"),
+            Notice::held_prompt_sent("s"),
+            Notice::held_prompt_failed("s", &failure),
+        ] {
+            messages.extend(notice.lines);
+        }
+
+        for message in &messages {
+            assert!(!message.contains(sentinel), "{message}");
+        }
+        // Their own `Debug` output is clean too, so a stray `{:?}` leaks nothing.
+        for debug in [format!("{editor:?}"), format!("{held:?}")] {
+            assert!(!debug.contains(sentinel), "{debug}");
+        }
     }
 
     fn damaged_notice() -> Notice {
@@ -5557,7 +6113,19 @@ mod tests {
                     "session-1".to_string(),
                     true,
                 )),
+                Mode::QuickPrompt(QuickPrompt::new(SessionId(1), "one".to_string())),
             ];
+            let mut prompt_form = SessionForm::new(
+                ProjectId(1),
+                vec![form::ToolChoice {
+                    id: ToolId::ClaudeCode,
+                    display_name: "Claude Code",
+                }],
+                "session-1".to_string(),
+                true,
+            );
+            prompt_form.focus = form::FormFocus::Prompt;
+            let modes = modes.into_iter().chain([Mode::NewSession(prompt_form)]);
             let big = "é".repeat(1 << 20);
             for mode in modes {
                 let mut rig = Rig::new();
@@ -5579,6 +6147,276 @@ mod tests {
                     .draw(|frame| render::render(frame, &mut rig.app, &rig.services))
                     .unwrap();
             }
+        }
+    }
+
+    /// The form's initial prompt field and the `p` on a header (007, US2).
+    mod spawn_with_prompt {
+        use super::*;
+
+        use crate::process::RecordingSignals;
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::HostFailure;
+        use crate::session_host::fake::ScriptedHost;
+        use crate::ui::form::FormFocus;
+        use crate::ui::testing::{FakeTimer, services_full, session as seeded};
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        const TASK: &str = "fix the login bug\nthen add a test";
+
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+            _bin: tempfile::TempDir,
+        }
+
+        impl Rig {
+            fn new() -> Self {
+                Self::over(MemorySink::default(), ScriptedProbe::ok("/work/api"))
+            }
+
+            fn over(sink: MemorySink, probe: ScriptedProbe) -> Self {
+                let bin = tempfile::tempdir().unwrap();
+                let claude = bin.path().join("claude");
+                fs::write(&claude, "#!/bin/sh\n").unwrap();
+                fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+                let host = ScriptedHost::new();
+                let mut services = services_full(
+                    sink.clone(),
+                    probe,
+                    host.clone(),
+                    RecordingSignals::new(),
+                    FakeTimer::default(),
+                );
+                services.tools = ToolLookup::for_sessions(Some(bin.path().as_os_str().to_owned()));
+                Self {
+                    app: app_over(&["/work/api"]),
+                    services,
+                    sink,
+                    host,
+                    _bin: bin,
+                }
+            }
+
+            fn press(&mut self, code: KeyCode) {
+                self.app
+                    .handle_event(&key(code, KeyModifiers::NONE), &mut self.services);
+            }
+
+            fn type_text(&mut self, text: &str) {
+                type_chars(&mut self.app, &mut self.services, text);
+            }
+
+            /// Types `text`, with `Ctrl+J` for every line break.
+            fn type_lines(&mut self, text: &str) {
+                for (index, line) in text.split('\n').enumerate() {
+                    if index > 0 {
+                        self.app.handle_event(
+                            &key(KeyCode::Char('j'), KeyModifiers::CONTROL),
+                            &mut self.services,
+                        );
+                    }
+                    self.type_text(line);
+                }
+            }
+
+            fn form(&self) -> &SessionForm {
+                match &self.app.mode {
+                    Mode::NewSession(form) => form,
+                    other => panic!("not the form: {other:?}"),
+                }
+            }
+
+            fn held(&self, id: u64) -> Option<String> {
+                self.app
+                    .sessions
+                    .get(SessionId(id))
+                    .and_then(|session| session.pending_prompt.as_ref())
+                    .map(|prompt| prompt.as_str().to_string())
+            }
+
+            fn typed(&self) -> Option<String> {
+                self.form()
+                    .prompt
+                    .submission()
+                    .map(|prompt| prompt.as_str().to_string())
+            }
+        }
+
+        #[test]
+        fn p_on_header_opens_form_focused_on_prompt() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('p'));
+
+            let form = rig.form();
+            assert_eq!(form.project, ProjectId(1));
+            assert_eq!(form.focus, FormFocus::Prompt);
+            assert_eq!(form.name.text, "session-1");
+            assert!(form.prompt.is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+
+            // Typing goes to the prompt, not the name; Ctrl+J breaks a line there.
+            rig.type_lines("a\nb");
+            assert_eq!(rig.typed().as_deref(), Some("a\nb"));
+            assert_eq!(rig.form().name.text, "session-1");
+        }
+
+        #[test]
+        fn n_keeps_focus_on_name() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.form().focus, FormFocus::Name);
+            assert!(rig.form().prompt.is_empty());
+        }
+
+        #[test]
+        fn create_with_prompt_holds_it_in_creation_save() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('p'));
+            rig.type_lines(TASK);
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert_eq!(rig.held(1).as_deref(), Some(TASK));
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Starting);
+
+            // One save adds the session and holds the prompt; nothing is sent.
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].sessions.len(), 1);
+            assert_eq!(saved[0].sessions[0].pending_prompt.as_deref(), Some(TASK));
+            assert_eq!(saved[0].sessions[0].status, "starting");
+            assert!(rig.host.sent().is_empty());
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn create_without_prompt_sends_nothing() {
+            for open in ['n', 'p'] {
+                let mut rig = Rig::new();
+                rig.press(KeyCode::Char(open));
+                // Spaces and line breaks alone are no prompt.
+                if open == 'p' {
+                    rig.type_lines("  \n ");
+                }
+                rig.press(KeyCode::Enter);
+
+                assert_eq!(rig.held(1), None, "{open}");
+                let saved = rig.sink.saved();
+                assert_eq!(saved.len(), 1, "{open}");
+                assert_eq!(saved[0].sessions[0].pending_prompt, None, "{open}");
+                assert!(rig.host.sent().is_empty(), "{open}");
+            }
+        }
+
+        #[test]
+        fn failed_creation_keeps_prompt_and_holds_nothing() {
+            // The host cannot start the agent.
+            let mut rig = Rig::new();
+            rig.host.push_create(Err(HostFailure {
+                what: "start the agent in the session host".to_string(),
+                detail: "create failed".to_string(),
+            }));
+            rig.press(KeyCode::Char('p'));
+            rig.type_lines(TASK);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.typed().as_deref(), Some(TASK));
+            assert_eq!(rig.form().focus, FormFocus::Prompt);
+            assert!(rig.app.sessions.sessions.is_empty());
+            assert!(rig.sink.saved().is_empty());
+            for line in &rig.form().errors {
+                assert!(!line.contains("fix the login bug"), "{line}");
+            }
+
+            // The same form, confirmed again, now holds it.
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.held(1).as_deref(), Some(TASK));
+
+            // A save that fails ends the agent again, and holds nothing.
+            let mut rig = Rig::over(
+                MemorySink::failing(false, "disk full"),
+                ScriptedProbe::ok("/work/api"),
+            );
+            rig.press(KeyCode::Char('p'));
+            rig.type_lines(TASK);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.typed().as_deref(), Some(TASK));
+            assert!(rig.app.sessions.sessions.is_empty());
+
+            // A name that is refused keeps it too.
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('p'));
+            rig.type_lines(TASK);
+            rig.press(KeyCode::BackTab);
+            for _ in 0..9 {
+                rig.press(KeyCode::Backspace);
+            }
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.form().errors.len(), 1);
+            assert_eq!(rig.typed().as_deref(), Some(TASK));
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn p_on_header_refused_at_limit() {
+            let mut rig = Rig::new();
+            let rows: Vec<_> = (1..=10)
+                .map(|id| seeded(id, 1, &format!("s{id}"), SessionStatus::Working))
+                .collect();
+            rig.app.sessions = rows
+                .into_iter()
+                .fold(SessionList::default(), |list, row| list.with_added(row));
+            rig.app.selected = Some(Selected::Project(ProjectId(1)));
+            rig.press(KeyCode::Char('p'));
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.notices.len(), 1);
+            assert!(rig.app.notices[0].lines[0].starts_with("Cannot create a session: 10 of 10"));
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn p_on_header_missing_dir_opens_no_form() {
+            let mut probe = ScriptedProbe::ok("/work/api");
+            probe.metadata_is_dir = Ok(false);
+            let mut rig = Rig::over(MemorySink::default(), probe);
+            rig.press(KeyCode::Char('p'));
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            assert_eq!(rig.app.notices[0].lines, no_dir_lines("/work/api", None));
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn p_on_header_without_tool_shows_no_tool_text() {
+            let mut rig = Rig::new();
+            rig.services.tools = ToolLookup::for_sessions(Some(OsString::from("/nonexistent")));
+            rig.press(KeyCode::Char('p'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.notices.len(), 1);
+        }
+
+        #[test]
+        fn ctrl_c_in_input_and_form_quits_writing_nothing() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('p'));
+            rig.type_lines(TASK);
+            rig.app.handle_event(
+                &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut rig.services,
+            );
+            assert!(rig.app.should_quit);
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.host.calls().is_empty());
         }
     }
 
@@ -5937,6 +6775,60 @@ mod tests {
                 Some("fatal: could not write: No space left on device"),
                 RollbackReport::default(),
             )
+        }
+
+        /// `p` on the header, the task typed, and Enter: the workspace creation fails.
+        fn fail_with_prompt(rig: &mut Rig) {
+            failing_create(rig, disk_full());
+            rig.press(KeyCode::Char('p'));
+            type_chars(&mut rig.app, &mut rig.services, "fix the login bug");
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                failure(rig)
+                    .form
+                    .prompt
+                    .submission()
+                    .map(|p| p.as_str().to_string())
+                    .as_deref(),
+                Some("fix the login bug")
+            );
+        }
+
+        #[test]
+        fn recovery_choices_keep_prompt() {
+            // `n Different name`: the form again, with the prompt as typed.
+            let mut rig = Rig::new();
+            fail_with_prompt(&mut rig);
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(
+                rig.form()
+                    .prompt
+                    .submission()
+                    .map(|prompt| prompt.as_str().to_string())
+                    .as_deref(),
+                Some("fix the login bug")
+            );
+            assert!(rig.sink.saved().is_empty());
+
+            // `p Run in project directory`: the session is created and holds it.
+            let mut rig = Rig::new();
+            fail_with_prompt(&mut rig);
+            rig.press(KeyCode::Char('p'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(
+                session
+                    .pending_prompt
+                    .as_ref()
+                    .map(|prompt| prompt.as_str()),
+                Some("fix the login bug")
+            );
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(
+                saved[0].sessions[0].pending_prompt.as_deref(),
+                Some("fix the login bug")
+            );
         }
 
         #[test]
@@ -7869,6 +8761,1264 @@ mod tests {
             assert!(rig.app.should_quit);
             assert!(rig.host.calls().is_empty());
             assert!(rig.sink.saved().is_empty());
+        }
+    }
+
+    /// Delivery of a held prompt (contracts/delivery.md, guarantees G1 to G7).
+    mod delivery {
+        use super::stop::Rig as StopRig;
+        use super::*;
+
+        use std::cell::RefCell;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::rc::Rc;
+
+        use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
+        use crate::session_host::{
+            AttachClient, CreateRequest, Created, HostFailure, Screens, SessionGateway,
+        };
+        use crate::sessions::prompt::PromptText;
+        use crate::sessions::stop::{StopThen, Stopping};
+        use crate::ui::testing::{
+            FakeTimer, prompt, put_screen, send_failure, services_sending, sessions_holding,
+        };
+
+        const PROMPT: &str = "run the tests\nand fix what fails";
+        const SENT: &str = "Held prompt sent to \"one\".";
+        const FAILED: &str = "Could not send the held prompt to \"one\": no server running. It stays held and will be retried; attach to check the agent.";
+
+        /// A host that tells what the saved state held when each send reached it, and that can
+        /// stop the process just before the send (a crash between the save and the send).
+        #[derive(Debug)]
+        struct CheckedHost {
+            inner: ScriptedHost,
+            sink: MemorySink,
+            /// For each `send_text`: `saved_prompt(1)` at that moment.
+            seen: Rc<RefCell<Vec<Option<Option<String>>>>>,
+            crash: bool,
+        }
+
+        impl SessionGateway for CheckedHost {
+            fn liveness(&self) -> Liveness {
+                self.inner.liveness()
+            }
+
+            fn create(&self, request: &CreateRequest) -> Result<Created, HostFailure> {
+                self.inner.create(request)
+            }
+
+            fn remove(&self, handle: &Handle) -> Result<(), HostFailure> {
+                self.inner.remove(handle)
+            }
+
+            fn attach(
+                &self,
+                handle: &Handle,
+                hint: &str,
+            ) -> Result<Box<dyn AttachClient>, HostFailure> {
+                self.inner.attach(handle, hint)
+            }
+
+            fn screens(&self, handles: &[Handle]) -> Screens {
+                self.inner.screens(handles)
+            }
+
+            fn send_text(&self, handle: &Handle, text: &PromptText) -> Result<(), HostFailure> {
+                self.seen.borrow_mut().push(self.sink.saved_prompt(1));
+                if self.crash {
+                    panic!("the process ended between the save and the send");
+                }
+                self.inner.send_text(handle, text)
+            }
+        }
+
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+        }
+
+        impl Rig {
+            /// One project `/work/api` with `one` (id 1) in `status`, holding `PROMPT`. The host
+            /// lists it alive, and the first poll is due at one second.
+            fn holding(status: SessionStatus) -> Self {
+                Self::over(MemorySink::default(), status, [])
+            }
+
+            fn over(
+                sink: MemorySink,
+                status: SessionStatus,
+                answers: impl IntoIterator<Item = Result<(), HostFailure>>,
+            ) -> Self {
+                let host = ScriptedHost::new();
+                host.script_liveness([listing(&[(1, 7, false)])]);
+                let services =
+                    services_sending(sink.clone(), host.clone(), FakeTimer::default(), answers);
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions_holding(&[(1, 1, "one", status, Some(PROMPT))]);
+                app.next_poll = Some(SECOND);
+                Self {
+                    app,
+                    services,
+                    sink,
+                    host,
+                }
+            }
+
+            /// Puts the host behind a [`CheckedHost`]; the returned record is shared with it.
+            fn checked(&mut self, crash: bool) -> Rc<RefCell<Vec<Option<Option<String>>>>> {
+                let seen = Rc::default();
+                self.services.host = Box::new(CheckedHost {
+                    inner: self.host.clone(),
+                    sink: self.sink.clone(),
+                    seen: Rc::clone(&seen),
+                    crash,
+                });
+                seen
+            }
+
+            fn show(&self, first_row: &str) {
+                put_screen(&self.host, 1, first_row);
+            }
+
+            fn tick(&mut self, at: Duration) {
+                self.app.tick(at, &mut self.services);
+            }
+
+            fn status(&self) -> SessionStatus {
+                self.app.sessions.get(SessionId(1)).unwrap().status
+            }
+
+            fn held(&self) -> Option<String> {
+                held_of(&self.app)
+            }
+
+            fn sent(&self) -> Vec<String> {
+                self.host.sent().into_iter().map(|(_, text)| text).collect()
+            }
+
+            fn send_calls(&self) -> usize {
+                self.host
+                    .calls()
+                    .iter()
+                    .filter(|call| matches!(call, HostCall::SendText { .. }))
+                    .count()
+            }
+
+            fn notice_lines(&self) -> Vec<String> {
+                self.app
+                    .notices
+                    .iter()
+                    .flat_map(|notice| notice.lines.iter().cloned())
+                    .collect()
+            }
+        }
+
+        fn held_of(app: &App) -> Option<String> {
+            app.sessions
+                .get(SessionId(1))
+                .unwrap()
+                .pending_prompt
+                .as_ref()
+                .map(|prompt| prompt.as_str().to_string())
+        }
+
+        /// G1: with a save that fails, nothing is sent and the prompt stays pending; every
+        /// observation tries again, and the send follows the first save that works.
+        #[test]
+        fn save_failure_sends_nothing_and_retries() {
+            let mut rig = Rig::over(
+                MemorySink::failing(false, "disk full"),
+                SessionStatus::Idle,
+                [],
+            );
+            rig.show("idle");
+            let seen = rig.checked(false);
+
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.send_calls(), 0);
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+            assert!(rig.sink.saved().is_empty());
+            // The failure is shown, once, not on every retry.
+            let failed: Vec<_> = rig
+                .app
+                .notices
+                .iter()
+                .filter(|notice| notice.kind == NoticeKind::StateWrite)
+                .collect();
+            assert_eq!(failed.len(), 1, "{:?}", rig.app.notices);
+
+            rig.sink.heal();
+            rig.tick(ms(2000));
+
+            assert_eq!(rig.sent(), [PROMPT]);
+            assert_eq!(rig.held(), None);
+            assert_eq!(rig.sink.saved_prompt(1), Some(None));
+            // When the text reached the host, the saved state already held no prompt.
+            assert_eq!(*seen.borrow(), [Some(None)]);
+            assert_eq!(rig.notice_lines().last().map(String::as_str), Some(SENT));
+        }
+
+        /// G2 and G4: the process ends between the save and the send. The saved state holds no
+        /// prompt, so a relaunch from it sends nothing: the prompt is lost, never doubled.
+        #[test]
+        fn crash_between_save_and_send_never_doubles() {
+            let sink = MemorySink::default();
+            let mut rig = Rig::over(sink.clone(), SessionStatus::Idle, []);
+            rig.show("idle");
+            let seen = rig.checked(true);
+
+            let result = catch_unwind(AssertUnwindSafe(|| rig.tick(SECOND)));
+
+            assert!(result.is_err(), "the crash hook did not fire");
+            assert_eq!(*seen.borrow(), [Some(None)]);
+            assert!(rig.sent().is_empty());
+            let saved = sink.saved().last().cloned().expect("a state was saved");
+            assert_eq!(saved.sessions[0].pending_prompt, None);
+
+            // Relaunch from what was saved.
+            let mut again = Rig::holding(SessionStatus::Idle);
+            again.app.sessions = SessionList::from(&saved);
+            again.show("idle");
+            assert_eq!(again.held(), None);
+            again.tick(SECOND);
+            again.tick(ms(1500));
+            assert!(again.sent().is_empty());
+            assert_eq!(again.send_calls(), 0);
+            // At most one delivery for the held prompt across the crash and the relaunch.
+            assert!(rig.sent().len() + again.sent().len() <= 1);
+        }
+
+        /// G3: a failed send keeps the prompt, retries at the next observation, and says so once.
+        #[test]
+        fn held_send_failure_retries_with_one_notice() {
+            let sink = MemorySink::default();
+            let mut rig = Rig::over(
+                sink.clone(),
+                SessionStatus::Idle,
+                [
+                    Err(send_failure("no server running")),
+                    Err(send_failure("no server running")),
+                ],
+            );
+            rig.show("idle");
+
+            rig.tick(SECOND);
+            assert_eq!(rig.send_calls(), 1);
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+            assert_eq!(rig.notice_lines(), [FAILED]);
+            // The restored prompt is saved again, so a restart still has it.
+            assert_eq!(sink.saved_prompt(1), Some(Some(PROMPT.to_string())));
+            assert!(rig.app.held_failures.contains(&SessionId(1)));
+
+            rig.tick(ms(1500));
+            assert_eq!(rig.send_calls(), 2);
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+            assert_eq!(rig.notice_lines(), [FAILED], "one notice per prompt");
+
+            rig.tick(ms(2000));
+            assert_eq!(rig.send_calls(), 3);
+            assert_eq!(rig.sent(), [PROMPT]);
+            assert_eq!(rig.held(), None);
+            assert_eq!(rig.notice_lines(), [FAILED, SENT]);
+            assert!(rig.app.held_failures.is_empty());
+            assert_eq!(sink.saved_prompt(1), Some(None));
+
+            // Delivered: nothing more is sent.
+            rig.tick(ms(2500));
+            assert_eq!(rig.send_calls(), 3);
+        }
+
+        /// A failed send is a notice once per prompt: after a delivery, a new prompt for the same
+        /// session notices again.
+        #[test]
+        fn a_new_prompt_notices_again_after_a_delivery() {
+            let mut rig = Rig::over(
+                MemorySink::default(),
+                SessionStatus::Idle,
+                [
+                    Err(send_failure("no server running")),
+                    Ok(()),
+                    Err(send_failure("no server running")),
+                ],
+            );
+            rig.show("idle");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.notice_lines(), [FAILED, SENT]);
+
+            rig.app.sessions = rig
+                .app
+                .sessions
+                .with_pending(SessionId(1), Some(prompt("again")));
+            rig.tick(ms(2000));
+
+            assert_eq!(rig.notice_lines(), [FAILED, SENT, FAILED]);
+        }
+
+        /// G5: a session that becomes Exited discards its prompt and is never sent to.
+        #[test]
+        fn exited_stop_delete_discard_held() {
+            // Exited: the host no longer lists the agent.
+            let mut rig = Rig::holding(SessionStatus::Idle);
+            rig.show("idle");
+            rig.host.script_liveness([Liveness::NoServer]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(), SessionStatus::Exited);
+            assert_eq!(rig.held(), None);
+            assert_eq!(rig.sink.saved_prompt(1), Some(None));
+            rig.tick(ms(1500));
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.send_calls(), 0);
+
+            // Stop: `S`, `y`. The agent is still listed, and its screen shows Idle.
+            let mut rig = StopRig::new();
+            rig.app.sessions = rig
+                .app
+                .sessions
+                .with_pending(SessionId(1), Some(prompt(PROMPT)));
+            put_screen(&rig.host, 1, "idle");
+            rig.press(KeyCode::Char('S'));
+            rig.press(KeyCode::Char('y'));
+            assert_eq!(held_of(&rig.app), None);
+            assert_eq!(rig.sink.saved_prompt(1), Some(None));
+            assert!(rig.app.held_failures.is_empty());
+            for at in [SECOND, ms(1500), ms(2000)] {
+                rig.tick(at);
+            }
+            assert!(rig.host.sent().is_empty());
+
+            // Delete: `X`, `y`.
+            let mut rig = StopRig::new();
+            rig.app.sessions = rig
+                .app
+                .sessions
+                .with_pending(SessionId(1), Some(prompt(PROMPT)));
+            put_screen(&rig.host, 1, "idle");
+            rig.press(KeyCode::Char('X'));
+            rig.press(KeyCode::Char('y'));
+            assert_eq!(held_of(&rig.app), None);
+            assert_eq!(rig.sink.saved_prompt(1), Some(None));
+            for at in [SECOND, ms(1500), ms(2000)] {
+                rig.tick(at);
+            }
+            assert!(rig.host.sent().is_empty());
+        }
+
+        /// G6 and SC-003: a prompt held through Waiting (a trust dialog) and Working is sent in
+        /// the one tick that first displays Idle, and in no earlier one, with that tick's single
+        /// write.
+        #[test]
+        fn held_through_waiting_and_working_delivered_at_first_idle() {
+            let mut rig = Rig::holding(SessionStatus::Starting);
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+
+            rig.show("waiting");
+            rig.tick(SECOND);
+            assert_eq!(rig.status(), SessionStatus::Starting);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(), SessionStatus::Waiting);
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+
+            rig.show("working");
+            rig.tick(ms(2000));
+            rig.tick(ms(2500));
+            assert_eq!(rig.status(), SessionStatus::Working);
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+            assert_eq!(rig.sink.saved().len(), 2);
+
+            rig.show("idle");
+            rig.tick(ms(3000));
+            assert_eq!(rig.status(), SessionStatus::Working, "first sighting only");
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.send_calls(), 0);
+
+            rig.tick(ms(3500));
+            assert_eq!(rig.status(), SessionStatus::Idle);
+            assert_eq!(rig.sent(), [PROMPT]);
+            assert_eq!(rig.held(), None);
+            // The status change and the cleared prompt share one write.
+            assert_eq!(rig.sink.saved().len(), 3);
+            let saved = rig.sink.saved().pop().unwrap();
+            assert_eq!(saved.sessions[0].status, "idle");
+            assert_eq!(saved.sessions[0].pending_prompt, None);
+            assert_eq!(rig.notice_lines(), [SENT]);
+
+            rig.tick(ms(4000));
+            assert_eq!(rig.send_calls(), 1);
+        }
+
+        /// G7: an unknown liveness delivers nothing; the next tick that sees the agent alive
+        /// does.
+        #[test]
+        fn an_unknown_liveness_blocks_delivery() {
+            let mut rig = Rig::holding(SessionStatus::Idle);
+            rig.show("idle");
+            rig.host
+                .script_liveness([unknown("no answer"), listing(&[(1, 7, false)])]);
+
+            rig.tick(SECOND);
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.send_calls(), 0);
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+            assert!(rig.sink.saved().is_empty());
+
+            rig.tick(ms(1500));
+            assert_eq!(rig.sent(), [PROMPT]);
+            assert_eq!(rig.held(), None);
+        }
+
+        /// G7: a session that is being stopped or deleted is never delivered to, even if it
+        /// still holds a prompt (the stop clears it first in practice).
+        #[test]
+        fn a_stopping_or_deleting_session_is_never_delivered_to() {
+            let mut rig = Rig::holding(SessionStatus::Idle);
+            rig.show("idle");
+            rig.app.stopping.insert(
+                SessionId(1),
+                Stopping::requested(
+                    SessionId(1),
+                    7,
+                    Duration::ZERO,
+                    &rig.services.timing,
+                    StopThen::MarkExited,
+                ),
+            );
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.send_calls(), 0);
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+
+            let mut rig = Rig::holding(SessionStatus::Idle);
+            rig.show("idle");
+            rig.app.pending_delete.insert(
+                SessionId(1),
+                DeleteIntent {
+                    choice: DeleteChoice::Keep,
+                    told_changed: 0,
+                    told_unmerged: 0,
+                },
+            );
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.send_calls(), 0);
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+        }
+
+        /// A session that is not Idle is not delivered to, whatever else is true.
+        #[test]
+        fn only_an_idle_session_is_delivered_to() {
+            for (status, first_row) in [
+                (SessionStatus::Starting, "undecidable"),
+                (SessionStatus::Waiting, "waiting"),
+                (SessionStatus::Working, "working"),
+            ] {
+                let mut rig = Rig::holding(status);
+                rig.show(first_row);
+                for at in [SECOND, ms(1500), ms(2000)] {
+                    rig.tick(at);
+                }
+                assert_eq!(rig.status(), status, "{first_row}");
+                assert!(rig.sent().is_empty(), "{status:?}");
+                assert_eq!(rig.held().as_deref(), Some(PROMPT), "{status:?}");
+            }
+        }
+
+        /// FR-020: the text of a held prompt is in no notice, on any path.
+        #[test]
+        fn held_prompt_notices_never_contain_the_text() {
+            let secret = "SENTINEL-prompt-text-7f3a";
+            let mut rig = Rig::over(
+                MemorySink::default(),
+                SessionStatus::Idle,
+                [Err(send_failure("host says no")), Ok(())],
+            );
+            rig.app.sessions = rig
+                .app
+                .sessions
+                .with_pending(SessionId(1), Some(prompt(secret)));
+            rig.show("idle");
+
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+
+            assert_eq!(rig.sent(), [secret]);
+            assert_eq!(rig.app.notices.len(), 2);
+            for line in rig.notice_lines() {
+                assert!(!line.contains(secret), "{line}");
+            }
+            assert!(!format!("{:?}", rig.app).contains(secret));
+        }
+    }
+
+    /// The Quick prompt input on a session row (contracts/main-screen.md §1 to §4).
+    mod quick_prompt {
+        use super::*;
+
+        use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
+        use crate::session_host::{Liveness, Screens};
+        use crate::sessions::stop::{StopThen, Stopping};
+        use crate::ui::testing::{FakeTimer, put_screen, send_failure, services_sending, sessions};
+
+        fn prompt(text: &str) -> PromptText {
+            PromptText::parse(text).unwrap()
+        }
+
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+        }
+
+        impl Rig {
+            /// One project `/work/api` with `one` (id 1, selected) in `status` and `two` (id 2)
+            /// Working. The host lists both alive, and the first poll is due at one second.
+            fn over(status: SessionStatus) -> Self {
+                Self::over_sink(status, MemorySink::default())
+            }
+
+            /// [`Rig::over`] with saved state going to `sink`.
+            fn over_sink(status: SessionStatus, sink: MemorySink) -> Self {
+                let host = ScriptedHost::new();
+                host.script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+                let services =
+                    services_sending(sink.clone(), host.clone(), FakeTimer::default(), []);
+                let mut app = app_over(&["/work/api"]);
+                app.sessions =
+                    sessions(&[(1, 1, "one", status), (2, 1, "two", SessionStatus::Working)]);
+                app.selected = Some(Selected::Session(SessionId(1)));
+                app.next_poll = Some(SECOND);
+                Self {
+                    app,
+                    services,
+                    sink,
+                    host,
+                }
+            }
+
+            fn event(&mut self, event: &Event) {
+                self.app.handle_event(event, &mut self.services);
+            }
+
+            fn press(&mut self, code: KeyCode) {
+                self.event(&key(code, KeyModifiers::NONE));
+            }
+
+            fn press_with(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+                self.event(&key(code, modifiers));
+            }
+
+            fn type_text(&mut self, text: &str) {
+                type_chars(&mut self.app, &mut self.services, text);
+            }
+
+            fn paste(&mut self, text: &str) {
+                self.event(&Event::Paste(text.to_string()));
+            }
+
+            /// `p`, then the text `text`.
+            fn open_with(&mut self, text: &str) {
+                self.press(KeyCode::Char('p'));
+                self.type_text(text);
+            }
+
+            fn quick(&self) -> &QuickPrompt {
+                match &self.app.mode {
+                    Mode::QuickPrompt(quick) => quick,
+                    other => panic!("expected the Quick prompt input, found {other:?}"),
+                }
+            }
+
+            /// What the open input holds, as it would be sent.
+            fn typed(&self) -> Option<String> {
+                self.quick()
+                    .editor
+                    .submission()
+                    .map(|prompt| prompt.as_str().to_string())
+            }
+
+            fn sent(&self) -> Vec<(Handle, String)> {
+                self.host.sent()
+            }
+
+            fn tick(&mut self, at: Duration) {
+                self.app.tick(at, &mut self.services);
+            }
+
+            fn status(&self, id: u64) -> SessionStatus {
+                self.app.sessions.get(SessionId(id)).unwrap().status
+            }
+
+            fn notice_lines(&self) -> Vec<String> {
+                self.app
+                    .notices
+                    .iter()
+                    .flat_map(|notice| notice.lines.iter().cloned())
+                    .collect()
+            }
+
+            /// The screen at `width` x `height`, one trimmed string per row.
+            fn rows(&mut self, width: u16, height: u16) -> Vec<String> {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| crate::ui::render::render(frame, &mut self.app, &self.services))
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                (0..height)
+                    .map(|y| {
+                        (0..width)
+                            .map(|x| buffer[(x, y)].symbol())
+                            .collect::<String>()
+                            .trim_end()
+                            .to_string()
+                    })
+                    .collect()
+            }
+        }
+
+        #[test]
+        fn p_on_running_session_opens_input_named_after_it() {
+            for status in [
+                SessionStatus::Starting,
+                SessionStatus::Working,
+                SessionStatus::Waiting,
+                SessionStatus::Idle,
+            ] {
+                let mut rig = Rig::over(status);
+                rig.press(KeyCode::Char('p'));
+                let quick = rig.quick();
+                assert_eq!(quick.target, SessionId(1), "{status:?}");
+                assert_eq!(quick.name, "one", "{status:?}");
+                assert!(quick.editor.is_empty(), "{status:?}");
+                assert!(quick.errors.is_empty(), "{status:?}");
+                // Opening writes nothing and asks nothing of the host.
+                assert!(rig.sink.saved().is_empty(), "{status:?}");
+                assert!(rig.host.calls().is_empty(), "{status:?}");
+            }
+
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            rig.press(KeyCode::Char('p'));
+            let rows = rig.rows(80, 24);
+            assert!(
+                rows.iter().any(|row| row.contains("Prompt to \"one\"")),
+                "{rows:#?}"
+            );
+            assert_eq!(
+                rows.last().map(String::as_str),
+                Some("Enter Send  Ctrl+J New line  Esc Cancel")
+            );
+        }
+
+        #[test]
+        fn esc_discards_and_next_input_is_empty() {
+            let mut rig = Rig::over(SessionStatus::Working);
+            rig.open_with("half a thought");
+            assert_eq!(rig.typed().as_deref(), Some("half a thought"));
+
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+
+            rig.press(KeyCode::Char('p'));
+            assert!(rig.quick().editor.is_empty());
+            assert!(rig.sent().is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn empty_confirm_closes_and_sends_nothing() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            rig.press(KeyCode::Char('p'));
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.app.notices.is_empty());
+
+            // Spaces, tabs, and line breaks alone are no prompt either.
+            rig.open_with("  \t ");
+            rig.press_with(KeyCode::Char('j'), KeyModifiers::CONTROL);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn sent_notice_closes_input_and_keeps_selection() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            rig.open_with("yes, run the tests");
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert_eq!(rig.notice_lines(), ["Prompt sent to \"one\"."]);
+            assert_eq!(
+                rig.sent(),
+                [(Handle::of(SessionId(1)), "yes, run the tests".to_string())]
+            );
+            // The row's status is the detection's to change, never the send's.
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+            // A send is not a change of saved state.
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn working_low_confidence_waiting_idle_send_at_once() {
+            for status in [
+                SessionStatus::Working,
+                SessionStatus::Waiting,
+                SessionStatus::Idle,
+            ] {
+                let mut rig = Rig::over(status);
+                if status == SessionStatus::Working {
+                    // A screen the adapter cannot decide on: Working with low confidence.
+                    put_screen(&rig.host, 1, "undecidable");
+                }
+                rig.open_with("go on");
+                rig.press(KeyCode::Enter);
+                assert_eq!(rig.app.mode, Mode::Browse, "{status:?}");
+                assert_eq!(
+                    rig.sent(),
+                    [(Handle::of(SessionId(1)), "go on".to_string())],
+                    "{status:?}"
+                );
+                assert_eq!(rig.status(1), status, "{status:?}");
+            }
+        }
+
+        #[test]
+        fn over_limit_paste_shows_limit_message_text_unchanged() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            rig.open_with("abc");
+
+            rig.paste(&"x".repeat(50_000));
+            assert_eq!(rig.quick().errors, [prompt_limit_line()]);
+            assert_eq!(rig.typed().as_deref(), Some("abc"));
+            assert!(rig.sent().is_empty());
+
+            // The next key that edits clears the message, and the text takes what fits.
+            rig.type_text("d");
+            assert!(rig.quick().errors.is_empty());
+            assert_eq!(rig.typed().as_deref(), Some("abcd"));
+            rig.paste(&"y".repeat(49_996));
+            assert!(rig.quick().errors.is_empty());
+            assert_eq!(rig.typed().map(|text| text.chars().count()), Some(50_000));
+            rig.type_text("z");
+            assert_eq!(rig.quick().errors, [prompt_limit_line()]);
+            assert_eq!(rig.typed().map(|text| text.chars().count()), Some(50_000));
+        }
+
+        #[test]
+        fn p_with_no_projects_does_nothing() {
+            let mut app = App::new(Vec::new());
+            let mut services = services();
+            app.handle_event(&char_key('p'), &mut services);
+            assert_eq!(app.mode, Mode::Browse);
+            assert!(app.notices.is_empty());
+            assert_eq!(app.selected, None);
+        }
+
+        #[test]
+        fn two_prompts_are_two_sends_in_order() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            rig.open_with("first");
+            rig.press(KeyCode::Enter);
+            rig.open_with("second");
+            rig.press(KeyCode::Enter);
+
+            let handle = Handle::of(SessionId(1));
+            assert_eq!(
+                rig.sent(),
+                [
+                    (handle.clone(), "first".to_string()),
+                    (handle, "second".to_string())
+                ]
+            );
+            let sends = rig
+                .host
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, HostCall::SendText { .. }))
+                .count();
+            assert_eq!(sends, 2);
+            assert_eq!(rig.app.mode, Mode::Browse);
+        }
+
+        #[test]
+        fn status_changes_never_close_input_or_touch_text() {
+            let mut rig = Rig::over(SessionStatus::Working);
+            put_screen(&rig.host, 1, "idle");
+            rig.open_with("keep me");
+            let before = rig.app.mode.clone();
+
+            for at in [SECOND, ms(1500), ms(2000), ms(2500)] {
+                rig.tick(at);
+            }
+
+            // The row changed under the input; the input did not notice.
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert!(!rig.sink.saved().is_empty());
+            assert_eq!(rig.app.mode, before);
+            assert_eq!(rig.typed().as_deref(), Some("keep me"));
+
+            // It still sends, to the row as it is now.
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.sent(),
+                [(Handle::of(SessionId(1)), "keep me".to_string())]
+            );
+        }
+
+        #[test]
+        fn starting_session_holds_prompt_and_sends_nothing() {
+            let mut rig = Rig::over(SessionStatus::Starting);
+            rig.open_with("do it when ready");
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert_eq!(
+                rig.notice_lines(),
+                ["Prompt held for \"one\"; it will be sent when the agent is ready."]
+            );
+            // Held in memory and in one save, and never sent.
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().pending_prompt,
+                Some(prompt("do it when ready"))
+            );
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert_eq!(
+                rig.sink.saved_prompt(1),
+                Some(Some("do it when ready".to_string()))
+            );
+            assert_eq!(rig.sink.saved_prompt(2), Some(None));
+            assert!(rig.sent().is_empty());
+            // The row's status is the detection's, not the hold's.
+            assert_eq!(rig.status(1), SessionStatus::Starting);
+        }
+
+        #[test]
+        fn second_hold_refused_text_kept() {
+            let mut rig = Rig::over(SessionStatus::Starting);
+            rig.open_with("first");
+            rig.press(KeyCode::Enter);
+            rig.app.notices.clear();
+
+            rig.open_with("second");
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.quick().errors, [prompt_already_held_line("one")]);
+            assert_eq!(rig.typed().as_deref(), Some("second"));
+            // The first prompt is still the held one, and nothing more was saved or sent.
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().pending_prompt,
+                Some(prompt("first"))
+            );
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert_eq!(rig.sink.saved_prompt(1), Some(Some("first".to_string())));
+            assert!(rig.sent().is_empty());
+            assert!(rig.app.notices.is_empty());
+
+            // The next key that edits clears the message.
+            rig.type_text("!");
+            assert!(rig.quick().errors.is_empty());
+            assert_eq!(rig.typed().as_deref(), Some("second!"));
+        }
+
+        #[test]
+        fn left_starting_with_hold_takes_immediate_prompt() {
+            let mut rig = Rig::over(SessionStatus::Starting);
+            rig.open_with("held one");
+            rig.press(KeyCode::Enter);
+            rig.app.notices.clear();
+
+            // The agent moved on to Working: the next prompt goes out at once, and the held
+            // one stays held for the first Idle.
+            rig.app.sessions =
+                rig.app
+                    .sessions
+                    .with_displayed(&[(SessionId(1), SessionStatus::Working, 5)]);
+            rig.open_with("right now");
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_lines(), ["Prompt sent to \"one\"."]);
+            assert_eq!(
+                rig.sent(),
+                [(Handle::of(SessionId(1)), "right now".to_string())]
+            );
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().pending_prompt,
+                Some(prompt("held one"))
+            );
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn hold_whose_save_fails_keeps_input_open_and_holds_nothing() {
+            let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+            let mut rig = Rig::over_sink(SessionStatus::Starting, sink.clone());
+            rig.open_with("cannot save this");
+            rig.press(KeyCode::Enter);
+
+            let expected = save_failed_lines(
+                &rig.services.location,
+                &io::Error::other("No space left on device (os error 28)"),
+            );
+            assert_eq!(rig.quick().errors, expected);
+            assert_eq!(rig.typed().as_deref(), Some("cannot save this"));
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().pending_prompt,
+                None
+            );
+            assert!(rig.sent().is_empty());
+            assert!(rig.app.notices.is_empty());
+
+            // Once the disk has room, Enter holds it.
+            sink.heal();
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().pending_prompt,
+                Some(prompt("cannot save this"))
+            );
+        }
+
+        #[test]
+        fn hold_whose_save_is_unconfirmed_is_held_with_a_warning() {
+            let sink = MemorySink::failing(true, "sync failed");
+            let mut rig = Rig::over_sink(SessionStatus::Starting, sink.clone());
+            rig.open_with("in place");
+            rig.press(KeyCode::Enter);
+
+            // The new file is in place, so the prompt is held and the input is closed.
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().pending_prompt,
+                Some(prompt("in place"))
+            );
+            assert_eq!(rig.app.notices.len(), 2);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::StateWrite);
+            assert_eq!(
+                rig.app.notices[1].lines,
+                ["Prompt held for \"one\"; it will be sent when the agent is ready."]
+            );
+            assert!(rig.sent().is_empty());
+        }
+
+        /// The input half: the form half is with the form tests.
+        #[test]
+        fn ctrl_c_in_input_and_form_quits_writing_nothing() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            rig.open_with("unsent");
+            rig.press_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(rig.app.should_quit);
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sent().is_empty());
+        }
+
+        /// Whether any call asked the host to send text.
+        fn sent_anything(rig: &Rig) -> bool {
+            rig.host
+                .calls()
+                .iter()
+                .any(|call| matches!(call, HostCall::SendText { .. }))
+        }
+
+        /// Contract rows 3 and 7: the agent ended while the input was open. The text stays, and
+        /// nothing is written to the host or to saved state.
+        #[test]
+        fn exited_after_open_refused_no_host_write() {
+            let ended = [
+                ("no server", Liveness::NoServer),
+                ("pane gone", listing(&[(2, 8, false)])),
+                ("pane dead", listing(&[(1, 7, true), (2, 8, false)])),
+            ];
+            for status in [SessionStatus::Working, SessionStatus::Starting] {
+                for (what, liveness) in &ended {
+                    let mut rig = Rig::over(status);
+                    rig.open_with("still wanted");
+                    rig.host.script_liveness([liveness.clone()]);
+                    rig.press(KeyCode::Enter);
+
+                    let label = format!("{status:?}, {what}");
+                    assert_eq!(rig.quick().errors, [prompt_exited_line("one")], "{label}");
+                    assert_eq!(rig.typed().as_deref(), Some("still wanted"), "{label}");
+                    assert!(!sent_anything(&rig), "{label}");
+                    assert!(rig.sink.saved().is_empty(), "{label}");
+                    assert!(rig.app.notices.is_empty(), "{label}");
+                    assert_eq!(
+                        rig.app.sessions.get(SessionId(1)).unwrap().pending_prompt,
+                        None,
+                        "{label}"
+                    );
+                }
+            }
+
+            // The row shows Exited by now: the same refusal, even though the host still lists it.
+            let mut rig = Rig::over(SessionStatus::Idle);
+            rig.open_with("still wanted");
+            rig.app.sessions =
+                rig.app
+                    .sessions
+                    .with_displayed(&[(SessionId(1), SessionStatus::Exited, 9)]);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.quick().errors, [prompt_exited_line("one")]);
+            assert_eq!(rig.typed().as_deref(), Some("still wanted"));
+            assert!(!sent_anything(&rig));
+
+            // The session is gone altogether.
+            let mut rig = Rig::over(SessionStatus::Idle);
+            rig.open_with("still wanted");
+            rig.app.sessions = sessions(&[(2, 1, "two", SessionStatus::Working)]);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.quick().errors, [prompt_exited_line("one")]);
+            assert!(!sent_anything(&rig));
+
+            // Esc discards the text, as the message says.
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+        }
+
+        /// One `liveness()` call before the send, and none for an empty text.
+        #[test]
+        fn confirm_asks_the_host_once_before_sending() {
+            let mut rig = Rig::over(SessionStatus::Idle);
+            rig.open_with("hello");
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.host.calls(),
+                [
+                    HostCall::Liveness,
+                    HostCall::SendText {
+                        handle: Handle::of(SessionId(1)),
+                        text: "hello".to_string()
+                    }
+                ]
+            );
+        }
+
+        #[test]
+        fn exited_row_opens_no_input() {
+            let mut rig = Rig::over(SessionStatus::Exited);
+            rig.press(KeyCode::Char('p'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(
+                rig.notice_lines(),
+                ["\"one\" has exited; only Delete (X) is available."]
+            );
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn stopping_row_opens_no_input() {
+            for delete in [false, true] {
+                let mut rig = Rig::over(SessionStatus::Working);
+                if delete {
+                    rig.app.pending_delete.insert(
+                        SessionId(1),
+                        DeleteIntent {
+                            choice: DeleteChoice::Keep,
+                            told_changed: 0,
+                            told_unmerged: 0,
+                        },
+                    );
+                } else {
+                    rig.app.stopping.insert(
+                        SessionId(1),
+                        Stopping::requested(
+                            SessionId(1),
+                            7,
+                            Duration::ZERO,
+                            &rig.services.timing,
+                            StopThen::MarkExited,
+                        ),
+                    );
+                }
+                rig.press(KeyCode::Char('p'));
+                assert_eq!(rig.app.mode, Mode::Browse, "delete: {delete}");
+                assert_eq!(
+                    rig.notice_lines(),
+                    ["\"one\" is being stopped; wait until it shows Exited."],
+                    "delete: {delete}"
+                );
+                assert!(rig.host.calls().is_empty(), "delete: {delete}");
+            }
+        }
+
+        /// Row 2: a stop that started while the input was open refuses the send, with no host
+        /// call at all.
+        #[test]
+        fn stop_started_under_the_input_refuses_the_send() {
+            let mut rig = Rig::over(SessionStatus::Working);
+            rig.open_with("keep me");
+            rig.app.stopping.insert(
+                SessionId(1),
+                Stopping::requested(
+                    SessionId(1),
+                    7,
+                    Duration::ZERO,
+                    &rig.services.timing,
+                    StopThen::MarkExited,
+                ),
+            );
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.quick().errors, [session_stopping_line("one")]);
+            assert_eq!(rig.typed().as_deref(), Some("keep me"));
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        /// A listing that failed is a host failure with the host's own text, never "exited".
+        #[test]
+        fn unknown_liveness_at_confirm_is_host_failure() {
+            let mut rig = Rig::over(SessionStatus::Working);
+            rig.open_with("try me");
+            rig.host.script_liveness([unknown("tmux went away")]);
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(
+                rig.quick().errors,
+                [prompt_send_failed_line("one", "tmux went away")]
+            );
+            assert_eq!(rig.typed().as_deref(), Some("try me"));
+            assert!(!sent_anything(&rig));
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.notices.is_empty());
+
+            // The host answers again: the same text goes out.
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(
+                rig.sent(),
+                [(Handle::of(SessionId(1)), "try me".to_string())]
+            );
+        }
+
+        /// Row 7': the host's error text is shown as it came, the text is kept, and nothing of the
+        /// text is in the message.
+        #[test]
+        fn host_send_failure_keeps_text_and_shows_error_verbatim() {
+            let secret = "SENTINEL-text-91c2\nsecond line";
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            rig.host
+                .push_send(Err(send_failure("no such pane: =oxherd-1:")));
+            rig.open_with("SENTINEL-text-91c2");
+            rig.press_with(KeyCode::Char('j'), KeyModifiers::CONTROL);
+            rig.type_text("second line");
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(
+                rig.quick().errors,
+                [prompt_send_failed_line("one", "no such pane: =oxherd-1:")]
+            );
+            assert_eq!(
+                rig.quick().errors,
+                [
+                    "Could not send to \"one\": no such pane: =oxherd-1:. Nothing was sent; your text is still here. Try again, or Esc to discard it."
+                ]
+            );
+            assert!(
+                rig.quick()
+                    .errors
+                    .iter()
+                    .all(|line| !line.contains("SENTINEL"))
+            );
+            assert_eq!(rig.typed().as_deref(), Some(secret));
+            assert!(rig.sent().is_empty());
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+
+            // Try again: the whole text goes out, and the input closes.
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.sent(), [(Handle::of(SessionId(1)), secret.to_string())]);
+            assert_eq!(rig.notice_lines(), ["Prompt sent to \"one\"."]);
+        }
+
+        /// The panel shows the warning only while the latest screen is a selection dialog, and
+        /// the text is never touched by it.
+        #[test]
+        fn selection_warning_follows_screen_and_keeps_text() {
+            // The line is clipped at the border, so its start is what shows.
+            let shown = |rig: &mut Rig| {
+                rig.rows(80, 24)
+                    .iter()
+                    .any(|row| row.contains("\"one\" is asking for a selection"))
+            };
+
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            put_screen(&rig.host, 1, "waiting");
+            rig.open_with("typed so far");
+            assert!(!rig.app.observations.contains_key(&SessionId(1)));
+            assert!(!shown(&mut rig));
+
+            // The first observation sees the dialog.
+            rig.tick(SECOND);
+            assert!(rig.app.observations[&SessionId(1)].selection);
+            assert!(shown(&mut rig));
+            assert_eq!(rig.typed().as_deref(), Some("typed so far"));
+            assert!(rig.quick().errors.is_empty());
+
+            // It is gone with the screen, and the input is untouched.
+            put_screen(&rig.host, 1, "idle");
+            rig.tick(ms(1500));
+            assert!(!rig.app.observations[&SessionId(1)].selection);
+            assert!(!shown(&mut rig));
+            assert_eq!(rig.typed().as_deref(), Some("typed so far"));
+
+            // A dialog again, then no screen at all: no warning.
+            put_screen(&rig.host, 1, "waiting question");
+            rig.tick(ms(2000));
+            assert!(rig.app.observations[&SessionId(1)].selection);
+            rig.host
+                .script_screens([Screens::Captured(Default::default())]);
+            rig.tick(ms(2500));
+            assert!(!rig.app.observations[&SessionId(1)].selection);
+            assert!(!shown(&mut rig));
+            assert_eq!(rig.typed().as_deref(), Some("typed so far"));
+        }
+
+        /// A selection that is on screen when the host cannot be asked is not claimed any more.
+        #[test]
+        fn selection_is_cleared_when_the_session_is_not_alive_this_tick() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            put_screen(&rig.host, 1, "waiting");
+            rig.tick(SECOND);
+            assert!(rig.app.observations[&SessionId(1)].selection);
+
+            rig.host.script_liveness([unknown("no answer")]);
+            rig.tick(ms(1500));
+            assert!(!rig.app.observations[&SessionId(1)].selection);
+        }
+
+        #[test]
+        fn warning_never_blocks_send() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            put_screen(&rig.host, 1, "waiting question");
+            rig.open_with("2");
+            rig.tick(SECOND);
+            assert!(rig.app.observations[&SessionId(1)].selection);
+
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.sent(), [(Handle::of(SessionId(1)), "2".to_string())]);
+            assert_eq!(rig.notice_lines(), ["Prompt sent to \"one\"."]);
         }
     }
 

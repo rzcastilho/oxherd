@@ -5,6 +5,7 @@ pub mod config;
 pub mod fake;
 pub mod listing;
 pub mod screens;
+mod send;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -20,6 +21,7 @@ use crate::process::{
 };
 use crate::search_path::find_executable;
 use crate::sessions::SessionId;
+use crate::sessions::prompt::PromptText;
 
 pub use self::screens::Screens;
 
@@ -206,6 +208,10 @@ pub trait SessionGateway: Debug {
     /// The visible screen of each handle, in one host call. Never fails: failures are
     /// [`Screens::Failed`]. An empty `handles` returns `Captured(empty)` without running tmux.
     fn screens(&self, handles: &[Handle]) -> Screens;
+    /// Types `text` into the agent of `handle` as one paste, then one Enter (contracts/
+    /// session-host.md §1). The caller has already decided that the session is live. `Ok` means
+    /// the host accepted the input, not that the agent read it.
+    fn send_text(&self, handle: &Handle, text: &PromptText) -> Result<(), HostFailure>;
 }
 
 /// What failed to start an agent.
@@ -345,6 +351,10 @@ impl SessionGateway for TmuxGateway {
 
     fn screens(&self, handles: &[Handle]) -> Screens {
         self.capture_screens(handles)
+    }
+
+    fn send_text(&self, handle: &Handle, text: &PromptText) -> Result<(), HostFailure> {
+        self.send_prompt(handle, text)
     }
 
     fn create(&self, request: &CreateRequest) -> Result<Created, HostFailure> {

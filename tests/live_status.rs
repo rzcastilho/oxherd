@@ -644,15 +644,15 @@ fn relaunch_shows_current_screens() {
     );
     assert_eq!(rig.statuses(&names)[1].1, "10m");
     let saved = saved_state(&rig._env);
-    assert_eq!(saved["version"], 6);
+    assert_eq!(saved["version"], 7);
     assert_eq!(saved["sessions"][0]["status"], "waiting");
     assert_eq!(saved["sessions"][2]["status"], "exited");
 }
 
 /// US6-4: a version-4 `state.json` (no `status_since`) loads and shows live statuses; the file
-/// stays as it is until the first change, then reports version 6.
+/// stays as it is until the first change, then reports version 7.
 #[test]
-fn v4_state_loads_and_is_saved_as_v6_after_the_first_change() {
+fn v4_state_loads_and_is_saved_as_v7_after_the_first_change() {
     let mut rig = Rig::new();
     set_screen_of(&rig.screens, 1, "working-thinking");
     set_screen_of(&rig.screens, 2, "waiting-permission-bash");
@@ -702,7 +702,7 @@ fn v4_state_loads_and_is_saved_as_v6_after_the_first_change() {
         ],
     );
     let saved = saved_state(&rig._env);
-    assert_eq!(saved["version"], 6);
+    assert_eq!(saved["version"], 7);
     assert!(saved["sessions"][0]["status_since"].is_u64());
     assert!(saved["sessions"][1]["status_since"].is_null());
 }
@@ -776,6 +776,7 @@ fn agent_output_never_written() {
             "id",
             "isolated",
             "name",
+            "pending_prompt",
             "project_id",
             "status",
             "status_since",
