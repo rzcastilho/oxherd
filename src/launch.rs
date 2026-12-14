@@ -5,7 +5,7 @@ use std::fmt::Debug;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::adapters::{self, AgentTool, SUPPORTED_TOOLS, ToolLookup, ToolPresence};
 use crate::clock::{Clock, SystemClock};
@@ -296,8 +296,19 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         socket_name: deps.socket_name.clone(),
         agent_env: env.agent_env.clone(),
     });
-    let (sessions, reconcile_notices) =
-        reconcile_sessions(&projects, sessions, host.as_ref(), sink.as_mut(), &location);
+    let launched_at = deps
+        .clock
+        .now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let (sessions, reconcile_notices) = reconcile_sessions(
+        &projects,
+        sessions,
+        host.as_ref(),
+        sink.as_mut(),
+        &location,
+        launched_at,
+    );
 
     // Step 6: a missing tool is a notice on the main screen, not a failure.
     let tools = adapters::detect(deps.tools, env.path.as_deref());
@@ -329,6 +340,7 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         limit: SESSION_LIMIT,
         agent_env_names: env.agent_env.iter().map(|(name, _)| name.clone()).collect(),
         terminal_size: crate::ui::terminal_size,
+        adapter: crate::sessions::ToolId::adapter,
     };
     Ok(Launched {
         location,
@@ -352,6 +364,7 @@ fn reconcile_sessions(
     host: &dyn SessionGateway,
     sink: &mut dyn StateSink,
     location: &StateLocation,
+    launched_at: u64,
 ) -> (SessionList, Vec<Notice>) {
     if sessions.live_count() == 0 {
         return (sessions, Vec::new());
@@ -363,12 +376,12 @@ fn reconcile_sessions(
     let changes: Vec<_> = sessions
         .ended_by(&liveness)
         .into_iter()
-        .map(|id| (id, SessionStatus::Exited))
+        .map(|id| (id, SessionStatus::Exited, launched_at))
         .collect();
     if changes.is_empty() {
         return (sessions, Vec::new());
     }
-    let sessions = sessions.with_status(&changes);
+    let sessions = sessions.with_displayed(&changes);
     let notice = sink
         .save(&SavedState::from((projects, &sessions)))
         .err()
@@ -1015,7 +1028,7 @@ mod tests {
         let state = fs::read_to_string(launched.location.state_file).unwrap();
         assert_eq!(
             state,
-            "{\n  \"version\": 4,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": []\n}\n"
+            "{\n  \"version\": 5,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": []\n}\n"
         );
     }
 
@@ -1042,7 +1055,7 @@ mod tests {
     #[test]
     fn a_state_from_a_newer_version_stops_launch_at_step_5() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":5}");
+        write_state(&machine, b"{\"version\":6}");
 
         let err = run_launch(&machine.env, &interactive()).unwrap_err();
 
@@ -1050,8 +1063,8 @@ mod tests {
             matches!(
                 err,
                 LaunchError::StateFromNewerVersion {
-                    found: 5,
-                    supported: 4,
+                    found: 6,
+                    supported: 5,
                     ..
                 }
             ),
@@ -1229,6 +1242,44 @@ mod tests {
         assert_eq!(SessionList::from(&saved[0]), launched.app.sessions);
         assert_eq!(host.calls(), [HostCall::Liveness]);
         assert!(launched.app.notices.is_empty());
+    }
+
+    #[test]
+    fn ended_sessions_of_every_live_status_become_exited_since_launch_time() {
+        let machine = both_tools();
+        state_with_sessions(
+            &machine,
+            &[
+                (1, "starting"),
+                (2, "working"),
+                (3, "waiting"),
+                (4, "idle"),
+                (5, "exited"),
+            ],
+        );
+        let (deps, host) = reconcile_deps([listing(&[(3, 9, false)])], None);
+        let deps = LaunchDeps {
+            clock: Box::new(FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_999))),
+            ..deps
+        };
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        let shown = |id| {
+            let session = launched.app.sessions.get(SessionId(id)).unwrap();
+            (session.status, session.status_since)
+        };
+        assert_eq!(shown(1), (SessionStatus::Exited, Some(1_797_239_999)));
+        assert_eq!(shown(2), (SessionStatus::Exited, Some(1_797_239_999)));
+        assert_eq!(shown(3), (SessionStatus::Waiting, None));
+        assert_eq!(shown(4), (SessionStatus::Exited, Some(1_797_239_999)));
+        // Already Exited: untouched.
+        assert_eq!(shown(5), (SessionStatus::Exited, None));
+        // One reconciliation write holds every change.
+        let saved = saves();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(SessionList::from(&saved[0]), launched.app.sessions);
+        assert_eq!(host.calls(), [HostCall::Liveness]);
     }
 
     #[test]

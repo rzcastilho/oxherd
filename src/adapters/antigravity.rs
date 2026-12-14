@@ -1,6 +1,7 @@
 //! Antigravity adapter.
 
-use super::AgentTool;
+use super::{AgentTool, Classification};
+use crate::status::screen::ScreenText;
 
 /// The Antigravity command-line agent.
 #[derive(Debug, Clone, Copy)]
@@ -17,5 +18,10 @@ impl AgentTool for Antigravity {
 
     fn command(&self) -> &'static str {
         "antigravity"
+    }
+
+    /// No detection in this slice (research L-15).
+    fn classify(&self, _screen: &ScreenText) -> Option<Classification> {
+        None
     }
 }

@@ -1,0 +1,17 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: waiting
+confidence: confident
+question: Would you like to proceed?
+---
+╭────────────────────────────────────────────────────╮
+│ Ready to code?                                     │
+│                                                    │
+│ Here is Claude's plan:                             │
+│   • Add fetch_with_retry to src/lib.rs             │
+│   • Cover it with two unit tests                   │
+│   • Run cargo test                                 │
+╰────────────────────────────────────────────────────╯
+ Would you like to proceed?
+ ❯ 1. Yes, and auto-accept edits
+   2. Yes, and manually approve edits
+   3. No, keep planning

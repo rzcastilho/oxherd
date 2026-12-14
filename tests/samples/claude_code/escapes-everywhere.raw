@@ -1,0 +1,12 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: idle
+confidence: confident
+---
+\x1b[H\x1b[2J\x1b]0;claude — sample-app\x07\x1b[1;1H\x1b[2K> Summarize the sample changelog\x1b[K\r
+\x1b[2;1H\x1b[2K\x1b[K\r
+\x1b[3;1H\x1b[2K\x1b[32m●\x1b[0m\x07 Done. See the notes at \x1b]8;;https://example.test/notes\x1b\\https://example.test/notes\x1b]8;;\x1b\\ for details.\x1b[K\r
+\x1b[4;1H\x1b[2K\x1b[K\r
+\x1b[5;1H\x1b[2K╭────────────────────────────────────────────────────╮\x1b[K\r
+\x1b[6;1H\x1b[2K│ >                                                  │\x1b[K\r
+\x1b[7;1H\x1b[2K╰────────────────────────────────────────────────────╯\x1b[K\r
+\x1b[8;1H\x1b[2K  ? for shortcuts\x1b[K\r

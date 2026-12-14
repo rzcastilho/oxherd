@@ -28,9 +28,9 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModif
 
 use common::{
     FakeAgentDir, HostGuard, IsolatedRig, SCREEN_40X7, SESSION, TempEnv, TmuxTestServer, canonical,
-    env_with_both_tools, key, launch_env, launch_in_process, press, real_tmux, render_lines,
-    seed_sessions, seed_state, serialized, start_oxherd, state_json, wait_for_exit_file,
-    wait_for_screen, wait_until_observed,
+    env_with_both_tools, fake_agent_with_screens, key, launch_env, launch_in_process, press,
+    real_tmux, render_lines, seed_sessions, seed_state, serialized, set_screen, set_screen_of,
+    start_oxherd, state_json, wait_for_exit_file, wait_for_screen, wait_until_observed,
 };
 
 /// SC-001: the interactive screen shows the hint within 1 s of the pane being spawned.
@@ -80,6 +80,7 @@ fn q_sets_quit_within_100_milliseconds() {
         limit: 10,
         agent_env_names: Vec::new(),
         terminal_size: || (80, 24),
+        adapter: oxherd::sessions::ToolId::adapter,
     };
     let mut events = VecDeque::from([Event::Key(KeyEvent::new_with_kind(
         KeyCode::Char('q'),
@@ -303,28 +304,43 @@ fn rename_with_50_projects_stays_within_100_milliseconds_per_event() {
 /// How many sessions the budgets below run with: the limit of M-S-LIMIT.
 const TEN: u64 = 10;
 
-/// One project `api` with ten Working sessions whose agents are `sleep` panes in a real throwaway
-/// tmux host. Declare it before the [`Launched`] taken from it: fields drop in order, so the
-/// launch goes first, then the guard (which kills every agent), then the directories.
-struct TenSessions {
+/// One project `api` with `count` sessions whose agents run in a real throwaway tmux host: `sleep`
+/// panes ([`SessionRig::sleeping`]) or fake `claude` agents drawing the screens a test sets
+/// ([`SessionRig::with_screens`]). Declare it before the [`Launched`] taken from it: fields drop in
+/// order, so the launch goes first, then the guard (which kills every agent), then the directories.
+struct SessionRig {
     guard: HostGuard,
     agents: FakeAgentDir,
     env: TempEnv,
+    /// The screen directory of the fake agents; `None` for `sleep` panes.
+    screens: Option<PathBuf>,
 }
 
-impl TenSessions {
-    fn new() -> Self {
+impl SessionRig {
+    /// `count` sessions seeded Working, each a `sleep` pane.
+    fn sleeping(count: u64) -> Self {
+        Self::build(count, false)
+    }
+
+    /// `count` sessions seeded Working, each a fake `claude` that draws what [`set_screen`] sets
+    /// (an empty screen until then).
+    fn with_screens(count: u64) -> Self {
+        Self::build(count, true)
+    }
+
+    fn build(count: u64, screens: bool) -> Self {
         let env = TempEnv::new();
         let agents = FakeAgentDir::new();
         agents.fake_agent_sleep();
+        let screens = screens.then(|| fake_agent_with_screens(&env, "claude"));
         let guard = HostGuard::new();
         let project = canonical(&{
             let dir = env.home().join("api");
             fs::create_dir_all(&dir).unwrap();
             dir
         });
-        let names: Vec<String> = (1..=TEN).map(|id| format!("session-{id}")).collect();
-        let sessions: Vec<(u64, u64, &str, &str)> = (1..=TEN)
+        let names: Vec<String> = (1..=count).map(|id| format!("session-{id}")).collect();
+        let sessions: Vec<(u64, u64, &str, &str)> = (1..=count)
             .zip(&names)
             .map(|(id, name)| (id, 1, name.as_str(), "working"))
             .collect();
@@ -333,17 +349,32 @@ impl TenSessions {
             &[(1, "api", project.to_str().unwrap(), false, false)],
             &sessions,
         );
-        for id in 1..=TEN {
-            guard.tmux(&[
-                "new-session",
-                "-d",
-                "-s",
-                &format!("oxherd-{id}"),
-                "sleep",
-                "300",
-            ]);
+        let fake_claude = env.bin().join("claude");
+        for id in 1..=count {
+            let name = format!("oxherd-{id}");
+            if screens.is_some() {
+                guard.tmux(&[
+                    "new-session",
+                    "-d",
+                    "-s",
+                    &name,
+                    fake_claude.to_str().unwrap(),
+                ]);
+            } else {
+                guard.tmux(&["new-session", "-d", "-s", &name, "sleep", "300"]);
+            }
         }
-        Self { guard, agents, env }
+        Self {
+            guard,
+            agents,
+            env,
+            screens,
+        }
+    }
+
+    /// The directory of the fake agents' screens.
+    fn screens(&self) -> &Path {
+        self.screens.as_deref().unwrap()
     }
 
     /// `PATH` of the launch: the fake agents, the directory holding tmux, then the system ones.
@@ -388,10 +419,33 @@ impl TenSessions {
     }
 }
 
+/// Runs observation ticks on the real clock until the screen drawn at 110×`height` satisfies
+/// `done`, and returns its rows.
+fn tick_until_rows(
+    what: &str,
+    launched: &mut Launched,
+    height: u16,
+    done: impl Fn(&[String]) -> bool,
+) -> Vec<String> {
+    let mut last = Vec::new();
+    wait_until_observed(
+        what,
+        || {
+            launched
+                .app
+                .tick(launched.services.timer.now(), &mut launched.services);
+            last = render_lines(&mut launched.app, &launched.services, 110, height);
+            last.clone()
+        },
+        |rows| done(rows),
+    );
+    last
+}
+
 /// SC-009: with ten sessions the launch, up to and including the first draw, takes under 1 s.
 #[test]
 fn ten_sessions_launch_is_interactive_within_one_second() {
-    let rig = TenSessions::new();
+    let rig = SessionRig::sleeping(TEN);
 
     let (mut launched, started) = rig.launch();
     let rows = render_lines(&mut launched.app, &launched.services, 110, 14);
@@ -404,28 +458,77 @@ fn ten_sessions_launch_is_interactive_within_one_second() {
     assert!(elapsed <= Duration::from_secs(1), "took {elapsed:?}");
 }
 
-/// SC-009: with ten sessions each key is handled and drawn in under 100 ms: navigation over every
-/// row and back, and a fold and unfold with their fsynced write.
+/// SC-009, L-16: with ten sessions whose screens keep changing (Idle, Working, and Waiting with a
+/// preview), each key is handled and drawn in under 100 ms: navigation over every row and back,
+/// and a fold and unfold with their fsynced write. Observation ticks run between the keys, as the
+/// run loop does, so every draw follows fresh statuses.
 #[test]
 fn ten_sessions_key_feedback_within_100ms() {
-    let rig = TenSessions::new();
+    let rig = SessionRig::with_screens(TEN);
     let (mut launched, _) = rig.launch();
+    set_screen(rig.screens(), "idle-empty");
+    tick_until_rows("ten Idle sessions", &mut launched, 24, |rows| {
+        rows[0].contains("Idle 10")
+    });
     let down = press(KeyCode::Down, KeyModifiers::NONE);
     let up = press(KeyCode::Up, KeyModifiers::NONE);
     let events: Vec<Event> = std::iter::repeat_n(down, TEN as usize)
         .chain(std::iter::repeat_n(up, TEN as usize))
         .chain([key('f'), key('f')])
         .collect();
+    let samples = ["working-thinking", "waiting-permission-bash", "idle-empty"];
 
     let mut slowest = Duration::ZERO;
-    for event in &events {
+    for (index, event) in events.iter().enumerate() {
+        for id in 1..=TEN {
+            set_screen_of(
+                rig.screens(),
+                id,
+                samples[(index + id as usize) % samples.len()],
+            );
+        }
+        launched
+            .app
+            .tick(launched.services.timer.now(), &mut launched.services);
         let started = Instant::now();
         launched.app.handle_event(event, &mut launched.services);
-        render_lines(&mut launched.app, &launched.services, 110, 14);
+        render_lines(&mut launched.app, &launched.services, 110, 24);
         slowest = slowest.max(started.elapsed());
+        thread::sleep(Duration::from_millis(120));
     }
 
     assert!(slowest < Duration::from_millis(100), "took {slowest:?}");
+}
+
+/// SC-001, FR-004 (constitution Technology Stack budget clause): from replacing the screen of a
+/// real throwaway tmux agent to the row showing the new status takes at most 2 s, for Idle,
+/// Working, and Waiting.
+#[test]
+fn status_change_visible_within_two_seconds() {
+    let rig = SessionRig::with_screens(1);
+    let (mut launched, _) = rig.launch();
+    set_screen(rig.screens(), "working-thinking");
+    tick_until_rows("the row to show Working", &mut launched, 14, |rows| {
+        rows.iter().any(|row| row.contains("Working  session-1"))
+    });
+
+    for (sample, shown) in [
+        ("idle-empty", "Idle  session-1"),
+        ("working-thinking", "Working  session-1"),
+        ("waiting-permission-bash", "Waiting  session-1"),
+    ] {
+        let started = Instant::now();
+        set_screen(rig.screens(), sample);
+        tick_until_rows(shown, &mut launched, 14, |rows| {
+            rows.iter().any(|row| row.contains(shown))
+        });
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed <= Duration::from_secs(2),
+            "{shown}: took {elapsed:?}"
+        );
+    }
 }
 
 /// An event source with no events: it waits out each timeout as the terminal would, then ends the
@@ -457,13 +560,17 @@ fn thread_cpu_ticks() -> u64 {
     rest[11].parse::<u64>().unwrap() + rest[12].parse::<u64>().unwrap()
 }
 
-/// SC-009: with ten Working sessions, the run loop idling for 5 s (draws and host polls included)
-/// uses under 2% of one core.
+/// SC-009, L-16: with ten live sessions on an idle screen, the run loop idling for 5 s at 500 ms
+/// ticks (draws, host polls, and screen captures included) uses under 2% of one core.
 #[cfg(target_os = "linux")]
 #[test]
 fn ten_sessions_idle_cpu_under_two_percent() {
-    let rig = TenSessions::new();
+    let rig = SessionRig::with_screens(TEN);
     let (mut launched, _) = rig.launch();
+    set_screen(rig.screens(), "idle-empty");
+    tick_until_rows("ten Idle sessions", &mut launched, 14, |rows| {
+        rows[0].contains("Idle 10")
+    });
     let mut terminal = Terminal::new(TestBackend::new(110, 14)).unwrap();
     let window = Duration::from_secs(5);
     let mut events = IdleFor {

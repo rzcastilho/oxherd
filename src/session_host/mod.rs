@@ -4,6 +4,7 @@ pub mod config;
 #[cfg(test)]
 pub mod fake;
 pub mod listing;
+pub mod screens;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -16,6 +17,8 @@ use crate::error::{HostUnavailableReason, probe_detail};
 use crate::process::{ChildEnv, ForegroundRunner, ProcessOutput, ProcessRunner, RunError};
 use crate::search_path::find_executable;
 use crate::sessions::SessionId;
+
+pub use self::screens::Screens;
 
 /// The private tmux namespace: every server command oxherd runs passes `-L oxherd`.
 pub const SOCKET_NAME: &str = "oxherd";
@@ -179,6 +182,9 @@ pub trait SessionGateway: Debug {
     /// The configuration chain, the hint, and `attach-session`, in the foreground with inherited
     /// stdio. Returns when the client exits, whatever its status.
     fn attach(&self, handle: &Handle, hint: &str) -> Result<(), HostFailure>;
+    /// The visible screen of each handle, in one host call. Never fails: failures are
+    /// [`Screens::Failed`]. An empty `handles` returns `Captured(empty)` without running tmux.
+    fn screens(&self, handles: &[Handle]) -> Screens;
 }
 
 /// What failed to start an agent.
@@ -314,6 +320,10 @@ impl SessionGateway for TmuxGateway {
         let mut args = words(&["list-panes", "-a", "-F"]);
         args.push(OsString::from(listing::LIST_FORMAT));
         listing::interpret(self.run(&self.argv(&args)), self.timeout)
+    }
+
+    fn screens(&self, handles: &[Handle]) -> Screens {
+        self.capture_screens(handles)
     }
 
     fn create(&self, request: &CreateRequest) -> Result<Created, HostFailure> {

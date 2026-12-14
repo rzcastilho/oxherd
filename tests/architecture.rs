@@ -207,6 +207,47 @@ fn files_are_deleted_only_under_src_store_and_workspace_fs() {
     }
 }
 
+/// Detection reads only the screens the host hands over (L-05, L-08, FR-007): no file, environment,
+/// or tool-configuration access in `src/adapters/` and `src/status/`, and no input sent to a pane.
+#[test]
+fn detection_reads_only_screens() {
+    for (rel, code) in production_sources() {
+        if !is_under(&rel, "adapters") && !is_under(&rel, "status") {
+            continue;
+        }
+        for forbidden in ["std::fs", "std::env"] {
+            assert!(
+                !code.contains(forbidden),
+                "`{forbidden}` must not appear in production code of src/{rel}"
+            );
+        }
+        for word in ["File", "read_to_string"] {
+            assert!(
+                !contains_word(&code, word),
+                "`{word}` must not appear in production code of src/{rel}"
+            );
+        }
+    }
+    let found = files_containing("send-keys");
+    assert!(found.is_empty(), "`send-keys` found in: {found:?}");
+}
+
+/// The tool names are known only to the adapters and to `ToolId` (L-05, FR-008).
+#[test]
+fn adapters_named_only_where_allowed() {
+    for (rel, code) in production_sources() {
+        if is_under(&rel, "adapters") || rel == "sessions/mod.rs" || rel == "ui/testing.rs" {
+            continue;
+        }
+        for word in ["ClaudeCode", "Antigravity", "claude_code", "antigravity"] {
+            assert!(
+                !contains_word(&code, word),
+                "`{word}` may appear only under src/adapters/ and in src/sessions/mod.rs, found in src/{rel}"
+            );
+        }
+    }
+}
+
 #[test]
 fn scanner_helpers_behave() {
     assert_eq!(strip_line_comments("a // b\nc"), "a \nc");

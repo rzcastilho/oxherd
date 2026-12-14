@@ -1,0 +1,12 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: idle
+confidence: confident
+---
+╭─── Claude Code ───────────────────────────────────╮
+│ cwd: /home/dev/sample-app                         │
+╰───────────────────────────────────────────────────╯
+
+────────────────────────────────────────────────────
+> Try "fix the failing test"
+────────────────────────────────────────────────────
+  ? for shortcuts

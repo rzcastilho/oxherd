@@ -15,6 +15,7 @@ pub enum Action {
     NewSession,
     Attach,
     Stop,
+    NextWaiting,
 }
 
 impl Action {
@@ -30,6 +31,7 @@ impl Action {
             Self::NewSession => "New session",
             Self::Attach => "Attach",
             Self::Stop => "Stop",
+            Self::NextWaiting => "Next waiting",
         }
     }
 }
@@ -41,8 +43,8 @@ pub enum SummaryState {
     BrowseEmpty,
     /// Browsing with a project header selected (or nothing selected).
     Browse,
-    /// Browsing with a session that is Working selected.
-    BrowseWorking,
+    /// Browsing with a session that is Starting, Working, Waiting, or Idle selected.
+    BrowseRunning,
     /// Browsing with an Exited session selected.
     BrowseExited,
     /// A text input is open (add or rename).
@@ -117,6 +119,7 @@ impl Default for KeyBindings {
                 (shifted('X'), Action::Remove),
                 (plain(KeyCode::Char('n')), Action::NewSession),
                 (plain(KeyCode::Enter), Action::Attach),
+                (plain(KeyCode::Char('w')), Action::NextWaiting),
                 (plain(KeyCode::Char('S')), Action::Stop),
                 (shifted('S'), Action::Stop),
                 (plain(KeyCode::Char('q')), Action::Quit),
@@ -126,9 +129,18 @@ impl Default for KeyBindings {
 }
 
 impl KeyBindings {
-    /// The key summary of a state: `<key> <label>` pairs separated by two spaces.
-    pub fn summary_for(&self, state: SummaryState) -> String {
-        match state {
+    /// The key summary of a state: `<key> <label>` pairs separated by two spaces. While a session
+    /// is Waiting (`any_waiting`), the three browse summaries start with the pair of the jump key.
+    pub fn summary_for(&self, state: SummaryState, any_waiting: bool) -> String {
+        let jump = match state {
+            SummaryState::Browse | SummaryState::BrowseRunning | SummaryState::BrowseExited
+                if any_waiting =>
+            {
+                format!("{}  ", self.pair(Action::NextWaiting))
+            }
+            _ => String::new(),
+        };
+        let summary = match state {
             SummaryState::BrowseEmpty => {
                 format!(
                     "{}  {}",
@@ -146,7 +158,7 @@ impl KeyBindings {
                 self.pair(Action::Remove),
                 self.pair(Action::Quit),
             ),
-            SummaryState::BrowseWorking => format!(
+            SummaryState::BrowseRunning => format!(
                 "{}  {}  {}  X Delete  ↑↓ {}  {}  {}",
                 self.pair(Action::NewSession),
                 self.pair(Action::Attach),
@@ -179,7 +191,8 @@ impl KeyBindings {
             SummaryState::CreateFailed => {
                 "n Different name  p Run in project directory  any other key Cancel".to_string()
             }
-        }
+        };
+        format!("{jump}{summary}")
     }
 
     /// The key bound to `action`, as the key summary writes it (the first binding when there are
@@ -307,41 +320,120 @@ mod tests {
     fn the_summaries_are_exact() {
         let bindings = KeyBindings::default();
         assert_eq!(
-            bindings.summary_for(SummaryState::BrowseEmpty),
+            bindings.summary_for(SummaryState::BrowseEmpty, false),
             "a Add project  q Quit"
         );
         assert_eq!(
-            bindings.summary_for(SummaryState::Browse),
+            bindings.summary_for(SummaryState::Browse, false),
             "a Add project  n New session  ↑↓ Select  f Fold  r Rename  X Remove  q Quit"
         );
         assert_eq!(
-            bindings.summary_for(SummaryState::BrowseWorking),
+            bindings.summary_for(SummaryState::BrowseRunning, false),
             "n New session  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  q Quit"
         );
         assert_eq!(
-            bindings.summary_for(SummaryState::BrowseExited),
+            bindings.summary_for(SummaryState::BrowseExited, false),
             "n New session  X Delete  ↑↓ Select  f Fold  q Quit"
         );
         assert_eq!(
-            bindings.summary_for(SummaryState::NewSession),
+            bindings.summary_for(SummaryState::NewSession, false),
             "Enter Create  Tab Next field  Esc Cancel"
         );
         assert_eq!(
-            bindings.summary_for(SummaryState::NewSessionIsolated),
+            bindings.summary_for(SummaryState::NewSessionIsolated, false),
             "Enter Create  Tab Next field  Space Toggle isolation  Esc Cancel"
         );
         assert_eq!(
-            bindings.summary_for(SummaryState::Input),
+            bindings.summary_for(SummaryState::Input, false),
             "Enter Confirm  Esc Cancel"
         );
         assert_eq!(
-            bindings.summary_for(SummaryState::ConfirmRemove),
+            bindings.summary_for(SummaryState::ConfirmRemove, false),
             "y Remove  any other key Cancel"
         );
         assert_eq!(
-            bindings.summary_for(SummaryState::ConfirmStop),
+            bindings.summary_for(SummaryState::ConfirmStop, false),
             "y Stop  any other key Cancel"
         );
+    }
+
+    #[test]
+    fn w_is_free_and_bound() {
+        let bindings = KeyBindings::default();
+        assert_eq!(
+            action(KeyCode::Char('w'), KeyModifiers::NONE),
+            Some(Action::NextWaiting)
+        );
+        assert_eq!(bindings.key_for(Action::NextWaiting).as_deref(), Some("w"));
+        assert_eq!(Action::NextWaiting.label(), "Next waiting");
+        assert_eq!(action(KeyCode::Char('w'), KeyModifiers::CONTROL), None);
+        assert_eq!(action(KeyCode::Char('W'), KeyModifiers::NONE), None);
+        // No other key takes `w`: every key of the 003/004 set keeps its action.
+        let others = [
+            ('a', Action::AddProject),
+            ('k', Action::SelectUp),
+            ('j', Action::SelectDown),
+            ('f', Action::Fold),
+            ('r', Action::Rename),
+            ('X', Action::Remove),
+            ('n', Action::NewSession),
+            ('S', Action::Stop),
+            ('q', Action::Quit),
+        ];
+        for (key, expected) in others {
+            assert_eq!(
+                action(KeyCode::Char(key), KeyModifiers::NONE),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            action(KeyCode::Up, KeyModifiers::NONE),
+            Some(Action::SelectUp)
+        );
+        assert_eq!(
+            action(KeyCode::Down, KeyModifiers::NONE),
+            Some(Action::SelectDown)
+        );
+        assert_eq!(
+            action(KeyCode::Enter, KeyModifiers::NONE),
+            Some(Action::Attach)
+        );
+    }
+
+    #[test]
+    fn summaries_start_with_next_waiting_only_while_waiting() {
+        let bindings = KeyBindings::default();
+        for state in [
+            SummaryState::Browse,
+            SummaryState::BrowseRunning,
+            SummaryState::BrowseExited,
+        ] {
+            let plain = bindings.summary_for(state, false);
+            assert!(!plain.contains("Next waiting"), "{state:?}");
+            assert_eq!(
+                bindings.summary_for(state, true),
+                format!("w Next waiting  {plain}"),
+                "{state:?}"
+            );
+        }
+        assert_eq!(
+            bindings.summary_for(SummaryState::Browse, true),
+            "w Next waiting  a Add project  n New session  ↑↓ Select  f Fold  r Rename  X Remove  q Quit"
+        );
+        // Every other state is the same whatever waits.
+        for state in [
+            SummaryState::BrowseEmpty,
+            SummaryState::Input,
+            SummaryState::NewSession,
+            SummaryState::ConfirmStop,
+            SummaryState::CreateFailed,
+        ] {
+            assert_eq!(
+                bindings.summary_for(state, true),
+                bindings.summary_for(state, false),
+                "{state:?}"
+            );
+        }
     }
 
     #[test]
@@ -396,7 +488,7 @@ mod tests {
         for state in [
             SummaryState::BrowseEmpty,
             SummaryState::Browse,
-            SummaryState::BrowseWorking,
+            SummaryState::BrowseRunning,
             SummaryState::BrowseExited,
             SummaryState::Input,
             SummaryState::NewSession,
@@ -408,7 +500,10 @@ mod tests {
             SummaryState::ConfirmDeleteUnverified,
             SummaryState::CreateFailed,
         ] {
-            assert!(!bindings.summary_for(state).contains("Ctrl"), "{state:?}");
+            assert!(
+                !bindings.summary_for(state, true).contains("Ctrl"),
+                "{state:?}"
+            );
         }
     }
 

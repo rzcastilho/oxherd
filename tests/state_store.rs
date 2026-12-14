@@ -93,12 +93,12 @@ impl Fixture {
     }
 }
 
-/// The version-4 default of contracts/state-store.md, byte for byte.
-const DEFAULT_TEXT: &str = "{\n  \"version\": 4,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": []\n}\n";
+/// The version-5 default of contracts/state-store.md, byte for byte.
+const DEFAULT_TEXT: &str = "{\n  \"version\": 5,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": []\n}\n";
 
 fn default_state() -> serde_json::Value {
     serde_json::json!({
-        "version": 4,
+        "version": 5,
         "next_project_id": 1,
         "projects": [],
         "next_session_id": 1,
@@ -307,7 +307,7 @@ fn an_existing_damaged_copy_is_never_overwritten() {
 
 #[test]
 fn a_state_from_a_newer_version_stops_launch_and_is_left_alone() {
-    for bytes in [&b"{\"version\":5}"[..], &b"{\"version\":99,\"x\":1}"[..]] {
+    for bytes in [&b"{\"version\":6}"[..], &b"{\"version\":99,\"x\":1}"[..]] {
         let fixture = Fixture::new();
         fixture.create_dir();
         fs::write(fixture.state_file(), bytes).unwrap();
@@ -318,15 +318,15 @@ fn a_state_from_a_newer_version_stops_launch_and_is_left_alone() {
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found, supported: 4 }
-                    if *path == fixture.state_file() && [5, 99].contains(found)
+                LaunchError::StateFromNewerVersion { path, found, supported: 5 }
+                    if *path == fixture.state_file() && [6, 99].contains(found)
             ),
             "{err:?}"
         );
         assert!(
             err.user_message()
                 .render()
-                .contains("this build supports 4)"),
+                .contains("this build supports 5)"),
             "{err:?}"
         );
         // Bytes and names unchanged: no damaged copy, no temp file. Step 3 may add the lock
@@ -713,8 +713,9 @@ fn every_broken_version_3_rule_is_damaged_with_its_exact_reason() {
         ),
         (
             "status",
-            v3(2, &[(1, 1, "a", "idle")]),
-            "sessions[0]: \"status\" \"idle\" is not \"working\" or \"exited\"".to_string(),
+            v3(2, &[(1, 1, "a", "paused")]),
+            "sessions[0]: \"status\" \"paused\" is not \"starting\", \"working\", \"waiting\", \"idle\" or \"exited\""
+                .to_string(),
         ),
     ];
 
@@ -784,13 +785,13 @@ fn a_session_write_leaves_a_private_file_with_the_sessions_in_the_exact_format()
     // Folding is a write of both lists: the sessions are carried unchanged.
     send(&mut launched, common::key('f'));
 
-    let expected = common::state_json_v4(
+    let expected = common::state_json_v5(
         2,
         &[(1, "api", "/tmp/x/api", true, true)],
         3,
         &[
-            (1, 1, "fix-login", "exited", None),
-            (2, 1, "session-1", "working", None),
+            (1, 1, "fix-login", "exited", None, None),
+            (2, 1, "session-1", "working", None, None),
         ],
     );
     assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), expected);
@@ -1004,17 +1005,18 @@ fn v3_file_loads_with_zero_isolated_sessions_and_is_not_rewritten() {
     assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), text);
     assert!(!fixture.damaged_path("").exists());
 
-    // The first change writes version 4, with every session carrying `"workspace": null`.
+    // The first change writes version 5, with every session carrying `"workspace": null` and
+    // `"status_since": null`.
     send(&mut launched, common::key('f'));
     assert_eq!(
         fs::read_to_string(fixture.state_file()).unwrap(),
-        common::state_json_v4(
+        common::state_json_v5(
             2,
             &[(1, "api", "/home/dev/code/api", true, true)],
             3,
             &[
-                (1, 1, "fix-login", "exited", None),
-                (2, 1, "notes", "exited", None)
+                (1, 1, "fix-login", "exited", None, None),
+                (2, 1, "notes", "exited", None, None)
             ],
         )
     );
@@ -1050,17 +1052,18 @@ fn a_valid_version_4_file_round_trips_an_isolated_session() {
     let written = fs::read_to_string(fixture.state_file()).unwrap();
     assert_eq!(
         written,
-        common::state_json_v4(
+        common::state_json_v5(
             2,
             &[(1, "api", "/home/dev/code/api", true, true)],
             3,
             &[
-                (1, 1, "notes", "exited", None),
+                (1, 1, "notes", "exited", None, None),
                 (
                     2,
                     1,
                     "fix-login",
                     "exited",
+                    None,
                     Some(workspace_row("fix-login"))
                 ),
             ],
@@ -1081,10 +1084,10 @@ fn a_valid_version_4_file_round_trips_an_isolated_session() {
 }
 
 #[test]
-fn a_version_5_file_is_newer_with_supported_4_and_left_untouched() {
+fn a_version_6_file_is_newer_with_supported_5_and_left_untouched() {
     let fixture = Fixture::new();
     fixture.create_dir();
-    let bytes = b"{\"version\":5,\"next_project_id\":1}";
+    let bytes = b"{\"version\":6,\"next_project_id\":1}";
     fs::write(fixture.state_file(), bytes).unwrap();
 
     let err = fixture.launch().unwrap_err();
@@ -1093,8 +1096,8 @@ fn a_version_5_file_is_newer_with_supported_4_and_left_untouched() {
         matches!(
             &err,
             LaunchError::StateFromNewerVersion {
-                found: 5,
-                supported: 4,
+                found: 6,
+                supported: 5,
                 ..
             }
         ),
@@ -1187,4 +1190,209 @@ fn every_broken_version_4_workspace_rule_is_damaged_with_its_exact_reason() {
         );
         assert!(launched.app.sessions.sessions.is_empty(), "{label}");
     }
+}
+
+// ---- version 5: live status ----
+
+/// A version-5 file over `V4_API` with the sessions `(id, name, status, status_since)`, none
+/// isolated.
+fn v5_text(sessions: &[(u64, &str, &str, Option<u64>)]) -> String {
+    let next = sessions.iter().map(|row| row.0).max().unwrap_or(0) + 1;
+    let rows: Vec<_> = sessions
+        .iter()
+        .map(|(id, name, status, since)| (*id, 1, *name, *status, *since, None))
+        .collect();
+    common::state_json_v5(2, &[V4_API], next, &rows)
+}
+
+/// The version-5 text a fold of `V4_API` writes over sessions that are all non-isolated.
+fn v5_text_folded(sessions: &[(u64, &str, &str, Option<u64>)]) -> String {
+    let next = sessions.iter().map(|row| row.0).max().unwrap_or(0) + 1;
+    let rows: Vec<_> = sessions
+        .iter()
+        .map(|(id, name, status, since)| (*id, 1, *name, *status, *since, None))
+        .collect();
+    common::state_json_v5(
+        2,
+        &[(1, "api", "/home/dev/code/api", true, true)],
+        next,
+        &rows,
+    )
+}
+
+#[test]
+fn v4_loads_with_null_since_not_rewritten() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    let text = v4_text(&[(1, "notes", "exited", None), (2, "fix", "exited", None)]);
+    assert!(!text.contains("status_since"));
+    fs::write(fixture.state_file(), &text).unwrap();
+
+    let mut launched = fixture.launch_ok();
+
+    assert!(launched.app.notices.is_empty());
+    let sessions = &launched.app.sessions.sessions;
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(|s| s.status_since.is_none()));
+    assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), text);
+    assert!(!fixture.damaged_path("").exists());
+
+    // The first change writes version 5, with every session carrying `"status_since": null`.
+    send(&mut launched, common::key('f'));
+    assert_eq!(
+        fs::read_to_string(fixture.state_file()).unwrap(),
+        v5_text_folded(&[(1, "notes", "exited", None), (2, "fix", "exited", None)])
+    );
+}
+
+#[test]
+fn v3_loads_with_null_since_not_rewritten() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    let text = common::state_json_v3(
+        2,
+        &[(1, "api", "/home/dev/code/api", true, false)],
+        3,
+        &[(1, 1, "fix-login", "exited"), (2, 1, "notes", "exited")],
+    );
+    fs::write(fixture.state_file(), &text).unwrap();
+
+    let mut launched = fixture.launch_ok();
+
+    assert!(launched.app.notices.is_empty());
+    let sessions = &launched.app.sessions.sessions;
+    assert!(sessions.iter().all(|s| s.status_since.is_none()));
+    assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), text);
+
+    send(&mut launched, common::key('f'));
+    assert_eq!(
+        fs::read_to_string(fixture.state_file()).unwrap(),
+        v5_text_folded(&[
+            (1, "fix-login", "exited", None),
+            (2, "notes", "exited", None)
+        ])
+    );
+}
+
+#[test]
+fn status_values_all_five() {
+    const STATUSES: [&str; 5] = ["starting", "working", "waiting", "idle", "exited"];
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("state.json");
+    for version in [3u8, 4, 5] {
+        for status in STATUSES {
+            let text = match version {
+                3 => common::state_json_v3(2, &[V4_API], 2, &[(1, 1, "a", status)]),
+                4 => v4_text(&[(1, "a", status, None)]),
+                _ => v5_text(&[(1, "a", status, Some(1_797_239_300))]),
+            };
+            fs::write(&file, &text).unwrap();
+
+            let LoadOutcome::Valid(state) = store::load(&file) else {
+                panic!("version {version}, status {status}: not Valid");
+            };
+
+            assert_eq!(state.sessions[0].status, status);
+            let list = oxherd::sessions::SessionList::from(&state);
+            assert_eq!(
+                list.sessions[0].status,
+                oxherd::sessions::SessionStatus::parse(status).unwrap(),
+                "version {version}, status {status}"
+            );
+        }
+    }
+}
+
+#[test]
+fn v5_status_that_is_none_of_the_five_is_damaged_with_the_exact_reason() {
+    let text = v5_text(&[(1, "a", "paused", Some(5))]);
+    assert_damaged_with(
+        &text,
+        "sessions[0]: \"status\" \"paused\" is not \"starting\", \"working\", \"waiting\", \"idle\" or \"exited\"",
+    );
+}
+
+#[test]
+fn v5_session_without_status_since_is_damaged_with_the_serde_error() {
+    let valid = v5_text(&[(1, "a", "exited", Some(5))]);
+    let text = valid.replacen("      \"status_since\": 5,\n", "", 1);
+    assert_ne!(text, valid);
+    assert_damaged_with(&text, "missing field `status_since`");
+}
+
+#[test]
+fn v5_status_since_of_the_wrong_type_is_damaged_with_the_serde_error() {
+    let valid = v5_text(&[(1, "a", "exited", Some(5))]);
+    for (label, wrong, reason) in [
+        (
+            "string",
+            "\"status_since\": \"5\"",
+            "invalid type: string \"5\", expected u64",
+        ),
+        (
+            "negative",
+            "\"status_since\": -5",
+            "invalid value: integer `-5`, expected u64",
+        ),
+    ] {
+        let text = valid.replacen("\"status_since\": 5", wrong, 1);
+        assert_ne!(text, valid, "{label}");
+        assert_damaged_with(&text, reason);
+    }
+}
+
+/// Launches over `text` as `state.json` and asserts it was set aside as damaged with a reason
+/// that starts with `reason`.
+fn assert_damaged_with(text: &str, reason: &str) {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    fs::write(fixture.state_file(), text).unwrap();
+
+    let launched = fixture.launch_ok();
+
+    assert_eq!(fs::read_to_string(fixture.damaged_path("")).unwrap(), text);
+    assert_eq!(
+        fs::read_to_string(fixture.state_file()).unwrap(),
+        DEFAULT_TEXT
+    );
+    let notices = &launched.app.notices;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].kind, NoticeKind::DamagedState);
+    assert!(
+        notices[0].lines[1..]
+            .iter()
+            .any(|line| line.starts_with(reason)),
+        "{:?} should start with {reason:?}",
+        notices[0].lines
+    );
+    assert!(launched.app.sessions.sessions.is_empty());
+}
+
+#[test]
+fn v5_status_since_round_trips_including_null() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    let rows = [
+        (1, "notes", "exited", Some(1_797_239_300)),
+        (2, "fix", "exited", None),
+    ];
+    let text = v5_text(&rows);
+    assert!(text.contains("\"status_since\": 1797239300"));
+    assert!(text.contains("\"status_since\": null"));
+    fs::write(fixture.state_file(), &text).unwrap();
+
+    let mut launched = fixture.launch_ok();
+
+    assert!(launched.app.notices.is_empty());
+    let sessions = &launched.app.sessions.sessions;
+    assert_eq!(sessions[0].status_since, Some(1_797_239_300));
+    assert_eq!(sessions[1].status_since, None);
+    assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), text);
+
+    send(&mut launched, common::key('f'));
+
+    assert_eq!(
+        fs::read_to_string(fixture.state_file()).unwrap(),
+        v5_text_folded(&rows)
+    );
 }

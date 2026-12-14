@@ -8,11 +8,16 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 
 use crate::search_path::find_executable;
+use crate::status::screen::ScreenText;
 
 use self::antigravity::Antigravity;
 use self::claude_code::ClaudeCode;
 
-/// What oxherd knows about one agent tool. Later slices add launch, readiness and status.
+/// What oxherd knows about one agent tool: how it is launched and how its screen is read.
+///
+/// An implementation of [`AgentTool::classify`] is pure (no I/O, no clock, no state between calls),
+/// reads only the sanitized visible screen it is given, never returns Starting or Exited, and never
+/// sends input (contracts/tool-adapter.md).
 pub trait AgentTool: Debug {
     /// The value stored in saved state for sessions of this tool.
     fn id(&self) -> &'static str;
@@ -20,6 +25,90 @@ pub trait AgentTool: Debug {
     fn display_name(&self) -> &'static str;
     /// The executable looked up on `PATH`.
     fn command(&self) -> &'static str;
+    /// Classification of one sanitized visible screen. `None`: this tool has no detection.
+    fn classify(&self, screen: &ScreenText) -> Option<Classification>;
+}
+
+/// The status a screen shows (Starting is a lifecycle state and Exited comes from liveness, so an
+/// adapter never answers either).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedStatus {
+    Working,
+    Waiting,
+    Idle,
+}
+
+/// What the adapter decided about one screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Detected(DetectedStatus),
+    /// The screen matches no known state, or matches contradicting ones.
+    Undecidable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confidence {
+    Confident,
+    Low,
+}
+
+/// The adapter's answer for one observation (data-model.md "Classification"). Transient: never
+/// saved. Build it with [`Classification::working`], [`Classification::waiting`],
+/// [`Classification::idle`], or [`Classification::undecidable`], which keep it valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Classification {
+    pub verdict: Verdict,
+    pub confidence: Confidence,
+    /// The row index of the question of a Waiting dialog, in the classified screen.
+    pub question: Option<usize>,
+}
+
+impl Classification {
+    pub const fn working() -> Self {
+        Self::detected(DetectedStatus::Working, None)
+    }
+
+    /// A dialog is shown; `question` is the row of its question line, when known.
+    pub const fn waiting(question: Option<usize>) -> Self {
+        Self::detected(DetectedStatus::Waiting, question)
+    }
+
+    pub const fn idle() -> Self {
+        Self::detected(DetectedStatus::Idle, None)
+    }
+
+    pub const fn undecidable() -> Self {
+        Self {
+            verdict: Verdict::Undecidable,
+            confidence: Confidence::Low,
+            question: None,
+        }
+    }
+
+    const fn detected(status: DetectedStatus, question: Option<usize>) -> Self {
+        Self {
+            verdict: Verdict::Detected(status),
+            confidence: Confidence::Confident,
+            question,
+        }
+    }
+
+    /// Whether this answer keeps the rules of `data-model.md` `Classification.verdict`,
+    /// `Classification.confidence`, and `Classification.question` for `screen`: `Undecidable` goes
+    /// with `Low` and a `Detected` verdict with `Confident`; a question is only with
+    /// `Detected(Waiting)` and indexes a row of `screen`.
+    pub fn is_valid_for(&self, screen: &ScreenText) -> bool {
+        let confidence = match self.verdict {
+            Verdict::Undecidable => Confidence::Low,
+            Verdict::Detected(_) => Confidence::Confident,
+        };
+        let question = match (self.verdict, self.question) {
+            (_, None) => true,
+            (Verdict::Detected(DetectedStatus::Waiting), Some(row)) => row < screen.rows.len(),
+            _ => false,
+        };
+        self.confidence == confidence && question
+    }
 }
 
 /// Every tool oxherd supports, in the order notices name them.
@@ -117,7 +206,61 @@ impl AgentTool for FakeTool {
     fn command(&self) -> &'static str {
         self.command
     }
+
+    fn classify(&self, _screen: &ScreenText) -> Option<Classification> {
+        None
+    }
 }
+
+/// A tool whose answers are scripted by the first row of the screen, for tests: the answer of the
+/// first entry of `answers` whose text equals the first row; an unknown first row (or an empty
+/// screen) gets `unknown`. A `static` of this type is handed out as `&'static dyn AgentTool`.
+#[derive(Debug)]
+pub struct FakeDetection {
+    answers: &'static [(&'static str, Option<Classification>)],
+    unknown: Option<Classification>,
+}
+
+impl FakeDetection {
+    /// Answers from `answers`; unknown screens are `Undecidable`.
+    pub const fn new(answers: &'static [(&'static str, Option<Classification>)]) -> Self {
+        Self {
+            answers,
+            unknown: Some(Classification::undecidable()),
+        }
+    }
+
+    /// A tool without detection: answers `None` for every screen.
+    pub const WITHOUT_DETECTION: Self = Self {
+        answers: &[],
+        unknown: None,
+    };
+}
+
+impl AgentTool for FakeDetection {
+    fn id(&self) -> &'static str {
+        "scripted"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Scripted"
+    }
+
+    fn command(&self) -> &'static str {
+        "scripted"
+    }
+
+    fn classify(&self, screen: &ScreenText) -> Option<Classification> {
+        let first = screen.rows.first().map(String::as_str);
+        first
+            .and_then(|row| self.answers.iter().find(|(text, _)| *text == row))
+            .map_or(self.unknown, |(_, answer)| *answer)
+    }
+}
+
+/// The scripted tool of the unit tests.
+#[cfg(test)]
+pub type ScriptedTool = FakeDetection;
 
 #[cfg(test)]
 mod tests {
@@ -269,6 +412,115 @@ mod tests {
         assert_eq!(lookup.lookup().len(), 1);
         assert_eq!(lookup.commands(), ["claude"]);
         assert!(ToolLookup::for_sessions(None).installed().is_empty());
+    }
+
+    fn screen(rows: &[&str]) -> ScreenText {
+        ScreenText::from_rows(rows)
+    }
+
+    static SCRIPT: ScriptedTool = ScriptedTool::new(&[
+        ("working", Some(Classification::working())),
+        ("asking", Some(Classification::waiting(Some(1)))),
+        ("ready", Some(Classification::idle())),
+        ("unsure", Some(Classification::undecidable())),
+        ("no detection here", None),
+    ]);
+
+    #[test]
+    fn scripted_tool_answers_from_its_map() {
+        let tool: &'static dyn AgentTool = &SCRIPT;
+        assert_eq!(
+            tool.classify(&screen(&["working", "other rows are ignored"])),
+            Some(Classification::working())
+        );
+        assert_eq!(
+            tool.classify(&screen(&["asking", "Do you want to proceed?"])),
+            Some(Classification::waiting(Some(1)))
+        );
+        assert_eq!(
+            tool.classify(&screen(&["ready"])),
+            Some(Classification::idle())
+        );
+        assert_eq!(
+            tool.classify(&screen(&["unsure"])),
+            Some(Classification::undecidable())
+        );
+        // A scripted `None` is no detection for that one screen.
+        assert_eq!(tool.classify(&screen(&["no detection here"])), None);
+        // Unknown first row, a first row that is not the key, and an empty screen: Undecidable.
+        for rows in [&["something else"][..], &["x", "working"][..], &[][..]] {
+            assert_eq!(
+                tool.classify(&screen(rows)),
+                Some(Classification::undecidable()),
+                "{rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scripted_tool_without_detection_answers_none() {
+        static NONE: ScriptedTool = ScriptedTool::WITHOUT_DETECTION;
+        let tool: &'static dyn AgentTool = &NONE;
+        for rows in [&["working"][..], &[][..], &["", ""][..]] {
+            assert_eq!(tool.classify(&screen(rows)), None, "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn classifications_keep_the_validation_rules() {
+        let two_rows = screen(&["a", "b"]);
+        assert!(Classification::working().is_valid_for(&two_rows));
+        assert!(Classification::idle().is_valid_for(&two_rows));
+        assert!(Classification::undecidable().is_valid_for(&two_rows));
+        assert!(Classification::waiting(None).is_valid_for(&two_rows));
+        assert!(Classification::waiting(Some(1)).is_valid_for(&two_rows));
+        // The question must index a row of the screen.
+        assert!(!Classification::waiting(Some(2)).is_valid_for(&two_rows));
+        // A question only goes with Waiting.
+        for question in [
+            Classification {
+                question: Some(0),
+                ..Classification::working()
+            },
+            Classification {
+                question: Some(0),
+                ..Classification::idle()
+            },
+            Classification {
+                question: Some(0),
+                ..Classification::undecidable()
+            },
+        ] {
+            assert!(!question.is_valid_for(&two_rows), "{question:?}");
+        }
+        // Undecidable is Low and Detected is Confident, never the other way round.
+        let confident_undecidable = Classification {
+            confidence: Confidence::Confident,
+            ..Classification::undecidable()
+        };
+        let low_detected = Classification {
+            confidence: Confidence::Low,
+            ..Classification::working()
+        };
+        assert!(!confident_undecidable.is_valid_for(&two_rows));
+        assert!(!low_detected.is_valid_for(&two_rows));
+    }
+
+    #[test]
+    fn tool_id_maps_to_its_adapter() {
+        use crate::sessions::ToolId;
+        let tool = ToolId::ClaudeCode;
+        let adapter = tool.adapter();
+        assert_eq!(adapter.id(), tool.as_str());
+        assert_eq!(adapter.display_name(), tool.display_name());
+        assert_eq!(ToolId::parse(adapter.id()), Some(tool));
+        assert_eq!(ToolId::ClaudeCode.adapter().command(), "claude");
+    }
+
+    #[test]
+    fn antigravity_has_no_detection() {
+        assert_eq!(Antigravity.classify(&screen(&["anything"])), None);
+        assert_eq!(Antigravity.classify(&screen(&[])), None);
     }
 
     #[test]

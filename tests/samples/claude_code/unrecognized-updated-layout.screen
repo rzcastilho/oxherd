@@ -1,0 +1,12 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: undecidable
+confidence: low
+---
+ Add a retry to the sample fetch helper
+
+ Done. I added fetch_with_retry to src/lib.rs.
+
+ ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+ ┃ ›                                   ┃
+ ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+   ? for shortcuts

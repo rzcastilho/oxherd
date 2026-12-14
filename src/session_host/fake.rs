@@ -4,8 +4,11 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
-use super::{CreateRequest, Created, Handle, HostFailure, Liveness, PaneInfo, SessionGateway};
+use super::{
+    CreateRequest, Created, Handle, HostFailure, Liveness, PaneInfo, Screens, SessionGateway,
+};
 use crate::sessions::SessionId;
+use crate::status::screen::ScreenText;
 
 /// One call the code under test made.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +17,7 @@ pub enum HostCall {
     Create(CreateRequest),
     Remove(Handle),
     Attach { handle: Handle, hint: String },
+    Screens(Vec<Handle>),
 }
 
 /// The pid an unscripted `create` answers with.
@@ -26,6 +30,8 @@ struct Script {
     create: VecDeque<Result<Created, HostFailure>>,
     remove: VecDeque<Result<(), HostFailure>>,
     attach: VecDeque<Result<(), HostFailure>>,
+    /// Answers of `screens`, in order; the last one repeats. Empty: `Captured(empty)`.
+    screens: VecDeque<Screens>,
     calls: Vec<HostCall>,
 }
 
@@ -45,6 +51,7 @@ impl Default for ScriptedHost {
                 create: VecDeque::new(),
                 remove: VecDeque::new(),
                 attach: VecDeque::new(),
+                screens: VecDeque::new(),
                 calls: Vec::new(),
             })),
         }
@@ -85,6 +92,35 @@ impl ScriptedHost {
         let answers: VecDeque<Liveness> = answers.into_iter().collect();
         if !answers.is_empty() {
             self.script.borrow_mut().liveness = answers;
+        }
+    }
+
+    /// The next `screens` calls answer `answers` in order; the last answer repeats. Replaces what
+    /// was scripted before. The answer is given as scripted, whatever handles were asked for.
+    pub fn script_screens(&self, answers: impl IntoIterator<Item = Screens>) {
+        let answers: VecDeque<Screens> = answers.into_iter().collect();
+        if !answers.is_empty() {
+            self.script.borrow_mut().screens = answers;
+        }
+    }
+
+    /// Sets the visible screen of `handle` in the answer that repeats (the last one scripted): a
+    /// `Captured` answer gains or replaces the entry, any other answer (or none) becomes a
+    /// `Captured` with just this entry.
+    pub fn set_screen(&self, handle: &Handle, rows: &[&str]) {
+        let screen = ScreenText::from_rows(rows);
+        let mut script = self.script.borrow_mut();
+        match script.screens.back_mut() {
+            Some(Screens::Captured(screens)) => {
+                screens.insert(handle.clone(), screen);
+            }
+            _ => {
+                script.screens.pop_back();
+                script.screens.push_back(Screens::Captured(BTreeMap::from([(
+                    handle.clone(),
+                    screen,
+                )])));
+            }
         }
     }
 
@@ -145,6 +181,17 @@ impl SessionGateway for ScriptedHost {
         let mut script = self.script.borrow_mut();
         script.calls.push(HostCall::Remove(handle.clone()));
         script.remove.pop_front().unwrap_or(Ok(()))
+    }
+
+    fn screens(&self, handles: &[Handle]) -> Screens {
+        let mut script = self.script.borrow_mut();
+        script.calls.push(HostCall::Screens(handles.to_vec()));
+        if script.screens.len() > 1 {
+            script.screens.pop_front()
+        } else {
+            script.screens.front().cloned()
+        }
+        .unwrap_or_else(|| Screens::Captured(BTreeMap::new()))
     }
 
     fn attach(&self, handle: &Handle, hint: &str) -> Result<(), HostFailure> {
@@ -234,6 +281,99 @@ mod tests {
             ]
         );
         assert_eq!(shared.create_requests(), [request()]);
+    }
+
+    fn failed(detail: &str) -> Screens {
+        Screens::Failed(HostFailure {
+            what: "read the agents' screens".to_string(),
+            detail: detail.to_string(),
+        })
+    }
+
+    fn rows(screens: &Screens, id: u64) -> Vec<String> {
+        match screens {
+            Screens::Captured(map) => map[&handle(id)].rows.clone(),
+            other => panic!("expected Captured, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_default_screens_answer_is_captured_empty() {
+        let host = ScriptedHost::new();
+        assert_eq!(
+            host.screens(&[handle(1)]),
+            Screens::Captured(BTreeMap::new())
+        );
+        assert_eq!(host.screens(&[]), Screens::Captured(BTreeMap::new()));
+    }
+
+    #[test]
+    fn screens_answer_in_order_and_repeat_the_last() {
+        let host = ScriptedHost::new();
+        host.script_screens([failed("first"), Screens::Captured(BTreeMap::new())]);
+        assert_eq!(host.screens(&[handle(1)]), failed("first"));
+        assert_eq!(
+            host.screens(&[handle(1)]),
+            Screens::Captured(BTreeMap::new())
+        );
+        assert_eq!(
+            host.screens(&[handle(1)]),
+            Screens::Captured(BTreeMap::new())
+        );
+        // An empty script leaves the previous one in place.
+        host.script_screens([]);
+        assert_eq!(
+            host.screens(&[handle(1)]),
+            Screens::Captured(BTreeMap::new())
+        );
+    }
+
+    #[test]
+    fn set_screen_replaces_the_entry_of_the_repeating_answer() {
+        let host = ScriptedHost::new();
+        host.set_screen(&handle(1), &["one"]);
+        host.set_screen(&handle(2), &["two", "rows  "]);
+        let answer = host.screens(&[handle(1), handle(2)]);
+        assert_eq!(rows(&answer, 1), ["one"]);
+        assert_eq!(rows(&answer, 2), ["two", "rows"]);
+
+        host.set_screen(&handle(1), &["changed"]);
+        let answer = host.screens(&[handle(1), handle(2)]);
+        assert_eq!(rows(&answer, 1), ["changed"]);
+        assert_eq!(rows(&answer, 2), ["two", "rows"]);
+    }
+
+    #[test]
+    fn set_screen_after_a_failed_answer_starts_a_captured_one() {
+        let host = ScriptedHost::new();
+        host.script_screens([failed("boom")]);
+        host.set_screen(&handle(3), &["x"]);
+        assert_eq!(rows(&host.screens(&[handle(3)]), 3), ["x"]);
+    }
+
+    #[test]
+    fn set_screen_changes_only_the_repeating_answer() {
+        let host = ScriptedHost::new();
+        host.script_screens([failed("once"), Screens::Captured(BTreeMap::new())]);
+        host.set_screen(&handle(1), &["later"]);
+        assert_eq!(host.screens(&[handle(1)]), failed("once"));
+        assert_eq!(rows(&host.screens(&[handle(1)]), 1), ["later"]);
+    }
+
+    #[test]
+    fn screens_calls_are_recorded_with_their_handles() {
+        let host = ScriptedHost::new();
+        host.liveness();
+        host.screens(&[handle(1), handle(3)]);
+        host.screens(&[]);
+        assert_eq!(
+            host.calls(),
+            [
+                HostCall::Liveness,
+                HostCall::Screens(vec![handle(1), handle(3)]),
+                HostCall::Screens(Vec::new()),
+            ]
+        );
     }
 
     #[test]

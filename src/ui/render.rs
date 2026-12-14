@@ -2,6 +2,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
@@ -12,18 +13,24 @@ use super::keys::{Action, KeyBindings, SummaryState};
 use super::{
     App, DeleteDecision, Mode, Notice, NoticeKind, Prompt, Selected, Services, confirm_clean_line,
     confirm_delete_line, confirm_remove_line, confirm_stop_line, dirty_line, unverified_lines,
+    wall_seconds,
 };
 use crate::projects::{Project, ProjectId};
 use crate::session_counts::{SessionCounts, StatusCounts};
 use crate::sessions::{Location, Session, SessionId, SessionStatus};
+use crate::status::elapsed::{format_elapsed, slow_start};
+use crate::status::sanitize::sanitize;
 
 /// Shown in the middle of the empty list.
 const HINT: &str = "Add a project to begin";
 
+/// The columns a preview line is indented by.
+const PREVIEW_INDENT: usize = 8;
+
 /// Draws the main screen: the list area, the notice area, the input area, and the key summary on
 /// the last row. No colors or text styles are used in this slice. Everything shown comes from
-/// `app`; `_services` stays in the signature so the draw call keeps its shape.
-pub fn render(frame: &mut Frame, app: &mut App, _services: &Services) {
+/// `app`, except the time in status, which counts up to the clock of `services`.
+pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
     let area = frame.area();
     let notice_lines = wrapped_notice_lines(app, area.width);
     let notice_height = u16::try_from(notice_lines.len()).unwrap_or(u16::MAX);
@@ -69,7 +76,7 @@ pub fn render(frame: &mut Frame, app: &mut App, _services: &Services) {
         render_hint(frame, list);
     } else {
         scroll_to_selection(app, usize::from(list.height));
-        render_rows(frame, list, app);
+        render_rows(frame, list, app, wall_seconds(services));
     }
     frame.render_widget(
         Paragraph::new(notice_lines.into_iter().map(Line::from).collect::<Vec<_>>()),
@@ -87,8 +94,13 @@ pub fn render(frame: &mut Frame, app: &mut App, _services: &Services) {
         Mode::NewSession(_) => render_form(frame, input, input_lines, form_cursor),
         Mode::Browse => {}
     }
+    let any_waiting = app
+        .sessions
+        .sessions
+        .iter()
+        .any(|session| session.status == SessionStatus::Waiting);
     frame.render_widget(
-        Paragraph::new(app.bindings.summary_for(summary_state(app))),
+        Paragraph::new(app.bindings.summary_for(summary_state(app), any_waiting)),
         summary,
     );
 }
@@ -129,7 +141,7 @@ fn wrapped_delete_lines(app: &App, decision: &DeleteDecision, width: u16) -> Vec
     let Some(session) = app.sessions.get(decision.id()) else {
         return Vec::new();
     };
-    let running = session.status == SessionStatus::Working;
+    let running = session.status.is_live();
     let width = usize::from(width);
     let name = session.name.as_str();
     match decision {
@@ -247,8 +259,8 @@ pub(super) fn summary_state(app: &App) -> SummaryState {
         Mode::Browse if app.projects.projects.is_empty() => SummaryState::BrowseEmpty,
         Mode::Browse => match app.selected {
             Some(Selected::Session(id)) => match app.sessions.get(id).map(|s| s.status) {
-                Some(SessionStatus::Working) => SummaryState::BrowseWorking,
-                Some(SessionStatus::Exited) => SummaryState::BrowseExited,
+                Some(status) if status.is_live() => SummaryState::BrowseRunning,
+                Some(_) => SummaryState::BrowseExited,
                 None => SummaryState::Browse,
             },
             _ => SummaryState::Browse,
@@ -285,16 +297,21 @@ fn scroll_to_selection(app: &mut App, height: usize) {
     app.offset = app.offset.min(rows.len().saturating_sub(height));
 }
 
-/// One row per visible row from `app.offset`, as many as the list area has rows.
-fn render_rows(frame: &mut Frame, list: Rect, app: &App) {
-    let rows = app
-        .visible_rows()
-        .into_iter()
-        .skip(app.offset)
-        .take(usize::from(list.height));
-    for (row, visible) in rows.enumerate() {
-        let selected = app.selected == Some(visible);
-        let line = match visible {
+/// One row per visible row from `app.offset`, as many as the list area has rows. `now` is the wall
+/// second the time in status counts up to. The preview of the selected session goes right under
+/// its row and pushes the rows after it down.
+fn render_rows(frame: &mut Frame, list: Rect, app: &App, now: u64) {
+    let visible = app.visible_rows();
+    let free = usize::from(list.height).saturating_sub(visible.len());
+    let rows = visible.into_iter().skip(app.offset);
+    let width = usize::from(list.width);
+    let mut y = 0_u16;
+    for row in rows {
+        if y >= list.height {
+            break;
+        }
+        let selected = app.selected == Some(row);
+        let line = match row {
             Selected::Project(id) => app.projects.index_of(id).map(|index| {
                 let project = &app.projects.projects[index];
                 header_line(
@@ -302,38 +319,122 @@ fn render_rows(frame: &mut Frame, list: Rect, app: &App) {
                     selected,
                     app.sessions.counts(project.id),
                     &app.bindings,
-                    usize::from(list.width),
+                    width,
                 )
             }),
             Selected::Session(id) => app.sessions.get(id).map(|session| {
                 let stopping = app.stopping.contains_key(&session.id);
-                session_line(session, selected, stopping, usize::from(list.width))
+                // Before a session has a saved start of its status, its time counts from the
+                // first observation of this run (from its creation while Starting).
+                let since = crate::status::status_start(
+                    session.status,
+                    session.status_since,
+                    session.created_at,
+                    app.observations
+                        .get(&session.id)
+                        .and_then(|observation| observation.first_observed),
+                    now,
+                );
+                let time = format_elapsed(now.saturating_sub(since));
+                let slow = slow_start(session.status, since, now);
+                let low_confidence = app
+                    .observations
+                    .get(&session.id)
+                    .is_some_and(|observation| observation.low_confidence);
+                session_line(
+                    session,
+                    selected,
+                    stopping,
+                    Flags {
+                        low_confidence,
+                        slow_start: slow,
+                    },
+                    &time,
+                    width,
+                )
             }),
         };
         let Some(line) = line else {
             continue;
         };
-        // `row < list.height`, so the conversion cannot fail.
-        let y = list.y + u16::try_from(row).unwrap_or(0);
         // A paragraph without wrapping clips at the right edge of its area.
-        frame.render_widget(Paragraph::new(line), Rect::new(list.x, y, list.width, 1));
+        frame.render_widget(
+            Paragraph::new(line),
+            Rect::new(list.x, list.y + y, list.width, 1),
+        );
+        y += 1;
+        if let (true, Selected::Session(id)) = (selected, row) {
+            for line in preview_lines(app, id, free, width) {
+                frame.render_widget(
+                    Paragraph::new(line),
+                    Rect::new(list.x, list.y + y, list.width, 1),
+                );
+                y += 1;
+            }
+        }
     }
+}
+
+/// The preview lines under the selected session `id` (contracts/main-screen.md "Preview"): each
+/// indented by [`PREVIEW_INDENT`] and cut with `…` to the list `width`, never wrapped. At most
+/// `free` lines (the rows the list does not use), dropped from the bottom; none for an Exited
+/// session or one that has not been observed yet.
+fn preview_lines(app: &App, id: SessionId, free: usize, width: usize) -> Vec<String> {
+    let available = width.saturating_sub(PREVIEW_INDENT);
+    app.preview_lines(id)
+        .unwrap_or_default()
+        .iter()
+        .take(free)
+        .map(|line| {
+            // The tracker already cleans every screen row; cleaning again here keeps the buffer
+            // free of control characters whatever reaches the preview (FR-016).
+            let line = sanitize(line);
+            format!("{:PREVIEW_INDENT$}{}", "", truncate_name(&line, available))
+        })
+        .collect()
+}
+
+/// What a session row flags after its status label.
+#[derive(Clone, Copy, Default)]
+struct Flags {
+    low_confidence: bool,
+    slow_start: bool,
 }
 
 /// The row of a session (contracts/main-screen.md "Session row") for a list area `width` columns
 /// wide: marker, four spaces of indent, status symbol and label, name, tool, and the location
 /// (`project dir`, the branch of the workspace, or `workspace removed`). A session that is being
-/// stopped adds `  stopping…` after the location. A row that is too wide narrows in the order of
-/// research W-20: a `project dir` row first drops the tool, then cuts the name to a prefix and
-/// `…`; a workspace row drops the tool, then the location, then cuts the name. What is still too
-/// wide is clipped by the paragraph.
-fn session_line(session: &Session, selected: bool, stopping: bool, width: usize) -> String {
+/// stopped adds `  stopping…` after the location. A row that is too wide narrows in one order
+/// (research L-10, FR-020): the time, then the tool, then the location (`  stopping…` stays), then
+/// the name is cut to a prefix and `…`. What is still too wide is clipped by the paragraph.
+///
+/// `time` is the time in status, the last column; a row that is too wide drops it first.
+/// `flags` put ` ?` (low confidence, FR-010) or ` slow start` (FR-011) after the label; they are
+/// part of the head, so no narrowing drops them.
+fn session_line(
+    session: &Session,
+    selected: bool,
+    stopping: bool,
+    flags: Flags,
+    time: &str,
+    width: usize,
+) -> String {
     let marker = if selected { "> " } else { "  " };
     let (symbol, label) = match session.status {
+        SessionStatus::Starting => ('◌', "Starting"),
         SessionStatus::Working => ('●', "Working"),
+        SessionStatus::Waiting => ('◆', "Waiting"),
+        SessionStatus::Idle => ('◇', "Idle"),
         SessionStatus::Exited => ('○', "Exited"),
     };
-    let head = format!("{marker}    {symbol} {label}  ");
+    let flag = if flags.low_confidence && session.status == SessionStatus::Working {
+        " ?"
+    } else if flags.slow_start && session.status == SessionStatus::Starting {
+        " slow start"
+    } else {
+        ""
+    };
+    let head = format!("{marker}    {symbol} {label}{flag}  ");
     let tool = format!("  {}", session.tool.display_name());
     let stop = if stopping { "  stopping…" } else { "" };
     let workspace = match session.location() {
@@ -342,28 +443,30 @@ fn session_line(session: &Session, selected: bool, stopping: bool, width: usize)
         Location::Removed => Some("workspace removed"),
     };
     let fits = |text: &str| Span::raw(text).width() <= width;
-    let tail = match workspace {
-        None => format!("  project dir{stop}"),
-        Some(location) => format!("  {location}{stop}"),
+    let location = match workspace {
+        None => "  project dir".to_string(),
+        Some(location) => format!("  {location}"),
     };
-    let full = format!("{head}{}{tool}{tail}", session.name);
+    let name = session.name.as_str();
+    let without_time = format!("{head}{name}{tool}{location}{stop}");
+    let full = format!("{without_time}  {time}");
     if fits(&full) {
         return full;
     }
-    let without_tool = format!("{head}{}{tail}", session.name);
-    // A `project dir` row keeps its location and cuts the name; a workspace row gives up the
-    // location before the name.
-    let tail = if workspace.is_some() {
-        if fits(&without_tool) {
-            return without_tool;
-        }
-        stop.to_string()
-    } else {
-        tail
-    };
+    if fits(&without_time) {
+        return without_time;
+    }
+    let without_tool = format!("{head}{name}{location}{stop}");
+    if fits(&without_tool) {
+        return without_tool;
+    }
     let available =
-        width.saturating_sub(Span::raw(head.as_str()).width() + Span::raw(tail.as_str()).width());
-    format!("{head}{}{tail}", truncate_name(&session.name, available))
+        width.saturating_sub(Span::raw(head.as_str()).width() + Span::raw(stop).width());
+    let without_location = format!("{head}{name}{stop}");
+    if fits(&without_location) {
+        return without_location;
+    }
+    format!("{head}{}{stop}", truncate_name(name, available))
 }
 
 /// The header row of a project (contracts/main-screen.md "Group header row") for a list area
@@ -382,6 +485,10 @@ fn header_line(
         "  Starting {}  Working {}  Waiting {}  Idle {}  Exited {}",
         counts.starting, counts.working, counts.waiting, counts.idle, counts.exited,
     );
+    // A folded group hides its sessions, so it says when one of them waits (FR-017).
+    if project.folded && counts.waiting > 0 {
+        tail.push_str("  ! waiting");
+    }
     if !project.repository {
         tail.push_str("  no isolation");
     }
@@ -396,23 +503,25 @@ fn header_line(
 }
 
 /// `name` if it fits in `available` columns; otherwise its longest prefix of at most
-/// `available - 1` columns followed by `…`, or just `…` when `available < 2`. A wide character
-/// is never split.
+/// `available - 1` columns followed by `…`, or just `…` when `available < 2`. The cut is made on
+/// grapheme clusters, so a wide character, a combining sequence, or a ZWJ emoji is never split
+/// (research L-09, FR-021).
 fn truncate_name(name: &str, available: usize) -> String {
-    if Span::raw(name).width() <= available {
+    let span = Span::raw(name);
+    if span.width() <= available {
         return name.to_string();
     }
     let room = available.saturating_sub(1);
     let mut cut = String::new();
     let mut used = 0;
     if available >= 2 {
-        for ch in name.chars() {
-            let ch_width = Span::raw(ch.to_string()).width();
-            if used + ch_width > room {
+        for grapheme in span.styled_graphemes(Style::default()) {
+            let grapheme_width = Span::raw(grapheme.symbol).width();
+            if used + grapheme_width > room {
                 break;
             }
-            used += ch_width;
-            cut.push(ch);
+            used += grapheme_width;
+            cut.push_str(grapheme.symbol);
         }
     }
     cut.push('…');
@@ -513,7 +622,7 @@ mod tests {
     use crate::sessions::stop::{SessionTiming, StopThen, Stopping};
     use crate::sessions::{SessionId, SessionStatus};
     use crate::store::DamagedCopy;
-    use crate::ui::testing::{select_index, selected_index, services, sessions};
+    use crate::ui::testing::{NOW_SECONDS, select_index, selected_index, services, sessions};
     use crate::ui::{CreateFailure, DeleteDecision, Selected};
     use crate::ui::{Dismiss, name_error_lines};
     use ratatui::Terminal;
@@ -929,9 +1038,9 @@ mod tests {
             110,
             &[
                 "> ▾ web  Starting 0  Working 3  Waiting 0  Idle 0  Exited 0",
-                "      ● Working  a  Claude Code  project dir",
-                "      ● Working  b  Claude Code  project dir",
-                "      ● Working  c  Claude Code  project dir",
+                "      ● Working  a  Claude Code  project dir  0s",
+                "      ● Working  b  Claude Code  project dir  0s",
+                "      ● Working  c  Claude Code  project dir  0s",
                 "",
                 "",
                 "",
@@ -1203,7 +1312,7 @@ mod tests {
             &[
                 "  ▾ a-really-long-project-di…  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session",
                 "> ▾ web  Starting 0  Working 3  Waiting 0  Idle 0  Exited 0",
-                "      ● Working  a  Claude Code  project dir",
+                "      ● Working  a  Claude Code  project dir  0s",
                 SUMMARY_BROWSE,
             ],
         ));
@@ -1484,8 +1593,8 @@ mod tests {
             110,
             &[
                 "  ▾ p1  Starting 0  Working 2  Waiting 0  Idle 0  Exited 0",
-                "      ● Working  s1  Claude Code  project dir",
-                ">     ● Working  s2  Claude Code  project dir",
+                "      ● Working  s1  Claude Code  project dir  0s",
+                ">     ● Working  s2  Claude Code  project dir  0s",
                 "",
                 SUMMARY_WORKING,
             ],
@@ -1496,9 +1605,9 @@ mod tests {
     fn an_exited_session_row_uses_the_hollow_symbol() {
         let mut terminal = Terminal::new(TestBackend::new(110, 4)).unwrap();
         let mut app = app_with_session_rows(1, false);
-        app.sessions = app
-            .sessions
-            .with_status(&[(SessionId(1), SessionStatus::Exited)]);
+        app.sessions =
+            app.sessions
+                .with_displayed(&[(SessionId(1), SessionStatus::Exited, NOW_SECONDS)]);
 
         terminal
             .draw(|frame| render(frame, &mut app, &services()))
@@ -1508,7 +1617,7 @@ mod tests {
             110,
             &[
                 "> ▾ p1  Starting 0  Working 0  Waiting 0  Idle 0  Exited 1",
-                "      ○ Exited  s1  Claude Code  project dir",
+                "      ○ Exited  s1  Claude Code  project dir  0s",
                 "",
                 SUMMARY_BROWSE,
             ],
@@ -1790,8 +1899,8 @@ mod tests {
             110,
             &[
                 "  ▾ api  Starting 0  Working 1  Waiting 0  Idle 0  Exited 1",
-                "      ○ Exited  fix-login  Claude Code  project dir",
-                ">     ● Working  session-1  Claude Code  project dir",
+                "      ○ Exited  fix-login  Claude Code  project dir  0s",
+                ">     ● Working  session-1  Claude Code  project dir  0s",
                 "  ▸ notes  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no isolation  no sessions · n New session",
                 "",
                 "",
@@ -1831,8 +1940,8 @@ mod tests {
             110,
             &[
                 "  ▾ p1  Starting 0  Working 2  Waiting 0  Idle 0  Exited 0",
-                ">     ● Working  one  Claude Code  project dir  stopping…",
-                "      ● Working  two  Claude Code  project dir",
+                ">     ● Working  one  Claude Code  project dir  stopping…  0s",
+                "      ● Working  two  Claude Code  project dir  0s",
                 "",
                 SUMMARY_WORKING,
             ],
@@ -1840,7 +1949,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stopping_row_at_30_columns_loses_the_tool_then_the_name_as_in_the_contract() {
+    fn a_stopping_row_at_30_columns_keeps_the_marker_and_cuts_the_name() {
         let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
         app.sessions = sessions(&[(1, 1, "fix-login-in-checkout", SessionStatus::Working)]);
         app.selected = Some(Selected::Session(SessionId(1)));
@@ -1859,7 +1968,7 @@ mod tests {
         let buffer = terminal.backend().buffer();
         let row: String = (0..30u16).map(|x| buffer[(x, 1)].symbol()).collect();
 
-        assert_eq!(row, ">     ● Working  …  project di");
+        assert_eq!(row, ">     ● Working  f…  stopping…");
     }
 
     #[test]
@@ -1875,7 +1984,7 @@ mod tests {
             110,
             &[
                 "  ▾ p1  Starting 0  Working 1  Waiting 0  Idle 0  Exited 0",
-                ">     ● Working  one  Claude Code  project dir",
+                ">     ● Working  one  Claude Code  project dir  0s",
                 "",
                 "",
                 "Stop \"one\"? Its agent will be ended. Files are not touched.",
@@ -1896,7 +2005,7 @@ mod tests {
             30,
             &[
                 "> ▾ …  Starting 0  Working 1",
-                "      ● Working  …  project di",
+                "      ● Working  one",
                 "",
                 "Stop \"one\"? Its agent will be",
                 "ended. Files are not touched.",
@@ -1910,7 +2019,7 @@ mod tests {
             30,
             &[
                 "> ▾ …  Starting 0  Working 1",
-                "      ● Working  …  project di",
+                "      ● Working  one",
                 "",
                 "",
                 "",
@@ -1934,23 +2043,24 @@ mod tests {
 
     #[test]
     fn then_the_name_is_cut_to_a_prefix_and_an_ellipsis() {
-        // 17 columns of head and 13 of tail leave 6 for the name: five characters and `…`.
+        // The location goes before the name is cut: 17 columns of head leave 19 for the name,
+        // eighteen characters and `…`.
         let row = session_row_at(36, "fix-login-in-checkout", SessionStatus::Working);
-        assert_eq!(row.trim_end(), ">     ● Working  fix-l…  project dir");
+        assert_eq!(row, ">     ● Working  fix-login-in-check…");
     }
 
     #[test]
-    fn at_30_columns_the_tool_is_dropped_the_name_is_an_ellipsis_and_the_row_is_clipped() {
+    fn at_30_columns_the_name_takes_all_the_room_after_the_head() {
         let row = session_row_at(30, "fix-login-in-checkout", SessionStatus::Working);
-        assert_eq!(row, ">     ● Working  …  project di");
+        assert_eq!(row, ">     ● Working  fix-login-in…");
         assert_eq!(Span::raw(row.as_str()).width(), 30);
     }
 
     #[test]
     fn a_wide_name_is_never_split_by_the_cut() {
-        // Six columns are left for the name: two wide characters fit with the ellipsis (5).
-        let row = session_row_at(36, "日本語日本語", SessionStatus::Working);
-        assert_eq!(row.trim_end(), ">     ● Working  日本…  project dir");
+        // Seven columns are left for the name: three wide characters fit with the ellipsis (7).
+        let row = session_row_at(24, "日本語日本語", SessionStatus::Working);
+        assert_eq!(row.trim_end(), ">     ● Working  日本語…");
     }
 
     #[test]
@@ -1958,7 +2068,7 @@ mod tests {
         let row = session_row_at(60, "old", SessionStatus::Exited);
         assert_eq!(
             row.trim_end(),
-            ">     ○ Exited  old  Claude Code  project dir"
+            ">     ○ Exited  old  Claude Code  project dir  0s"
         );
     }
 
@@ -1977,7 +2087,7 @@ mod tests {
             110,
             &[
                 "> ▾ p1  Starting 0  Working 1  Waiting 0  Idle 0  Exited 0",
-                "      ● Working  a  Claude Code  project dir",
+                "      ● Working  a  Claude Code  project dir  0s",
                 "  ▸ p2  Starting 0  Working 1  Waiting 0  Idle 0  Exited 1",
                 "",
                 SUMMARY_BROWSE,
@@ -1996,7 +2106,7 @@ mod tests {
             110,
             &[
                 "> ▾ p1  Starting 0  Working 0  Waiting 0  Idle 0  Exited 1",
-                "      ○ Exited  gone  Claude Code  project dir",
+                "      ○ Exited  gone  Claude Code  project dir  0s",
                 SUMMARY_BROWSE,
             ],
         ));
@@ -2246,11 +2356,11 @@ mod tests {
     fn a_workspace_row_shows_the_branch_and_a_removed_one_says_so_at_100_columns() {
         assert_eq!(
             isolated_row_at(100, "fix-login", SessionStatus::Working, false, false),
-            ">     ● Working  fix-login  Claude Code  oxherd/fix-login"
+            ">     ● Working  fix-login  Claude Code  oxherd/fix-login  0s"
         );
         assert_eq!(
             isolated_row_at(100, "quick", SessionStatus::Exited, true, false),
-            ">     ○ Exited  quick  Claude Code  workspace removed"
+            ">     ○ Exited  quick  Claude Code  workspace removed  0s"
         );
     }
 
@@ -2286,19 +2396,19 @@ mod tests {
     fn a_stopping_workspace_row_keeps_its_marker_after_the_branch() {
         assert_eq!(
             isolated_row_at(100, "fix-login", SessionStatus::Working, false, true),
-            ">     ● Working  fix-login  Claude Code  oxherd/fix-login  stopping…"
+            ">     ● Working  fix-login  Claude Code  oxherd/fix-login  stopping…  0s"
         );
     }
 
     #[test]
-    fn a_project_dir_row_keeps_the_003_narrowing_order_at_40_and_24_columns() {
+    fn a_project_dir_row_follows_the_one_narrowing_order_at_40_and_24_columns() {
         assert_eq!(
             session_row_at(40, "fix-login", SessionStatus::Working).trim_end(),
             ">     ● Working  fix-login  project dir"
         );
         assert_eq!(
             session_row_at(24, "fix-login", SessionStatus::Working).trim_end(),
-            ">     ● Working  …  proj"
+            ">     ● Working  fix-lo…"
         );
     }
 
@@ -2945,5 +3055,753 @@ mod tests {
                 SUMMARY_EXITED,
             ]
         );
+    }
+
+    /// The rows of the list that show a session, trimmed of trailing blanks, at 110 columns.
+    fn session_rows(app: &App) -> Vec<String> {
+        let terminal = draw(app, 110, 12);
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .filter(|row| row.contains("Claude Code"))
+            .collect()
+    }
+
+    fn app_with_statuses(statuses: &[SessionStatus]) -> App {
+        let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
+        let rows: Vec<_> = statuses
+            .iter()
+            .enumerate()
+            .map(|(index, status)| (index as u64 + 1, 1, "s", *status))
+            .collect();
+        app.sessions = sessions(&rows);
+        app
+    }
+
+    #[test]
+    fn five_distinct_symbols_and_labels() {
+        let app = app_with_statuses(&[
+            SessionStatus::Starting,
+            SessionStatus::Working,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+            SessionStatus::Exited,
+        ]);
+        assert_eq!(
+            session_rows(&app),
+            [
+                "      ◌ Starting  s  Claude Code  project dir  0s",
+                "      ● Working  s  Claude Code  project dir  0s",
+                "      ◆ Waiting  s  Claude Code  project dir  0s",
+                "      ◇ Idle  s  Claude Code  project dir  0s",
+                "      ○ Exited  s  Claude Code  project dir  0s",
+            ]
+        );
+    }
+
+    #[test]
+    fn low_confidence_flag_after_label() {
+        let mut app = app_with_statuses(&[SessionStatus::Working, SessionStatus::Working]);
+        app.observations.insert(
+            SessionId(1),
+            crate::status::Observation {
+                low_confidence: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            session_rows(&app),
+            [
+                "      ● Working ?  s  Claude Code  project dir  0s",
+                "      ● Working  s  Claude Code  project dir  0s",
+            ]
+        );
+    }
+
+    #[test]
+    fn low_confidence_flag_survives_narrowing() {
+        let app = app_with_statuses(&[SessionStatus::Working]);
+        let session = &app.sessions.sessions[0];
+        for width in [60, 40, 24, 18, 14] {
+            let row = session_line(
+                session,
+                false,
+                false,
+                Flags {
+                    low_confidence: true,
+                    ..Default::default()
+                },
+                "0s",
+                width,
+            );
+            assert!(row.contains("Working ?"), "{row:?} at {width}");
+        }
+    }
+
+    #[test]
+    fn marker_absent_unless_working() {
+        for status in [
+            SessionStatus::Starting,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+            SessionStatus::Exited,
+        ] {
+            let mut app = app_with_statuses(&[status]);
+            app.observations.insert(
+                SessionId(1),
+                crate::status::Observation {
+                    low_confidence: true,
+                    ..Default::default()
+                },
+            );
+            assert!(!session_rows(&app)[0].contains('?'), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn slow_start_after_30_seconds() {
+        let mut app = app_with_statuses(&[SessionStatus::Starting; 3]);
+        let ago = [30, 31, 5];
+        for (session, ago) in app.sessions.sessions.iter_mut().zip(ago) {
+            session.status_since = Some(NOW_SECONDS - ago);
+        }
+        assert_eq!(
+            session_rows(&app),
+            [
+                "      ◌ Starting  s  Claude Code  project dir  30s",
+                "      ◌ Starting slow start  s  Claude Code  project dir  31s",
+                "      ◌ Starting  s  Claude Code  project dir  5s",
+            ]
+        );
+    }
+
+    #[test]
+    fn slow_start_survives_relaunch() {
+        // The start of the status was saved by an earlier run of the manager.
+        let mut app = app_with_statuses(&[SessionStatus::Starting]);
+        app.sessions.sessions[0].status_since = Some(NOW_SECONDS - 600);
+        assert_eq!(
+            session_rows(&app),
+            ["      ◌ Starting slow start  s  Claude Code  project dir  10m"]
+        );
+    }
+
+    #[test]
+    fn slow_start_cleared_when_ready() {
+        for status in [
+            SessionStatus::Working,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+            SessionStatus::Exited,
+        ] {
+            let mut app = app_with_statuses(&[status]);
+            app.sessions.sessions[0].status_since = Some(NOW_SECONDS - 600);
+            assert!(!session_rows(&app)[0].contains("slow start"), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn slow_start_survives_narrowing() {
+        let app = app_with_statuses(&[SessionStatus::Starting]);
+        let session = &app.sessions.sessions[0];
+        for width in [60, 40, 24, 18, 14] {
+            let row = session_line(
+                session,
+                false,
+                false,
+                Flags {
+                    slow_start: true,
+                    ..Default::default()
+                },
+                "0s",
+                width,
+            );
+            assert!(row.contains("Starting slow start"), "{row:?} at {width}");
+        }
+    }
+
+    #[test]
+    fn header_counts_all_five() {
+        let app = app_with_statuses(&[
+            SessionStatus::Starting,
+            SessionStatus::Working,
+            SessionStatus::Working,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+            SessionStatus::Idle,
+            SessionStatus::Idle,
+            SessionStatus::Exited,
+        ]);
+        let unfolded = draw(&app, 110, 12);
+        let header = "> ▾ p1  Starting 1  Working 2  Waiting 1  Idle 3  Exited 1";
+        assert_eq!(
+            unfolded.backend().buffer().content()[..header.chars().count()]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>(),
+            header
+        );
+        let mut folded = app.clone();
+        folded.projects = folded.projects.with_toggled_fold(ProjectId(1));
+        let folded = draw(&folded, 110, 12);
+        let header = "> ▸ p1  Starting 1  Working 2  Waiting 1  Idle 3  Exited 1";
+        assert_eq!(
+            folded.backend().buffer().content()[..header.chars().count()]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>(),
+            header
+        );
+    }
+
+    #[test]
+    fn time_column_formats() {
+        let mut app = app_with_statuses(&[SessionStatus::Working; 5]);
+        let ago = [45, 720, 10_800, 172_800 + 5, 0];
+        for (session, ago) in app.sessions.sessions.iter_mut().zip(ago) {
+            session.status_since = Some(NOW_SECONDS - ago);
+        }
+        // A session with no saved start counts from its first observation.
+        app.sessions.sessions[4].status_since = None;
+        app.observations.insert(
+            SessionId(5),
+            crate::status::Observation {
+                first_observed: Some(NOW_SECONDS - 90),
+                ..Default::default()
+            },
+        );
+        let times: Vec<_> = session_rows(&app)
+            .iter()
+            .map(|row| row.rsplit("  ").next().unwrap().to_string())
+            .collect();
+        assert_eq!(times, ["45s", "12m", "3h", "2d", "1m"]);
+    }
+
+    #[test]
+    fn a_clock_behind_the_start_shows_zero_seconds() {
+        let mut app = app_with_statuses(&[SessionStatus::Working]);
+        app.sessions.sessions[0].status_since = Some(NOW_SECONDS + 500);
+        assert_eq!(
+            session_rows(&app),
+            ["      ● Working  s  Claude Code  project dir  0s"]
+        );
+    }
+
+    #[test]
+    fn the_time_column_is_dropped_first_when_the_row_is_too_wide() {
+        let app = app_with_statuses(&[SessionStatus::Idle]);
+        let wide = "      ◇ Idle  s  Claude Code  project dir  0s"
+            .chars()
+            .count();
+        let rows = |width: u16| {
+            let terminal = draw(&app, width, 4);
+            let buffer = terminal.backend().buffer();
+            (0..width)
+                .map(|x| buffer[(x, 1)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        };
+        assert_eq!(
+            rows(wide as u16),
+            "      ◇ Idle  s  Claude Code  project dir  0s"
+        );
+        assert_eq!(
+            rows(wide as u16 - 1),
+            "      ◇ Idle  s  Claude Code  project dir"
+        );
+    }
+
+    /// Every row of the screen at `width` x `height`, trimmed of trailing blanks.
+    fn screen_rows(app: &App, width: u16, height: u16) -> Vec<String> {
+        let terminal = draw(app, width, height);
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut skip = 0;
+                for x in 0..width {
+                    if skip > 0 {
+                        // The cell after a wide character belongs to it.
+                        skip -= 1;
+                        continue;
+                    }
+                    let symbol = buffer[(x, y)].symbol();
+                    skip = Span::raw(symbol).width().saturating_sub(1);
+                    row.push_str(symbol);
+                }
+                row.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    /// The preview of session `id`: `tail` rows and, when given, the `question` rows.
+    fn with_preview(app: &mut App, id: u64, tail: &[&str], question: Option<&[&str]>) {
+        let owned = |rows: &[&str]| rows.iter().map(|row| row.to_string()).collect::<Vec<_>>();
+        app.observations.insert(
+            SessionId(id),
+            crate::status::Observation {
+                hash: Some(1),
+                preview: crate::status::Preview {
+                    tail: owned(tail),
+                    question: question.map(owned),
+                },
+                ..Default::default()
+            },
+        );
+    }
+
+    fn select_session(app: &mut App, id: u64) {
+        app.selected = Some(Selected::Session(SessionId(id)));
+    }
+
+    #[test]
+    fn preview_under_selected_row() {
+        let mut app = app_with_statuses(&[SessionStatus::Working, SessionStatus::Idle]);
+        with_preview(&mut app, 1, &["one", "two", "three"], None);
+        select_session(&mut app, 1);
+        let rows = screen_rows(&app, 60, 10);
+        assert_eq!(
+            rows[1..6],
+            [
+                ">     ● Working  s  Claude Code  project dir  0s",
+                "        one",
+                "        two",
+                "        three",
+                "      ◇ Idle  s  Claude Code  project dir  0s",
+            ]
+        );
+    }
+
+    #[test]
+    fn waiting_preview_starts_at_question() {
+        let mut app = app_with_statuses(&[SessionStatus::Waiting]);
+        with_preview(
+            &mut app,
+            1,
+            &["tail"],
+            Some(&["Do you want to proceed?", "1. Yes", "2. No"]),
+        );
+        select_session(&mut app, 1);
+        let rows = screen_rows(&app, 60, 10);
+        assert_eq!(
+            rows[2..5],
+            [
+                "        Do you want to proceed?",
+                "        1. Yes",
+                "        2. No"
+            ]
+        );
+    }
+
+    #[test]
+    fn preview_shrinks_before_rows_hide() {
+        let mut app = app_with_statuses(&[SessionStatus::Working, SessionStatus::Idle]);
+        with_preview(&mut app, 1, &["one", "two", "three"], None);
+        select_session(&mut app, 1);
+        // Height 6: the list has 5 rows, 3 are used, so 2 are free.
+        let rows = screen_rows(&app, 60, 6);
+        assert!(rows[2].ends_with("one") && rows[3].ends_with("two"));
+        assert!(rows[4].contains("◇ Idle"));
+        // No free row: no preview, and no row is pushed out.
+        let rows = screen_rows(&app, 60, 4);
+        assert!(rows[1].contains("● Working") && rows[2].contains("◇ Idle"));
+        assert!(rows.iter().all(|row| !row.contains("one")));
+    }
+
+    #[test]
+    fn no_preview_for_exited_or_header() {
+        let mut app = app_with_statuses(&[SessionStatus::Exited, SessionStatus::Idle]);
+        with_preview(&mut app, 1, &["gone"], None);
+        with_preview(&mut app, 2, &["here"], None);
+        select_session(&mut app, 1);
+        assert!(
+            screen_rows(&app, 60, 10)
+                .iter()
+                .all(|row| !row.contains("gone"))
+        );
+        app.selected = Some(Selected::Project(ProjectId(1)));
+        assert!(
+            screen_rows(&app, 60, 10)
+                .iter()
+                .all(|row| !row.contains("here"))
+        );
+        app.selected = None;
+        assert!(
+            screen_rows(&app, 60, 10)
+                .iter()
+                .all(|row| !row.contains("here"))
+        );
+    }
+
+    #[test]
+    fn no_preview_before_the_first_observation() {
+        let mut app = app_with_statuses(&[SessionStatus::Working]);
+        select_session(&mut app, 1);
+        let rows = screen_rows(&app, 60, 6);
+        assert_eq!(rows[2], "");
+    }
+
+    #[test]
+    fn preview_lines_are_cut_with_an_ellipsis_to_the_list_width() {
+        let mut app = app_with_statuses(&[SessionStatus::Idle]);
+        with_preview(&mut app, 1, &["abcdefghijkl"], None);
+        select_session(&mut app, 1);
+        let rows = screen_rows(&app, 16, 5);
+        assert_eq!(rows[2], "        abcdefg…");
+    }
+
+    #[test]
+    fn folded_header_shows_waiting_marker() {
+        let mut app = app_with_statuses(&[SessionStatus::Waiting, SessionStatus::Idle]);
+        app.projects = app.projects.with_toggled_fold(ProjectId(1));
+        let header = screen_rows(&app, 100, 4)[0].clone();
+        assert_eq!(
+            header,
+            "> ▸ p1  Starting 0  Working 0  Waiting 1  Idle 1  Exited 0  ! waiting"
+        );
+    }
+
+    #[test]
+    fn the_waiting_marker_comes_before_no_isolation_and_costs_the_name_first() {
+        let mut app = app_with_projects(&[("/a/a-long-project-name", false, true)], 0);
+        app.sessions = sessions(&[(1, 1, "s", SessionStatus::Waiting)]);
+        let header = screen_rows(&app, 100, 4)[0].clone();
+        assert!(
+            header.ends_with("Exited 0  ! waiting  no isolation"),
+            "{header}"
+        );
+        let narrow = screen_rows(&app, 90, 4)[0].clone();
+        assert!(narrow.ends_with("! waiting  no isolation"), "{narrow}");
+        assert!(narrow.contains('…'), "{narrow}");
+    }
+
+    #[test]
+    fn unfolded_header_has_no_marker() {
+        let app = app_with_statuses(&[SessionStatus::Waiting]);
+        assert!(!screen_rows(&app, 100, 4)[0].contains("! waiting"));
+    }
+
+    #[test]
+    fn a_folded_header_without_a_waiting_session_has_no_marker() {
+        let mut app = app_with_statuses(&[SessionStatus::Working, SessionStatus::Idle]);
+        app.projects = app.projects.with_toggled_fold(ProjectId(1));
+        assert!(!screen_rows(&app, 100, 4)[0].contains("! waiting"));
+    }
+
+    #[test]
+    fn wide_and_combining_never_split() {
+        // CJK: two columns each; `…` takes one.
+        assert_eq!(truncate_name("日本語日本語", 12), "日本語日本語");
+        assert_eq!(truncate_name("日本語日本語", 11), "日本語日本…");
+        assert_eq!(truncate_name("日本語日本語", 8), "日本語…");
+        // The cut never ends in the middle of a wide character: 7 columns leave 6 for the prefix.
+        assert_eq!(truncate_name("日本語日本語", 6), "日本…");
+        // Combining marks stay with their base: `e` + U+0301 is one grapheme of one column.
+        let combining = "e\u{301}e\u{301}e\u{301}e\u{301}";
+        assert_eq!(truncate_name(combining, 4), combining);
+        assert_eq!(truncate_name(combining, 3), "e\u{301}e\u{301}…");
+        assert_eq!(truncate_name(combining, 2), "e\u{301}…");
+        // A ZWJ family emoji is one grapheme and is kept or dropped whole.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let name = format!("{family}{family}x");
+        let family_width = Span::raw(family).width();
+        let cut = truncate_name(&name, family_width + 1);
+        assert_eq!(cut, format!("{family}…"));
+        assert_eq!(truncate_name(&name, family_width), "…");
+        // An exact fit is not cut; width 0 and 1 leave only the ellipsis.
+        assert_eq!(truncate_name("abc", 3), "abc");
+        assert_eq!(truncate_name("abcd", 3), "ab…");
+        assert_eq!(truncate_name("abc", 1), "…");
+        assert_eq!(truncate_name("abc", 0), "…");
+        assert_eq!(truncate_name("", 0), "");
+    }
+
+    /// The session row for a one-session project, the session low-confidence and stopping as given.
+    fn narrowing_row(
+        width: usize,
+        name: &str,
+        low_confidence: bool,
+        stopping: bool,
+        location: Option<&str>,
+    ) -> String {
+        let mut app = app_with_statuses(&[SessionStatus::Working]);
+        app.sessions.sessions[0].name = name.to_string();
+        if let Some(branch) = location {
+            app.sessions.sessions[0].isolated = true;
+            app.sessions.sessions[0].workspace = Some(workspace(branch, false));
+        }
+        session_line(
+            &app.sessions.sessions[0],
+            true,
+            stopping,
+            Flags {
+                low_confidence,
+                ..Default::default()
+            },
+            "12m",
+            width,
+        )
+    }
+
+    #[test]
+    fn narrowing_order_drops_time_then_tool_then_location_then_cuts_the_name() {
+        let name = "a-very-long-session-name";
+        let widths_and_rows = [
+            (
+                200,
+                ">     ● Working  a-very-long-session-name  Claude Code  project dir  12m",
+            ),
+            (
+                71,
+                ">     ● Working  a-very-long-session-name  Claude Code  project dir",
+            ),
+            (60, ">     ● Working  a-very-long-session-name  project dir"),
+            (50, ">     ● Working  a-very-long-session-name"),
+            (30, ">     ● Working  a-very-long-…"),
+        ];
+        for (width, expected) in widths_and_rows {
+            assert_eq!(
+                narrowing_row(width, name, false, false, None),
+                expected,
+                "width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrowing_order_is_the_same_for_a_workspace_row() {
+        let name = "fix-login";
+        let widths_and_rows = [
+            (
+                100,
+                ">     ● Working  fix-login  Claude Code  oxherd/fix-login  12m",
+            ),
+            (
+                60,
+                ">     ● Working  fix-login  Claude Code  oxherd/fix-login",
+            ),
+            (50, ">     ● Working  fix-login  oxherd/fix-login"),
+            (30, ">     ● Working  fix-login"),
+            (22, ">     ● Working  fix-…"),
+        ];
+        for (width, expected) in widths_and_rows {
+            assert_eq!(
+                narrowing_row(width, name, false, false, Some(name)),
+                expected,
+                "width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrowing_order_30_columns_with_low_confidence_flag() {
+        assert_eq!(
+            narrowing_row(30, "a-very-long-session-name", true, false, None),
+            ">     ● Working ?  a-very-lon…"
+        );
+    }
+
+    #[test]
+    fn narrowing_order_keeps_the_head_and_an_ellipsis_at_any_width() {
+        for width in 0..40 {
+            let row = narrowing_row(width, "a-very-long-session-name", true, false, None);
+            let head = ">     ● Working ?  ";
+            assert!(
+                row.starts_with(head) || head.starts_with(&row) || Span::raw(&row).width() <= width,
+                "{row:?} at {width}"
+            );
+            assert!(
+                row.contains("Working ?") || width < 17,
+                "{row:?} at {width}"
+            );
+        }
+        assert_eq!(
+            narrowing_row(18, "a-very-long-session-name", true, false, None),
+            ">     ● Working ?  …"
+        );
+    }
+
+    #[test]
+    fn stopping_marker_with_live_label() {
+        let mut app = app_with_statuses(&[SessionStatus::Waiting]);
+        app.sessions.sessions[0].name = "fix-login-in-checkout".to_string();
+        app.stopping.insert(
+            SessionId(1),
+            Stopping::requested(
+                SessionId(1),
+                4242,
+                Duration::ZERO,
+                &SessionTiming::default(),
+                StopThen::MarkExited,
+            ),
+        );
+        select_session(&mut app, 1);
+        // The label follows the screen while the stop is in progress.
+        assert_eq!(
+            screen_rows(&app, 100, 4)[1],
+            ">     ◆ Waiting  fix-login-in-checkout  Claude Code  project dir  stopping…  0s"
+        );
+        // Narrow: the marker stays after the cut name; time, tool, and location are gone.
+        assert_eq!(
+            screen_rows(&app, 38, 4)[1],
+            ">     ◆ Waiting  fix-login…  stopping…"
+        );
+        app.sessions.sessions[0].status = SessionStatus::Working;
+        assert_eq!(
+            screen_rows(&app, 38, 4)[1],
+            ">     ● Working  fix-login…  stopping…"
+        );
+    }
+
+    /// Ten sessions of one project: long names, wide characters, the third one Waiting.
+    fn ten_sessions() -> App {
+        let mut app = app_with_projects(&[("/home/dev/code/api", true, false)], 0);
+        let statuses = [
+            SessionStatus::Working,
+            SessionStatus::Idle,
+            SessionStatus::Waiting,
+            SessionStatus::Starting,
+            SessionStatus::Working,
+            SessionStatus::Idle,
+            SessionStatus::Exited,
+            SessionStatus::Working,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+        ];
+        let names = [
+            "fix-login",
+            "a-really-long-session-name-for-the-checkout-flow",
+            "add-tests",
+            "日本語のセッション名前",
+            "cafe\u{301}-cafe\u{301}",
+            "docs",
+            "old",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}-family",
+            "review",
+            "tail",
+        ];
+        let rows: Vec<_> = statuses
+            .iter()
+            .zip(names)
+            .enumerate()
+            .map(|(index, (status, name))| (index as u64 + 1, 1, name, *status))
+            .collect();
+        app.sessions = sessions(&rows);
+        with_preview(
+            &mut app,
+            3,
+            &["tail"],
+            Some(&[
+                "Do you want to proceed?",
+                "❯ 1. Yes",
+                "  2. Yes, and don't ask again for cargo test commands in /work/api/with/a/very/long/path/that/never/ends",
+                "  3. No, and tell Claude what to do differently (esc)",
+            ]),
+        );
+        select_session(&mut app, 3);
+        app
+    }
+
+    #[test]
+    fn snapshot_80x24_ten_sessions() {
+        let app = ten_sessions();
+        let rows = screen_rows(&app, 80, 24);
+        assert_eq!(
+            rows,
+            [
+                "  ▾ api  Starting 1  Working 3  Waiting 2  Idle 3  Exited 1",
+                "      ● Working  fix-login  Claude Code  project dir  0s",
+                "      ◇ Idle  a-really-long-session-name-for-the-checkout-flow  project dir",
+                ">     ◆ Waiting  add-tests  Claude Code  project dir  0s",
+                "        Do you want to proceed?",
+                "        ❯ 1. Yes",
+                "          2. Yes, and don't ask again for cargo test commands in /work/api/with…",
+                "          3. No, and tell Claude what to do differently (esc)",
+                "      ◌ Starting  日本語のセッション名前  Claude Code  project dir  0s",
+                "      ● Working  cafe\u{301}-cafe\u{301}  Claude Code  project dir  0s",
+                "      ◇ Idle  docs  Claude Code  project dir  0s",
+                "      ○ Exited  old  Claude Code  project dir  0s",
+                "      ● Working  \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}-family  Claude Code  project dir  0s",
+                "      ◆ Waiting  review  Claude Code  project dir  0s",
+                "      ◇ Idle  tail  Claude Code  project dir  0s",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "w Next waiting  n New session  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold",
+            ]
+        );
+        // The paragraph clips the long row at the edge: no row is wider than the screen.
+        for row in &rows {
+            assert!(Span::raw(row.as_str()).width() <= 80, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn resize_keeps_selection() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = ten_sessions();
+        select_session(&mut app, 9);
+        for (width, height) in [(80, 24), (30, 6), (20, 4), (120, 40), (80, 24)] {
+            terminal.backend_mut().resize(width, height);
+            terminal
+                .draw(|frame| render(frame, &mut app, &services()))
+                .unwrap();
+            assert_eq!(
+                app.selected,
+                Some(Selected::Session(SessionId(9))),
+                "{width}x{height}"
+            );
+            let buffer = terminal.backend().buffer();
+            // The selected row is drawn whenever the list has a row for it.
+            if height >= 24 {
+                let drawn = (0..height).any(|y| buffer[(0, y)].symbol() == ">");
+                assert!(drawn, "{width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_control_character_reaches_the_buffer() {
+        let mut app = app_with_statuses(&[SessionStatus::Waiting]);
+        with_preview(
+            &mut app,
+            1,
+            &[
+                "ok\u{1b}[31m red \u{1b}[0m\u{1b}[2J done",
+                "title\u{1b}]0;pwned\u{7}after",
+                "bell\u{7}del\u{7f}end",
+                "csi\u{9b}31mc1\u{9d}x\u{9c}",
+            ],
+            Some(&["ask\u{1b}[?25l?", "\u{1b}]52;c;AAAA\u{7}1. yes"]),
+        );
+        select_session(&mut app, 1);
+        for width in [80, 30, 12] {
+            let terminal = draw(&app, width, 10);
+            let buffer = terminal.backend().buffer();
+            for y in 0..10 {
+                for x in 0..width {
+                    let symbol = buffer[(x, y)].symbol();
+                    assert!(
+                        !symbol.chars().any(char::is_control),
+                        "control character at {x},{y} of {width}: {symbol:?}"
+                    );
+                }
+            }
+        }
+        let rows = screen_rows(&app, 80, 10);
+        assert_eq!(rows[2], "        ask?");
+        assert_eq!(rows[3], "        1. yes");
     }
 }

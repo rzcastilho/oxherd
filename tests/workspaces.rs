@@ -20,7 +20,7 @@ use ratatui::crossterm::event::KeyCode;
 
 use common::{
     GitOnPath, IsolatedRig, ProjectKind, assert_git_log_allowed, git_detached_commit, git_head,
-    git_output, git_repo, repo_snapshot, snapshot_dir, wait_until,
+    git_output, git_repo, repo_snapshot, snapshot_dir, wait_until, without_time,
 };
 
 /// Polls fast, so a test that ticks the app does not wait seconds for the first listing.
@@ -50,6 +50,14 @@ fn rows_with(rig: &mut IsolatedRig, needle: &str) -> Vec<String> {
         .into_iter()
         .map(|row| row.trim_end().to_string())
         .filter(|row| row.contains(needle))
+        .collect()
+}
+
+/// [`rows_with`] for session rows, without their time column.
+fn session_rows_with(rig: &mut IsolatedRig, needle: &str) -> Vec<String> {
+    rows_with(rig, needle)
+        .iter()
+        .map(|row| without_time(row))
         .collect()
 }
 
@@ -124,13 +132,13 @@ fn isolated_session_runs_in_its_worktree() {
     assert!(worktree_paths(&rig.project).contains(&workspace.display().to_string()));
     // The row shows the branch in place of `project dir`.
     assert_eq!(
-        rows_with(&mut rig, "session-1"),
-        [">     ● Working  session-1  Claude Code  oxherd/session-1"]
+        session_rows_with(&mut rig, "session-1"),
+        [">     ◌ Starting  session-1  Claude Code  oxherd/session-1"]
     );
     // Saved state holds the workspace.
     let state = rig.state();
     let session = &state["sessions"][0];
-    assert_eq!(state["version"], 4);
+    assert_eq!(state["version"], 5);
     assert_eq!(session["isolated"], true);
     assert_eq!(
         session["workspace"]["path"],
@@ -262,7 +270,7 @@ fn agent_that_exits_at_once_leaves_no_workspace() {
         [rig.project.display().to_string()]
     );
     assert_eq!(
-        rows_with(&mut rig, "session-1"),
+        session_rows_with(&mut rig, "session-1"),
         [">     ○ Exited  session-1  Claude Code  workspace removed"]
     );
     let workspace_state = &rig.state()["sessions"][0];
@@ -297,7 +305,7 @@ fn agent_that_writes_and_exits_keeps_its_workspace() {
     );
     assert_eq!(oxherd_branches(&rig.project), ["oxherd/session-1"]);
     assert_eq!(
-        rows_with(&mut rig, "session-1"),
+        session_rows_with(&mut rig, "session-1"),
         [">     ○ Exited  session-1  Claude Code  oxherd/session-1"]
     );
     assert_eq!(rig.state()["sessions"][0]["workspace"]["removed"], false);
@@ -726,8 +734,8 @@ fn assert_switch_disabled(kind: ProjectKind, git: GitOnPath, reason: &str) {
     assert_eq!(rig.launched.app.mode, Mode::Browse);
     assert_eq!(wait_for_text(&out), rig.project.display().to_string());
     assert_eq!(
-        rows_with(&mut rig, "session-1"),
-        [">     ● Working  session-1  Claude Code  project dir"]
+        session_rows_with(&mut rig, "session-1"),
+        [">     ◌ Starting  session-1  Claude Code  project dir"]
     );
     assert_eq!(project_files(&rig.project), project_before);
     assert!(!rig.parent.path().join("api-oxherd").exists());
@@ -810,8 +818,8 @@ fn switch_off_runs_in_project_dir_without_branch() {
     assert_eq!(rig.launched.app.mode, Mode::Browse);
     assert_eq!(wait_for_text(&out), rig.project.display().to_string());
     assert_eq!(
-        rows_with(&mut rig, "session-1"),
-        [">     ● Working  session-1  Claude Code  project dir"]
+        session_rows_with(&mut rig, "session-1"),
+        [">     ◌ Starting  session-1  Claude Code  project dir"]
     );
     assert!(oxherd_branches(&rig.project).is_empty());
     assert_eq!(worktree_paths(&rig.project), worktrees_before);
@@ -1163,8 +1171,8 @@ fn run_in_project_dir_after_collision() {
     assert_eq!(rig.launched.app.mode, Mode::Browse);
     assert_eq!(wait_for_text(&out), rig.project.display().to_string());
     assert_eq!(
-        rows_with(&mut rig, "session-1"),
-        [">     ● Working  session-1  Claude Code  project dir"]
+        session_rows_with(&mut rig, "session-1"),
+        [">     ◌ Starting  session-1  Claude Code  project dir"]
     );
     let state = rig.state();
     assert_eq!(state["sessions"][0]["name"], "session-1");

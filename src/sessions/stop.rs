@@ -8,7 +8,7 @@ use crate::session_host::AgentState;
 /// How long each part of a stop takes (data-model.md `SessionTiming`). Tests inject others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionTiming {
-    /// Between two liveness queries while any session is Working or stopping.
+    /// Between two observation ticks while any session is not Exited or a stop is in progress.
     pub poll: Duration,
     /// From the hang-up to the kill.
     pub grace: Duration,
@@ -19,7 +19,7 @@ pub struct SessionTiming {
 impl Default for SessionTiming {
     fn default() -> Self {
         Self {
-            poll: Duration::from_secs(1),
+            poll: Duration::from_millis(500),
             grace: Duration::from_secs(5),
             kill_wait: Duration::from_secs(2),
         }
@@ -138,7 +138,7 @@ mod tests {
     #[test]
     fn the_defaults_are_one_second_five_seconds_and_two_seconds() {
         let timing = SessionTiming::default();
-        assert_eq!(timing.poll, Duration::from_secs(1));
+        assert_eq!(timing.poll, Duration::from_millis(500));
         assert_eq!(timing.grace, Duration::from_secs(5));
         assert_eq!(timing.kill_wait, Duration::from_secs(2));
     }

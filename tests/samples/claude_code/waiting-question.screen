@@ -1,0 +1,16 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: waiting
+confidence: confident
+question: Which test runner should the sample project use?
+---
+> Set up testing for the sample project
+
+● I need one decision before continuing.
+
+ Which test runner should the sample project use?
+ ❯ 1. cargo test
+   2. cargo nextest
+   3. Both, in separate CI jobs
+   4. Something else
+
+ Enter to select · ↑/↓ to navigate · Esc to cancel

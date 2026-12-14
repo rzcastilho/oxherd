@@ -1,0 +1,12 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: idle
+confidence: confident
+---
+> Summarize the sample changelog
+
+● Done. See the notes at https://example.test/notes for details.
+
+╭────────────────────────────────────────────────────╮
+│ >                                                  │
+╰────────────────────────────────────────────────────╯
+  ? for shortcuts

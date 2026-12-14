@@ -218,7 +218,7 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
 }
 
 #[test]
-fn the_state_file_exists_with_version_4_before_quitting() {
+fn the_state_file_exists_with_version_5_before_quitting() {
     let env = env_with_both_tools();
     let server = TmuxTestServer::new(&env);
     start_oxherd(&env, &server, 40, 7);
@@ -230,7 +230,7 @@ fn the_state_file_exists_with_version_4_before_quitting() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 4,
+            "version": 5,
             "next_project_id": 1,
             "projects": [],
             "next_session_id": 1,
@@ -523,7 +523,7 @@ impl AttachRun {
         self.server.send_keys(SESSION, &["Enter"]);
         self.wait_for_text(
             "the new session row",
-            &format!("● Working  {name}  Claude Code  project dir"),
+            &format!("◌ Starting  {name}  Claude Code  project dir"),
         );
     }
 
@@ -601,7 +601,7 @@ fn attach_sends_every_key_but_detach_and_returns() {
     run.create_session("session-1");
     let selected = run.screen();
     assert!(
-        selected.contains(">     ● Working  session-1  Claude Code  project dir"),
+        selected.contains(">     ◌ Starting  session-1  Claude Code  project dir"),
         "{selected}"
     );
 
@@ -621,7 +621,7 @@ fn attach_sends_every_key_but_detach_and_returns() {
     // Back on the list with the same row selected; the agent still runs.
     let list = run.screen();
     assert!(
-        list.contains(">     ● Working  session-1  Claude Code  project dir"),
+        list.contains(">     ◌ Starting  session-1  Claude Code  project dir"),
         "{list}"
     );
     assert_eq!(run.server.display(SESSION, "#{alternate_on}"), "1");
@@ -737,7 +737,7 @@ fn quit_and_kill_leave_agents_running() {
     run.restart(120, 12);
     run.wait_for_text(
         "the running session after a relaunch",
-        "● Working  session-1  Claude Code  project dir",
+        "◌ Starting  session-1  Claude Code  project dir",
     );
     assert_eq!(run.agent_pid(1), pid);
 
@@ -760,7 +760,7 @@ fn quit_and_kill_leave_agents_running() {
         run.restart(120, 12);
         run.wait_for_text(
             "the running session after a kill and a relaunch",
-            "● Working  session-1  Claude Code  project dir",
+            "◌ Starting  session-1  Claude Code  project dir",
         );
         assert_eq!(run.agent_pid(1), pid);
     }
@@ -784,5 +784,5 @@ fn smoke_run_adds_a_project_and_starts_a_session() {
     run.wait_for_text("the project header", "▾ proj");
     run.server.send_keys(SESSION, &["n", "Enter"]);
 
-    run.wait_for_text("the new session row", "● Working  session-1");
+    run.wait_for_text("the new session row", "◌ Starting  session-1");
 }

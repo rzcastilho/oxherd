@@ -19,7 +19,7 @@ use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::adapters::{ToolLookup, ToolPresence};
+use crate::adapters::{AgentTool, Classification, ToolLookup, ToolPresence, Verdict};
 use crate::clock::Clock;
 use crate::process::{GroupSignals, PollTimer, SignalOutcome};
 use crate::projects::name::{NameError, validate_name};
@@ -29,11 +29,12 @@ use crate::projects::probe::DirProbe;
 use crate::projects::{Duplicate, Project, ProjectId, ProjectList};
 use crate::session_host::config::hint_text;
 use crate::session_host::{
-    AgentState, CreateRequest, Handle, HostFailure, Liveness, SessionGateway,
+    AgentState, CreateRequest, Handle, HostFailure, Liveness, Screens, SessionGateway,
 };
 use crate::sessions::name::{propose_name, validate_session_name};
 use crate::sessions::stop::{SessionTiming, StopStep, StopThen, Stopping, step};
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
+use crate::status::{Displayed, Observation, Observed, Preview};
 use crate::store::{DamagedCopy, SaveError, SavedState, StateLocation, StateSink};
 use crate::workspace::{
     Availability, CreateError, CreatePlan, Inspection, Remaining, RemovalReport, RollbackReport,
@@ -301,11 +302,28 @@ impl Notice {
         Self {
             kind: NoticeKind::HostQuery,
             lines: with_detail_lines(
-                "Could not ask the session host which agents are running. Session statuses were left unchanged. oxherd asks again every second; if this keeps happening, quit and restart oxherd.".to_string(),
+                "Could not ask the session host which agents are running. Session statuses were left unchanged. oxherd asks again every half second; if this keeps happening, quit and restart oxherd.".to_string(),
                 &failure.detail,
             ),
             dismiss: Dismiss::OnNextNonQuitKey,
         }
+    }
+
+    /// M-L-SCREENS: the host could not capture the agents' screens, so no status changed.
+    pub fn screens_failed(failure: &HostFailure) -> Self {
+        Self {
+            kind: NoticeKind::HostQuery,
+            lines: with_detail_lines(
+                "Could not read the agents' screens from the session host. Session statuses were left unchanged. oxherd tries again every half second; if this keeps happening, quit and restart oxherd.".to_string(),
+                &failure.detail,
+            ),
+            dismiss: Dismiss::OnNextNonQuitKey,
+        }
+    }
+
+    /// M-L-NONE-WAITING: `w` found no Waiting session.
+    pub fn none_waiting() -> Self {
+        Self::session(vec!["No session is waiting.".to_string()])
     }
 
     /// M-S-SAVE-STATUS: new statuses are shown but could not be written.
@@ -853,6 +871,11 @@ pub struct App {
     /// The delete choices waiting for their agent to end, by session. Dropped, never finished, on
     /// quit.
     pub pending_delete: BTreeMap<SessionId, DeleteIntent>,
+    /// What the tracker keeps of each live session's screen (research L-03, L-04); never saved.
+    pub observations: BTreeMap<SessionId, Observation>,
+    /// The wall second of the previous observation tick: a long gap since it means the machine
+    /// slept, and no verdict seen before it still counts (FR-009).
+    pub last_tick_wall: Option<u64>,
 }
 
 /// The collaborators the main screen acts through, injected so tests can fake each of them
@@ -885,6 +908,8 @@ pub struct Services {
     pub agent_env_names: Vec<OsString>,
     /// Columns and rows of the terminal, for the size an agent starts with.
     pub terminal_size: fn() -> (u16, u16),
+    /// The adapter that reads the screen of a session's tool: the only way a screen is classified.
+    pub adapter: fn(ToolId) -> &'static dyn AgentTool,
 }
 
 /// What [`App::commit`] did with a change.
@@ -944,18 +969,18 @@ impl App {
         }
     }
 
-    /// Whether anything can change by itself: a session that is Working, or a stop in progress.
+    /// Whether anything can change by itself: a session that is not Exited, or a stop in progress.
     fn has_live_work(&self) -> bool {
         !self.stopping.is_empty()
             || self
                 .sessions
                 .sessions
                 .iter()
-                .any(|session| session.status == SessionStatus::Working)
+                .any(|session| session.status.is_live())
     }
 
-    /// How long the loop may wait for input from `now` on: until the next liveness query while
-    /// anything is Working or stopping (at once when none is scheduled yet), or until the
+    /// How long the loop may wait for input from `now` on: until the next observation tick while
+    /// any session is not Exited or a stop runs (at once when none is scheduled yet), or until the
     /// earliest stop deadline if that comes first; `None` (wait for input) when nothing can
     /// change by itself (research S-12).
     pub fn next_wake(&self, now: Duration) -> Option<Duration> {
@@ -978,6 +1003,7 @@ impl App {
     pub fn tick(&mut self, now: Duration, services: &mut Services) {
         if !self.has_live_work() {
             self.next_poll = None;
+            self.last_tick_wall = None;
             return;
         }
         let poll_due = matches!(self.next_poll, Some(due) if now >= due);
@@ -994,24 +1020,147 @@ impl App {
         }
     }
 
-    /// One liveness query: every stop in progress takes its next step, and every Working session
-    /// whose agent ended becomes Exited, all in one write, with no notice (the user is in the list
-    /// and sees the row change). An isolated session that ended before any listing showed it
-    /// alive and left its workspace untouched has the workspace removed, in the same write
-    /// (research W-12). A failed query changes no status and raises the host-query notice; a stop
-    /// counts the agent as still running (research S-11).
+    /// One observation tick (research L-02): one liveness query, then one screen capture of every
+    /// live agent. Every stop in progress takes its next step, and every live session whose agent
+    /// ended becomes Exited. The statuses that changed, the Exited ones included, are written
+    /// once, with no notice (the user is in the list and sees the row change). An isolated
+    /// session that ended before any listing showed it alive and left its workspace untouched has
+    /// the workspace removed, in the same write (research W-12). A failed query changes no status
+    /// and raises the host-query notice; a stop counts the agent as still running (research
+    /// S-11).
     fn poll_host(&mut self, now: Duration, services: &mut Services) {
         let liveness = services.host.liveness();
+        let wall = wall_seconds(services);
+        let slept = crate::status::is_wall_gap(self.last_tick_wall, wall, services.timing.poll);
+        self.last_tick_wall = Some(wall);
         if let Liveness::Unknown(failure) = &liveness {
             self.raise_host_query(failure);
+        }
+        if slept || matches!(liveness, Liveness::Unknown(_)) {
+            self.forget_pending();
         }
         let candidates = self.first_observations(&liveness);
         self.advance_stops(now, &liveness, services);
         let ended = self.sessions.ended_by(&liveness);
         let removed = self.remove_untouched_workspaces(&candidates, &ended, services);
-        if !ended.is_empty() {
-            self.mark_ended(&ended, &removed, services);
+        let mut changes: Vec<_> = ended
+            .iter()
+            .map(|id| (*id, SessionStatus::Exited, wall))
+            .collect();
+        changes.extend(self.observe(&liveness, &ended, wall, services));
+        if !changes.is_empty() {
+            self.apply_displayed(&changes, &removed, services);
         }
+    }
+
+    /// The preview lines of session `id` for its displayed status: the question of a Waiting
+    /// session that has one, otherwise the tail of its screen (FR-015). `None` before the first
+    /// observation and for an Exited session.
+    pub fn preview_lines(&self, id: SessionId) -> Option<&[String]> {
+        let status = self.sessions.get(id)?.status;
+        if status == SessionStatus::Exited {
+            return None;
+        }
+        let observation = self.observations.get(&id)?;
+        observation.hash?;
+        Some(observation.preview.lines(status == SessionStatus::Waiting))
+    }
+
+    /// The bytes of preview text the tracker keeps: bounded per live session, whatever the agents
+    /// print (FR-023, SC-008).
+    pub fn retained_bytes(&self) -> usize {
+        self.observations
+            .values()
+            .map(|observation| observation.preview.retained_bytes())
+            .sum()
+    }
+
+    /// Classifies the screen of every live session the listing shows alive, with one capture call
+    /// (research L-01, L-02), and returns the displayed statuses that changed with the wall
+    /// second they began. A screen equal to the last one reuses its verdict (research L-03). An
+    /// ended session loses its observation.
+    fn observe(
+        &mut self,
+        liveness: &Liveness,
+        ended: &[SessionId],
+        wall: u64,
+        services: &mut Services,
+    ) -> Vec<(SessionId, SessionStatus, u64)> {
+        self.observations.retain(|id, _| {
+            !ended.contains(id)
+                && self
+                    .sessions
+                    .get(*id)
+                    .is_some_and(|session| session.status.is_live())
+        });
+        let alive: Vec<(SessionId, ToolId, Handle)> = self
+            .sessions
+            .sessions
+            .iter()
+            .filter(|session| session.status.is_live())
+            .filter(|session| matches!(liveness.state_of(&session.handle), AgentState::Alive(_)))
+            .map(|session| (session.id, session.tool, session.handle.clone()))
+            .collect();
+        if alive.is_empty() {
+            return Vec::new();
+        }
+        let handles: Vec<Handle> = alive.iter().map(|(_, _, handle)| handle.clone()).collect();
+        let mut screens = match services.host.screens(&handles) {
+            Screens::Captured(screens) => screens,
+            Screens::Failed(failure) => {
+                self.forget_pending();
+                // A stop in progress ends its agent on purpose, and the last agent's end takes
+                // the host server with it, so a capture that fails then is no news (FR-027).
+                if !alive.iter().any(|(id, ..)| self.stopping.contains_key(id)) {
+                    self.raise_screens_failed(&failure);
+                }
+                return Vec::new();
+            }
+        };
+        let mut changes = Vec::new();
+        for (id, tool, handle) in alive {
+            let Some(screen) = screens.remove(&handle) else {
+                if let Some(observation) = self.observations.get_mut(&id) {
+                    observation.forget_pending();
+                }
+                continue;
+            };
+            let Some(session) = self.sessions.get(id) else {
+                continue;
+            };
+            let observation = self.observations.entry(id).or_default();
+            observation.first_observed.get_or_insert(wall);
+            if observation.hash != Some(screen.hash) {
+                observation.hash = Some(screen.hash);
+                observation.last = (services.adapter)(tool).classify(&screen);
+                observation.preview =
+                    Preview::from_screen(&screen, observation.last.and_then(|last| last.question));
+            }
+            let observed = match observation.last {
+                None => Observed::NoDetection,
+                Some(Classification {
+                    verdict: Verdict::Detected(status),
+                    ..
+                }) => Observed::Detected(status),
+                Some(Classification {
+                    verdict: Verdict::Undecidable,
+                    ..
+                }) => Observed::Undecidable,
+            };
+            let displayed = Displayed {
+                status: session.status,
+                low_confidence: observation.low_confidence,
+            };
+            let next = crate::status::step(displayed, observation.pending, observed, wall);
+            observation.pending = next.pending;
+            if let Some(change) = next.change {
+                observation.low_confidence = change.shown.low_confidence;
+                if let Some(since) = change.since {
+                    changes.push((id, change.shown.status, since));
+                }
+            }
+        }
+        changes
     }
 
     /// Settles `unobserved` against one listing: a session shown alive, a session that is being
@@ -1022,7 +1171,7 @@ impl App {
         let mut ended = Vec::new();
         for id in self.unobserved.clone() {
             let state = self.sessions.get(id).and_then(|session| {
-                (session.status == SessionStatus::Working && !self.stopping.contains_key(&id))
+                (session.status.is_live() && !self.stopping.contains_key(&id))
                     .then(|| liveness.state_of(&session.handle))
             });
             match state {
@@ -1159,6 +1308,7 @@ impl App {
                     Some(Action::SelectUp) => self.select_previous(),
                     Some(Action::SelectDown) => self.select_next(),
                     Some(Action::Fold) => self.toggle_fold(services),
+                    Some(Action::NextWaiting) => self.select_next_waiting(services),
                     _ => {}
                 }
             }
@@ -1279,6 +1429,86 @@ impl App {
             .selected
             .and_then(|selected| rows.iter().position(|row| *row == selected));
         self.selected = Some(rows[current.map_or(0, |index| target(index, last))]);
+    }
+
+    /// Every session in list order whatever the folding: the sessions of each project, projects
+    /// in their order (research L-14).
+    pub fn list_order(&self) -> Vec<SessionId> {
+        self.projects
+            .projects
+            .iter()
+            .flat_map(|project| self.sessions.in_project(project.id))
+            .map(|session| session.id)
+            .collect()
+    }
+
+    /// `w` (FR-018): selects the next Waiting session after the selection, wrapping once. A
+    /// header starts before the first session of its project and nothing selected starts at the
+    /// top. The project of the session it finds is unfolded and saved like `f` does. When the
+    /// selected session is the only one waiting nothing changes; when none is, a notice says so.
+    fn select_next_waiting(&mut self, services: &mut Services) {
+        let order = self.list_order();
+        let start = match self.selected {
+            None => 0,
+            Some(Selected::Session(id)) => order
+                .iter()
+                .position(|candidate| *candidate == id)
+                .map_or(0, |index| index + 1),
+            Some(Selected::Project(id)) => order
+                .iter()
+                .position(|candidate| {
+                    self.sessions
+                        .get(*candidate)
+                        .is_some_and(|session| session.project == id)
+                })
+                .unwrap_or_else(|| self.sessions_before(id)),
+        };
+        let waiting = (0..order.len())
+            .map(|step| order[(start + step) % order.len()])
+            .find(|id| {
+                self.sessions
+                    .get(*id)
+                    .is_some_and(|session| session.status == SessionStatus::Waiting)
+            });
+        let Some(id) = waiting else {
+            self.notices.push(Notice::none_waiting());
+            return;
+        };
+        if self.selected == Some(Selected::Session(id)) {
+            return;
+        }
+        let Some(project) = self.sessions.get(id).map(|session| session.project) else {
+            return;
+        };
+        let folded = self
+            .projects
+            .index_of(project)
+            .is_some_and(|index| self.projects.projects[index].folded);
+        if folded {
+            let next = self.projects.with_toggled_fold(project);
+            match self.commit(services, next) {
+                CommitOutcome::Applied => {}
+                CommitOutcome::AppliedUnconfirmed(notice) => self.notices.push(notice),
+                CommitOutcome::NotApplied(error) => {
+                    self.notices
+                        .push(Notice::save_failed(&services.location, &error.source));
+                    return;
+                }
+            }
+        }
+        // The next draw scrolls the row into view.
+        self.selected = Some(Selected::Session(id));
+    }
+
+    /// How many sessions belong to projects listed before project `id`: where the sessions of a
+    /// project without any would start in [`App::list_order`].
+    fn sessions_before(&self, id: ProjectId) -> usize {
+        self.projects
+            .projects
+            .iter()
+            .take_while(|project| project.id != id)
+            .map(|project| self.sessions.in_project(project.id).count())
+            .sum()
     }
 
     /// Folds or unfolds the project of the selected row and saves the list. On a session row the
@@ -1708,6 +1938,7 @@ impl App {
             .host
             .create(&request)
             .map_err(|failure| StartFailure::ended(start_host_lines(name, &failure)))?;
+        let created_at = wall_seconds(services);
         let session = Session {
             id,
             project: project.id,
@@ -1716,12 +1947,9 @@ impl App {
             isolated: workspace.is_some(),
             workspace: workspace.cloned(),
             handle: handle.clone(),
-            status: SessionStatus::Working,
-            created_at: services
-                .clock
-                .now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |since| since.as_secs()),
+            status: SessionStatus::Starting,
+            status_since: Some(created_at),
+            created_at,
         };
         let sessions = self.sessions.with_added(session);
         let projects = if project.folded {
@@ -1781,8 +2009,8 @@ impl App {
             return;
         };
         match session.status {
-            SessionStatus::Working => self.effect = Some(Effect::Attach(id)),
-            SessionStatus::Exited => self.notices.push(Notice::session_exited(&session.name)),
+            status if status.is_live() => self.effect = Some(Effect::Attach(id)),
+            _ => self.notices.push(Notice::session_exited(&session.name)),
         }
     }
 
@@ -1814,8 +2042,8 @@ impl App {
             return;
         };
         match session.status {
-            SessionStatus::Working => self.mode = Mode::ConfirmStop(id),
-            SessionStatus::Exited => self.notices.push(Notice::session_exited(&session.name)),
+            status if status.is_live() => self.mode = Mode::ConfirmStop(id),
+            _ => self.notices.push(Notice::session_exited(&session.name)),
         }
     }
 
@@ -1950,7 +2178,11 @@ impl App {
         let next = self.sessions.without(id);
         let state = SavedState::from((&self.projects, &next));
         if let Err(error) = services.sink.save(&state) {
-            self.sessions = self.sessions.with_status(&[(id, SessionStatus::Exited)]);
+            self.sessions = self.sessions.with_displayed(&[(
+                id,
+                SessionStatus::Exited,
+                wall_seconds(services),
+            )]);
             self.notices.push(Notice::delete_failed(
                 &name,
                 &services.location,
@@ -1959,6 +2191,7 @@ impl App {
             return;
         }
         self.sessions = next;
+        self.observations.remove(&id);
         if self.selected == Some(Selected::Session(id)) {
             let position = rows.iter().position(|row| *row == Selected::Session(id));
             let rows = self.visible_rows();
@@ -1992,7 +2225,7 @@ impl App {
             return;
         };
         let name = session.name.clone();
-        if session.status != SessionStatus::Working {
+        if !session.status.is_live() {
             self.notices.push(Notice::session_exited(&name));
             return;
         }
@@ -2040,7 +2273,9 @@ impl App {
         };
         // The user was in the agent's terminal: it has been seen running.
         self.unobserved.remove(&id);
-        if session.status != SessionStatus::Working {
+        // What the agent did while the user was in it shows at the next tick, which runs at once.
+        self.next_poll = Some(services.timer.now());
+        if !session.status.is_live() {
             return;
         }
         match liveness.state_of(&session.handle) {
@@ -2067,8 +2302,27 @@ impl App {
     /// [`App::mark_exited`] that also records the workspaces of `removed` as removed, in the same
     /// write.
     fn mark_ended(&mut self, ids: &[SessionId], removed: &[SessionId], services: &mut Services) {
-        let changes: Vec<_> = ids.iter().map(|id| (*id, SessionStatus::Exited)).collect();
-        self.sessions = self.sessions.with_status(&changes);
+        let now = wall_seconds(services);
+        let changes: Vec<_> = ids
+            .iter()
+            .map(|id| (*id, SessionStatus::Exited, now))
+            .collect();
+        for id in ids {
+            self.observations.remove(id);
+        }
+        self.apply_displayed(&changes, removed, services);
+    }
+
+    /// Shows `changes` (status and start of the time in status), records the workspaces of
+    /// `removed` as removed, and writes the lists once. A write that fails leaves the statuses
+    /// shown and says so; they are written with the next change.
+    fn apply_displayed(
+        &mut self,
+        changes: &[(SessionId, SessionStatus, u64)],
+        removed: &[SessionId],
+        services: &mut Services,
+    ) {
+        self.sessions = self.sessions.with_displayed(changes);
         for id in removed {
             self.sessions = self.sessions.with_workspace_removed(*id);
         }
@@ -2088,6 +2342,21 @@ impl App {
         self.notices.push(Notice::host_query(failure));
     }
 
+    /// Raises M-L-SCREENS in place of any other host-query notice (at most one exists).
+    fn raise_screens_failed(&mut self, failure: &HostFailure) {
+        self.notices
+            .retain(|notice| notice.kind != NoticeKind::HostQuery);
+        self.notices.push(Notice::screens_failed(failure));
+    }
+
+    /// An observation that failed leaves no verdict half held: every live session starts its hold
+    /// again (FR-009).
+    fn forget_pending(&mut self) {
+        for observation in self.observations.values_mut() {
+            observation.forget_pending();
+        }
+    }
+
     /// Replaces the inline error lines of the open form.
     fn show_form_errors(&mut self, errors: Vec<String>) {
         if let Mode::NewSession(form) = &mut self.mode {
@@ -2099,6 +2368,15 @@ impl App {
 /// Sends the hang-up, or the kill when `kill` is set, to the process group of an agent. A pid of 1
 /// or less is refused here, before any signal goes out, so no stop can ever reach the manager's
 /// own group or every process (research S-10).
+/// The injected clock as seconds since the Unix epoch (0 before it).
+fn wall_seconds(services: &Services) -> u64 {
+    services
+        .clock
+        .now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
 fn send_signal(signals: &dyn GroupSignals, pid: u32, kill: bool) -> io::Result<SignalOutcome> {
     if pid <= 1 {
         return Err(io::Error::new(
@@ -3547,6 +3825,151 @@ mod tests {
         }
     }
 
+    /// Projects `one` (1), `two` (2), and `three` (3) with Waiting sessions at the given `ids`:
+    /// sessions 1 and 2 in `one`, 3 and 4 in `two`, 5 in `three`, all Working otherwise.
+    fn app_waiting(waiting: &[u64]) -> App {
+        let mut app = app_over(&["/a/one", "/a/two", "/a/three"]);
+        let rows: Vec<_> = [(1, 1), (2, 1), (3, 2), (4, 2), (5, 3)]
+            .into_iter()
+            .map(|(id, project)| {
+                let status = if waiting.contains(&id) {
+                    Status::Waiting
+                } else {
+                    Status::Working
+                };
+                (id, project, "s", status)
+            })
+            .collect();
+        app.sessions = seeded(&rows);
+        app
+    }
+
+    #[test]
+    fn list_order_ignores_folding() {
+        let mut app = app_waiting(&[]);
+        app.projects = app.projects.with_toggled_fold(ProjectId(2));
+        let order: Vec<_> = app.list_order().iter().map(|id| id.0).collect();
+        assert_eq!(order, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn next_waiting_selects_the_following_waiting_session_and_wraps() {
+        let mut services = services();
+        let mut app = app_waiting(&[2, 5]);
+        app.selected = sess(1);
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(2));
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(5));
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(2));
+        assert!(app.notices.is_empty());
+    }
+
+    #[test]
+    fn next_waiting_from_a_header_starts_before_its_first_session() {
+        let mut services = services();
+        let mut app = app_waiting(&[3, 5]);
+        app.selected = Some(Selected::Project(ProjectId(2)));
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(3));
+        app.selected = Some(Selected::Project(ProjectId(3)));
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(5));
+        app.selected = Some(Selected::Project(ProjectId(1)));
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(3));
+    }
+
+    #[test]
+    fn next_waiting_from_a_header_of_a_project_without_sessions_starts_after_the_earlier_ones() {
+        let mut services = services();
+        let mut app = app_over(&["/a/one", "/a/two", "/a/three"]);
+        app.sessions = seeded(&[(1, 1, "a", Status::Waiting), (2, 3, "b", Status::Waiting)]);
+        app.selected = Some(Selected::Project(ProjectId(2)));
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(2));
+    }
+
+    #[test]
+    fn next_waiting_with_nothing_selected_starts_at_the_top() {
+        let mut services = services();
+        let mut app = app_waiting(&[1, 5]);
+        app.selected = None;
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(1));
+    }
+
+    #[test]
+    fn next_waiting_unfolds_and_saves_the_project_it_selects() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_waiting(&[4]);
+        app.projects = app.projects.with_toggled_fold(ProjectId(2));
+        app.selected = sess(1);
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(4));
+        assert!(!app.projects.projects[1].folded);
+        assert_eq!(
+            sink.saved(),
+            [SavedState::from((&app.projects, &app.sessions))]
+        );
+        // A project that is already unfolded is not saved again.
+        app.selected = sess(1);
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(sink.saved().len(), 1);
+    }
+
+    #[test]
+    fn next_waiting_with_a_failing_save_stays_put_and_says_so() {
+        let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+        let mut services = services_with(sink);
+        let mut app = app_waiting(&[4]);
+        app.projects = app.projects.with_toggled_fold(ProjectId(2));
+        app.selected = sess(1);
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(1));
+        assert!(app.projects.projects[1].folded);
+        assert_eq!(app.notices.len(), 1);
+    }
+
+    #[test]
+    fn next_waiting_none_raises_the_notice_until_the_next_non_quit_key() {
+        let mut services = services();
+        let mut app = app_waiting(&[]);
+        app.selected = sess(2);
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(2));
+        assert_eq!(app.notices, [Notice::none_waiting()]);
+        assert_eq!(app.notices[0].kind, NoticeKind::Session);
+        assert_eq!(app.notices[0].lines, ["No session is waiting."]);
+        assert_eq!(app.notices[0].dismiss, Dismiss::OnNextNonQuitKey);
+        press_keys(&mut app, &mut services, "j");
+        assert!(app.notices.is_empty());
+    }
+
+    #[test]
+    fn next_waiting_only_selected_is_silent() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_waiting(&[3]);
+        app.projects = app.projects.with_toggled_fold(ProjectId(2));
+        app.selected = sess(3);
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(3));
+        assert!(app.notices.is_empty());
+        assert!(sink.saved().is_empty());
+        assert!(app.projects.projects[1].folded);
+    }
+
+    #[test]
+    fn next_waiting_without_sessions_raises_the_notice() {
+        let mut services = services();
+        let mut app = app_over(&["/a/one"]);
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.notices, [Notice::none_waiting()]);
+    }
+
     #[test]
     fn visible_rows_are_each_header_then_its_sessions_when_unfolded() {
         let mut app = app_with_sessions();
@@ -3756,7 +4179,9 @@ mod tests {
         let mut app = app_with_sessions();
         app.selected = sess(1);
         let before = app.visible_rows();
-        app.sessions = app.sessions.with_status(&[(SessionId(1), Status::Exited)]);
+        app.sessions = app
+            .sessions
+            .with_displayed(&[(SessionId(1), Status::Exited, 0)]);
         assert_eq!(app.visible_rows(), before);
         assert_eq!(app.selected, sess(1));
     }
@@ -3788,6 +4213,8 @@ mod tests {
     use crate::sessions::stop::{StopThen, Stopping};
 
     const SECOND: Duration = Duration::from_secs(1);
+    /// The default observation interval (research L-02).
+    const POLL: Duration = Duration::from_millis(500);
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
@@ -3880,7 +4307,7 @@ mod tests {
 
         app.tick(ms(250), &mut services);
 
-        assert_eq!(app.next_poll, Some(ms(1250)));
+        assert_eq!(app.next_poll, Some(ms(750)));
     }
 
     #[test]
@@ -3899,11 +4326,11 @@ mod tests {
     fn tick_moves_a_due_poll_on_by_one_interval() {
         let mut services = services();
         let mut app = app_with_statuses(&[Status::Working]);
-        app.next_poll = Some(SECOND);
+        app.next_poll = Some(POLL);
 
-        app.tick(ms(1050), &mut services);
+        app.tick(ms(550), &mut services);
 
-        assert_eq!(app.next_poll, Some(ms(2050)));
+        assert_eq!(app.next_poll, Some(ms(1050)));
     }
 
     #[test]
@@ -3969,8 +4396,8 @@ mod tests {
             &timer,
             [
                 Step::Timeout(Duration::ZERO),
-                Step::Timeout(SECOND),
-                Step::Timeout(SECOND),
+                Step::Timeout(POLL),
+                Step::Timeout(POLL),
                 Step::Event(char_key('q')),
             ],
         );
@@ -3980,15 +4407,10 @@ mod tests {
         // First pass: nothing scheduled, wake at once. Then one interval each time.
         assert_eq!(
             events.timeouts,
-            [
-                Some(Duration::ZERO),
-                Some(SECOND),
-                Some(SECOND),
-                Some(SECOND)
-            ]
+            [Some(Duration::ZERO), Some(POLL), Some(POLL), Some(POLL)]
         );
-        assert_eq!(app.next_poll, Some(Duration::from_secs(3)));
-        assert_eq!(timer.now(), Duration::from_secs(2));
+        assert_eq!(app.next_poll, Some(ms(1500)));
+        assert_eq!(timer.now(), SECOND);
     }
 
     #[test]
@@ -4796,7 +5218,7 @@ mod tests {
                     stored.status.as_str(),
                     stored.created_at
                 ),
-                (false, "oxherd-1", "working", NOW_SECONDS)
+                (false, "oxherd-1", "starting", NOW_SECONDS)
             );
 
             assert_eq!(rig.app.mode, Mode::Browse);
@@ -4804,6 +5226,21 @@ mod tests {
             assert!(!rig.app.projects.projects[0].folded);
             assert_eq!(rig.app.sessions.live_count(), 1);
             assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn new_session_starts_starting() {
+            let mut rig = Rig::new();
+            rig.open_form();
+
+            rig.press(KeyCode::Enter);
+
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Starting);
+            assert_eq!(session.status_since, Some(NOW_SECONDS));
+            let saved = rig.sink.saved();
+            assert_eq!(saved[0].sessions[0].status.as_str(), "starting");
+            assert_eq!(saved[0].sessions[0].status_since, Some(NOW_SECONDS));
         }
 
         #[test]
@@ -6319,7 +6756,7 @@ mod tests {
             assert_eq!(
                 rig.app.notices[0].lines,
                 [
-                    "Could not ask the session host which agents are running. Session statuses were left unchanged. oxherd asks again every second; if this keeps happening, quit and restart oxherd.",
+                    "Could not ask the session host which agents are running. Session statuses were left unchanged. oxherd asks again every half second; if this keeps happening, quit and restart oxherd.",
                     "no route",
                     "to host",
                 ]
@@ -6495,7 +6932,9 @@ mod tests {
         use crate::process::RecordingSignals;
         use crate::projects::probe::fake::ScriptedProbe;
         use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
-        use crate::ui::testing::{FakeTimer, services_full, sessions};
+        use crate::ui::testing::{
+            FakeTimer, NOW_SECONDS, put_screen, services_full, services_without_detection, sessions,
+        };
 
         struct Rig {
             app: App,
@@ -6561,7 +7000,7 @@ mod tests {
             rig.app.next_poll = None;
             rig.tick(ms(250));
             assert!(rig.host.calls().is_empty());
-            assert_eq!(rig.app.next_poll, Some(ms(1250)));
+            assert_eq!(rig.app.next_poll, Some(ms(750)));
         }
 
         #[test]
@@ -6570,10 +7009,596 @@ mod tests {
             rig.host
                 .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
             rig.tick(ms(1050));
-            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
-            assert_eq!(rig.app.next_poll, Some(ms(2050)));
+            assert_eq!(
+                rig.host.calls(),
+                [
+                    HostCall::Liveness,
+                    HostCall::Screens(vec![Handle::of(SessionId(1)), Handle::of(SessionId(2))])
+                ]
+            );
+            assert_eq!(rig.app.next_poll, Some(ms(1550)));
             assert!(rig.sink.saved().is_empty());
             assert!(rig.app.notices.is_empty());
+        }
+
+        /// Both agents run, and their screens start with `first` and `second`.
+        fn show(rig: &Rig, first: &str, second: &str) {
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            put_screen(&rig.host, 1, first);
+            put_screen(&rig.host, 2, second);
+        }
+
+        #[test]
+        fn observation_screens_decide_the_status_of_each_row() {
+            let mut rig = Rig::new();
+            show(&rig, "waiting", "idle");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+            assert_eq!(rig.status(2), SessionStatus::Idle);
+            assert_eq!(rig.status(3), SessionStatus::Exited);
+        }
+
+        #[test]
+        fn observation_time_in_status_starts_at_the_first_sighting() {
+            let mut rig = Rig::new();
+            show(&rig, "idle", "working");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status_since, Some(NOW_SECONDS));
+        }
+
+        #[test]
+        fn change_is_displayed_on_the_second_tick() {
+            let mut rig = Rig::new();
+            show(&rig, "idle", "working");
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.status(2), SessionStatus::Working);
+        }
+
+        #[test]
+        fn a_flapping_screen_is_never_displayed() {
+            let mut rig = Rig::new();
+            show(&rig, "idle", "working");
+            rig.tick(SECOND);
+            show(&rig, "working", "working");
+            rig.tick(ms(1500));
+            show(&rig, "idle", "working");
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn one_write_per_tick_only_on_status_change() {
+            let mut rig = Rig::new();
+            show(&rig, "idle", "waiting");
+            rig.tick(SECOND);
+            assert!(rig.sink.saved().is_empty());
+            rig.tick(ms(1500));
+            assert_eq!(rig.sink.saved().len(), 1);
+            rig.tick(ms(2000));
+            rig.tick(ms(2500));
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn a_failed_write_of_a_status_raises_the_save_notice_and_keeps_the_status() {
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            show(&rig, "idle", "working");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.kinds(), [NoticeKind::StateWrite]);
+        }
+
+        #[test]
+        fn observation_ended_agent_is_exited_at_once_and_forgotten() {
+            let mut rig = Rig::new();
+            show(&rig, "idle", "working");
+            rig.tick(SECOND);
+            assert!(rig.app.observations.contains_key(&SessionId(1)));
+            rig.host.script_liveness([listing(&[(2, 8, false)])]);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert!(!rig.app.observations.contains_key(&SessionId(1)));
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn observation_without_a_captured_screen_changes_nothing() {
+            let mut rig = Rig::new();
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn observation_a_failed_capture_changes_no_status() {
+            let mut rig = Rig::new();
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            rig.host.script_screens([Screens::Failed(HostFailure {
+                what: "read the agents' screens".to_string(),
+                detail: "boom".to_string(),
+            })]);
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        /// A capture that shows `rows` (session id, first row) and nothing else.
+        fn captured(rows: &[(u64, &str)]) -> Screens {
+            Screens::Captured(
+                rows.iter()
+                    .map(|(id, first)| {
+                        (
+                            Handle::of(SessionId(*id)),
+                            crate::status::screen::ScreenText::from_rows(&[*first]),
+                        )
+                    })
+                    .collect(),
+            )
+        }
+
+        fn failed(detail: &str) -> Screens {
+            Screens::Failed(HostFailure {
+                what: "read the agents' screens".to_string(),
+                detail: detail.to_string(),
+            })
+        }
+
+        #[test]
+        fn failed_capture_changes_nothing_and_raises_notice() {
+            let mut rig = Rig::new();
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            rig.host.script_screens([failed("no route\nto host")]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.status(2), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.kinds(), [NoticeKind::HostQuery]);
+            assert_eq!(rig.app.notices[0].dismiss, Dismiss::OnNextNonQuitKey);
+            assert_eq!(
+                rig.app.notices[0].lines,
+                [
+                    "Could not read the agents' screens from the session host. Session statuses were left unchanged. oxherd tries again every half second; if this keeps happening, quit and restart oxherd.",
+                    "no route",
+                    "to host",
+                ]
+            );
+        }
+
+        #[test]
+        fn a_failed_capture_during_a_stop_raises_no_notice_but_restarts_the_hold() {
+            let mut rig = Rig::new();
+            rig.app
+                .stopping
+                .insert(SessionId(2), stopping(2, ms(60_000)));
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(SECOND);
+            rig.host.script_screens([failed("no server running")]);
+            rig.tick(ms(1500));
+            assert!(rig.app.notices.is_empty());
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Working, "one sighting only");
+        }
+
+        #[test]
+        fn a_screens_notice_replaces_the_host_query_notice() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([unknown("first")]);
+            rig.tick(SECOND);
+            assert_eq!(rig.kinds(), [NoticeKind::HostQuery]);
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.host.script_screens([failed("second")]);
+            rig.tick(ms(1500));
+            assert_eq!(rig.kinds(), [NoticeKind::HostQuery]);
+            assert_eq!(rig.app.notices[0].lines.last().unwrap(), "second");
+            assert!(rig.app.notices[0].lines[0].starts_with("Could not read the agents' screens"));
+        }
+
+        #[test]
+        fn capture_failure_detail_has_no_agent_text() {
+            let mut rig = Rig::new();
+            show(&rig, "waiting question", "working");
+            rig.host.script_screens([failed("exit status 1")]);
+            rig.tick(SECOND);
+            let text = rig.app.notices[0].lines.join("\n");
+            assert!(!text.contains("waiting question"));
+            assert_eq!(rig.app.notices[0].lines.last().unwrap(), "exit status 1");
+        }
+
+        #[test]
+        fn a_failed_capture_restarts_the_hold() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(SECOND);
+            rig.host.script_screens([failed("boom")]);
+            rig.tick(ms(1500));
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Working, "one sighting only");
+            rig.tick(ms(2500));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn an_unknown_liveness_restarts_the_hold() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(SECOND);
+            rig.host.script_liveness([unknown("boom")]);
+            rig.tick(ms(1500));
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Working, "one sighting only");
+            rig.tick(ms(2500));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn a_session_missing_from_the_capture_restarts_the_hold() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(SECOND);
+            rig.host.script_screens([captured(&[])]);
+            rig.tick(ms(1500));
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            rig.tick(ms(2500));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn a_long_wall_gap_restarts_the_hold() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(SECOND);
+            // The machine slept for an hour between two ticks.
+            rig.services.clock = Box::new(crate::clock::FixedClock(
+                UNIX_EPOCH + Duration::from_secs(NOW_SECONDS + 3600),
+            ));
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Working, "one sighting only");
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().status_since,
+                Some(NOW_SECONDS + 3600)
+            );
+        }
+
+        /// A relaunched manager: one session in `status` whose saved start is `since`, and a
+        /// listing that shows it alive.
+        fn relaunched(status: SessionStatus, since: Option<u64>) -> Rig {
+            let mut rig = Rig::new();
+            rig.app.sessions = sessions(&[(1, 1, "one", status)]);
+            rig.app.sessions.sessions[0].status_since = since;
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig
+        }
+
+        #[test]
+        fn launch_shows_saved_status_until_verdict_holds() {
+            let saved = NOW_SECONDS - 500;
+            let mut rig = relaunched(SessionStatus::Waiting, Some(saved));
+            put_screen(&rig.host, 1, "idle");
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+            rig.tick(SECOND);
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Waiting, "one sighting only");
+            assert_eq!(session.status_since, Some(saved));
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn same_status_keeps_saved_since() {
+            let saved = NOW_SECONDS - 500;
+            let mut rig = relaunched(SessionStatus::Waiting, Some(saved));
+            put_screen(&rig.host, 1, "waiting");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            rig.tick(ms(2000));
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Waiting);
+            assert_eq!(session.status_since, Some(saved));
+            assert!(
+                rig.sink.saved().is_empty(),
+                "nothing changed, nothing written"
+            );
+        }
+
+        #[test]
+        fn none_since_counts_from_first_observation() {
+            let mut rig = relaunched(SessionStatus::Idle, None);
+            put_screen(&rig.host, 1, "idle");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Idle);
+            let first = rig.app.observations[&SessionId(1)].first_observed;
+            assert_eq!(first, Some(NOW_SECONDS));
+            assert_eq!(
+                crate::status::status_start(
+                    session.status,
+                    session.status_since,
+                    session.created_at - 900,
+                    first,
+                    NOW_SECONDS + 60,
+                ),
+                NOW_SECONDS
+            );
+        }
+
+        #[test]
+        fn none_since_of_a_starting_session_counts_from_creation() {
+            let mut rig = relaunched(SessionStatus::Starting, None);
+            rig.app.sessions.sessions[0].created_at = NOW_SECONDS - 40;
+            put_screen(&rig.host, 1, "undecidable");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Starting);
+            assert_eq!(
+                crate::status::status_start(
+                    session.status,
+                    session.status_since,
+                    session.created_at,
+                    rig.app.observations[&SessionId(1)].first_observed,
+                    NOW_SECONDS,
+                ),
+                NOW_SECONDS - 40
+            );
+        }
+
+        #[test]
+        fn different_status_uses_first_seen() {
+            let mut rig = relaunched(SessionStatus::Working, Some(NOW_SECONDS - 500));
+            put_screen(&rig.host, 1, "waiting");
+            rig.tick(SECOND);
+            rig.services.clock = Box::new(crate::clock::FixedClock(
+                UNIX_EPOCH + Duration::from_secs(NOW_SECONDS + 1),
+            ));
+            rig.tick(ms(1500));
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Waiting);
+            assert_eq!(session.status_since, Some(NOW_SECONDS));
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn v4_state_shows_live_statuses_at_once() {
+            let mut rig = Rig::new();
+            rig.app.sessions = sessions(&[
+                (1, 1, "one", SessionStatus::Waiting),
+                (2, 1, "two", SessionStatus::Idle),
+                (3, 1, "old", SessionStatus::Exited),
+            ]);
+            for session in &mut rig.app.sessions.sessions {
+                session.status_since = None;
+            }
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+            assert_eq!(rig.status(2), SessionStatus::Idle);
+            assert_eq!(rig.status(3), SessionStatus::Exited);
+            // The agent of the Idle row ended while the manager was closed: Exited at once.
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            put_screen(&rig.host, 1, "waiting");
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+            assert_eq!(rig.status(2), SessionStatus::Exited);
+        }
+
+        #[test]
+        fn an_undecidable_screen_is_working_with_a_question_mark_after_two_ticks() {
+            let mut rig = Rig::new();
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Idle)]);
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.host.script_screens([captured(&[(1, "undecidable")])]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.app.observations[&SessionId(1)].low_confidence);
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(ms(2000));
+            rig.tick(ms(2500));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert!(!rig.app.observations[&SessionId(1)].low_confidence);
+        }
+
+        #[test]
+        fn no_detection_tool_is_working_marked_from_first_tick() {
+            let mut rig = Rig::new();
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Starting)]);
+            rig.services.adapter = services_without_detection().adapter;
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            put_screen(&rig.host, 1, "idle");
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.app.observations[&SessionId(1)].low_confidence);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            rig.host.script_liveness([listing(&[])]);
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+        }
+
+        #[test]
+        fn low_confidence_row_attach_stop_delete() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            put_screen(&rig.host, 1, "undecidable");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert!(rig.app.observations[&SessionId(1)].low_confidence);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            let press = |rig: &mut Rig, character: char| {
+                rig.app.handle_event(
+                    &key(KeyCode::Char(character), KeyModifiers::NONE),
+                    &mut rig.services,
+                );
+            };
+            rig.app
+                .handle_event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut rig.services);
+            assert_eq!(rig.app.effect.take(), Some(Effect::Attach(SessionId(1))));
+            press(&mut rig, 'S');
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+            rig.app.mode = Mode::Browse;
+            press(&mut rig, 'X');
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) })
+            );
+        }
+
+        #[test]
+        fn preview_follows_displayed_status() {
+            let mut rig = Rig::new();
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            rig.host.set_screen(
+                &Handle::of(SessionId(1)),
+                &["waiting question", "1. Yes", "2. No"],
+            );
+            rig.host
+                .set_screen(&Handle::of(SessionId(2)), &["waiting", "1. Yes"]);
+            rig.tick(SECOND);
+            // Still displayed as Working: the tail, not the question.
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(
+                rig.app.preview_lines(SessionId(1)).unwrap(),
+                ["waiting question", "1. Yes", "2. No"]
+            );
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+            assert_eq!(
+                rig.app.preview_lines(SessionId(1)).unwrap(),
+                ["waiting question", "1. Yes", "2. No"]
+            );
+            // No question row: the tail.
+            assert_eq!(
+                rig.app.preview_lines(SessionId(2)).unwrap(),
+                ["waiting", "1. Yes"]
+            );
+        }
+
+        #[test]
+        fn waiting_preview_starts_at_the_question_row() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.host.set_screen(
+                &Handle::of(SessionId(1)),
+                &["waiting question", "a", "b", "c", "d", "e", "f"],
+            );
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(
+                rig.app.preview_lines(SessionId(1)).unwrap(),
+                ["waiting question", "a", "b", "c", "d"]
+            );
+        }
+
+        #[test]
+        fn no_preview_before_an_observation_or_for_an_exited_session() {
+            let mut rig = Rig::new();
+            assert_eq!(rig.app.preview_lines(SessionId(1)), None);
+            assert_eq!(rig.app.preview_lines(SessionId(3)), None);
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            put_screen(&rig.host, 1, "working");
+            rig.tick(SECOND);
+            assert!(rig.app.preview_lines(SessionId(1)).is_some());
+            assert_eq!(rig.app.preview_lines(SessionId(3)), None);
+        }
+
+        #[test]
+        fn retained_bytes_cover_every_live_session_and_drop_with_the_session() {
+            let mut rig = Rig::new();
+            assert_eq!(rig.app.retained_bytes(), 0);
+            show(&rig, "idle", "working");
+            rig.tick(SECOND);
+            let both = rig.app.retained_bytes();
+            assert_eq!(both, "idle".len() + "working".len());
+            rig.host.script_liveness([listing(&[(2, 8, false)])]);
+            rig.tick(ms(1500));
+            assert_eq!(rig.app.retained_bytes(), "working".len());
+        }
+
+        #[test]
+        fn a_tool_without_detection_still_ends_with_its_agent() {
+            let mut rig = Rig::new();
+            rig.services.adapter = services_without_detection().adapter;
+            show(&rig, "idle", "working");
+            rig.tick(SECOND);
+            rig.host.script_liveness([listing(&[(2, 8, false)])]);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+        }
+
+        #[test]
+        fn observation_after_attach_runs_the_next_tick_at_once() {
+            let mut rig = Rig::new();
+            rig.app.next_poll = Some(Duration::from_secs(60));
+            rig.app
+                .after_attach(SessionId(1), listing(&[(1, 7, false)]), &mut rig.services);
+            assert_eq!(rig.app.next_wake(Duration::ZERO), Some(Duration::ZERO));
+        }
+
+        #[test]
+        fn tick_host_calls_do_not_grow() {
+            for count in [1_u64, 10] {
+                let host = ScriptedHost::new();
+                let mut services = services_full(
+                    MemorySink::default(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    RecordingSignals::new(),
+                    FakeTimer::default(),
+                );
+                let mut app = app_over(&["/work/api"]);
+                let rows: Vec<_> = (1..=count)
+                    .map(|id| (id, 1, "s", SessionStatus::Working))
+                    .collect();
+                app.sessions = sessions(&rows);
+                app.next_poll = Some(SECOND);
+                let panes: Vec<_> = (1..=count).map(|id| (id, 100 + id as u32, false)).collect();
+                host.script_liveness([listing(&panes)]);
+
+                app.tick(SECOND, &mut services);
+
+                let handles: Vec<_> = (1..=count).map(|id| Handle::of(SessionId(id))).collect();
+                assert_eq!(
+                    host.calls(),
+                    [HostCall::Liveness, HostCall::Screens(handles)]
+                );
+            }
+        }
+
+        #[test]
+        fn no_capture_when_no_agent_runs() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[])]);
+            rig.tick(SECOND);
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
         }
 
         #[test]
@@ -6659,7 +7684,7 @@ mod tests {
             assert_eq!(rig.status(2), SessionStatus::Working);
             assert!(rig.sink.saved().is_empty());
             assert_eq!(rig.kinds(), [NoticeKind::HostQuery]);
-            assert_eq!(rig.app.next_poll, Some(ms(2000)));
+            assert_eq!(rig.app.next_poll, Some(ms(1500)));
         }
 
         #[test]
@@ -7253,7 +8278,7 @@ mod tests {
             let mut rig = Rig::new();
             rig.stop();
             rig.tick(ms(0));
-            assert_eq!(rig.app.next_wake(ms(0)), Some(ms(1000)));
+            assert_eq!(rig.app.next_wake(ms(0)), Some(ms(500)));
         }
 
         #[test]
@@ -7391,7 +8416,7 @@ mod tests {
             assert_eq!(
                 rig.app
                     .bindings
-                    .summary_for(render::summary_state(&rig.app)),
+                    .summary_for(render::summary_state(&rig.app), false),
                 "y Delete  any other key Cancel"
             );
         }
@@ -7506,7 +8531,11 @@ mod tests {
             assert!(!rig.has(3));
             assert!(rig.app.stopping.is_empty());
             assert_eq!(rig.sink.saved().len(), 1);
-            assert_eq!(rig.host.calls().last(), Some(&HostCall::Liveness));
+            // The tick ends with the capture of the agents that still run.
+            assert_eq!(
+                rig.host.calls().last(),
+                Some(&HostCall::Screens(vec![handle(1), handle(2)]))
+            );
         }
 
         #[test]
@@ -7546,7 +8575,14 @@ mod tests {
                 .script_liveness([listing(&[(1, 101, true), (2, 102, false)])]);
             rig.tick(ms(1000));
             assert!(!rig.has(1));
-            assert_eq!(rig.host.calls().last(), Some(&HostCall::Remove(handle(1))));
+            let calls = rig.host.calls();
+            assert_eq!(
+                calls[calls.len() - 2..],
+                [
+                    HostCall::Remove(handle(1)),
+                    HostCall::Screens(vec![handle(2)])
+                ]
+            );
             assert_eq!(rig.sink.saved().len(), 1);
         }
 
@@ -8027,7 +9063,7 @@ mod tests {
                 assert_eq!(
                     rig.app
                         .bindings
-                        .summary_for(render::summary_state(&rig.app)),
+                        .summary_for(render::summary_state(&rig.app), false),
                     expected
                 );
             }
@@ -8463,7 +9499,7 @@ mod tests {
                 assert_eq!(
                     rig.app
                         .bindings
-                        .summary_for(render::summary_state(&rig.app)),
+                        .summary_for(render::summary_state(&rig.app), false),
                     "k Remove session, keep workspace  any other key Cancel"
                 );
                 rig.press(KeyCode::Char('k'));

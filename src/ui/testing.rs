@@ -7,7 +7,7 @@ use std::io;
 use std::rc::Rc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::adapters::ToolLookup;
+use crate::adapters::{AgentTool, Classification, ScriptedTool, ToolLookup};
 use crate::clock::FixedClock;
 use crate::process::{PollTimer, RecordingSignals};
 use crate::workspace::fake::ScriptedWorkspaces;
@@ -197,8 +197,35 @@ pub(crate) fn session(id: u64, project: u64, name: &str, status: SessionStatus) 
         workspace: None,
         handle: Handle::of(SessionId(id)),
         status,
+        status_since: Some(NOW_SECONDS),
         created_at: NOW_SECONDS,
     }
+}
+
+/// The first rows the scripted tool answers for: `working`, `waiting` (no question row),
+/// `waiting question` (the question is row 0), `idle`, and `undecidable`; any other first row is
+/// `Undecidable` too.
+static SCRIPTED_TOOL: ScriptedTool = ScriptedTool::new(&[
+    ("working", Some(Classification::working())),
+    ("waiting", Some(Classification::waiting(None))),
+    ("waiting question", Some(Classification::waiting(Some(0)))),
+    ("idle", Some(Classification::idle())),
+    ("undecidable", Some(Classification::undecidable())),
+]);
+
+static TOOL_WITHOUT_DETECTION: ScriptedTool = ScriptedTool::WITHOUT_DETECTION;
+
+fn scripted_adapter(_: ToolId) -> &'static dyn AgentTool {
+    &SCRIPTED_TOOL
+}
+
+fn adapter_without_detection(_: ToolId) -> &'static dyn AgentTool {
+    &TOOL_WITHOUT_DETECTION
+}
+
+/// Makes the screen of session `id` in `host` show `first_row` (a key of the scripted tool) alone.
+pub(crate) fn put_screen(host: &ScriptedHost, id: u64, first_row: &str) {
+    host.set_screen(&Handle::of(SessionId(id)), &[first_row]);
 }
 
 /// A list of `(id, project id, name, status)` in order; the counter is one past the largest id.
@@ -233,8 +260,8 @@ pub(crate) fn location() -> StateLocation {
 }
 
 /// Services over `sink` and `probe`, a scripted host with no server, recording signals, a fake
-/// timer at zero, the fixed clock, the default timing, no installed tool, and `/home/dev` and
-/// `/work` as the home and launch directories.
+/// timer at zero, the fixed clock, the default timing, no installed tool, the scripted tool as
+/// the adapter of every session, and `/home/dev` and `/work` as the home and launch directories.
 pub(crate) fn services_over(sink: MemorySink, probe: ScriptedProbe) -> Services {
     services_full(
         sink,
@@ -272,6 +299,15 @@ pub(crate) fn services_full(
         limit: 10,
         agent_env_names: Vec::new(),
         terminal_size: || (80, 24),
+        adapter: scripted_adapter,
+    }
+}
+
+/// [`services`] whose tool has no detection: every screen classifies as `None`.
+pub(crate) fn services_without_detection() -> Services {
+    Services {
+        adapter: adapter_without_detection,
+        ..services()
     }
 }
 

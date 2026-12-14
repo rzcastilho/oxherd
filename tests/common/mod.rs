@@ -464,10 +464,10 @@ pub fn state_json_v2(next_project_id: u64, projects: &[(u64, &str, &str, bool, b
     text
 }
 
-/// A version-4 `state.json` with no sessions, as this build writes it for projects alone.
+/// A version-5 `state.json` with no sessions, as this build writes it for projects alone.
 /// Each project is `(id, name, path, repository, folded)`.
 pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
-    state_json_v4(next_project_id, projects, 1, &[])
+    state_json_v5(next_project_id, projects, 1, &[])
 }
 
 /// The state directory the binary resolves for `env`; the launch environment sets no `XDG_STATE_HOME`.
@@ -656,6 +656,7 @@ pub fn working_sessions(project: u64, working: u64) -> SessionList {
             workspace: None,
             handle: Handle::of(SessionId(id)),
             status: SessionStatus::Working,
+            status_since: None,
             created_at: 1_797_239_287,
         })
     })
@@ -1021,6 +1022,95 @@ impl Default for FakeAgentDir {
     }
 }
 
+// ---- scripted screens (feature 005, research L-17) ----
+
+/// Text planted in a fake agent screen to prove agent output is never written to disk (FR-024).
+pub const SENTINEL: &str = "OXHERD-SENTINEL-7f3a";
+
+/// Where the screens of the agents installed by [`fake_agent_with_screens`] live:
+/// `current` is drawn, `exit` ends the agent.
+pub fn screen_dir(env: &TempEnv) -> PathBuf {
+    env.root().join("screens")
+}
+
+/// Installs a `/bin/sh` script named `name` (`claude`) in `env`'s `bin/` that draws
+/// `current` of [`screen_dir`] after a cursor-home and clear, polls it every 100 ms, redraws when
+/// its content changes, and exits once `exit` exists there. An agent whose tmux session is named
+/// `<handle>` draws `current.<handle>` instead while that file exists (see [`set_screen_of`]).
+/// Returns the screen directory, which starts with an empty `current`.
+pub fn fake_agent_with_screens(env: &TempEnv, name: &str) -> PathBuf {
+    let dir = screen_dir(env);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("current"), "").unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+SCREEN_DIR={dir}
+NAME=$(tmux display-message -p -t "$TMUX_PANE" '#{{session_name}}' 2>/dev/null)
+screen() {{
+  if [ -n "$NAME" ] && [ -e "$SCREEN_DIR/current.$NAME" ]; then
+    cat "$SCREEN_DIR/current.$NAME"
+  else
+    cat "$SCREEN_DIR/current"
+  fi
+}}
+draw() {{
+  printf '\033[H\033[2J'
+  screen
+}}
+draw
+last=$(screen)
+while [ ! -e "$SCREEN_DIR/exit" ]; do
+  now=$(screen 2>/dev/null)
+  if [ "$now" != "$last" ]; then
+    draw
+    last=$now
+  fi
+  sleep 0.1
+done
+"#,
+        dir = sh_quote(&dir.to_string_lossy())
+    );
+    env.write_script(name, &script, 0o755);
+    dir
+}
+
+/// The rows of `tests/samples/claude_code/<sample>.screen` below its `---` line.
+pub fn sample_body(sample: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/samples/claude_code")
+        .join(format!("{sample}.screen"));
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("sample {path:?}: {e}"));
+    let (_, body) = text
+        .split_once("\n---\n")
+        .unwrap_or_else(|| panic!("sample {path:?} has no `---` line"));
+    body.to_string()
+}
+
+/// Switches the agent drawing in `dir` to the body of `sample` (a file name without extension in
+/// `tests/samples/claude_code/`), by atomic rename so the agent never reads half a screen.
+pub fn set_screen(dir: &Path, sample: &str) {
+    set_screen_text(dir, &sample_body(sample));
+}
+
+/// Like [`set_screen`], for the agent of session `id` alone (the session of handle `oxherd-<id>`).
+pub fn set_screen_of(dir: &Path, id: u64, sample: &str) {
+    let staged = dir.join("current.new");
+    fs::write(&staged, sample_body(sample)).unwrap();
+    fs::rename(&staged, dir.join(format!("current.oxherd-{id}"))).unwrap();
+}
+
+/// Like [`set_screen`], for text built by the test.
+pub fn set_screen_text(dir: &Path, text: &str) {
+    let staged = dir.join("current.new");
+    fs::write(&staged, text).unwrap();
+    fs::rename(&staged, dir.join("current")).unwrap();
+}
+
+/// Asks the agent drawing in `dir` to exit at its next poll.
+pub fn request_exit(dir: &Path) {
+    fs::write(dir.join("exit"), "").unwrap();
+}
+
 #[derive(Serialize)]
 struct StateFileV3<'a> {
     version: u32,
@@ -1359,6 +1449,86 @@ pub fn state_json_v4(
                 status,
                 created_at: 1_797_239_287 + id,
             })
+            .collect(),
+    };
+    let mut text = serde_json::to_string_pretty(&file).unwrap();
+    text.push('\n');
+    text
+}
+
+#[derive(Serialize)]
+struct StateFileV5<'a> {
+    version: u32,
+    next_project_id: u64,
+    projects: Vec<StateProject<'a>>,
+    next_session_id: u64,
+    sessions: Vec<StateSessionV5<'a>>,
+}
+
+#[derive(Serialize)]
+struct StateSessionV5<'a> {
+    id: u64,
+    project_id: u64,
+    name: &'a str,
+    tool: &'a str,
+    isolated: bool,
+    workspace: Option<&'a WorkspaceRow>,
+    handle: String,
+    status: &'a str,
+    status_since: Option<u64>,
+    created_at: u64,
+}
+
+/// `(id, project_id, name, status, status_since, workspace)`, one session of [`state_json_v5`].
+pub type SessionRowV5<'a> = (
+    u64,
+    u64,
+    &'a str,
+    &'a str,
+    Option<u64>,
+    Option<WorkspaceRow>,
+);
+
+/// A version-5 `state.json` in the format of contracts/state-store.md: pretty, trailing newline.
+/// Each project is `(id, name, path, repository, folded)`; each session is
+/// `(id, project_id, name, status, status_since, workspace)` with tool `claude`, `isolated` true
+/// exactly when `workspace` is set, handle `oxherd-<id>` and `created_at` `1797239287 + id`.
+pub fn state_json_v5(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[SessionRowV5],
+) -> String {
+    let file = StateFileV5 {
+        version: 5,
+        next_project_id,
+        projects: projects
+            .iter()
+            .map(|&(id, name, path, repository, folded)| StateProject {
+                id,
+                name,
+                path,
+                repository,
+                folded,
+            })
+            .collect(),
+        next_session_id,
+        sessions: sessions
+            .iter()
+            .map(
+                |(id, project_id, name, status, status_since, workspace)| StateSessionV5 {
+                    id: *id,
+                    project_id: *project_id,
+                    name,
+                    tool: "claude",
+                    isolated: workspace.is_some(),
+                    workspace: workspace.as_ref(),
+                    handle: format!("oxherd-{id}"),
+                    status,
+                    status_since: *status_since,
+                    created_at: 1_797_239_287 + id,
+                },
+            )
             .collect(),
     };
     let mut text = serde_json::to_string_pretty(&file).unwrap();
@@ -1708,4 +1878,20 @@ impl Default for IsolatedRig {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A session row without its trailing `  <time>` column (`45s`, `12m`, `3h`, `2d`). The time of a
+/// real run depends on the wall clock, so the tests compare the rest of the row; a row with no
+/// time column fails the test.
+pub fn without_time(row: &str) -> String {
+    let row = row.trim_end();
+    let (rest, time) = row
+        .rsplit_once("  ")
+        .unwrap_or_else(|| panic!("no time column in {row:?}"));
+    let digits = time.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or("");
+    assert!(
+        !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()),
+        "no time column in {row:?}"
+    );
+    rest.to_string()
 }

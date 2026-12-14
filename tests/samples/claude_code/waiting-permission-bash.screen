@@ -1,0 +1,19 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: waiting
+confidence: confident
+question: Do you want to proceed?
+---
+> Run the sample tests
+
+● Bash(cargo test)
+
+╭────────────────────────────────────────────────────╮
+│ Bash command                                       │
+│                                                    │
+│   cargo test                                       │
+│   Run the unit tests of the sample crate           │
+╰────────────────────────────────────────────────────╯
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for cargo test commands
+   3. No, and tell Claude what to do differently (esc)

@@ -24,7 +24,7 @@ use ratatui::crossterm::event::KeyCode;
 use common::{
     FakeAgentDir, HostGuard, TempEnv, canonical, key, launch_env, press, read_state, real_tmux,
     render_lines, seed_sessions, serialized, snapshot_dir, state_dir, type_text,
-    wait_for_groups_gone, wait_until,
+    wait_for_groups_gone, wait_until, without_time,
 };
 
 /// The locale of the user's terminal. tmux 3.3a prints control characters (the tabs of the listing
@@ -307,8 +307,8 @@ fn confirm_starts_the_agent_in_the_project_dir_and_selects_the_row() {
     );
     let rows = rig.screen(110, 6);
     assert_eq!(
-        rows[1].trim_end(),
-        ">     ● Working  session-1  Claude Code  project dir",
+        without_time(rows[1].trim_end()),
+        ">     ◌ Starting  session-1  Claude Code  project dir",
         "{rows:?}"
     );
     wait_until("the fake agent wrote its directory", || {
@@ -317,13 +317,13 @@ fn confirm_starts_the_agent_in_the_project_dir_and_selects_the_row() {
     assert_eq!(read_text(&out).trim_end(), rig.project.to_str().unwrap());
 
     let state = rig.state();
-    assert_eq!(state["version"], 4);
+    assert_eq!(state["version"], 5);
     assert_eq!(state["next_session_id"], 2);
     let session = &state["sessions"][0];
     assert_eq!(session["handle"], "oxherd-1");
     assert_eq!(session["name"], "session-1");
     assert_eq!(session["tool"], "claude");
-    assert_eq!(session["status"], "working");
+    assert_eq!(session["status"], "starting");
     assert_eq!(session["isolated"], false);
     assert_eq!(rig.host_sessions(), ["oxherd-1"]);
 }
@@ -650,7 +650,7 @@ fn ended_agent_shows_exited_within_two_seconds() {
 
     let rows = rig.screen(110, 6);
     assert_eq!(
-        rows[1].trim_end(),
+        without_time(rows[1].trim_end()),
         ">     ○ Exited  session-1  Claude Code  project dir",
         "{rows:?}"
     );
@@ -685,23 +685,23 @@ fn relaunch_shows_live_and_exited() {
     assert_eq!(
         statuses,
         [
-            (SessionId(1), SessionStatus::Working),
+            (SessionId(1), SessionStatus::Starting),
             (SessionId(2), SessionStatus::Exited)
         ]
     );
     let rows = rig.screen(110, 6);
     assert_eq!(
-        rows[1].trim_end(),
-        "      ● Working  session-1  Claude Code  project dir",
+        without_time(rows[1].trim_end()),
+        "      ◌ Starting  session-1  Claude Code  project dir",
         "{rows:?}"
     );
     assert_eq!(
-        rows[2].trim_end(),
+        without_time(rows[2].trim_end()),
         "      ○ Exited  session-2  Claude Code  project dir",
         "{rows:?}"
     );
     let state = rig.state();
-    assert_eq!(state["sessions"][0]["status"], "working");
+    assert_eq!(state["sessions"][0]["status"], "starting");
     assert_eq!(state["sessions"][1]["status"], "exited");
 
     // The live row can be attached; the ended one only offers Delete.
@@ -728,7 +728,7 @@ fn unrecorded_running_agent_is_not_listed_or_touched() {
     assert_eq!(rig.launched.app.sessions.sessions.len(), 1);
     let rows = rig.screen(110, 6);
     assert_eq!(
-        rows[1].trim_end(),
+        without_time(rows[1].trim_end()),
         "      ● Working  session-1  Claude Code  project dir",
         "{rows:?}"
     );
@@ -802,8 +802,8 @@ fn stop_ends_a_cooperating_agent() {
     assert!(rig.launched.app.stopping.contains_key(&SessionId(1)));
     let rows = rig.screen(110, 6);
     assert_eq!(
-        rows[1].trim_end(),
-        ">     ● Working  session-1  Claude Code  project dir  stopping…",
+        without_time(rows[1].trim_end()),
+        ">     ◌ Starting  session-1  Claude Code  project dir  stopping…",
         "{rows:?}"
     );
 
@@ -812,7 +812,7 @@ fn stop_ends_a_cooperating_agent() {
     assert!(!forced);
     let rows = rig.screen(110, 6);
     assert_eq!(
-        rows[1].trim_end(),
+        without_time(rows[1].trim_end()),
         ">     ○ Exited  session-1  Claude Code  project dir",
         "{rows:?}"
     );
@@ -876,7 +876,7 @@ fn stop_leaves_other_sessions_running() {
         .iter()
         .map(|session| session.status)
         .collect();
-    assert_eq!(statuses, [SessionStatus::Exited, SessionStatus::Working]);
+    assert_eq!(statuses, [SessionStatus::Exited, SessionStatus::Starting]);
 }
 
 /// Calls `App::tick` on the launch's own timer until `done` holds; panics after `within`.

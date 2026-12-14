@@ -27,14 +27,15 @@ pub use guard::InstanceGuard;
 pub use sink::{FileSink, SaveError, StateSink};
 
 /// The saved-state format this build reads and writes.
-pub const CURRENT_VERSION: u32 = 4;
+pub const CURRENT_VERSION: u32 = 5;
 
 /// The contents of `state.json`. Fields this build does not know are ignored when loading.
 ///
 /// A version-1 file carries no project fields and a version-2 file no session fields: they load
 /// as no projects (version 1) or their projects (version 2), with no sessions and
 /// `next_session_id = 1`; a version-3 file loads with every session non-isolated
-/// (contracts/state-store.md "Load classification"). `version` holds the number of the file that
+/// (contracts/state-store.md "Load classification"); a version-3 or version-4 file loads with every
+/// `status_since` null. `version` holds the number of the file that
 /// was read; every write is version [`CURRENT_VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedState {
@@ -78,6 +79,10 @@ pub struct StoredSession {
     pub workspace: Option<StoredWorkspace>,
     pub handle: String,
     pub status: String,
+    /// Required in version 5 (`null` while the status has no known start); a version-3 or
+    /// version-4 file has none.
+    #[serde(deserialize_with = "present_or_null")]
+    pub status_since: Option<u64>,
     pub created_at: u64,
 }
 
@@ -158,6 +163,7 @@ impl From<(&ProjectList, &SessionList)> for SavedState {
                     }),
                     handle: session.handle.as_str().to_string(),
                     status: session.status.as_str().to_string(),
+                    status_since: session.status_since,
                     created_at: session.created_at,
                 })
                 .collect(),
@@ -211,6 +217,7 @@ impl From<&SavedState> for SessionList {
                         workspace,
                         handle: Handle::of(SessionId(stored.id)),
                         status: SessionStatus::parse(&stored.status)?,
+                        status_since: stored.status_since,
                         created_at: stored.created_at,
                     })
                 })
@@ -288,7 +295,7 @@ impl SavedState {
         Ok(())
     }
 
-    /// The first broken rule of the session fields (versions 3 and 4).
+    /// The first broken rule of the session fields (versions 3 to 5).
     fn validate_sessions(&self) -> Result<(), String> {
         let next = self.next_session_id;
         if next == 0 {
@@ -351,7 +358,7 @@ impl SavedState {
             }
             if SessionStatus::parse(&session.status).is_none() {
                 return Err(format!(
-                    "sessions[{i}]: \"status\" \"{}\" is not \"working\" or \"exited\"",
+                    "sessions[{i}]: \"status\" \"{}\" is not \"starting\", \"working\", \"waiting\", \"idle\" or \"exited\"",
                     session.status
                 ));
             }
@@ -491,13 +498,17 @@ pub fn load(state_file: &Path) -> LoadOutcome {
             }
             Err(err) => damaged(err.to_string()),
         },
-        // Version 3 predates workspaces: every session loads without one, and the file stays as it
-        // is until the first change writes the current version.
-        3 => {
+        // Version 3 predates workspaces and version 4 live status: every session loads without
+        // them (`workspace` and `status_since` null), and the file stays as it is until the first
+        // change writes the current version.
+        3 | 4 => {
             let mut value = value;
             if let Some(sessions) = value.get_mut("sessions").and_then(|v| v.as_array_mut()) {
                 for session in sessions.iter_mut().filter_map(|v| v.as_object_mut()) {
-                    session.insert("workspace".to_string(), serde_json::Value::Null);
+                    if found == 3 {
+                        session.insert("workspace".to_string(), serde_json::Value::Null);
+                    }
+                    session.insert("status_since".to_string(), serde_json::Value::Null);
                 }
             }
             match serde_json::from_value::<SavedState>(value) {
@@ -800,8 +811,8 @@ mod tests {
     #[test]
     fn a_newer_version_is_newer_whatever_else_the_file_holds() {
         assert_eq!(
-            load_bytes(b"{\"version\":5}"),
-            LoadOutcome::Newer { found: 5 }
+            load_bytes(b"{\"version\":6}"),
+            LoadOutcome::Newer { found: 6 }
         );
         assert_eq!(
             load_bytes(b"{\"version\":99,\"x\":1}"),
@@ -868,7 +879,7 @@ mod tests {
     const FIXED_TIMESTAMP: &str = "20261214T090807Z";
 
     /// contracts/state-store.md "Default".
-    const DEFAULT_TEXT: &str = "{\n  \"version\": 4,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": []\n}\n";
+    const DEFAULT_TEXT: &str = "{\n  \"version\": 5,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": []\n}\n";
 
     fn clock() -> FixedClock {
         FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_287))
@@ -991,7 +1002,7 @@ mod tests {
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found: 7, supported: 4 }
+                LaunchError::StateFromNewerVersion { path, found: 7, supported: 5 }
                     if *path == location.state_file
             ),
             "{err:?}"
@@ -1239,7 +1250,7 @@ mod tests {
     #[test]
     fn saved_state_and_project_list_convert_both_ways_without_loss() {
         let state = SavedState {
-            version: 4,
+            version: 5,
             next_project_id: 7,
             projects: two_projects(),
             next_session_id: 5,
@@ -1247,6 +1258,7 @@ mod tests {
                 stored_session(1, 1, "fix-login"),
                 StoredSession {
                     status: "exited".to_string(),
+                    status_since: Some(1_797_239_300),
                     ..stored_session(4, 2, "Notes-1")
                 },
             ],
@@ -1263,6 +1275,8 @@ mod tests {
         assert_eq!(sessions.sessions[1].name, "Notes-1");
         assert_eq!(sessions.sessions[1].handle, Handle::of(SessionId(4)));
         assert_eq!(sessions.sessions[1].status, SessionStatus::Exited);
+        assert_eq!(sessions.sessions[1].status_since, Some(1_797_239_300));
+        assert_eq!(sessions.sessions[0].status_since, None);
         assert_eq!(SavedState::from((&list, &sessions)), state);
     }
 
@@ -1281,7 +1295,7 @@ mod tests {
             ..SavedState::default()
         };
         let written = SavedState::from((&ProjectList::from(&loaded), &SessionList::from(&loaded)));
-        assert_eq!(written.version, 4);
+        assert_eq!(written.version, 5);
     }
 
     // ---- version 3 ----
@@ -1296,12 +1310,13 @@ mod tests {
             workspace: None,
             handle: format!("oxherd-{id}"),
             status: "working".to_string(),
+            status_since: None,
             created_at: 1_797_239_287,
         }
     }
 
     /// A version-3 file over the two projects of `two_projects`: its sessions have no `workspace`
-    /// field.
+    /// and no `status_since` field.
     fn state_text_v3(next_session_id: u64, sessions: Vec<StoredSession>) -> String {
         let mut value = serde_json::to_value(SavedState {
             version: 3,
@@ -1313,6 +1328,7 @@ mod tests {
         .unwrap();
         for session in value["sessions"].as_array_mut().unwrap() {
             session.as_object_mut().unwrap().remove("workspace");
+            session.as_object_mut().unwrap().remove("status_since");
         }
         serde_json::to_string_pretty(&value).unwrap()
     }
@@ -1501,8 +1517,8 @@ mod tests {
                 "sessions[0]: \"handle\" \"fix-login\" is not \"oxherd-1\"".to_string(),
             ),
             (
-                with(&|s| s.status = "idle".to_string()),
-                "sessions[0]: \"status\" \"idle\" is not \"working\" or \"exited\"".to_string(),
+                with(&|s| s.status = "paused".to_string()),
+                "sessions[0]: \"status\" \"paused\" is not \"starting\", \"working\", \"waiting\", \"idle\" or \"exited\"".to_string(),
             ),
         ];
         for (text, reason) in cases {
@@ -1617,8 +1633,99 @@ mod tests {
         }
     }
 
+    /// A version-4 file: its sessions have no `status_since` field.
     fn state_text_v4(next_session_id: u64, sessions: Vec<StoredSession>) -> String {
-        serde_json::to_string_pretty(&state_v4(next_session_id, sessions)).unwrap()
+        let mut value = serde_json::to_value(state_v4(next_session_id, sessions)).unwrap();
+        for session in value["sessions"].as_array_mut().unwrap() {
+            session.as_object_mut().unwrap().remove("status_since");
+        }
+        serde_json::to_string_pretty(&value).unwrap()
+    }
+
+    fn state_v5(next_session_id: u64, sessions: Vec<StoredSession>) -> SavedState {
+        SavedState {
+            version: 5,
+            ..state_v4(next_session_id, sessions)
+        }
+    }
+
+    fn state_text_v5(next_session_id: u64, sessions: Vec<StoredSession>) -> String {
+        serde_json::to_string_pretty(&state_v5(next_session_id, sessions)).unwrap()
+    }
+
+    #[test]
+    fn a_version_3_or_4_file_loads_with_a_null_status_since() {
+        let with_since = |version: u32| {
+            let text = match version {
+                3 => state_text_v3(2, vec![stored_session(1, 1, "a")]),
+                _ => state_text_v4(2, vec![stored_session(1, 1, "a")]),
+            };
+            assert!(!text.contains("status_since"));
+            let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+                panic!("expected Valid");
+            };
+            state
+        };
+        for version in [3, 4] {
+            let state = with_since(version);
+            assert_eq!(state.version, version);
+            assert_eq!(state.sessions[0].status_since, None);
+            assert_eq!(SessionList::from(&state).sessions[0].status_since, None);
+        }
+    }
+
+    #[test]
+    fn a_version_5_file_round_trips_status_since_including_null() {
+        let sessions = vec![
+            StoredSession {
+                status_since: Some(1_797_239_300),
+                ..stored_session(1, 1, "a")
+            },
+            stored_session(2, 1, "b"),
+        ];
+        let text = state_text_v5(3, sessions);
+        assert!(text.contains("\"status_since\": 1797239300"));
+        assert!(text.contains("\"status_since\": null"));
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+        assert_eq!(state.version, 5);
+        let list = SessionList::from(&state);
+        assert_eq!(list.sessions[0].status_since, Some(1_797_239_300));
+        assert_eq!(list.sessions[1].status_since, None);
+        assert_eq!(SavedState::from((&ProjectList::from(&state), &list)), state);
+    }
+
+    #[test]
+    fn every_stored_status_is_valid_in_every_version_from_3() {
+        for status in ["starting", "working", "waiting", "idle", "exited"] {
+            let session = StoredSession {
+                status: status.to_string(),
+                ..stored_session(1, 1, "a")
+            };
+            for text in [
+                state_text_v3(2, vec![session.clone()]),
+                state_text_v4(2, vec![session.clone()]),
+                state_text_v5(2, vec![session.clone()]),
+            ] {
+                let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+                    panic!("{status}: expected Valid");
+                };
+                assert_eq!(state.sessions[0].status, status);
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_5_session_needs_status_since_of_an_unsigned_integer_or_null() {
+        let text = state_text_v5(2, vec![stored_session(1, 1, "a")]);
+        let missing = text.replace("      \"status_since\": null,\n", "");
+        assert_ne!(missing, text);
+        assert!(damaged_error(missing.as_bytes()).starts_with("missing field `status_since`"));
+        let wrong = text.replace("\"status_since\": null", "\"status_since\": \"5\"");
+        assert!(
+            damaged_error(wrong.as_bytes()).starts_with("invalid type: string \"5\", expected u64")
+        );
     }
 
     #[test]
@@ -1643,8 +1750,9 @@ mod tests {
         assert_eq!(workspace.base.as_str(), BASE);
         assert!(!workspace.removed);
         assert_eq!(list.sessions[0].workspace, None);
+        // A write is always the current version, with `status_since` null.
         let written = SavedState::from((&ProjectList::from(&state), &list));
-        assert_eq!(written, state);
+        assert_eq!(written, state_v5(3, state.sessions.clone()));
     }
 
     #[test]
@@ -1829,21 +1937,25 @@ mod tests {
 
     #[test]
     fn the_written_form_has_the_workspace_after_isolated_and_no_counts() {
-        let text = state_text_v4(2, vec![isolated_session(1, "fix")]);
+        let text = state_text_v5(2, vec![isolated_session(1, "fix")]);
         let isolated = text.find("\"isolated\"").unwrap();
         let workspace = text.find("\"workspace\"").unwrap();
         let handle = text.find("\"handle\"").unwrap();
+        let status = text.find("\"status\"").unwrap();
+        let since = text.find("\"status_since\"").unwrap();
+        let created = text.find("\"created_at\"").unwrap();
         assert!(isolated < workspace && workspace < handle);
+        assert!(handle < status && status < since && since < created);
         for never in ["changed", "unmerged", "available", "uncommitted"] {
             assert!(!text.contains(never), "{never}");
         }
     }
 
     #[test]
-    fn a_version_5_file_is_newer() {
+    fn a_version_6_file_is_newer() {
         assert_eq!(
-            load_bytes(b"{\"version\":5,\"x\":1}"),
-            LoadOutcome::Newer { found: 5 }
+            load_bytes(b"{\"version\":6,\"x\":1}"),
+            LoadOutcome::Newer { found: 6 }
         );
     }
 

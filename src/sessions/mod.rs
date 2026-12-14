@@ -3,6 +3,8 @@
 pub mod name;
 pub mod stop;
 
+use crate::adapters::AgentTool;
+use crate::adapters::claude_code::ClaudeCode;
 use crate::projects::ProjectId;
 use crate::session_counts::{SessionCounts, StatusCounts};
 use crate::session_host::{AgentState, Handle, Liveness};
@@ -40,31 +42,53 @@ impl ToolId {
             Self::ClaudeCode => "Claude Code",
         }
     }
+
+    /// The adapter of this tool: the only mapping from a session's tool to the code that reads its
+    /// screen (contracts/tool-adapter.md).
+    pub fn adapter(self) -> &'static dyn AgentTool {
+        match self {
+            Self::ClaudeCode => &ClaudeCode,
+        }
+    }
 }
 
-/// Where a session is in its life (data-model.md `Session.status`). Starting, Waiting and Idle
-/// are not produced yet; an unknown status resolves to Working.
+/// Where a session is in its life (data-model.md "Session status"). An unknown status resolves to
+/// Working.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionStatus {
+    Starting,
     Working,
+    Waiting,
+    Idle,
     Exited,
 }
 
 impl SessionStatus {
-    /// The stored value.
+    /// The stored value (`data-model.md` `Session status.Stored value`).
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Starting => "starting",
             Self::Working => "working",
+            Self::Waiting => "waiting",
+            Self::Idle => "idle",
             Self::Exited => "exited",
         }
     }
 
     pub fn parse(stored: &str) -> Option<Self> {
         match stored {
+            "starting" => Some(Self::Starting),
             "working" => Some(Self::Working),
+            "waiting" => Some(Self::Waiting),
+            "idle" => Some(Self::Idle),
             "exited" => Some(Self::Exited),
             _ => None,
         }
+    }
+
+    /// Every status but Exited: the session has an agent that may still run.
+    pub fn is_live(self) -> bool {
+        self != Self::Exited
     }
 }
 
@@ -88,6 +112,9 @@ pub struct Session {
     pub handle: Handle,
     /// `Session.status`.
     pub status: SessionStatus,
+    /// `Session.status_since`: wall-clock seconds when the displayed status began; `None` when
+    /// loaded from version 3 or 4 or never decided.
+    pub status_since: Option<u64>,
     /// `Session.created_at`: seconds since the Unix epoch, from the injected clock.
     pub created_at: u64,
 }
@@ -140,16 +167,18 @@ impl SessionList {
         next
     }
 
-    /// The list with every change applied at once. A change that would leave Exited is ignored
-    /// (FR-014); so is a change to an unknown id.
-    pub fn with_status(&self, changes: &[(SessionId, SessionStatus)]) -> Self {
+    /// The list with every `(id, status, since)` change applied at once. A change that would
+    /// leave Exited is ignored (FR-014); so is a change to an unknown id. The order of the
+    /// sessions never changes (FR-006).
+    pub fn with_displayed(&self, changes: &[(SessionId, SessionStatus, u64)]) -> Self {
         let mut next = self.clone();
         for session in &mut next.sessions {
             if session.status == SessionStatus::Exited {
                 continue;
             }
-            if let Some((_, status)) = changes.iter().find(|(id, _)| *id == session.id) {
+            if let Some((_, status, since)) = changes.iter().find(|(id, _, _)| *id == session.id) {
                 session.status = *status;
+                session.status_since = Some(*since);
             }
         }
         next
@@ -214,13 +243,13 @@ impl SessionList {
         self.in_project(project).count()
     }
 
-    /// The Working sessions the host says have ended (research S-09, S-18): handle absent, pane
-    /// dead, or no server. An `Unknown` answer ends none, and a handle of no record is never
-    /// looked at (FR-029).
+    /// The sessions that are not Exited and the host says have ended (research S-09, S-18):
+    /// handle absent, pane dead, or no server. An `Unknown` answer ends none, and a handle of no
+    /// record is never looked at (FR-029).
     pub fn ended_by(&self, liveness: &Liveness) -> Vec<SessionId> {
         self.sessions
             .iter()
-            .filter(|session| session.status == SessionStatus::Working)
+            .filter(|session| session.status.is_live())
             .filter(|session| liveness.state_of(&session.handle) == AgentState::Ended)
             .map(|session| session.id)
             .collect()
@@ -242,7 +271,10 @@ impl SessionCounts for SessionList {
         let mut counts = StatusCounts::default();
         for session in self.in_project(project) {
             match session.status {
+                SessionStatus::Starting => counts.starting += 1,
                 SessionStatus::Working => counts.working += 1,
+                SessionStatus::Waiting => counts.waiting += 1,
+                SessionStatus::Idle => counts.idle += 1,
                 SessionStatus::Exited => counts.exited += 1,
             }
         }
@@ -270,6 +302,7 @@ mod tests {
             workspace: None,
             handle: Handle::of(SessionId(id)),
             status,
+            status_since: None,
             created_at: 1_797_239_287,
         }
     }
@@ -312,7 +345,24 @@ mod tests {
             Some(SessionStatus::Working)
         );
         assert_eq!(SessionStatus::parse("exited"), Some(SessionStatus::Exited));
-        assert_eq!(SessionStatus::parse("idle"), None);
+        assert_eq!(SessionStatus::parse("paused"), None);
+    }
+
+    #[test]
+    fn the_five_statuses_round_trip_through_their_stored_values() {
+        for (status, stored) in [
+            (SessionStatus::Starting, "starting"),
+            (SessionStatus::Working, "working"),
+            (SessionStatus::Waiting, "waiting"),
+            (SessionStatus::Idle, "idle"),
+            (SessionStatus::Exited, "exited"),
+        ] {
+            assert_eq!(status.as_str(), stored);
+            assert_eq!(SessionStatus::parse(stored), Some(status));
+            assert_eq!(status.is_live(), status != SessionStatus::Exited);
+        }
+        assert_eq!(SessionStatus::parse("Idle"), None);
+        assert_eq!(SessionStatus::parse(""), None);
     }
 
     #[test]
@@ -347,45 +397,72 @@ mod tests {
         let before = list(&[(1, API, SessionStatus::Working)]);
         let copy = before.clone();
         let _ = before.with_added(session(2, API, SessionStatus::Working));
-        let _ = before.with_status(&[(SessionId(1), SessionStatus::Exited)]);
+        let _ = before.with_displayed(&[(SessionId(1), SessionStatus::Exited, 9)]);
         let _ = before.without(SessionId(1));
         assert_eq!(before, copy);
     }
 
     #[test]
-    fn with_status_applies_every_change_at_once() {
+    fn with_displayed_applies_every_change_at_once() {
         let list = list(&[
             (1, API, SessionStatus::Working),
             (2, API, SessionStatus::Working),
             (3, NOTES, SessionStatus::Working),
         ]);
-        let next = list.with_status(&[
-            (SessionId(1), SessionStatus::Exited),
-            (SessionId(3), SessionStatus::Exited),
+        let next = list.with_displayed(&[
+            (SessionId(1), SessionStatus::Exited, 100),
+            (SessionId(3), SessionStatus::Waiting, 120),
         ]);
-        let statuses: Vec<_> = next.sessions.iter().map(|s| s.status).collect();
+        let shown: Vec<_> = next
+            .sessions
+            .iter()
+            .map(|s| (s.status, s.status_since))
+            .collect();
         assert_eq!(
-            statuses,
+            shown,
             [
-                SessionStatus::Exited,
-                SessionStatus::Working,
-                SessionStatus::Exited
+                (SessionStatus::Exited, Some(100)),
+                (SessionStatus::Working, None),
+                (SessionStatus::Waiting, Some(120)),
             ]
         );
     }
 
     #[test]
-    fn exited_never_returns_to_working() {
-        let list = list(&[(1, API, SessionStatus::Exited)]);
-        let next = list.with_status(&[(SessionId(1), SessionStatus::Working)]);
-        assert_eq!(next, list);
+    fn status_change_keeps_order() {
+        let list = list(&[
+            (1, API, SessionStatus::Working),
+            (2, NOTES, SessionStatus::Starting),
+            (3, API, SessionStatus::Idle),
+        ]);
+        let next = list.with_displayed(&[
+            (SessionId(3), SessionStatus::Waiting, 5),
+            (SessionId(1), SessionStatus::Idle, 6),
+            (SessionId(2), SessionStatus::Working, 7),
+        ]);
+        let ids: Vec<_> = next.sessions.iter().map(|s| s.id.0).collect();
+        assert_eq!(ids, [1, 2, 3]);
+        assert_eq!(next.next_id, list.next_id);
     }
 
     #[test]
-    fn with_status_ignores_an_unknown_id() {
+    fn exited_never_returns_to_a_live_status() {
+        let list = list(&[(1, API, SessionStatus::Exited)]);
+        for status in [
+            SessionStatus::Starting,
+            SessionStatus::Working,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+        ] {
+            assert_eq!(list.with_displayed(&[(SessionId(1), status, 9)]), list);
+        }
+    }
+
+    #[test]
+    fn with_displayed_ignores_an_unknown_id() {
         let list = list(&[(1, API, SessionStatus::Working)]);
         assert_eq!(
-            list.with_status(&[(SessionId(9), SessionStatus::Exited)]),
+            list.with_displayed(&[(SessionId(9), SessionStatus::Exited, 3)]),
             list
         );
     }
@@ -398,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn ended_by_names_working_sessions_whose_handle_is_absent_or_dead() {
+    fn ended_by_names_live_sessions_whose_handle_is_absent_or_dead() {
         let list = list(&[
             (1, API, SessionStatus::Working),
             (2, API, SessionStatus::Working),
@@ -407,6 +484,21 @@ mod tests {
         ]);
         let listing = Liveness::Listing(BTreeMap::from([pane(1, false), pane(3, true)]));
         assert_eq!(list.ended_by(&listing), [SessionId(2), SessionId(3)]);
+    }
+
+    #[test]
+    fn ended_by_names_every_non_exited_status() {
+        let list = list(&[
+            (1, API, SessionStatus::Starting),
+            (2, API, SessionStatus::Working),
+            (3, API, SessionStatus::Waiting),
+            (4, API, SessionStatus::Idle),
+            (5, API, SessionStatus::Exited),
+        ]);
+        assert_eq!(
+            list.ended_by(&Liveness::NoServer),
+            [SessionId(1), SessionId(2), SessionId(3), SessionId(4)]
+        );
     }
 
     #[test]
@@ -495,25 +587,41 @@ mod tests {
     }
 
     #[test]
-    fn counts_fill_working_and_exited_and_leave_the_rest_zero() {
+    fn counts_fill_all_five_fields() {
         let list = list(&[
             (1, API, SessionStatus::Working),
             (2, API, SessionStatus::Working),
             (3, API, SessionStatus::Exited),
             (4, NOTES, SessionStatus::Working),
+            (5, API, SessionStatus::Starting),
+            (6, API, SessionStatus::Waiting),
+            (7, API, SessionStatus::Waiting),
+            (8, API, SessionStatus::Idle),
         ]);
         assert_eq!(
             list.counts(API),
             StatusCounts {
-                starting: 0,
+                starting: 1,
                 working: 2,
-                waiting: 0,
-                idle: 0,
+                waiting: 2,
+                idle: 1,
                 exited: 1,
             }
         );
         assert_eq!(list.counts(NOTES).working, 1);
         assert_eq!(list.counts(ProjectId(9)), StatusCounts::default());
+    }
+
+    #[test]
+    fn live_count_counts_every_non_exited_status() {
+        let list = list(&[
+            (1, API, SessionStatus::Starting),
+            (2, API, SessionStatus::Waiting),
+            (3, API, SessionStatus::Idle),
+            (4, API, SessionStatus::Exited),
+        ]);
+        assert_eq!(list.live_count(), 3);
+        assert!(list.has_live_in(API));
     }
 
     #[test]

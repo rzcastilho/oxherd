@@ -1,0 +1,14 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: working
+confidence: confident
+---
+\x1b[H\x1b[2J> Add a retry to the sample fetch helper\x1b[K\r
+\x1b[K\r
+● I'll read src/lib.rs first and then add the retry.\x1b[K\r
+\x1b[K\r
+\x1b[38;5;208m✻\x1b[0m Thinking… (12s · ↑ 340 tokens · \x1b[2mesc to interrupt\x1b[0m)\x1b[K\r
+\x1b[K\r
+╭────────────────────────────────────────────────────╮\x1b[K\r
+│ >                                                  │\x1b[K\r
+╰────────────────────────────────────────────────────╯\x1b[K\r
+  ? for shortcuts\x1b[K\r
