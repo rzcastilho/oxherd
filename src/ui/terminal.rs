@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ratatui::crossterm::cursor::{Hide, Show};
+use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 
-/// The six terminal operations the lifecycle needs, behind a trait so tests can record them.
+/// The eight terminal operations the lifecycle needs, behind a trait so tests can record them.
 pub trait TerminalControl: Send + Sync {
     fn enable_raw_mode(&self) -> io::Result<()>;
     fn enter_alternate_screen(&self) -> io::Result<()>;
@@ -19,6 +20,8 @@ pub trait TerminalControl: Send + Sync {
     fn leave_alternate_screen(&self) -> io::Result<()>;
     fn disable_raw_mode(&self) -> io::Result<()>;
     fn show_cursor(&self) -> io::Result<()>;
+    fn enable_bracketed_paste(&self) -> io::Result<()>;
+    fn disable_bracketed_paste(&self) -> io::Result<()>;
 }
 
 /// `TerminalControl` over crossterm, writing to standard output.
@@ -49,12 +52,21 @@ impl TerminalControl for CrosstermControl {
     fn show_cursor(&self) -> io::Result<()> {
         execute!(io::stdout(), Show)
     }
+
+    fn enable_bracketed_paste(&self) -> io::Result<()> {
+        execute!(io::stdout(), EnableBracketedPaste)
+    }
+
+    fn disable_bracketed_paste(&self) -> io::Result<()> {
+        execute!(io::stdout(), DisableBracketedPaste)
+    }
 }
 
 /// Puts the terminal into the main-screen mode and puts it back on drop or panic.
 ///
-/// Open order: install panic hook, raw mode, alternate screen, hide cursor. Restore order:
-/// leave alternate screen, raw mode off, show cursor. Restore runs at most once.
+/// Open order: install panic hook, raw mode, alternate screen, hide cursor, bracketed paste on.
+/// Restore order: bracketed paste off, leave alternate screen, raw mode off, show cursor. Restore
+/// runs at most once.
 pub struct TerminalSession {
     control: Arc<dyn TerminalControl>,
     active: Arc<AtomicBool>,
@@ -81,6 +93,7 @@ impl TerminalSession {
         session.control.enable_raw_mode()?;
         session.control.enter_alternate_screen()?;
         session.control.hide_cursor()?;
+        session.control.enable_bracketed_paste()?;
         Ok(session)
     }
 
@@ -96,12 +109,13 @@ impl Drop for TerminalSession {
     }
 }
 
-/// Runs the three inverse operations once; later calls do nothing. Every step is tried even
+/// Runs the four inverse operations once; later calls do nothing. Every step is tried even
 /// when an earlier one fails, since there is nobody left to tell.
 fn restore(control: &dyn TerminalControl, active: &AtomicBool) {
     if !active.swap(false, Ordering::SeqCst) {
         return;
     }
+    let _ = control.disable_bracketed_paste();
     let _ = control.leave_alternate_screen();
     let _ = control.disable_raw_mode();
     let _ = control.show_cursor();
@@ -162,10 +176,16 @@ mod tests {
         fn show_cursor(&self) -> io::Result<()> {
             self.record("cursor show")
         }
+        fn enable_bracketed_paste(&self) -> io::Result<()> {
+            self.record("paste on")
+        }
+        fn disable_bracketed_paste(&self) -> io::Result<()> {
+            self.record("paste off")
+        }
     }
 
-    const OPEN: [&str; 3] = ["raw on", "alt on", "cursor hide"];
-    const RESTORE: [&str; 3] = ["alt off", "raw off", "cursor show"];
+    const OPEN: [&str; 4] = ["raw on", "alt on", "cursor hide", "paste on"];
+    const RESTORE: [&str; 4] = ["paste off", "alt off", "raw off", "cursor show"];
 
     /// Runs `body` while holding the hook lock and puts the previous panic hook back afterwards.
     fn with_hook_guard<T>(body: impl FnOnce() -> T) -> T {
@@ -179,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn open_runs_raw_mode_alternate_screen_then_hide_cursor() {
+    fn open_runs_raw_mode_alternate_screen_hide_cursor_then_bracketed_paste() {
         with_hook_guard(|| {
             let recorder = Arc::new(Recorder::default());
             let session = TerminalSession::open(recorder.clone()).unwrap();
@@ -241,8 +261,25 @@ mod tests {
             assert_eq!(error.to_string(), "alt on");
             assert_eq!(
                 recorder.calls(),
-                ["raw on", "alt on", "alt off", "raw off", "cursor show"]
+                [
+                    "raw on",
+                    "alt on",
+                    "paste off",
+                    "alt off",
+                    "raw off",
+                    "cursor show"
+                ]
             );
+        });
+    }
+
+    #[test]
+    fn a_failed_bracketed_paste_step_still_restores_what_was_entered() {
+        with_hook_guard(|| {
+            let recorder = Arc::new(Recorder::failing_on("paste on"));
+            let error = TerminalSession::open(recorder.clone()).err().unwrap();
+            assert_eq!(error.to_string(), "paste on");
+            assert_eq!(recorder.calls(), [OPEN, RESTORE].concat());
         });
     }
 }

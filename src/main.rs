@@ -11,7 +11,7 @@ fn main() -> ExitCode {
     let outcome = run_launch(&env, &LaunchDeps::default()).map_err(|error| error.user_message());
     let result = outcome.and_then(|mut launched| {
         // Step 7. The terminal is restored before an error comes back.
-        run_main_screen(&mut launched.app).map_err(terminal_failure)
+        run_main_screen(&mut launched.app, &mut launched.services).map_err(terminal_failure)
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,

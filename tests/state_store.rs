@@ -12,7 +12,9 @@ use std::time::{Duration, UNIX_EPOCH};
 use oxherd::clock::{FixedClock, format_utc_timestamp};
 use oxherd::error::LaunchError;
 use oxherd::launch::{FixedTerminalProbe, LaunchDeps, LaunchEnv, Launched, run_launch};
+use oxherd::store::{self, LoadOutcome};
 use oxherd::ui::{Dismiss, NoticeKind};
+use ratatui::crossterm::event::{Event, KeyCode, KeyModifiers};
 
 use common::{TempEnv, snapshot_dir};
 
@@ -37,6 +39,7 @@ impl Fixture {
             path: Some(env.path_value()),
             home: Some(env.home_value()),
             xdg_state_home: None,
+            launch_dir: None,
         };
         let dir = if cfg!(target_os = "macos") {
             env.home().join("Library/Application Support/oxherd")
@@ -66,7 +69,7 @@ impl Fixture {
     }
 
     fn launch(&self) -> Result<Launched, LaunchError> {
-        run_launch(&self.launch_env, &self.deps())
+        common::serialized(|| run_launch(&self.launch_env, &self.deps()))
     }
 
     fn deps(&self) -> LaunchDeps {
@@ -88,6 +91,14 @@ impl Fixture {
     }
 }
 
+/// The version-2 default of contracts/state-store.md, byte for byte.
+const DEFAULT_TEXT: &str =
+    "{\n  \"version\": 2,\n  \"next_project_id\": 1,\n  \"projects\": []\n}\n";
+
+fn default_state() -> serde_json::Value {
+    serde_json::json!({"version": 2, "next_project_id": 1, "projects": []})
+}
+
 fn parsed(path: &std::path::Path) -> serde_json::Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
@@ -100,14 +111,11 @@ fn first_launch_creates_a_private_directory_and_the_default_state() {
 
     assert_eq!(fixture.mode(&fixture.dir), 0o700);
     assert_eq!(fixture.mode(&fixture.state_file()), 0o600);
-    // No credentials, prompts or tokens: exactly the version (FR-016, US4 scenario 6).
-    assert_eq!(
-        parsed(&fixture.state_file()),
-        serde_json::json!({"version": 1})
-    );
+    // No credentials, prompts or tokens: the version and an empty project list (FR-016).
+    assert_eq!(parsed(&fixture.state_file()), default_state());
     assert_eq!(
         fs::read_to_string(fixture.state_file()).unwrap(),
-        "{\n  \"version\": 1\n}\n"
+        DEFAULT_TEXT
     );
     assert!(launched.app.notices.is_empty());
 }
@@ -189,7 +197,7 @@ fn a_damaged_state_is_preserved_replaced_and_reported_once() {
         assert_eq!(fs::read(&copy).unwrap(), bytes, "{label}: copy bytes");
         assert_eq!(
             parsed(&fixture.state_file()),
-            serde_json::json!({"version": 1}),
+            default_state(),
             "{label}: new state"
         );
         assert_eq!(fixture.mode(&fixture.state_file()), 0o600, "{label}");
@@ -242,10 +250,7 @@ fn a_state_file_that_is_a_directory_is_preserved_as_damaged() {
     let copy = fixture.damaged_path("");
     assert!(copy.is_dir());
     assert_eq!(fs::read(copy.join("inner")).unwrap(), b"x");
-    assert_eq!(
-        parsed(&fixture.state_file()),
-        serde_json::json!({"version": 1})
-    );
+    assert_eq!(parsed(&fixture.state_file()), default_state());
     let notice = &launched.app.notices[0];
     assert_eq!(notice.kind, NoticeKind::DamagedState);
     // The verbatim OS error is the second line.
@@ -295,7 +300,7 @@ fn an_existing_damaged_copy_is_never_overwritten() {
 
 #[test]
 fn a_state_from_a_newer_version_stops_launch_and_is_left_alone() {
-    for bytes in [&b"{\"version\":2}"[..], &b"{\"version\":99,\"x\":1}"[..]] {
+    for bytes in [&b"{\"version\":3}"[..], &b"{\"version\":99,\"x\":1}"[..]] {
         let fixture = Fixture::new();
         fixture.create_dir();
         fs::write(fixture.state_file(), bytes).unwrap();
@@ -306,9 +311,15 @@ fn a_state_from_a_newer_version_stops_launch_and_is_left_alone() {
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found, supported: 1 }
-                    if *path == fixture.state_file() && [2, 99].contains(found)
+                LaunchError::StateFromNewerVersion { path, found, supported: 2 }
+                    if *path == fixture.state_file() && [3, 99].contains(found)
             ),
+            "{err:?}"
+        );
+        assert!(
+            err.user_message()
+                .render()
+                .contains("this build supports 2)"),
             "{err:?}"
         );
         // Bytes and names unchanged: no damaged copy, no temp file. Step 3 may add the lock
@@ -343,10 +354,7 @@ fn a_leftover_temp_file_is_ignored_on_load_and_replaced_by_the_next_write() {
     let launched = fixture.launch_ok();
     assert!(launched.app.notices.is_empty());
     assert!(!temp.exists());
-    assert_eq!(
-        parsed(&fixture.state_file()),
-        serde_json::json!({"version": 1})
-    );
+    assert_eq!(parsed(&fixture.state_file()), default_state());
     assert_eq!(fixture.mode(&fixture.state_file()), 0o600);
 }
 
@@ -371,4 +379,290 @@ fn a_clean_first_launch_leaves_only_the_lock_and_the_state_file() {
     let mut sorted = names.clone();
     sorted.sort();
     assert_eq!(sorted, ["oxherd.lock", "state.json"], "{names:?}");
+}
+
+// ---- version 2 (contracts/state-store.md) ----
+
+#[test]
+fn a_version_1_file_loads_without_notice_and_is_never_rewritten() {
+    for bytes in [
+        &b"{\"version\":1}"[..],
+        &b"{\"version\":1,\"projects\":[1,2]}"[..],
+    ] {
+        let fixture = Fixture::new();
+        fixture.create_dir();
+        fs::write(fixture.state_file(), bytes).unwrap();
+
+        let launched = fixture.launch_ok();
+
+        assert!(launched.app.notices.is_empty(), "{bytes:?}");
+        assert_eq!(fs::read(fixture.state_file()).unwrap(), bytes);
+        assert!(!fixture.damaged_path("").exists(), "{bytes:?}");
+        assert!(!fixture.dir.join("state.json.tmp").exists());
+    }
+}
+
+#[test]
+fn a_valid_version_2_file_with_projects_loads_and_is_not_rewritten() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    let text = common::state_json(
+        3,
+        &[
+            (1, "api", "/home/dev/code/api", true, false),
+            (2, "notes", "/home/dev/notes", false, true),
+        ],
+    );
+    fs::write(fixture.state_file(), &text).unwrap();
+    let modified = fs::metadata(fixture.state_file())
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let launched = fixture.launch_ok();
+
+    assert!(launched.app.notices.is_empty());
+    assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), text);
+    assert_eq!(
+        fs::metadata(fixture.state_file())
+            .unwrap()
+            .modified()
+            .unwrap(),
+        modified
+    );
+    assert!(!fixture.damaged_path("").exists());
+}
+
+#[test]
+fn every_broken_version_2_rule_is_damaged_with_its_exact_reason() {
+    let long_name = "x".repeat(256);
+    let cases: Vec<(&str, String, String)> = vec![
+        (
+            "next_project_id 0",
+            common::state_json(0, &[]),
+            "\"next_project_id\" is 0".to_string(),
+        ),
+        (
+            "id 0",
+            common::state_json(2, &[(0, "api", "/tmp/x/api", true, false)]),
+            "projects[0]: \"id\" is 0".to_string(),
+        ),
+        (
+            "id not below next_project_id",
+            common::state_json(3, &[(5, "api", "/tmp/x/api", true, false)]),
+            "projects[0]: \"id\" 5 is not below \"next_project_id\" 3".to_string(),
+        ),
+        (
+            "duplicate id",
+            common::state_json(
+                3,
+                &[
+                    (1, "api", "/tmp/x/api", true, false),
+                    (1, "web", "/tmp/x/web", true, false),
+                ],
+            ),
+            "projects[1]: \"id\" 1 duplicates projects[0]".to_string(),
+        ),
+        (
+            "relative path",
+            common::state_json(2, &[(1, "api", "rel/api", true, false)]),
+            "projects[0]: \"path\" is not absolute: rel/api".to_string(),
+        ),
+        (
+            "duplicate path by case",
+            common::state_json(
+                3,
+                &[
+                    (1, "api", "/tmp/x/api", true, false),
+                    (2, "API", "/tmp/x/API", true, false),
+                ],
+            ),
+            "projects[1]: \"path\" duplicates projects[0] (/tmp/x/api)".to_string(),
+        ),
+        (
+            "empty name",
+            common::state_json(2, &[(1, "", "/tmp/x/api", true, false)]),
+            "projects[0]: \"name\" is empty".to_string(),
+        ),
+        (
+            "control character in name",
+            common::state_json(2, &[(1, "a\u{0}b", "/tmp/x/api", true, false)]),
+            "projects[0]: \"name\" contains control characters".to_string(),
+        ),
+        (
+            "long name",
+            common::state_json(2, &[(1, &long_name, "/tmp/x/api", true, false)]),
+            "projects[0]: \"name\" is longer than 255 characters".to_string(),
+        ),
+        (
+            "padded name",
+            common::state_json(2, &[(1, " api ", "/tmp/x/api", true, false)]),
+            "projects[0]: \"name\" has surrounding whitespace".to_string(),
+        ),
+    ];
+
+    for (label, text, reason) in cases {
+        let fixture = Fixture::new();
+        fixture.create_dir();
+        fs::write(fixture.state_file(), &text).unwrap();
+
+        let launched = fixture.launch_ok();
+
+        assert_eq!(
+            fs::read_to_string(fixture.damaged_path("")).unwrap(),
+            text,
+            "{label}: the damaged copy holds the original bytes"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.state_file()).unwrap(),
+            DEFAULT_TEXT,
+            "{label}"
+        );
+        let notices = &launched.app.notices;
+        assert_eq!(notices.len(), 1, "{label}: {notices:?}");
+        assert_eq!(notices[0].kind, NoticeKind::DamagedState, "{label}");
+        assert!(
+            notices[0].lines[1..].contains(&reason),
+            "{label}: {:?} should contain {reason:?}",
+            notices[0].lines
+        );
+    }
+}
+
+#[test]
+fn a_version_2_body_that_does_not_deserialize_is_damaged() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    let text = "{\"version\":2,\"next_project_id\":1}";
+    fs::write(fixture.state_file(), text).unwrap();
+    let reason = "missing field `projects`";
+
+    let launched = fixture.launch_ok();
+
+    assert_eq!(fs::read_to_string(fixture.damaged_path("")).unwrap(), text);
+    assert!(
+        launched.app.notices[0].lines[1].starts_with(reason),
+        "{:?}",
+        launched.app.notices[0].lines
+    );
+}
+
+// ---- files written by the project operations ----
+
+/// Asserts that `state.json` in `env` is the file contracts/state-store.md describes: exactly
+/// `expected` (byte for byte), loadable as `Valid`, mode `0600` in a `0700` directory, and no
+/// temp file left behind.
+fn assert_state_on_disk(env: &TempEnv, expected: &str, after: &str) {
+    let dir = common::state_dir(env);
+    let file = dir.join("state.json");
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "state directory mode after {after}"
+    );
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "state.json mode after {after}"
+    );
+    assert!(
+        !dir.join("state.json.tmp").exists(),
+        "temp file left after {after}"
+    );
+    assert_eq!(
+        String::from_utf8(common::read_state(env)).unwrap(),
+        expected,
+        "state.json after {after}"
+    );
+    assert!(
+        matches!(store::load(&file), LoadOutcome::Valid(_)),
+        "state.json is not Valid after {after}"
+    );
+}
+
+fn send(launched: &mut Launched, event: Event) {
+    launched.app.handle_event(&event, &mut launched.services);
+}
+
+/// `a`, the path, `Enter`.
+fn add(launched: &mut Launched, path: &str) {
+    send(launched, common::key('a'));
+    for c in path.chars() {
+        send(launched, common::key(c));
+    }
+    send(launched, common::press(KeyCode::Enter, KeyModifiers::NONE));
+}
+
+#[test]
+fn add_rename_fold_and_remove_each_leave_a_private_valid_file_in_the_exact_format() {
+    let env = TempEnv::new();
+    let api = env.home().join("api");
+    let notes = env.home().join("notes");
+    fs::create_dir_all(&api).unwrap();
+    fs::create_dir_all(&notes).unwrap();
+    let api_path = common::canonical(&api).to_str().unwrap().to_string();
+    let notes_path = common::canonical(&notes).to_str().unwrap().to_string();
+    let mut launched = common::launch_in_process(&env, &env.home());
+
+    add(&mut launched, &api_path);
+    add(&mut launched, &notes_path);
+    assert_state_on_disk(
+        &env,
+        &common::state_json(
+            3,
+            &[
+                (1, "api", &api_path, false, false),
+                (2, "notes", &notes_path, false, false),
+            ],
+        ),
+        "add",
+    );
+
+    send(&mut launched, common::key('f'));
+    assert_state_on_disk(
+        &env,
+        &common::state_json(
+            3,
+            &[
+                (1, "api", &api_path, false, false),
+                (2, "notes", &notes_path, false, true),
+            ],
+        ),
+        "fold",
+    );
+
+    send(&mut launched, common::key('r'));
+    // The input is pre-filled with "notes".
+    for _ in 0.."notes".len() {
+        send(
+            &mut launched,
+            common::press(KeyCode::Backspace, KeyModifiers::NONE),
+        );
+    }
+    for c in "memo".chars() {
+        send(&mut launched, common::key(c));
+    }
+    send(
+        &mut launched,
+        common::press(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    assert_state_on_disk(
+        &env,
+        &common::state_json(
+            3,
+            &[
+                (1, "api", &api_path, false, false),
+                (2, "memo", &notes_path, false, true),
+            ],
+        ),
+        "rename",
+    );
+
+    send(&mut launched, common::key('X'));
+    send(&mut launched, common::key('y'));
+    assert_state_on_disk(
+        &env,
+        &common::state_json(3, &[(1, "api", &api_path, false, false)]),
+        "remove",
+    );
 }

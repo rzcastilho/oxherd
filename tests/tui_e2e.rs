@@ -62,7 +62,7 @@ const SCREEN_60X8_ANTIGRAVITY_MISSING: [&str; 8] = [
     "",
     "Antigravity (antigravity) not found: sessions using",
     "Antigravity cannot be created; install it and restart oxherd",
-    "q Quit",
+    "a Add project  q Quit",
 ];
 
 #[test]
@@ -172,7 +172,10 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
         screen.iter().any(|line| line.contains(&parse_error)),
         "{screen:?}"
     );
-    assert_eq!(screen.last().map(String::as_str), Some("q Quit"));
+    assert_eq!(
+        screen.last().map(String::as_str),
+        Some("a Add project  q Quit")
+    );
 
     // An ordinary key removes the notice; the rest of the screen stays.
     server.send_keys(SESSION, &["x"]);
@@ -215,7 +218,7 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
 }
 
 #[test]
-fn the_state_file_exists_with_version_1_before_quitting() {
+fn the_state_file_exists_with_version_2_before_quitting() {
     let env = env_with_both_tools();
     let server = TmuxTestServer::new(&env);
     start_oxherd(&env, &server, 40, 7);
@@ -224,7 +227,10 @@ fn the_state_file_exists_with_version_1_before_quitting() {
     let state = std::fs::read(state_dir(&env).join("state.json")).unwrap();
 
     let value: serde_json::Value = serde_json::from_slice(&state).unwrap();
-    assert_eq!(value, serde_json::json!({"version": 1}));
+    assert_eq!(
+        value,
+        serde_json::json!({"version": 2, "next_project_id": 1, "projects": []})
+    );
     assert!(!exit_file(&env).exists());
 }
 
@@ -309,5 +315,74 @@ fn the_running_manager_holds_no_listening_or_network_socket() {
     assert!(
         held.iter().all(|inode| !listening.contains(inode)),
         "listening unix sockets: {held:?} vs {listening:?}"
+    );
+}
+
+// ---- projects (US1) ----
+
+/// The 110×8 empty main screen: the hint is centered in the 7 list rows (row 3, column 44).
+const SCREEN_110X8_EMPTY: [&str; 8] = [
+    "",
+    "",
+    "",
+    "                                            Add a project to begin",
+    "",
+    "",
+    "",
+    "a Add project  q Quit",
+];
+
+const SUMMARY_BROWSE: &str = "a Add project  ↑↓ Select  f Fold  r Rename  X Remove  q Quit";
+
+const API_HEADER: &str =
+    "▾ api  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session";
+const NOTES_HEADER: &str = "▾ notes  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no isolation  no sessions · n New session";
+
+/// A 110×8 main screen with the project headers (the first row first) and the Browse summary.
+fn browse_screen(headers: &[String]) -> Vec<&str> {
+    let mut lines: Vec<&str> = headers.iter().map(String::as_str).collect();
+    lines.resize(7, "");
+    lines.push(SUMMARY_BROWSE);
+    lines
+}
+
+#[test]
+fn projects_added_by_typing_and_by_paste_survive_a_restart() {
+    let env = env_with_both_tools();
+    let api = env.home().join("code/api");
+    let notes = env.home().join("code/notes");
+    std::fs::create_dir_all(&api).unwrap();
+    std::fs::create_dir_all(&notes).unwrap();
+    common::git_init(&api);
+    let server = TmuxTestServer::new(&env);
+    start_oxherd(&env, &server, 110, 8);
+    wait_for_screen(&server, "the 110x8 empty main screen", &SCREEN_110X8_EMPTY);
+
+    // Typed: `a`, the path, Enter.
+    server.send_keys(SESSION, &["a"]);
+    server.send_keys(SESSION, &["-l", "~/code/api"]);
+    server.send_keys(SESSION, &["Enter"]);
+    let first = [format!("> {API_HEADER}")];
+    wait_for_screen(&server, "the api header", &browse_screen(&first));
+
+    // Pasted: `a`, the path through a tmux buffer and a bracketed paste, Enter.
+    server.send_keys(SESSION, &["a"]);
+    server.tmux(&["set-buffer", "-b", "oxherd-path", "~/code/notes"]);
+    server.tmux(&["paste-buffer", "-p", "-b", "oxherd-path", "-t", SESSION]);
+    server.send_keys(SESSION, &["Enter"]);
+    let both = [format!("  {API_HEADER}"), format!("> {NOTES_HEADER}")];
+    wait_for_screen(&server, "both headers in order", &browse_screen(&both));
+
+    // Quit, start again on the same state: both headers come back, the first selected.
+    server.send_keys(SESSION, &["q"]);
+    assert_eq!(wait_for_exit_file(&env).trim(), "exit=0");
+    server.tmux(&["kill-session", "-t", SESSION]);
+    std::fs::remove_file(exit_file(&env)).unwrap();
+    start_oxherd(&env, &server, 110, 8);
+    let again = [format!("> {API_HEADER}"), format!("  {NOTES_HEADER}")];
+    wait_for_screen(
+        &server,
+        "both headers after a restart",
+        &browse_screen(&again),
     );
 }

@@ -3,18 +3,41 @@
 #![allow(dead_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fmt::Debug;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use oxherd::launch::{FixedTerminalProbe, LaunchDeps, LaunchEnv, Launched, run_launch};
+use oxherd::platform::{Os, state_dir_for};
+use oxherd::projects::ProjectId;
+use oxherd::session_counts::{SessionCounts, StatusCounts};
+use oxherd::ui::render::render;
+use oxherd::ui::{App, Services};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::text::Span;
+use serde::Serialize;
 use tempfile::TempDir;
+
+/// Held while a script is written and while a process is spawned. A child forked in one test
+/// thread inherits the descriptors another thread has open for writing, and running a script
+/// that is still open for writing fails with "Text file busy"; the lock keeps the two apart.
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Runs `action` with [`SPAWN_LOCK`] held.
+pub fn serialized<T>(action: impl FnOnce() -> T) -> T {
+    let _held = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    action()
+}
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const LIVENESS_DEADLINE: Duration = Duration::from_secs(10);
@@ -77,8 +100,10 @@ impl TempEnv {
     /// Writes `body` as an executable-or-not script named `name` in `bin/`.
     pub fn write_script(&self, name: &str, body: &str, mode: u32) -> PathBuf {
         let path = self.bin().join(name);
-        fs::write(&path, body).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        serialized(|| {
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        });
         path
     }
 
@@ -339,6 +364,128 @@ pub fn wait_until_observed<T: Debug>(
     }
 }
 
+// ---- project helpers that need no new library type ----
+
+/// `fs::canonicalize` of `path`; expected paths are built from this, never from a literal.
+pub fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap()
+}
+
+/// Runs git on `dir` with the host configuration switched off.
+fn git(dir: &Path, args: &[&str]) {
+    let output = serialized(|| {
+        Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .output()
+    })
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// `git init` in `dir` followed by an empty initial commit.
+pub fn git_init(dir: &Path) {
+    git(dir, &["init", "-q"]);
+    git(dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+}
+
+/// A new linked worktree of `repo` at `dir`, on a new branch named after `dir`.
+pub fn git_worktree_add(repo: &Path, dir: &Path) {
+    let branch = format!("wt-{}", dir.file_name().unwrap().to_string_lossy());
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            &branch,
+            dir.to_str().unwrap(),
+        ],
+    );
+}
+
+#[derive(Serialize)]
+struct StateFile<'a> {
+    version: u32,
+    next_project_id: u64,
+    projects: Vec<StateProject<'a>>,
+}
+
+#[derive(Serialize)]
+struct StateProject<'a> {
+    id: u64,
+    name: &'a str,
+    path: &'a str,
+    repository: bool,
+    folded: bool,
+}
+
+/// A version-2 `state.json` in the format of contracts/state-store.md: pretty, trailing newline.
+/// Each project is `(id, name, path, repository, folded)`.
+pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
+    let file = StateFile {
+        version: 2,
+        next_project_id,
+        projects: projects
+            .iter()
+            .map(|&(id, name, path, repository, folded)| StateProject {
+                id,
+                name,
+                path,
+                repository,
+                folded,
+            })
+            .collect(),
+    };
+    let mut text = serde_json::to_string_pretty(&file).unwrap();
+    text.push('\n');
+    text
+}
+
+/// The state directory the binary resolves for `env`; the launch environment sets no `XDG_STATE_HOME`.
+pub fn state_dir(env: &TempEnv) -> PathBuf {
+    let launch_env = LaunchEnv {
+        path: Some(env.path_value()),
+        home: Some(env.home_value()),
+        xdg_state_home: None,
+        launch_dir: None,
+    };
+    state_dir_for(Os::current(), &launch_env).unwrap()
+}
+
+/// Creates the state directory (mode `0700`) and writes `text` as `state.json` (mode `0600`).
+pub fn seed_state(env: &TempEnv, text: &str) {
+    let dir = state_dir(env);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let file = dir.join("state.json");
+    fs::write(&file, text).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// The bytes of `state.json`.
+pub fn read_state(env: &TempEnv) -> Vec<u8> {
+    fs::read(state_dir(env).join("state.json")).unwrap()
+}
+
 // ---- main screen helpers shared by `tui_e2e` and `budgets` ----
 
 /// Pane name used by the throwaway server.
@@ -352,7 +499,7 @@ pub const SCREEN_40X7: [&str; 7] = [
     "",
     "",
     "",
-    "q Quit",
+    "a Add project  q Quit",
 ];
 
 /// The same screen at width 50: the hint starts at column `floor((50 - 22) / 2)` = 14.
@@ -363,7 +510,7 @@ pub const SCREEN_50X7: [&str; 7] = [
     "",
     "",
     "",
-    "q Quit",
+    "a Add project  q Quit",
 ];
 
 /// Environment with the real `tmux` plus fake `claude` and `antigravity` on `PATH`.
@@ -427,4 +574,119 @@ pub fn wait_for_exit_file(env: &TempEnv) -> String {
         |content| content.as_deref().is_some_and(|text| !text.is_empty()),
     );
     fs::read_to_string(&path).unwrap()
+}
+
+// ---- in-process launches and main-screen helpers ----
+
+/// The launch environment of `env`, with `launch_dir` as the directory relative paths resolve
+/// against.
+pub fn launch_env(env: &TempEnv, launch_dir: &Path) -> LaunchEnv {
+    LaunchEnv {
+        path: Some(env.path_value()),
+        home: Some(env.home_value()),
+        xdg_state_home: None,
+        launch_dir: Some(launch_dir.to_path_buf()),
+    }
+}
+
+/// Writes `name` into `bin/` unless it is already there, so a restart does not rewrite a script
+/// the launch is about to run.
+fn ensure_script(env: &TempEnv, name: &str, write: impl FnOnce()) {
+    if !env.bin().join(name).exists() {
+        write();
+    }
+}
+
+/// `run_launch` in this process: an interactive terminal probe, a fake tmux that answers the
+/// version probe, and fake agent tools, so no notice is raised besides the ones a test causes.
+pub fn launch_in_process(env: &TempEnv, launch_dir: &Path) -> Launched {
+    ensure_script(env, "tmux", || {
+        env.fake_tmux_ok();
+    });
+    ensure_script(env, "claude", || {
+        env.fake_tool("claude");
+    });
+    ensure_script(env, "antigravity", || {
+        env.fake_tool("antigravity");
+    });
+    let deps = LaunchDeps {
+        terminal: Box::new(FixedTerminalProbe::INTERACTIVE),
+        ..LaunchDeps::default()
+    };
+    serialized(|| run_launch(&launch_env(env, launch_dir), &deps)).unwrap()
+}
+
+/// Drops the instance guard of `launched` and launches again on the same environment and launch
+/// directory, as quitting and starting oxherd again would.
+pub fn restart(env: &TempEnv, launched: Launched) -> Launched {
+    let launch_dir = launched.services.paths.launch_dir.clone().unwrap();
+    drop(launched);
+    launch_in_process(env, &launch_dir)
+}
+
+/// Session counts from a table; a project that is not in it has no sessions.
+#[derive(Debug, Clone, Default)]
+pub struct FakeCounts(pub HashMap<ProjectId, StatusCounts>);
+
+impl SessionCounts for FakeCounts {
+    fn counts(&self, project: ProjectId) -> StatusCounts {
+        self.0.get(&project).copied().unwrap_or_default()
+    }
+}
+
+/// A key press of the character `c`, without modifiers.
+pub fn key(c: char) -> Event {
+    press(KeyCode::Char(c), KeyModifiers::NONE)
+}
+
+/// A key press of `code` with `modifiers`.
+pub fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
+    Event::Key(KeyEvent::new(code, modifiers))
+}
+
+/// Types `text` one character at a time.
+pub fn type_text(app: &mut App, services: &mut Services, text: &str) {
+    for c in text.chars() {
+        app.handle_event(&key(c), services);
+    }
+}
+
+/// Delivers `text` as one bracketed-paste event.
+pub fn paste(app: &mut App, services: &mut Services, text: &str) {
+    app.handle_event(&Event::Paste(text.to_string()), services);
+}
+
+/// The screen of `app` at `width`×`height` as plain text, one string per row, padded to the width.
+pub fn render_lines(app: &mut App, services: &Services, width: u16, height: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| render(frame, app, services)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let mut rows = Vec::new();
+    for y in 0..height {
+        let mut row = String::new();
+        let mut skip = 0;
+        for x in 0..width {
+            if skip > 0 {
+                // The cell after a wide character belongs to it.
+                skip -= 1;
+                continue;
+            }
+            let symbol = buffer[(x, y)].symbol();
+            skip = Span::raw(symbol).width().saturating_sub(1);
+            row.push_str(symbol);
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// Expected rows padded with blanks to `width`, as the buffer holds them.
+pub fn screen(width: usize, lines: &[&str]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| {
+            let missing = width.saturating_sub(Span::raw(*line).width());
+            format!("{line}{}", " ".repeat(missing))
+        })
+        .collect()
 }

@@ -3,6 +3,8 @@
 use std::ffi::OsString;
 use std::fmt::Debug;
 use std::io::{self, IsTerminal};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::adapters::{self, AgentTool, SUPPORTED_TOOLS, ToolPresence};
@@ -10,9 +12,13 @@ use crate::clock::{Clock, SystemClock};
 use crate::error::LaunchError;
 use crate::platform::{self, Os};
 use crate::process::{ProcessRunner, StdProcessRunner};
+use crate::projects::ProjectList;
+use crate::projects::path::PathContext;
+use crate::projects::probe::{DirProbe, StdDirProbe};
+use crate::session_counts::NoSessions;
 use crate::session_host::{self, SessionHost, SessionHostStatus};
-use crate::store::{self, InstanceGuard, StateLocation};
-use crate::ui::{App, Notice};
+use crate::store::{self, FileSink, InstanceGuard, SavedState, StateLocation, StateSink};
+use crate::ui::{App, Notice, Services};
 
 /// Snapshot of the process environment, captured once in `main` and passed down.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -23,15 +29,32 @@ pub struct LaunchEnv {
     pub home: Option<OsString>,
     /// `XDG_STATE_HOME`; Linux only, used when non-empty and absolute.
     pub xdg_state_home: Option<OsString>,
+    /// The directory the process started in; relative project paths resolve against it (P-19).
+    pub launch_dir: Option<PathBuf>,
 }
 
 impl LaunchEnv {
-    /// Read `PATH`, `HOME` and `XDG_STATE_HOME`, and nothing else. Only `main` calls this (R-01).
+    /// Read `PATH`, `HOME`, `XDG_STATE_HOME` and the working directory, and nothing else. Only
+    /// `main` calls this (R-01).
     pub fn from_process() -> Self {
         Self {
             path: std::env::var_os("PATH"),
             home: std::env::var_os("HOME"),
             xdg_state_home: std::env::var_os("XDG_STATE_HOME"),
+            launch_dir: std::env::current_dir().ok(),
+        }
+    }
+
+    /// Where `~` and relative paths of the add input resolve to: `HOME` only when it is absolute
+    /// (an empty value is not).
+    pub fn path_context(&self) -> PathContext {
+        PathContext {
+            home: self
+                .home
+                .as_ref()
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute()),
+            launch_dir: self.launch_dir.clone(),
         }
     }
 }
@@ -93,6 +116,15 @@ pub struct LaunchDeps {
     pub tools: &'static [&'static dyn AgentTool],
     /// Names damaged copies of saved state.
     pub clock: Box<dyn Clock>,
+    /// Read-only directory checks, shared by the main screen's add input.
+    pub dirs: Arc<dyn DirProbe>,
+    /// Builds the sink the main screen writes the project list through.
+    pub sink: fn(&StateLocation) -> Box<dyn StateSink>,
+}
+
+/// The production sink: `state.json` in the state directory.
+fn file_sink(location: &StateLocation) -> Box<dyn StateSink> {
+    Box::new(FileSink::new(location.clone()))
 }
 
 impl Default for LaunchDeps {
@@ -103,6 +135,8 @@ impl Default for LaunchDeps {
             probe_timeout: session_host::PROBE_TIMEOUT,
             tools: SUPPORTED_TOOLS,
             clock: Box::new(SystemClock),
+            dirs: Arc::new(StdDirProbe),
+            sink: file_sink,
         }
     }
 }
@@ -116,13 +150,14 @@ pub struct EnvironmentReport {
 
 /// What a successful launch hands to the caller: the state location, the instance guard (held
 /// until the value is dropped, so the caller keeps this for the whole run), what the environment
-/// check found, and the main screen to run.
+/// check found, the main screen to run, and the collaborators it acts through.
 #[derive(Debug)]
 pub struct Launched {
     pub location: StateLocation,
     pub guard: InstanceGuard,
     pub environment: EnvironmentReport,
     pub app: App,
+    pub services: Services,
 }
 
 /// Run the launch steps in order and stop at the first failure (FR-006):
@@ -132,10 +167,12 @@ pub struct Launched {
 /// 3. acquire the instance guard
 /// 4. require an interactive terminal
 /// 5. load or create saved state
+///    5a. re-check each project's repository flag, and save once if any changed
 /// 6. detect agent tools
 /// 7. open the main screen
 ///
-/// Step 7 is the caller running [`crate::ui::run_main_screen`] on the returned `App`.
+/// Step 7 is the caller running [`crate::ui::run_main_screen`] on the returned `App` and
+/// `Services`.
 pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, LaunchError> {
     // Step 1: first, so that a missing session host leaves the disk untouched.
     let session_host =
@@ -166,6 +203,24 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
     // Step 5: after the terminal check, so that a launch that stops there never reads saved state.
     let loaded = store::load_or_create(&location, deps.clock.as_ref())?;
 
+    // Step 5a: a directory may have become (or stopped being) a repository since the last run.
+    // A failed save never fails the launch: the new flags are used for this run only.
+    let mut sink = (deps.sink)(&location);
+    let (projects, changed) =
+        ProjectList::from(&loaded.state).with_rechecked_flags(deps.dirs.as_ref());
+    let recheck_notice = if changed {
+        match sink.save(&SavedState::from(&projects)) {
+            Ok(()) => None,
+            // The new file is in place but the directory flush failed.
+            Err(error) if error.committed => {
+                Some(Notice::save_unconfirmed(&location, &error.source))
+            }
+            Err(error) => Some(Notice::recheck_save_failed(&location, &error.source)),
+        }
+    } else {
+        None
+    };
+
     // Step 6: a missing tool is a notice on the main screen, not a failure.
     let tools = adapters::detect(deps.tools, env.path.as_deref());
 
@@ -174,9 +229,17 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         .damaged
         .iter()
         .map(Notice::damaged_state)
+        .chain(recheck_notice)
         .chain(Notice::missing_tools(&tools))
         .collect();
-    let app = App::new(notices);
+    let app = App::with_projects(notices, projects);
+    let services = Services {
+        sink,
+        counts: Box::new(NoSessions),
+        dirs: Box::new(Arc::clone(&deps.dirs)),
+        paths: env.path_context(),
+        location: location.clone(),
+    };
     Ok(Launched {
         location,
         guard,
@@ -185,6 +248,7 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
             tools,
         },
         app,
+        services,
     })
 }
 
@@ -219,6 +283,7 @@ mod tests {
                 path: Some(bin.into_os_string()),
                 home: Some(tmp.path().join("home").into_os_string()),
                 xdg_state_home: None,
+                launch_dir: None,
             };
             fs::create_dir(tmp.path().join("home")).unwrap();
             Self { tmp, env }
@@ -381,11 +446,76 @@ mod tests {
     }
 
     #[test]
-    fn from_process_reads_only_the_three_variables() {
+    fn from_process_reads_only_the_three_variables_and_the_working_directory() {
         let env = LaunchEnv::from_process();
         assert_eq!(env.path, std::env::var_os("PATH"));
         assert_eq!(env.home, std::env::var_os("HOME"));
         assert_eq!(env.xdg_state_home, std::env::var_os("XDG_STATE_HOME"));
+        assert_eq!(env.launch_dir, std::env::current_dir().ok());
+    }
+
+    // ---- projects ----
+
+    #[test]
+    fn the_launch_directory_is_carried_to_the_services() {
+        let machine = both_tools();
+        let env = LaunchEnv {
+            launch_dir: Some(PathBuf::from("/work/here")),
+            ..machine.env.clone()
+        };
+        let launched = run_launch(&env, &interactive()).unwrap();
+        assert_eq!(
+            launched.services.paths.launch_dir,
+            Some(PathBuf::from("/work/here"))
+        );
+        assert_eq!(launched.services.location, launched.location);
+    }
+
+    #[test]
+    fn home_is_a_path_context_only_when_absolute() {
+        let env = |home: Option<&str>| LaunchEnv {
+            home: home.map(Into::into),
+            ..LaunchEnv::default()
+        };
+        assert_eq!(
+            env(Some("/home/u")).path_context().home,
+            Some(PathBuf::from("/home/u"))
+        );
+        assert_eq!(env(Some("relative/home")).path_context().home, None);
+        assert_eq!(env(Some("")).path_context().home, None);
+        assert_eq!(env(None).path_context().home, None);
+    }
+
+    #[test]
+    fn two_saved_projects_start_with_the_first_selected() {
+        let machine = both_tools();
+        write_state(
+            &machine,
+            br#"{"version":2,"next_project_id":3,"projects":[
+                {"id":1,"name":"api","path":"/home/dev/code/api","repository":true,"folded":false},
+                {"id":2,"name":"notes","path":"/home/dev/notes","repository":false,"folded":true}]}"#,
+        );
+
+        let launched = run_launch(&machine.env, &interactive()).unwrap();
+
+        let names: Vec<_> = launched
+            .app
+            .projects
+            .projects
+            .iter()
+            .map(|project| project.name.as_str())
+            .collect();
+        assert_eq!(names, ["api", "notes"]);
+        assert_eq!(launched.app.projects.next_id, 3);
+        assert_eq!(launched.app.selected, Some(0));
+    }
+
+    #[test]
+    fn no_saved_projects_start_with_nothing_selected() {
+        let machine = both_tools();
+        let launched = run_launch(&machine.env, &interactive()).unwrap();
+        assert!(launched.app.projects.projects.is_empty());
+        assert_eq!(launched.app.selected, None);
     }
 
     // ---- steps 1 and 6 ----
@@ -531,12 +661,217 @@ mod tests {
         fs::write(machine.state_dir().join("state.json"), bytes).unwrap();
     }
 
+    // ---- step 5a: the repository re-check ----
+
+    use crate::store::SaveError;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        /// Every state saved through `RecordingSink` on this thread.
+        static SAVED: RefCell<Vec<crate::store::SavedState>> = const { RefCell::new(Vec::new()) };
+        /// `Some(committed)` makes every save fail that way.
+        static FAILURE: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct RecordingSink;
+
+    impl StateSink for RecordingSink {
+        fn save(&mut self, state: &crate::store::SavedState) -> Result<(), SaveError> {
+            SAVED.with(|saved| saved.borrow_mut().push(state.clone()));
+            match FAILURE.with(Cell::get) {
+                None => Ok(()),
+                Some(committed) => Err(SaveError {
+                    committed,
+                    source: io::Error::other("Disk full\nsecond line"),
+                }),
+            }
+        }
+    }
+
+    fn recording_sink(_: &StateLocation) -> Box<dyn StateSink> {
+        SAVED.with(|saved| saved.borrow_mut().clear());
+        Box::new(RecordingSink)
+    }
+
+    fn recording_deps(failure: Option<bool>) -> LaunchDeps {
+        FAILURE.with(|cell| cell.set(failure));
+        LaunchDeps {
+            sink: recording_sink,
+            ..interactive()
+        }
+    }
+
+    fn saves() -> Vec<crate::store::SavedState> {
+        SAVED.with(|saved| saved.borrow().clone())
+    }
+
+    /// Writes a state with one project per `(directory, stored flag)`, directories under `home/`.
+    fn state_with_projects(machine: &Machine, entries: &[(&str, bool)]) -> Vec<std::path::PathBuf> {
+        let paths: Vec<_> = entries
+            .iter()
+            .map(|(name, _)| machine.home().join(name))
+            .collect();
+        let projects: Vec<String> = entries
+            .iter()
+            .zip(&paths)
+            .enumerate()
+            .map(|(index, ((name, flag), path))| {
+                format!(
+                    r#"{{"id":{},"name":"{name}","path":"{}","repository":{flag},"folded":false}}"#,
+                    index + 1,
+                    path.display()
+                )
+            })
+            .collect();
+        let state = format!(
+            r#"{{"version":2,"next_project_id":{},"projects":[{}]}}"#,
+            entries.len() + 1,
+            projects.join(",")
+        );
+        write_state(machine, state.as_bytes());
+        paths
+    }
+
+    fn flags(launched: &Launched) -> Vec<bool> {
+        launched
+            .app
+            .projects
+            .projects
+            .iter()
+            .map(|project| project.repository)
+            .collect()
+    }
+
+    #[test]
+    fn a_recheck_with_no_change_writes_nothing() {
+        let machine = both_tools();
+        let paths = state_with_projects(&machine, &[("plain", false), ("repo", true)]);
+        fs::create_dir(&paths[0]).unwrap();
+        fs::create_dir_all(paths[1].join(".git")).unwrap();
+
+        let launched = run_launch(&machine.env, &recording_deps(None)).unwrap();
+
+        assert!(saves().is_empty());
+        assert_eq!(flags(&launched), [false, true]);
+        assert!(launched.app.notices.is_empty());
+    }
+
+    #[test]
+    fn one_changed_flag_is_saved_once_with_the_whole_state() {
+        let machine = both_tools();
+        let paths = state_with_projects(&machine, &[("plain", false), ("repo", false)]);
+        fs::create_dir(&paths[0]).unwrap();
+        fs::create_dir_all(paths[1].join(".git")).unwrap();
+
+        let launched = run_launch(&machine.env, &recording_deps(None)).unwrap();
+
+        assert_eq!(flags(&launched), [false, true]);
+        assert_eq!(
+            saves(),
+            [crate::store::SavedState::from(&launched.app.projects)]
+        );
+        assert_eq!(saves()[0].projects.len(), 2);
+        assert!(launched.app.notices.is_empty());
+    }
+
+    #[test]
+    fn two_changed_flags_are_still_one_write() {
+        let machine = both_tools();
+        let paths = state_with_projects(&machine, &[("a", false), ("b", true)]);
+        fs::create_dir_all(paths[0].join(".git")).unwrap();
+        fs::create_dir(&paths[1]).unwrap();
+
+        let launched = run_launch(&machine.env, &recording_deps(None)).unwrap();
+
+        assert_eq!(flags(&launched), [true, false]);
+        assert_eq!(saves().len(), 1);
+    }
+
+    #[test]
+    fn a_missing_project_directory_keeps_its_flag_and_writes_nothing() {
+        let machine = both_tools();
+        state_with_projects(&machine, &[("gone", true)]);
+
+        let launched = run_launch(&machine.env, &recording_deps(None)).unwrap();
+
+        assert_eq!(flags(&launched), [true]);
+        assert!(saves().is_empty());
+    }
+
+    #[test]
+    fn a_failed_recheck_save_keeps_the_new_flags_and_queues_the_notice() {
+        let machine = both_tools();
+        let paths = state_with_projects(&machine, &[("repo", false)]);
+        fs::create_dir_all(paths[0].join(".git")).unwrap();
+
+        let launched = run_launch(&machine.env, &recording_deps(Some(false))).unwrap();
+
+        assert_eq!(flags(&launched), [true]);
+        let notices: Vec<_> = launched
+            .app
+            .notices
+            .iter()
+            .filter(|notice| notice.kind == NoticeKind::StateWrite)
+            .collect();
+        assert_eq!(notices.len(), 1);
+        let state_file = launched.location.state_file.display();
+        let dir = launched.location.dir.display();
+        assert_eq!(
+            notices[0].lines,
+            [
+                format!(
+                    "Could not save updated repository flags to {state_file}. Saved state was left unchanged; the updated flags are used for this run only. Free disk space or fix permissions on {dir}, then restart oxherd."
+                ),
+                "Disk full".to_string(),
+                "second line".to_string(),
+            ]
+        );
+        assert_eq!(notices[0].dismiss, crate::ui::Dismiss::OnNextNonQuitKey);
+    }
+
+    #[test]
+    fn an_unconfirmed_recheck_save_says_so_instead() {
+        let machine = both_tools();
+        let paths = state_with_projects(&machine, &[("repo", false)]);
+        fs::create_dir_all(paths[0].join(".git")).unwrap();
+
+        let launched = run_launch(&machine.env, &recording_deps(Some(true))).unwrap();
+
+        assert_eq!(flags(&launched), [true]);
+        assert_eq!(launched.app.notices.len(), 1);
+        assert!(
+            launched.app.notices[0].lines[0].contains("the save could not be confirmed on disk")
+        );
+    }
+
+    #[test]
+    fn the_recheck_and_the_main_screen_share_one_sink() {
+        let machine = both_tools();
+        let paths = state_with_projects(&machine, &[("repo", false)]);
+        fs::create_dir_all(paths[0].join(".git")).unwrap();
+        let mut launched = run_launch(&machine.env, &recording_deps(None)).unwrap();
+        assert_eq!(saves().len(), 1);
+
+        // The services' sink is the recording sink too: the next save lands after the first.
+        launched
+            .services
+            .sink
+            .save(&crate::store::SavedState::default())
+            .unwrap();
+
+        assert_eq!(saves().len(), 2);
+    }
+
     #[test]
     fn a_first_launch_creates_the_default_state() {
         let machine = both_tools();
         let launched = run_launch(&machine.env, &interactive()).unwrap();
         let state = fs::read_to_string(launched.location.state_file).unwrap();
-        assert_eq!(state, "{\n  \"version\": 1\n}\n");
+        assert_eq!(
+            state,
+            "{\n  \"version\": 2,\n  \"next_project_id\": 1,\n  \"projects\": []\n}\n"
+        );
     }
 
     #[test]
@@ -562,7 +897,7 @@ mod tests {
     #[test]
     fn a_state_from_a_newer_version_stops_launch_at_step_5() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":2}");
+        write_state(&machine, b"{\"version\":3}");
 
         let err = run_launch(&machine.env, &interactive()).unwrap_err();
 
@@ -570,8 +905,8 @@ mod tests {
             matches!(
                 err,
                 LaunchError::StateFromNewerVersion {
-                    found: 2,
-                    supported: 1,
+                    found: 3,
+                    supported: 2,
                     ..
                 }
             ),
@@ -644,7 +979,13 @@ mod tests {
 
         // The first screen shows both notices; `x` dismisses the damaged one; `q` ends the run.
         let mut events = VecDeque::from([press(KeyCode::Char('x')), press(KeyCode::Char('q'))]);
-        run(&mut launched.app, &mut events, &mut terminal).unwrap();
+        run(
+            &mut launched.app,
+            &mut launched.services,
+            &mut events,
+            &mut terminal,
+        )
+        .unwrap();
 
         assert!(launched.app.should_quit);
         assert_eq!(launched.app.notices.len(), 1);
@@ -660,7 +1001,7 @@ mod tests {
             row(""),
             row("Antigravity (antigravity) not found: sessions using"),
             row("Antigravity cannot be created; install it and restart oxherd"),
-            row("q Quit"),
+            row("a Add project  q Quit"),
         ]);
         // A relaunch after the guard is released sees the replacement state: no notice.
         drop(launched);

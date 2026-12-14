@@ -6,6 +6,13 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Quit,
+    AddProject,
+    SelectUp,
+    SelectDown,
+    Fold,
+    Rename,
+    Remove,
+    NewSession,
 }
 
 impl Action {
@@ -13,8 +20,27 @@ impl Action {
     fn label(self) -> &'static str {
         match self {
             Self::Quit => "Quit",
+            Self::AddProject => "Add project",
+            Self::SelectUp | Self::SelectDown => "Select",
+            Self::Fold => "Fold",
+            Self::Rename => "Rename",
+            Self::Remove => "Remove",
+            Self::NewSession => "New session",
         }
     }
+}
+
+/// Which key summary the bottom row shows (contracts/main-screen.md "Key summary").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryState {
+    /// Browsing with no projects registered.
+    BrowseEmpty,
+    /// Browsing with at least one project.
+    Browse,
+    /// A text input is open (add or rename).
+    Input,
+    /// Waiting for the answer to the remove confirmation.
+    ConfirmRemove,
 }
 
 /// A key and the modifiers held with it.
@@ -46,26 +72,74 @@ pub struct KeyBindings {
 
 impl Default for KeyBindings {
     fn default() -> Self {
+        let plain = |code| KeyChord {
+            code,
+            modifiers: KeyModifiers::NONE,
+        };
+        // Terminals differ in whether an upper-case letter arrives with Shift, so `X` has both.
+        let shifted_x = KeyChord {
+            code: KeyCode::Char('X'),
+            modifiers: KeyModifiers::SHIFT,
+        };
         Self {
-            entries: vec![(
-                KeyChord {
-                    code: KeyCode::Char('q'),
-                    modifiers: KeyModifiers::NONE,
-                },
-                Action::Quit,
-            )],
+            entries: vec![
+                (plain(KeyCode::Char('a')), Action::AddProject),
+                (plain(KeyCode::Up), Action::SelectUp),
+                (plain(KeyCode::Char('k')), Action::SelectUp),
+                (plain(KeyCode::Down), Action::SelectDown),
+                (plain(KeyCode::Char('j')), Action::SelectDown),
+                (plain(KeyCode::Char('f')), Action::Fold),
+                (plain(KeyCode::Char('r')), Action::Rename),
+                (plain(KeyCode::Char('X')), Action::Remove),
+                (shifted_x, Action::Remove),
+                (plain(KeyCode::Char('n')), Action::NewSession),
+                (plain(KeyCode::Char('q')), Action::Quit),
+            ],
         }
     }
 }
 
 impl KeyBindings {
-    /// `<key> <label>` pairs separated by two spaces, e.g. `q Quit`.
-    pub fn summary(&self) -> String {
+    /// The key summary of a state: `<key> <label>` pairs separated by two spaces.
+    pub fn summary_for(&self, state: SummaryState) -> String {
+        match state {
+            SummaryState::BrowseEmpty => {
+                format!(
+                    "{}  {}",
+                    self.pair(Action::AddProject),
+                    self.pair(Action::Quit)
+                )
+            }
+            SummaryState::Browse => format!(
+                "{}  ↑↓ {}  {}  {}  {}  {}",
+                self.pair(Action::AddProject),
+                Action::SelectUp.label(),
+                self.pair(Action::Fold),
+                self.pair(Action::Rename),
+                self.pair(Action::Remove),
+                self.pair(Action::Quit),
+            ),
+            SummaryState::Input => "Enter Confirm  Esc Cancel".to_string(),
+            SummaryState::ConfirmRemove => "y Remove  any other key Cancel".to_string(),
+        }
+    }
+
+    /// The key bound to `action`, as the key summary writes it (the first binding when there are
+    /// several).
+    pub fn key_for(&self, action: Action) -> Option<String> {
         self.entries
             .iter()
-            .map(|(chord, action)| format!("{} {}", chord.describe(), action.label()))
-            .collect::<Vec<_>>()
-            .join("  ")
+            .find(|(_, bound)| *bound == action)
+            .map(|(chord, _)| chord.describe())
+    }
+
+    /// `<key> <label>` of one action; the key is empty when nothing is bound to it.
+    fn pair(&self, action: Action) -> String {
+        format!(
+            "{} {}",
+            self.key_for(action).unwrap_or_default(),
+            action.label()
+        )
     }
 
     /// The action bound to a key press; releases and repeats of a key do nothing.
@@ -95,9 +169,97 @@ mod tests {
         KeyEvent::new(code, modifiers)
     }
 
+    fn action(code: KeyCode, modifiers: KeyModifiers) -> Option<Action> {
+        KeyBindings::default().action_for(&press(code, modifiers))
+    }
+
     #[test]
-    fn summary_is_exactly_q_quit() {
-        assert_eq!(KeyBindings::default().summary(), "q Quit");
+    fn browse_keys_map_to_their_actions() {
+        let none = KeyModifiers::NONE;
+        let cases = [
+            (KeyCode::Char('a'), Action::AddProject),
+            (KeyCode::Up, Action::SelectUp),
+            (KeyCode::Char('k'), Action::SelectUp),
+            (KeyCode::Down, Action::SelectDown),
+            (KeyCode::Char('j'), Action::SelectDown),
+            (KeyCode::Char('f'), Action::Fold),
+            (KeyCode::Char('r'), Action::Rename),
+            (KeyCode::Char('n'), Action::NewSession),
+            (KeyCode::Char('q'), Action::Quit),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(action(code, none), Some(expected), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn upper_case_x_removes_with_or_without_shift() {
+        assert_eq!(
+            action(KeyCode::Char('X'), KeyModifiers::NONE),
+            Some(Action::Remove)
+        );
+        assert_eq!(
+            action(KeyCode::Char('X'), KeyModifiers::SHIFT),
+            Some(Action::Remove)
+        );
+        assert_eq!(action(KeyCode::Char('X'), KeyModifiers::CONTROL), None);
+    }
+
+    #[test]
+    fn other_keys_map_to_nothing() {
+        for code in [
+            KeyCode::Char('x'),
+            KeyCode::Char('A'),
+            KeyCode::Char('F'),
+            KeyCode::Char('R'),
+            KeyCode::Char('Q'),
+            KeyCode::Char('y'),
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Tab,
+        ] {
+            assert_eq!(action(code, KeyModifiers::NONE), None, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn a_modified_binding_is_not_the_action() {
+        for code in ['a', 'f', 'r', 'n', 'j', 'k'] {
+            assert_eq!(action(KeyCode::Char(code), KeyModifiers::CONTROL), None);
+            assert_eq!(action(KeyCode::Char(code), KeyModifiers::ALT), None);
+        }
+        assert_eq!(action(KeyCode::Up, KeyModifiers::SHIFT), None);
+    }
+
+    #[test]
+    fn the_four_summaries_are_exact() {
+        let bindings = KeyBindings::default();
+        assert_eq!(
+            bindings.summary_for(SummaryState::BrowseEmpty),
+            "a Add project  q Quit"
+        );
+        assert_eq!(
+            bindings.summary_for(SummaryState::Browse),
+            "a Add project  ↑↓ Select  f Fold  r Rename  X Remove  q Quit"
+        );
+        assert_eq!(
+            bindings.summary_for(SummaryState::Input),
+            "Enter Confirm  Esc Cancel"
+        );
+        assert_eq!(
+            bindings.summary_for(SummaryState::ConfirmRemove),
+            "y Remove  any other key Cancel"
+        );
+    }
+
+    #[test]
+    fn the_key_of_new_session_is_n() {
+        assert_eq!(
+            KeyBindings::default()
+                .key_for(Action::NewSession)
+                .as_deref(),
+            Some("n")
+        );
     }
 
     #[test]
@@ -125,7 +287,15 @@ mod tests {
         let event = press(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(is_force_quit(&event));
         assert_eq!(KeyBindings::default().action_for(&event), None);
-        assert!(!KeyBindings::default().summary().contains('c'));
+        let bindings = KeyBindings::default();
+        for state in [
+            SummaryState::BrowseEmpty,
+            SummaryState::Browse,
+            SummaryState::Input,
+            SummaryState::ConfirmRemove,
+        ] {
+            assert!(!bindings.summary_for(state).contains("Ctrl"), "{state:?}");
+        }
     }
 
     #[test]
@@ -140,6 +310,10 @@ mod tests {
     fn non_press_kinds_do_nothing() {
         let bindings = KeyBindings::default();
         for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            for code in [KeyCode::Char('a'), KeyCode::Char('X'), KeyCode::Up] {
+                let event = KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
+                assert_eq!(bindings.action_for(&event), None, "{code:?} {kind:?}");
+            }
             let q = KeyEvent::new_with_kind(KeyCode::Char('q'), KeyModifiers::NONE, kind);
             let ctrl_c = KeyEvent::new_with_kind(KeyCode::Char('c'), KeyModifiers::CONTROL, kind);
             assert_eq!(bindings.action_for(&q), None, "{kind:?}");

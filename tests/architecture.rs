@@ -44,6 +44,18 @@ fn sources() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Like `sources()`, but each file is cut at its `#[cfg(test)]` module (always last in this
+/// crate), so test fixtures that delete files do not count as production behavior.
+fn production_sources() -> Vec<(String, String)> {
+    sources()
+        .into_iter()
+        .map(|(rel, code)| {
+            let end = code.find("#[cfg(test)]").unwrap_or(code.len());
+            (rel, code[..end].to_string())
+        })
+        .collect()
+}
+
 fn strip_line_comments(text: &str) -> String {
     text.lines()
         .map(|line| line.find("//").map_or(line, |at| &line[..at]))
@@ -129,10 +141,28 @@ fn no_unsafe_in_src() {
 }
 
 #[test]
+fn files_are_deleted_only_under_src_store() {
+    for call in ["remove_file", "remove_dir_all", "remove_dir"] {
+        let found: Vec<String> = production_sources()
+            .into_iter()
+            .filter(|(_, code)| contains_word(code, call))
+            .map(|(rel, _)| rel)
+            .filter(|rel| !rel.starts_with("store/"))
+            .collect();
+        assert!(
+            found.is_empty(),
+            "`{call}` may appear only under src/store/, found in: {found:?}"
+        );
+    }
+}
+
+#[test]
 fn scanner_helpers_behave() {
     assert_eq!(strip_line_comments("a // b\nc"), "a \nc");
     assert!(contains_word("unsafe { x }", "unsafe"));
     assert!(contains_word("pub unsafe fn f()", "unsafe"));
     assert!(!contains_word("unsafe_code", "unsafe"));
     assert!(!contains_word("not_unsafe", "unsafe"));
+    assert!(contains_word("fs::remove_dir(p)", "remove_dir"));
+    assert!(!contains_word("fs::remove_dir_all(p)", "remove_dir"));
 }
