@@ -1,0 +1,12 @@
+//! oxherd: terminal manager for AI coding agents hosted in tmux.
+
+pub mod adapters;
+pub mod clock;
+pub mod error;
+pub mod launch;
+pub mod platform;
+pub mod process;
+pub mod search_path;
+pub mod session_host;
+pub mod store;
+pub mod ui;

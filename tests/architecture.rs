@@ -1,0 +1,138 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! Source-level architecture guards (R-13, R-18). They read `src/` and `Cargo.toml` as text and
+//! ignore `//` comments, so a doc line may name a forbidden item without tripping a guard.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Every `src/**/*.rs` file as (path relative to `src/`, code with `//` comments removed).
+fn sources() -> Vec<(String, String)> {
+    let src = root().join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    assert!(!files.is_empty(), "no source files found under {src:?}");
+    files
+        .into_iter()
+        .map(|path| {
+            let rel = path
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let code = strip_line_comments(&fs::read_to_string(&path).unwrap());
+            (rel, code)
+        })
+        .collect()
+}
+
+fn strip_line_comments(text: &str) -> String {
+    text.lines()
+        .map(|line| line.find("//").map_or(line, |at| &line[..at]))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Files (relative to `src/`) whose code contains `needle`.
+fn files_containing(needle: &str) -> Vec<String> {
+    sources()
+        .into_iter()
+        .filter(|(_, code)| code.contains(needle))
+        .map(|(rel, _)| rel)
+        .collect()
+}
+
+fn assert_only_in(needle: &str, allowed: &str) {
+    let found = files_containing(needle);
+    assert!(
+        found.iter().all(|file| file == allowed),
+        "`{needle}` may appear only in src/{allowed}, found in: {found:?}"
+    );
+}
+
+/// True when `word` occurs in `code` as a whole identifier (not part of a longer one).
+fn contains_word(code: &str, word: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    code.match_indices(word).any(|(at, _)| {
+        let before = code[..at].chars().next_back();
+        let after = code[at + word.len()..].chars().next();
+        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+    })
+}
+
+#[test]
+fn processes_are_spawned_only_in_process_rs() {
+    assert_only_in("Command::new", "process.rs");
+}
+
+#[test]
+fn tmux_is_named_only_in_session_host_rs() {
+    assert_only_in("\"tmux\"", "session_host.rs");
+}
+
+#[test]
+fn no_network_code_in_src() {
+    for forbidden in ["std::net", "TcpListener", "UdpSocket", "UnixListener"] {
+        let found = files_containing(forbidden);
+        assert!(found.is_empty(), "`{forbidden}` found in: {found:?}");
+    }
+}
+
+#[test]
+fn dependencies_are_exactly_the_planned_set() {
+    let manifest = fs::read_to_string(root().join("Cargo.toml")).unwrap();
+    let mut in_dependencies = false;
+    let mut names = Vec::new();
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_dependencies = line == "[dependencies]";
+        } else if in_dependencies && !line.is_empty() && !line.starts_with('#') {
+            let (name, _) = line.split_once('=').expect("a `name = value` line");
+            names.push(name.trim().to_string());
+        }
+    }
+    names.sort();
+    assert_eq!(names, ["ratatui", "rustix", "serde", "serde_json"]);
+}
+
+#[test]
+fn target_os_cfg_is_only_in_platform_rs() {
+    assert_only_in("cfg(target_os", "platform.rs");
+}
+
+#[test]
+fn no_unsafe_in_src() {
+    let found: Vec<String> = sources()
+        .into_iter()
+        .filter(|(_, code)| contains_word(code, "unsafe"))
+        .map(|(rel, _)| rel)
+        .collect();
+    assert!(found.is_empty(), "`unsafe` found in: {found:?}");
+}
+
+#[test]
+fn scanner_helpers_behave() {
+    assert_eq!(strip_line_comments("a // b\nc"), "a \nc");
+    assert!(contains_word("unsafe { x }", "unsafe"));
+    assert!(contains_word("pub unsafe fn f()", "unsafe"));
+    assert!(!contains_word("unsafe_code", "unsafe"));
+    assert!(!contains_word("not_unsafe", "unsafe"));
+}
