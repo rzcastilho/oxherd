@@ -94,7 +94,7 @@ Rationale: a small personal tool stays trustworthy and maintainable only if it s
 
 ### VII. Portable, Disciplined Rust
 
-- Stable Rust only, edition pinned in `Cargo.toml`, toolchain pinned in `rust-toolchain.toml`.
+- Stable Rust only, edition pinned in `Cargo.toml`, toolchain pinned in `mise.toml` and installed by mise.
 - Every functional requirement holds on Linux and macOS; platform differences are isolated behind
   `cfg` boundaries in a single module, with per-user paths resolved through the platform's
   conventional directories.
@@ -110,7 +110,7 @@ requirement, not an afterthought.
 
 ## Technology Stack and Constraints
 
-- Language: Rust (stable). Build and test with `cargo`.
+- Language: Rust (stable), toolchain managed by mise (`mise.toml`). Build and test with `cargo`.
 - Session host: tmux, driven through its CLI on a private socket.
 - Version control: git worktrees via the git CLI.
 - Agent harness: external agent tools (Claude Code first, Antigravity later) launched inside tmux
@@ -121,7 +121,7 @@ requirement, not an afterthought.
   status change visible within 2 s, key feedback within 100 ms, attach/detach within 500 ms,
   idle CPU under 2% of one core, flat memory over days. Budgets that can be measured in the
   container MUST have an automated check; the rest are documented in the plan.
-- Build environment: the `autonomous` container (Linux). Its tools (Rust toolchain, tmux, git)
+- Build environment: the `autonomous` container (Linux). Its tools (mise and the Rust toolchain, tmux, git)
   are declared in `.autonomous.toml`.
 
 ## Autonomous Development Workflow and Quality Gates
@@ -154,4 +154,4 @@ requirement, not an afterthought.
 - Runtime development guidance for agents lives in `CLAUDE.md`; it MUST NOT contradict this
   document.
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-14 | **Last Amended**: 2026-12-14
+**Version**: 1.0.1 | **Ratified**: 2026-12-14 | **Last Amended**: 2026-12-14

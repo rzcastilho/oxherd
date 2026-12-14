@@ -1,0 +1,30 @@
+# Target file for the autonomous pipeline (schema version 1).
+# oxherd: Rust terminal manager for AI coding agents, hosted in tmux, isolated with git worktrees.
+version = 1
+
+[image]
+# git, curl, ca-certificates, build-essential and make ship in the base image.
+# tmux: session host under test. pkg-config: native crate builds.
+apt = ["tmux", "pkg-config"]
+# Sessions run unprivileged: let them write the cargo registry and git caches.
+setup = ["chmod -R a+rwX /opt/rust-cargo"]
+
+# mise installs the Rust toolchain pinned in mise.toml (rustup underneath).
+[[image.manager]]
+name = "mise"
+install = ["curl -fsSL https://mise.run | MISE_INSTALL_PATH=/opt/mise/bin/mise sh"]
+run = [
+  "cd /opt/autonomous/target && MISE_DATA_DIR=/opt/mise RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/rust-cargo MISE_YES=1 MISE_TRUSTED_CONFIG_PATHS=/opt/autonomous/target /opt/mise/bin/mise install",
+]
+files = ["mise.toml"]
+path = ["/opt/mise/bin", "/opt/mise/shims"]
+env = { MISE_DATA_DIR = "/opt/mise", RUSTUP_HOME = "/opt/rustup", CARGO_HOME = "/opt/rust-cargo" }
+
+# Shared build output so each feature worktree does not rebuild every dependency from scratch.
+[[volume]]
+name = "cargo-target"
+path = "/opt/cargo-target"
+env = { CARGO_TARGET_DIR = "/opt/cargo-target" }
+
+[run]
+plan_stack = ["Rust (stable, pinned in mise.toml)", "tmux", "git worktrees"]
