@@ -1,5 +1,7 @@
 antigravity-version: unverified (authored reproduction)
 ready: no
+expect: waiting
+confidence: confident
 ---
 ╭────────────────────────────────────────────────────╮
 │ Welcome to Antigravity                             │

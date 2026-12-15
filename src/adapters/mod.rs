@@ -130,7 +130,7 @@ impl Classification {
 }
 
 /// Every tool oxherd supports, in the order notices name them.
-pub const SUPPORTED_TOOLS: &[&dyn AgentTool] = &[&ClaudeCode, &Antigravity];
+pub const SUPPORTED_TOOLS: &[&dyn AgentTool] = &[&ClaudeCode, &Antigravity::SHIPPED];
 
 /// The tools a session can be started with.
 pub const SESSION_TOOLS: &[&dyn AgentTool] = SUPPORTED_TOOLS;
@@ -364,6 +364,7 @@ pub type ScriptedTool = FakeDetection;
 
 #[cfg(test)]
 mod tests {
+    use super::antigravity::StatusMode;
     use super::*;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -474,7 +475,7 @@ mod tests {
     #[test]
     fn ids_are_the_stored_tool_values() {
         assert_eq!(ClaudeCode.id(), "claude");
-        assert_eq!(Antigravity.id(), "antigravity");
+        assert_eq!(Antigravity::SHIPPED.id(), "antigravity");
     }
 
     #[test]
@@ -577,7 +578,7 @@ mod tests {
         static NONE: ScriptedTool = ScriptedTool::WITHOUT_DETECTION;
         let tool: &'static dyn AgentTool = &NONE;
         assert!(!tool.is_selection_dialog(&screen(&["asking"])));
-        assert!(!Antigravity.is_selection_dialog(&screen(&["asking"])));
+        assert!(!Antigravity::SHIPPED.is_selection_dialog(&screen(&["asking"])));
     }
 
     #[test]
@@ -642,12 +643,33 @@ mod tests {
 
     #[test]
     fn antigravity_has_no_detection() {
-        assert_eq!(Antigravity.classify(&screen(&["anything"])), None);
-        assert_eq!(Antigravity.classify(&screen(&[])), None);
-        assert!(!Antigravity.is_selection_dialog(&screen(&["❯ 1. Yes"])));
-        assert!(Antigravity.capabilities().readiness);
-        assert!(Antigravity.is_ready(&screen(&["│ > │"])));
-        assert!(!Antigravity.is_ready(&screen(&["anything"])));
+        let reduced = Antigravity::new(StatusMode::Reduced);
+        assert_eq!(reduced.classify(&screen(&["anything"])), None);
+        assert_eq!(reduced.classify(&screen(&[])), None);
+        assert!(!reduced.is_selection_dialog(&screen(&["❯ 1. Yes"])));
+        assert!(reduced.capabilities().readiness);
+        assert!(!reduced.capabilities().idle);
+        assert!(reduced.is_ready(&screen(&["│ > │"])));
+        assert!(!reduced.is_ready(&screen(&["anything"])));
+    }
+
+    #[test]
+    fn antigravity_full_mode_classifies_every_screen() {
+        let full = Antigravity::SHIPPED;
+        assert_eq!(full.mode(), StatusMode::Full);
+        assert_eq!(
+            full.classify(&screen(&["anything"])),
+            Some(Classification::undecidable())
+        );
+        assert_eq!(
+            full.classify(&screen(&["│ > │"])),
+            Some(Classification::idle())
+        );
+        assert!(full.is_selection_dialog(&screen(&["Allow?", "❯ 1. Yes", "  2. No"])));
+        assert!(full.capabilities().readiness);
+        assert!(full.capabilities().idle);
+        assert!(full.is_ready(&screen(&["│ > │"])));
+        assert!(!full.is_ready(&screen(&["anything"])));
     }
 
     #[test]

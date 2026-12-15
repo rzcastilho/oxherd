@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use oxherd::adapters::antigravity::Antigravity;
+use oxherd::adapters::antigravity::{Antigravity, StatusMode};
 use oxherd::adapters::claude_code::ClaudeCode;
 use oxherd::adapters::{
     AgentTool, Capabilities, Classification, DetectedStatus, FakeDetection, SESSION_TOOLS, Verdict,
@@ -217,7 +217,9 @@ fn antigravity_keeps_the_contract() {
         .chain(sample_screens("claude_code"))
         .map(|(_, screen)| screen)
         .collect();
-    check_contract(&Antigravity, &screens);
+    for mode in [StatusMode::Full, StatusMode::Reduced] {
+        check_contract(&Antigravity::new(mode), &screens);
+    }
 }
 
 /// C7: every session tool is stored and launched under one name.

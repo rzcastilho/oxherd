@@ -20,7 +20,7 @@ use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::adapters::{AgentTool, Classification, ToolLookup, ToolPresence, Verdict};
+use crate::adapters::{AgentTool, ToolLookup, ToolPresence};
 use crate::clock::Clock;
 use crate::process::{GroupSignals, PollTimer, SignalOutcome};
 use crate::projects::availability::{DirState, dir_state};
@@ -44,7 +44,7 @@ use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::settings::Settings;
 use crate::status::bell::{BellState, Candidate, qualifies};
 use crate::status::wake::WakeSpan;
-use crate::status::{Displayed, HOLD, Observation, Observed, Preview};
+use crate::status::{Displayed, HOLD, Observation, Preview};
 use crate::store::{DamagedCopy, SaveError, SavedState, StateLocation, StateSink};
 use crate::workspace::{
     Availability, CreateError, CreatePlan, Inspection, Remaining, RemovalReport, RollbackReport,
@@ -1699,20 +1699,12 @@ impl App {
                 observation.preview =
                     Preview::from_screen(&screen, observation.last.and_then(|last| last.question));
             }
-            let readiness = (services.adapter)(tool).capabilities().readiness;
-            let observed = match observation.last {
-                None if readiness && observation.ready => Observed::Ready,
-                None if readiness => Observed::NotReady,
-                None => Observed::NoDetection,
-                Some(Classification {
-                    verdict: Verdict::Detected(status),
-                    ..
-                }) => Observed::Detected(status),
-                Some(Classification {
-                    verdict: Verdict::Undecidable,
-                    ..
-                }) => Observed::Undecidable,
-            };
+            let observed = crate::status::observe(
+                session.status,
+                (services.adapter)(tool).capabilities(),
+                observation.last,
+                observation.ready,
+            );
             let from = session.status;
             let displayed = Displayed {
                 status: from,
@@ -10656,6 +10648,9 @@ mod tests {
             use crate::ui::testing::{
                 adapter_with_readiness, adapter_without_detection, scripted_adapter,
             };
+            use crate::ui::tests::bell::{
+                antigravity_adapter, antigravity_sample, reduced_antigravity,
+            };
 
             /// A rig over `adapter` with `one` in `status`, holding [`PROMPT`].
             fn rig_with(
@@ -10792,6 +10787,206 @@ mod tests {
                 let sends = play(&mut rig, &["ready", "ready", "ready"]);
                 assert_eq!(sends.last(), Some(&1));
                 assert!(rig.sent().len() <= 1);
+            }
+
+            /// Shows the Antigravity sample `name` to `one` from now on.
+            fn show_sample(rig: &Rig, name: &str) {
+                let rows = antigravity_sample(name);
+                let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+                rig.host.set_screen(&Handle::of(SessionId(1)), &rows);
+            }
+
+            /// Ticks the samples one per tick from `*at` on, 500 ms apart. Returns the status
+            /// shown and the sends made, in total so far, after each tick.
+            fn play_samples(
+                rig: &mut Rig,
+                at: &mut u64,
+                names: &[&str],
+            ) -> Vec<(SessionStatus, usize)> {
+                names
+                    .iter()
+                    .map(|name| {
+                        show_sample(rig, name);
+                        *at += 500;
+                        rig.tick(ms(*at));
+                        (rig.status(), rig.send_calls())
+                    })
+                    .collect()
+            }
+
+            #[test]
+            fn full_antigravity_held_prompt_delivered_at_idle() {
+                let mut rig = rig_with(antigravity_adapter, SessionStatus::Starting);
+                let mut at = 500;
+                let played = play_samples(
+                    &mut rig,
+                    &mut at,
+                    &[
+                        "starting-login",
+                        "ready-empty",
+                        "ready-empty",
+                        "ready-empty",
+                        "ready-empty",
+                    ],
+                );
+                assert_eq!(
+                    played,
+                    [
+                        (SessionStatus::Starting, 0),
+                        (SessionStatus::Starting, 0),
+                        (SessionStatus::Idle, 1),
+                        (SessionStatus::Idle, 1),
+                        (SessionStatus::Idle, 1),
+                    ]
+                );
+                assert_eq!(rig.sent(), [PROMPT]);
+                assert_eq!(rig.held(), None);
+                assert_eq!(rig.sink.saved_prompt(1), Some(None));
+                assert_eq!(rig.notice_lines(), [SENT]);
+            }
+
+            #[test]
+            fn full_antigravity_held_prompt_is_never_delivered_at_waiting_or_working() {
+                let mut rig = rig_with(antigravity_adapter, SessionStatus::Working);
+                let mut at = 500;
+                let played = play_samples(
+                    &mut rig,
+                    &mut at,
+                    &[
+                        "working-activity",
+                        "working-activity",
+                        "waiting-permission-command",
+                        "waiting-permission-command",
+                        "waiting-permission-command",
+                        "working-activity",
+                        "working-activity",
+                    ],
+                );
+                assert!(played.iter().all(|&(_, sends)| sends == 0), "{played:?}");
+                assert_eq!(rig.held().as_deref(), Some(PROMPT));
+                // At Idle it goes out, once.
+                let played = play_samples(&mut rig, &mut at, &["ready-empty"; 3]);
+                assert_eq!(played.last(), Some(&(SessionStatus::Idle, 1)));
+                assert_eq!(rig.sent(), [PROMPT]);
+            }
+
+            /// SC-008: as D7, with delivery at Idle.
+            #[test]
+            fn full_antigravity_held_prompt_once_across_restart_and_save_failure() {
+                let sink = MemorySink::default();
+                let mut rig = Rig::over(sink.clone(), SessionStatus::Working, []);
+                rig.services.adapter = antigravity_adapter;
+                show_sample(&rig, "ready-empty");
+                let seen = rig.checked(true);
+
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    for at in [1000, 1500, 2000] {
+                        rig.tick(ms(at));
+                    }
+                }));
+
+                assert!(result.is_err(), "the crash hook did not fire");
+                assert_eq!(*seen.borrow(), [Some(None)]);
+                let saved = sink.saved().last().cloned().expect("a state was saved");
+                assert_eq!(saved.sessions[0].pending_prompt, None);
+
+                let mut again = rig_with(antigravity_adapter, SessionStatus::Working);
+                again.app.sessions = SessionList::from(&saved);
+                let mut at = 500;
+                play_samples(&mut again, &mut at, &["ready-empty"; 4]);
+                assert!(rig.sent().len() + again.sent().len() <= 1);
+
+                // A save that fails sends nothing; the send follows the first save that works.
+                let mut rig = Rig::over(
+                    MemorySink::failing(false, "disk full"),
+                    SessionStatus::Working,
+                    [],
+                );
+                rig.services.adapter = antigravity_adapter;
+                let mut at = 500;
+                let played = play_samples(&mut rig, &mut at, &["ready-empty"; 4]);
+                assert!(played.iter().all(|&(_, sends)| sends == 0), "{played:?}");
+                assert_eq!(rig.held().as_deref(), Some(PROMPT));
+                rig.sink.heal();
+                let played = play_samples(&mut rig, &mut at, &["ready-empty"; 3]);
+                assert_eq!(played.last().map(|&(_, sends)| sends), Some(1));
+                assert_eq!(rig.sent(), [PROMPT]);
+            }
+
+            /// US4: a reduced tool never shows Idle, so the held prompt goes out at the first
+            /// Working after readiness, once.
+            #[test]
+            fn reduced_antigravity_held_prompt_delivered_at_working() {
+                let mut rig = rig_with(reduced_antigravity, SessionStatus::Starting);
+                let mut at = 500;
+                let played = play_samples(
+                    &mut rig,
+                    &mut at,
+                    &[
+                        "starting-login",
+                        "ready-empty",
+                        "ready-empty",
+                        "ready-empty",
+                        "ready-empty",
+                    ],
+                );
+                assert_eq!(
+                    played,
+                    [
+                        (SessionStatus::Starting, 0),
+                        (SessionStatus::Starting, 0),
+                        (SessionStatus::Working, 1),
+                        (SessionStatus::Working, 1),
+                        (SessionStatus::Working, 1),
+                    ]
+                );
+                assert_eq!(rig.sent(), [PROMPT]);
+                assert_eq!(rig.held(), None);
+                assert_eq!(rig.sink.saved_prompt(1), Some(None));
+                assert_eq!(rig.notice_lines(), [SENT]);
+            }
+
+            /// SC-008: as D7, with delivery at Working.
+            #[test]
+            fn reduced_antigravity_held_prompt_once_across_restart_and_save_failure() {
+                let sink = MemorySink::default();
+                let mut rig = Rig::over(sink.clone(), SessionStatus::Starting, []);
+                rig.services.adapter = reduced_antigravity;
+                show_sample(&rig, "ready-empty");
+                let seen = rig.checked(true);
+
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    for at in [1000, 1500, 2000, 2500] {
+                        rig.tick(ms(at));
+                    }
+                }));
+
+                assert!(result.is_err(), "the crash hook did not fire");
+                assert_eq!(*seen.borrow(), [Some(None)]);
+                let saved = sink.saved().last().cloned().expect("a state was saved");
+                assert_eq!(saved.sessions[0].pending_prompt, None);
+
+                let mut again = rig_with(reduced_antigravity, SessionStatus::Starting);
+                again.app.sessions = SessionList::from(&saved);
+                let mut at = 500;
+                play_samples(&mut again, &mut at, &["ready-empty"; 4]);
+                assert!(rig.sent().len() + again.sent().len() <= 1);
+
+                // A save that fails sends nothing; the send follows the first save that works.
+                let mut rig = Rig::over(
+                    MemorySink::failing(false, "disk full"),
+                    SessionStatus::Starting,
+                    [],
+                );
+                rig.services.adapter = reduced_antigravity;
+                let mut at = 500;
+                let played = play_samples(&mut rig, &mut at, &["ready-empty"; 4]);
+                assert!(played.iter().all(|&(_, sends)| sends == 0), "{played:?}");
+                assert_eq!(rig.held().as_deref(), Some(PROMPT));
+                rig.sink.heal();
+                let played = play_samples(&mut rig, &mut at, &["ready-empty"; 3]);
+                assert_eq!(played.last().map(|&(_, sends)| sends), Some(1));
+                assert_eq!(rig.sent(), [PROMPT]);
             }
 
             #[test]
@@ -11564,6 +11759,25 @@ mod tests {
             );
         }
 
+        /// FR-013: a Waiting Antigravity session gets the same selection warning as Claude Code.
+        #[test]
+        fn quick_prompt_to_waiting_antigravity_warns() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            rig.services.adapter = crate::ui::tests::bell::antigravity_adapter;
+            let rows = crate::ui::tests::bell::antigravity_sample("waiting-permission-command");
+            let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+            rig.host.set_screen(&Handle::of(SessionId(1)), &rows);
+            rig.open_with("2");
+            rig.tick(SECOND);
+            assert!(rig.app.observations[&SessionId(1)].selection);
+            let warned = rig
+                .rows(80, 24)
+                .iter()
+                .any(|row| row.contains("\"one\" is asking for a selection"));
+            assert!(warned);
+            assert_eq!(rig.typed().as_deref(), Some("2"));
+        }
+
         /// The panel shows the warning only while the latest screen is a selection dialog, and
         /// the text is never touched by it.
         #[test]
@@ -11638,12 +11852,13 @@ mod tests {
     mod bell {
         use super::*;
 
+        use crate::adapters::antigravity::{Antigravity, StatusMode};
         use crate::process::RecordingSignals;
         use crate::projects::probe::fake::ScriptedProbe;
         use crate::session_counts::{SessionCounts, StatusCounts};
         use crate::session_host::fake::{ScriptedHost, listing, listing_named};
         use crate::ui::terminal::{BellOutput, RecordingBell};
-        use crate::ui::testing::{FakeTimer, put_screen, services_full, sessions};
+        use crate::ui::testing::{FakeTimer, put_screen, services_full, session_of, sessions};
 
         struct Rig {
             app: App,
@@ -11689,6 +11904,13 @@ mod tests {
                 put_screen(&self.host, 1, first_row);
             }
 
+            /// The screen of `one` is the Antigravity sample `name` from now on.
+            fn show_sample(&self, name: &str) {
+                let rows = antigravity_sample(name);
+                let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+                self.host.set_screen(&Handle::of(SessionId(1)), &rows);
+            }
+
             /// One observation tick at `at`; returns the rings it made.
             fn tick(&mut self, at: u64) -> usize {
                 let before = self.bell.rings();
@@ -11710,28 +11932,81 @@ mod tests {
             }
         }
 
-        fn antigravity_adapter(_: ToolId) -> &'static dyn AgentTool {
+        pub(super) fn antigravity_adapter(_: ToolId) -> &'static dyn AgentTool {
             ToolId::Antigravity.adapter()
         }
 
-        /// The rows of the authored sample `name` in `tests/samples/antigravity/`, after the header.
-        fn antigravity_sample(name: &str) -> Vec<String> {
+        static REDUCED: Antigravity = Antigravity::new(StatusMode::Reduced);
+
+        pub(super) fn reduced_antigravity(_: ToolId) -> &'static dyn AgentTool {
+            &REDUCED
+        }
+
+        /// The header and the rows of the authored sample `name` in `tests/samples/<tool>/`.
+        fn sample_parts(tool: &str, name: &str) -> (String, Vec<String>) {
             let path = format!(
-                "{}/tests/samples/antigravity/{name}.screen",
+                "{}/tests/samples/{tool}/{name}.screen",
                 env!("CARGO_MANIFEST_DIR")
             );
             let text =
                 std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
-            let (_, rows) = text
+            let (header, rows) = text
                 .split_once("\n---\n")
                 .unwrap_or_else(|| panic!("{path}: no header"));
-            rows.lines().map(str::to_string).collect()
+            (
+                header.to_string(),
+                rows.lines().map(str::to_string).collect(),
+            )
+        }
+
+        /// The rows of the authored sample `name` in `tests/samples/antigravity/`, after the header.
+        pub(super) fn antigravity_sample(name: &str) -> Vec<String> {
+            sample_parts("antigravity", name).1
+        }
+
+        /// The rows of the sample `name` in `tests/samples/claude_code/`, after the header.
+        fn claude_code_sample(name: &str) -> Vec<String> {
+            sample_parts("claude_code", name).1
+        }
+
+        /// The `question:` header of the Antigravity sample `name`.
+        fn antigravity_question(name: &str) -> String {
+            sample_parts("antigravity", name)
+                .0
+                .lines()
+                .find_map(|line| line.strip_prefix("question: "))
+                .unwrap_or_else(|| panic!("{name}: no question header"))
+                .to_string()
+        }
+
+        /// The real adapter of each tool, as the shipped lookup answers.
+        fn real_adapter(tool: ToolId) -> &'static dyn AgentTool {
+            tool.adapter()
+        }
+
+        /// Sets the screen of session `id` to `rows`.
+        fn show_rows(host: &ScriptedHost, id: u64, rows: &[String]) {
+            let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+            host.set_screen(&Handle::of(SessionId(id)), &rows);
+        }
+
+        /// A rig over the real Antigravity adapter with `one` Working on `working-activity`, its
+        /// baseline decided, and no ring so far.
+        fn working_antigravity_rig() -> Rig {
+            let mut rig = Rig::new();
+            rig.services.adapter = antigravity_adapter;
+            rig.show_sample("working-activity");
+            assert_eq!(rig.tick(500), 0);
+            assert_eq!(rig.tick(1000), 0);
+            assert_eq!(rig.status(), SessionStatus::Working);
+            assert!(rig.app.observations[&SessionId(1)].decided);
+            rig
         }
 
         #[test]
-        fn antigravity_never_waits_idles_or_rings() {
+        fn reduced_antigravity_never_waits_idles_or_rings() {
             let mut rig = Rig::starting_as(SessionStatus::Starting);
-            rig.services.adapter = antigravity_adapter;
+            rig.services.adapter = reduced_antigravity;
             let mut at = 500;
             let mut statuses = Vec::new();
             for name in [
@@ -11778,6 +12053,752 @@ mod tests {
             assert_eq!(rig.status(), SessionStatus::Working);
             assert!(rig.app.observations[&SessionId(1)].low_confidence);
             assert_eq!(rig.bell.rings(), 0);
+        }
+
+        /// Plays the samples `names` in order at 500 ms ticks, from `*at`: each sample is shown for
+        /// two observations. Returns the status after the first and after the second one, and the
+        /// rings made.
+        fn play_samples(
+            rig: &mut Rig,
+            at: &mut u64,
+            names: &[&'static str],
+        ) -> Vec<(&'static str, SessionStatus, SessionStatus, usize)> {
+            names
+                .iter()
+                .map(|&name| {
+                    rig.show_sample(name);
+                    *at += 500;
+                    let mut rings = rig.tick(*at);
+                    let first = rig.status();
+                    *at += 500;
+                    rings += rig.tick(*at);
+                    (name, first, rig.status(), rings)
+                })
+                .collect()
+        }
+
+        #[test]
+        fn full_antigravity_login_and_trust_stay_starting() {
+            let mut rig = Rig::starting_as(SessionStatus::Starting);
+            rig.services.adapter = antigravity_adapter;
+            let mut at = 0;
+            for name in [
+                "starting-blank",
+                "starting-login",
+                "starting-first-run",
+                "starting-trust",
+                "starting-loading",
+                "unknown-shape",
+                "permission-like",
+                "starting-blank",
+            ] {
+                for (_, first, second, rings) in play_samples(&mut rig, &mut at, &[name]) {
+                    assert_eq!(first, SessionStatus::Starting, "{name}");
+                    assert_eq!(second, SessionStatus::Starting, "{name}");
+                    assert_eq!(rings, 0, "{name}");
+                }
+            }
+            assert_eq!(rig.bell.rings(), 0);
+        }
+
+        #[test]
+        fn full_antigravity_ready_idle_leaves_starting_for_idle() {
+            for name in ["ready-empty", "ready-extra-lines", "ready-typed"] {
+                let mut rig = Rig::starting_as(SessionStatus::Starting);
+                rig.services.adapter = antigravity_adapter;
+                let mut at = 0;
+                let played = play_samples(&mut rig, &mut at, &[name]);
+                assert_eq!(
+                    played,
+                    [(name, SessionStatus::Starting, SessionStatus::Idle, 0)]
+                );
+                assert!(
+                    !rig.app.observations[&SessionId(1)].low_confidence,
+                    "{name}"
+                );
+                assert_eq!(rig.bell.rings(), 0, "{name}: no bell from Starting");
+            }
+        }
+
+        /// FR-020, SC-013: a screen that is ready but that the adapter cannot decide leaves Starting
+        /// as Working `?`, as in 012.
+        #[test]
+        fn full_antigravity_ready_unknown_is_working_marked() {
+            let mut rig = Rig::starting_as(SessionStatus::Starting);
+            rig.services.adapter = antigravity_adapter;
+            // An input row among the last 8 rows, and a live dialog that contradicts a spinner.
+            rig.host.set_screen(
+                &Handle::of(SessionId(1)),
+                &[
+                    "⠋ Compiling… (esc to interrupt)",
+                    "│ >                  │",
+                    "Allow it?",
+                    "❯ 1. Yes",
+                    "  2. No",
+                ],
+            );
+            assert_eq!(rig.tick(500), 0);
+            assert_eq!(rig.status(), SessionStatus::Starting);
+            assert_eq!(rig.tick(1000), 0);
+            assert_eq!(rig.status(), SessionStatus::Working);
+            assert!(rig.app.observations[&SessionId(1)].low_confidence);
+            assert!(!rig.app.observations[&SessionId(1)].selection);
+            assert_eq!(rig.bell.rings(), 0);
+        }
+
+        /// Quickstart scenario A, without the bell and jump checks.
+        #[test]
+        fn full_antigravity_working_waiting_idle_sequence() {
+            let mut rig = Rig::starting_as(SessionStatus::Starting);
+            rig.services.adapter = antigravity_adapter;
+            let mut at = 0;
+            let played = play_samples(
+                &mut rig,
+                &mut at,
+                &[
+                    "ready-empty",
+                    "working-activity",
+                    "waiting-permission-command",
+                    "working-activity",
+                    "ready-empty",
+                ],
+            );
+            let shown: Vec<_> = played
+                .iter()
+                .map(|&(name, before, after, _)| (name, before, after))
+                .collect();
+            assert_eq!(
+                shown,
+                [
+                    ("ready-empty", SessionStatus::Starting, SessionStatus::Idle),
+                    (
+                        "working-activity",
+                        SessionStatus::Idle,
+                        SessionStatus::Working
+                    ),
+                    (
+                        "waiting-permission-command",
+                        SessionStatus::Working,
+                        SessionStatus::Waiting
+                    ),
+                    (
+                        "working-activity",
+                        SessionStatus::Waiting,
+                        SessionStatus::Working
+                    ),
+                    ("ready-empty", SessionStatus::Working, SessionStatus::Idle),
+                ]
+            );
+        }
+
+        /// US2, FR-009: Working to Waiting rings once, on the tick that shows the row.
+        #[test]
+        fn full_antigravity_waiting_rings_once() {
+            let mut rig = working_antigravity_rig();
+            rig.show_sample("waiting-permission-command");
+            assert_eq!(rig.tick(1500), 0, "first sighting only");
+            assert_eq!(rig.status(), SessionStatus::Working);
+            assert_eq!(rig.tick(2000), 1, "the tick that shows the row");
+            assert_eq!(rig.status(), SessionStatus::Waiting);
+            assert_eq!(rig.tick(2500), 0);
+            assert_eq!(rig.tick(3000), 0);
+            assert_eq!(rig.bell.rings(), 1);
+        }
+
+        /// US2, FR-009: only Working to Waiting or Idle rings; Starting, Waiting, and Idle as a
+        /// starting point stay silent, as for Claude Code.
+        #[test]
+        fn full_antigravity_idle_bell_follows_006_rule() {
+            let mut rig = Rig::starting_as(SessionStatus::Starting);
+            rig.services.adapter = antigravity_adapter;
+            let mut at = 0;
+            let played = play_samples(
+                &mut rig,
+                &mut at,
+                &[
+                    "ready-empty",
+                    "working-activity",
+                    "waiting-permission-command",
+                    "ready-empty",
+                    "working-activity",
+                    "ready-empty",
+                ],
+            );
+            let shown: Vec<_> = played
+                .iter()
+                .map(|&(name, _, status, rings)| (name, status, rings))
+                .collect();
+            assert_eq!(
+                shown,
+                [
+                    ("ready-empty", SessionStatus::Idle, 0),
+                    ("working-activity", SessionStatus::Working, 0),
+                    ("waiting-permission-command", SessionStatus::Waiting, 1),
+                    ("ready-empty", SessionStatus::Idle, 0),
+                    ("working-activity", SessionStatus::Working, 0),
+                    ("ready-empty", SessionStatus::Idle, 1),
+                ]
+            );
+            assert_eq!(rig.bell.rings(), 2);
+        }
+
+        /// US2, FR-009: with the bell off the rows are the same and nothing rings.
+        #[test]
+        fn full_antigravity_bell_off_is_silent() {
+            let run = |bell_enabled: bool| {
+                let mut rig = Rig::starting_as(SessionStatus::Starting);
+                rig.services.adapter = antigravity_adapter;
+                rig.app.settings.bell_enabled = bell_enabled;
+                let mut at = 0;
+                let played = play_samples(
+                    &mut rig,
+                    &mut at,
+                    &[
+                        "ready-empty",
+                        "working-activity",
+                        "waiting-permission-command",
+                        "working-activity",
+                        "ready-empty",
+                    ],
+                );
+                (rig, played)
+            };
+            let (heard, heard_played) = run(true);
+            let (silent, silent_played) = run(false);
+            assert_eq!(heard.bell.rings(), 2);
+            assert_eq!(silent.bell.rings(), 0);
+            fn statuses(
+                played: &[(&'static str, SessionStatus, SessionStatus, usize)],
+            ) -> Vec<(&'static str, SessionStatus, SessionStatus)> {
+                played
+                    .iter()
+                    .map(|&(name, first, second, _)| (name, first, second))
+                    .collect()
+            }
+            assert_eq!(statuses(&heard_played), statuses(&silent_played));
+            assert_eq!(heard.app.sessions, silent.app.sessions);
+            assert_eq!(
+                heard.app.preview_lines(SessionId(1)),
+                silent.app.preview_lines(SessionId(1))
+            );
+            assert_eq!(silent.app.bell.last_rung, None);
+        }
+
+        /// SC-006: a screen that shows for one observation only changes no row, rings nothing, and
+        /// leaves the preview alone.
+        #[test]
+        fn full_antigravity_flicker_shows_nothing_and_rings_nothing() {
+            for flicker in [
+                "waiting-permission-command",
+                "waiting-question",
+                "waiting-choice",
+                "ready-empty",
+            ] {
+                let mut rig = working_antigravity_rig();
+                let before = rig.app.preview_lines(SessionId(1)).map(<[String]>::to_vec);
+                rig.show_sample(flicker);
+                assert_eq!(rig.tick(1500), 0, "{flicker}");
+                assert_eq!(rig.status(), SessionStatus::Working, "{flicker}");
+                rig.show_sample("working-activity");
+                assert_eq!(rig.tick(2000), 0, "{flicker}");
+                assert_eq!(rig.tick(2500), 0, "{flicker}");
+                assert_eq!(rig.status(), SessionStatus::Working, "{flicker}");
+                assert_eq!(
+                    rig.app.preview_lines(SessionId(1)).map(<[String]>::to_vec),
+                    before,
+                    "{flicker}"
+                );
+                assert_eq!(rig.bell.rings(), 0, "{flicker}");
+            }
+        }
+
+        /// FR-011: the preview of a Waiting Antigravity row starts at the question row, for every
+        /// kind of dialog; before the row shows Waiting it is the tail.
+        #[test]
+        fn full_antigravity_preview_starts_at_question_row() {
+            for name in [
+                "waiting-permission-command",
+                "waiting-question",
+                "waiting-choice",
+            ] {
+                let mut rig = working_antigravity_rig();
+                rig.show_sample(name);
+                rig.tick(1500);
+                let tail = rig.app.preview_lines(SessionId(1)).unwrap().to_vec();
+                assert_ne!(tail[0].trim(), antigravity_question(name), "{name}");
+                rig.tick(2000);
+                assert_eq!(rig.status(), SessionStatus::Waiting, "{name}");
+                let lines = rig.app.preview_lines(SessionId(1)).unwrap();
+                assert_eq!(lines[0].trim(), antigravity_question(name), "{name}");
+                assert!(lines.len() > 1 && lines.len() <= 5, "{name}: {lines:?}");
+            }
+        }
+
+        /// `n` sessions of project 1, odd ids Claude Code and even ids Antigravity, Working on the
+        /// working screen of their tool, over the real adapters. The baseline is decided and
+        /// nothing rang. The next tick to use is 5.
+        fn mixed_fleet(n: u64) -> Fleet {
+            let mut fleet = Fleet::new(n, ms(500));
+            fleet.services.adapter = real_adapter;
+            fleet.app.sessions = (1..=n).fold(SessionList::default(), |list, id| {
+                list.with_added(session_of(
+                    mixed_tool(id),
+                    id,
+                    1,
+                    "agent",
+                    SessionStatus::Working,
+                ))
+            });
+            for id in 1..=n {
+                show_mixed(&fleet, id, "working-thinking", "working-activity");
+            }
+            assert_eq!(fleet.tick(3), 0);
+            assert_eq!(fleet.tick(4), 0);
+            for id in 1..=n {
+                assert!(fleet.app.observations[&SessionId(id)].decided);
+                assert_eq!(fleet.status(id), SessionStatus::Working);
+            }
+            fleet
+        }
+
+        fn mixed_tool(id: u64) -> ToolId {
+            if id % 2 == 1 {
+                ToolId::ClaudeCode
+            } else {
+                ToolId::Antigravity
+            }
+        }
+
+        /// Session `id` shows the Claude Code sample `claude` or the Antigravity sample `agy`,
+        /// by its tool.
+        fn show_mixed(fleet: &Fleet, id: u64, claude: &str, agy: &str) {
+            let rows = match mixed_tool(id) {
+                ToolId::ClaudeCode => claude_code_sample(claude),
+                ToolId::Antigravity => antigravity_sample(agy),
+            };
+            show_rows(&fleet.host, id, &rows);
+        }
+
+        /// SC-007: ten agents of both tools finishing together, waiting or idle, ring one bell.
+        #[test]
+        fn full_antigravity_mixed_fleet_rings_once() {
+            let mut fleet = mixed_fleet(10);
+            for id in 1..=10 {
+                if id <= 4 {
+                    show_mixed(
+                        &fleet,
+                        id,
+                        "waiting-permission-bash",
+                        "waiting-permission-command",
+                    );
+                } else {
+                    show_mixed(&fleet, id, "idle-empty", "ready-empty");
+                }
+            }
+            assert_eq!(fleet.tick(5), 0, "first sighting");
+            assert_eq!(fleet.tick(6), 1, "all ten shown: one bell");
+            for tick in 7..=10 {
+                assert_eq!(fleet.tick(tick), 0);
+            }
+            assert_eq!(fleet.bell.rings(), 1);
+            let counts = fleet.counts();
+            assert_eq!(counts.waiting, 4);
+            assert_eq!(counts.idle, 6);
+            assert_eq!(counts.working, 0);
+        }
+
+        /// A row never takes the status of the other tool: only the Antigravity rows wait, then
+        /// only the Claude Code rows do, and each batch is counted for the right rows.
+        #[test]
+        fn full_antigravity_mixed_fleet_does_not_cross_status() {
+            let mut fleet = mixed_fleet(6);
+            for id in (2..=6).step_by(2) {
+                show_mixed(&fleet, id, "", "waiting-permission-command");
+            }
+            fleet.tick(5);
+            assert_eq!(fleet.tick(6), 1);
+            for id in 1..=6 {
+                let expected = if mixed_tool(id) == ToolId::Antigravity {
+                    SessionStatus::Waiting
+                } else {
+                    SessionStatus::Working
+                };
+                assert_eq!(fleet.status(id), expected, "session {id}");
+            }
+            assert_eq!(fleet.counts().waiting, 3);
+            assert_eq!(fleet.counts().working, 3);
+
+            for id in (1..=5).step_by(2) {
+                show_mixed(&fleet, id, "waiting-permission-bash", "");
+            }
+            fleet.tick(8);
+            assert_eq!(fleet.tick(9), 1, "later than the interval: rings again");
+            for id in 1..=6 {
+                assert_eq!(fleet.status(id), SessionStatus::Waiting, "session {id}");
+            }
+            assert_eq!(fleet.bell.rings(), 2);
+        }
+
+        /// FR-010: `w` visits the Waiting rows of both tools in list order, wraps, and unfolds
+        /// the folded project of the row it finds.
+        #[test]
+        fn full_antigravity_jump_visits_waiting_rows_in_order_and_wraps() {
+            let mut fleet = Fleet::new(5, ms(500));
+            fleet.services.adapter = real_adapter;
+            fleet.app = app_over(&["/work/api", "/work/web"]);
+            fleet.app.next_poll = Some(fleet.poll * 3);
+            fleet.app.sessions = [
+                (1, 1, ToolId::Antigravity),
+                (2, 1, ToolId::ClaudeCode),
+                (3, 1, ToolId::Antigravity),
+                (4, 2, ToolId::ClaudeCode),
+                (5, 2, ToolId::Antigravity),
+            ]
+            .into_iter()
+            .fold(SessionList::default(), |list, (id, project, tool)| {
+                list.with_added(session_of(
+                    tool,
+                    id,
+                    project,
+                    "agent",
+                    SessionStatus::Working,
+                ))
+            });
+            fleet.app.projects = fleet.app.projects.with_toggled_fold(ProjectId(2));
+            for id in 1..=5 {
+                show_rows(&fleet.host, id, &claude_code_sample("working-thinking"));
+                if id % 2 == 1 && id != 4 {
+                    show_rows(&fleet.host, id, &antigravity_sample("working-activity"));
+                }
+            }
+            fleet.tick(3);
+            fleet.tick(4);
+            assert_eq!(fleet.bell.rings(), 0);
+            // Waiting: 1 (Antigravity, project 1), 2 (Claude Code, project 1), 5 (Antigravity,
+            // project 2, folded).
+            show_rows(
+                &fleet.host,
+                1,
+                &antigravity_sample("waiting-permission-command"),
+            );
+            show_rows(
+                &fleet.host,
+                2,
+                &claude_code_sample("waiting-permission-bash"),
+            );
+            show_rows(&fleet.host, 5, &antigravity_sample("waiting-question"));
+            fleet.tick(5);
+            fleet.tick(6);
+            let waiting: Vec<_> = (1..=5)
+                .filter(|id| fleet.status(*id) == SessionStatus::Waiting)
+                .collect();
+            assert_eq!(waiting, [1, 2, 5]);
+            assert!(fleet.app.projects.projects[1].folded);
+
+            fleet.app.selected = None;
+            let mut visited = Vec::new();
+            for _ in 0..4 {
+                fleet.app.handle_event(&char_key('w'), &mut fleet.services);
+                visited.push(fleet.app.selected.clone());
+            }
+            assert_eq!(
+                visited,
+                [
+                    Some(Selected::Session(SessionId(1))),
+                    Some(Selected::Session(SessionId(2))),
+                    Some(Selected::Session(SessionId(5))),
+                    Some(Selected::Session(SessionId(1))),
+                ]
+            );
+            assert!(
+                !fleet.app.projects.projects[1].folded,
+                "the project of row 5 is unfolded"
+            );
+        }
+
+        /// Plays `name` on a Working row at 500 ms ticks from 1.5 s, and checks that the row shows
+        /// Working with the `?` marker once the screen holds, and never Waiting or Idle, a bell,
+        /// or a selection warning.
+        fn assert_working_marked_for(name: &str) {
+            let mut rig = working_antigravity_rig();
+            rig.show_sample(name);
+            for (at, marked) in [(1500, false), (2000, true), (2500, true), (3000, true)] {
+                assert_eq!(rig.tick(at), 0, "{name} at {at} ms rang the bell");
+                assert_eq!(rig.status(), SessionStatus::Working, "{name} at {at} ms");
+                let observation = &rig.app.observations[&SessionId(1)];
+                assert_eq!(observation.low_confidence, marked, "{name} at {at} ms");
+                assert!(!observation.selection, "{name} at {at} ms");
+            }
+            assert_eq!(rig.bell.rings(), 0, "{name}");
+            // Attach stays usable on the row.
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            rig.app
+                .handle_event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut rig.services);
+            assert_eq!(rig.app.effect, Some(Effect::Attach(SessionId(1))), "{name}");
+        }
+
+        /// US3, SC-003: a screen the adapter cannot read after Starting is Working `?`, never
+        /// Waiting or Idle, and never rings.
+        #[test]
+        fn full_antigravity_unknown_is_working_marked() {
+            assert_working_marked_for("unknown-shape");
+        }
+
+        /// US3, SC-003: a live dialog next to an activity cue contradicts itself, so the row is
+        /// Working `?` and never Waiting.
+        #[test]
+        fn full_antigravity_conflicting_is_working_marked() {
+            assert_working_marked_for("conflicting-permission-and-activity");
+        }
+
+        /// US3, SC-004, FR-005: an answered dialog in the history, with a live input row below it,
+        /// is Idle and never Waiting.
+        #[test]
+        fn full_antigravity_old_permission_is_idle_not_waiting() {
+            let mut rig = working_antigravity_rig();
+            rig.show_sample("idle-transcript-old-permission");
+            assert_eq!(rig.tick(1500), 0, "first sighting only");
+            assert_eq!(rig.status(), SessionStatus::Working);
+            assert_eq!(rig.tick(2000), 1, "Working to Idle rings once");
+            assert_eq!(rig.status(), SessionStatus::Idle);
+            assert!(!rig.app.observations[&SessionId(1)].low_confidence);
+            assert!(!rig.app.observations[&SessionId(1)].selection);
+            for at in [2500, 3000, 3500] {
+                assert_eq!(rig.tick(at), 0);
+                assert_eq!(rig.status(), SessionStatus::Idle, "{at} ms");
+            }
+            assert_eq!(rig.bell.rings(), 1);
+        }
+
+        /// US3, FR-020: while Starting, a screen the adapter cannot decide keeps the row Starting;
+        /// it does not become Working `?` until the screen is ready.
+        #[test]
+        fn full_antigravity_starting_undecidable_stays_starting() {
+            let mut rig = Rig::starting_as(SessionStatus::Starting);
+            rig.services.adapter = antigravity_adapter;
+            let mut at = 0;
+            for name in ["unknown-shape", "conflicting-permission-and-activity"] {
+                for (_, first, second, rings) in play_samples(&mut rig, &mut at, &[name]) {
+                    assert_eq!(first, SessionStatus::Starting, "{name}");
+                    assert_eq!(second, SessionStatus::Starting, "{name}");
+                    assert_eq!(rings, 0, "{name}");
+                }
+                assert!(
+                    !rig.app.observations[&SessionId(1)].low_confidence,
+                    "{name}"
+                );
+            }
+            assert_eq!(rig.bell.rings(), 0);
+        }
+
+        /// US3, FR-005: a plain-text question above a live input row is Idle, not Waiting.
+        #[test]
+        fn full_antigravity_plain_question_is_idle() {
+            let mut rig = working_antigravity_rig();
+            rig.show_sample("idle-plain-question");
+            assert_eq!(rig.tick(1500), 0, "first sighting only");
+            assert_eq!(rig.tick(2000), 1);
+            assert_eq!(rig.status(), SessionStatus::Idle);
+            assert!(!rig.app.observations[&SessionId(1)].selection);
+            assert_eq!(rig.tick(2500), 0);
+            assert_eq!(rig.status(), SessionStatus::Idle);
+            assert_eq!(rig.bell.rings(), 1);
+        }
+
+        /// A rig over the reduced Antigravity adapter: `one` is an Antigravity session saved as
+        /// `status`.
+        fn reduced_rig(status: SessionStatus) -> Rig {
+            let mut rig = Rig::starting_as(status);
+            rig.services.adapter = reduced_antigravity;
+            rig.app.sessions = SessionList::default()
+                .with_added(session_of(ToolId::Antigravity, 1, 1, "one", status))
+                .with_added(session_of(
+                    ToolId::ClaudeCode,
+                    2,
+                    1,
+                    "old",
+                    SessionStatus::Exited,
+                ));
+            rig
+        }
+
+        /// A reduced rig whose `one` left Starting through `ready-empty` and is Working, its
+        /// baseline decided, and no ring so far.
+        fn working_reduced_rig() -> Rig {
+            let mut rig = reduced_rig(SessionStatus::Starting);
+            rig.show_sample("ready-empty");
+            assert_eq!(rig.tick(500), 0);
+            assert_eq!(rig.status(), SessionStatus::Starting);
+            assert_eq!(rig.tick(1000), 0);
+            assert_eq!(rig.status(), SessionStatus::Working);
+            rig
+        }
+
+        /// The rows of the list that show an Antigravity session, trimmed of trailing blanks.
+        fn antigravity_rows(rig: &Rig) -> Vec<String> {
+            let mut terminal = Terminal::new(TestBackend::new(110, 12)).unwrap();
+            let mut app = rig.app.clone();
+            terminal
+                .draw(|frame| crate::ui::render::render(frame, &mut app, &rig.services))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .filter(|row| row.contains("Antigravity"))
+                .collect()
+        }
+
+        /// US4: after readiness every authored sample leaves the row at Working `reduced status`,
+        /// never Waiting or Idle, with no bell and no selection warning.
+        #[test]
+        fn reduced_antigravity_every_sample_is_working_after_readiness() {
+            let dir = format!("{}/tests/samples/antigravity", env!("CARGO_MANIFEST_DIR"));
+            let names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|entry| {
+                    entry
+                        .ok()?
+                        .file_name()
+                        .to_str()?
+                        .strip_suffix(".screen")
+                        .map(str::to_string)
+                })
+                .collect();
+            assert!(names.len() >= 18, "{names:?}");
+            for name in names {
+                let mut rig = working_reduced_rig();
+                rig.show_sample(&name);
+                for at in [1500, 2000, 2500, 3000] {
+                    assert_eq!(rig.tick(at), 0, "{name} at {at} ms rang the bell");
+                    assert_eq!(rig.status(), SessionStatus::Working, "{name} at {at} ms");
+                    assert!(!rig.app.observations[&SessionId(1)].selection, "{name}");
+                }
+                assert_eq!(rig.bell.rings(), 0, "{name}");
+                let row = antigravity_rows(&rig).remove(0);
+                assert!(
+                    row.contains("● Working reduced status  one  Antigravity"),
+                    "{name}: {row}"
+                );
+            }
+        }
+
+        /// FR-008: the row says `Working reduced status` from the first Working, with and
+        /// without the low-confidence marker, and before any observation.
+        #[test]
+        fn reduced_antigravity_row_text() {
+            let rig = reduced_rig(SessionStatus::Working);
+            let row = antigravity_rows(&rig).remove(0);
+            assert!(
+                row.contains("● Working reduced status  one  Antigravity"),
+                "{row}"
+            );
+
+            let mut rig = working_reduced_rig();
+            assert!(rig.app.observations[&SessionId(1)].low_confidence);
+            let row = antigravity_rows(&rig).remove(0);
+            assert!(
+                row.contains("● Working reduced status  one  Antigravity"),
+                "{row}"
+            );
+            assert!(!row.contains('?'), "{row}");
+
+            // Starting carries no note.
+            rig = reduced_rig(SessionStatus::Starting);
+            let row = antigravity_rows(&rig).remove(0);
+            assert!(row.contains("◌ Starting  one  Antigravity"), "{row}");
+        }
+
+        /// US4: no bell, whatever the screens do after Working.
+        #[test]
+        fn reduced_antigravity_rings_no_bell() {
+            let mut rig = working_reduced_rig();
+            let mut at = 1000;
+            for name in [
+                "waiting-permission-command",
+                "waiting-question",
+                "waiting-choice",
+                "ready-empty",
+                "idle-plain-question",
+                "working-activity",
+                "ready-empty",
+            ] {
+                rig.show_sample(name);
+                for _ in 0..3 {
+                    at += 500;
+                    assert_eq!(rig.tick(at), 0, "{name} at {at} ms rang the bell");
+                }
+            }
+            assert_eq!(rig.bell.rings(), 0);
+            assert_eq!(rig.status(), SessionStatus::Working);
+        }
+
+        /// US4, FR-010: the jump key finds no Waiting row, so it keeps the selection and says so.
+        #[test]
+        fn reduced_antigravity_jump_skips_the_row() {
+            let mut rig = working_reduced_rig();
+            rig.show_sample("waiting-permission-command");
+            for at in [1500, 2000, 2500] {
+                rig.tick(at);
+            }
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            let notices = rig.app.notices.len();
+            rig.app.handle_event(&char_key('w'), &mut rig.services);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert_eq!(rig.app.notices.len(), notices + 1);
+            assert_eq!(rig.app.effect, None);
+        }
+
+        /// US4: the header counts the row as Working, and as nothing else.
+        #[test]
+        fn reduced_antigravity_header_counts_working() {
+            let mut rig = working_reduced_rig();
+            rig.show_sample("waiting-permission-command");
+            for at in [1500, 2000, 2500] {
+                rig.tick(at);
+            }
+            let counts = rig.app.sessions.counts(ProjectId(1));
+            assert_eq!(counts.working, 1);
+            assert_eq!(counts.waiting, 0);
+            assert_eq!(counts.idle, 0);
+            assert_eq!(counts.starting, 0);
+        }
+
+        /// US4: the row becomes Exited when the process ends, and then carries no note.
+        #[test]
+        fn reduced_antigravity_exits_when_the_process_ends() {
+            let mut rig = working_reduced_rig();
+            rig.host
+                .script_liveness([crate::session_host::Liveness::NoServer]);
+            rig.tick(1500);
+            rig.tick(2000);
+            assert_eq!(rig.status(), SessionStatus::Exited);
+            let row = antigravity_rows(&rig).remove(0);
+            assert!(row.contains("○ Exited  one  Antigravity"), "{row}");
+            assert!(!row.contains("reduced status"), "{row}");
+        }
+
+        /// FR-018: Attach, Stop, and Delete work on a reduced row.
+        #[test]
+        fn reduced_antigravity_row_attach_stop_delete() {
+            let mut rig = working_reduced_rig();
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            rig.app
+                .handle_event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut rig.services);
+            assert_eq!(rig.app.effect.take(), Some(Effect::Attach(SessionId(1))));
+            rig.app.handle_event(&char_key('S'), &mut rig.services);
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+            rig.app.mode = Mode::Browse;
+            rig.app.handle_event(&char_key('X'), &mut rig.services);
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) })
+            );
         }
 
         #[test]

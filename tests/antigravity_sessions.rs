@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oxherd::sessions::SessionId;
+use oxherd::ui::terminal::RecordingBell;
 use oxherd::ui::{Effect, Mode, NoticeKind, OutputContent, Selected};
 
 use common::{
@@ -87,8 +88,8 @@ fn no_secret_or_output_in_state() {
         &secret,
     );
     rig.create_default();
-    // Ready held for two observations: the row leaves Starting, so a save has happened since.
-    rig.tick_until_row("the row to be Working ?", "Working ?");
+    // Ready held for two observations: the row leaves Starting for Idle, so a save has happened since.
+    rig.tick_until_row("the row to be Idle", "◇ Idle");
     let screen = rig.rows().join("\n");
     assert!(
         screen.contains("Antigravity"),
@@ -135,7 +136,7 @@ fn held_prompt_is_delivered_once_after_ready() {
 
     // The agent is ready.
     fs::write(rig.env.antigravity_ready_trigger(), "").unwrap();
-    let row = rig.tick_until_row("the row to be Working ?", "Working ?");
+    let row = rig.tick_until_row("the row to be Idle", "◇ Idle");
     assert!(row.contains("Antigravity"), "{row}");
     wait_until("the prompt to reach the agent", || {
         rig.tick();
@@ -166,6 +167,51 @@ fn held_prompt_is_delivered_once_after_ready() {
         rig.state()["sessions"][0]["pending_prompt"],
         serde_json::Value::Null
     );
+}
+
+/// FR-017, SC-011: a saved running session whose agent is asking for permission when oxherd starts
+/// again shows Waiting, and the difference rings no bell.
+#[test]
+fn relaunch_shows_waiting_without_bell() {
+    let mut rig = AntigravityRig::new(
+        |env| {
+            let body = format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' '╭──────────╮' '│ >        │' '╰──────────╯'\n\
+                 while [ ! -e '{work}' ]; do /bin/sleep 0.05; done\n\
+                 printf '\\033[2J\\033[H'\n\
+                 printf '%s\\n' '⠋ Compiling the crate… (esc to interrupt)'\n\
+                 while [ ! -e '{ask}' ]; do /bin/sleep 0.05; done\n\
+                 printf '\\033[2J\\033[H'\n\
+                 printf '%s\\n' ' Antigravity wants to run a command:' '' '   cargo test' '' \
+                 ' Do you want to allow this?' ' ❯ 1. Yes' '   2. No'\n\
+                 while :; do /bin/sleep 1; done\n",
+                work = env.root().join("work").display(),
+                ask = env.root().join("ask").display(),
+            );
+            env.write_script("antigravity", &body, 0o755);
+        },
+        &random_marker(),
+    );
+    rig.create_default();
+    rig.tick_until_row("the row to be Idle", "◇ Idle");
+    fs::write(rig.env.root().join("work"), "").unwrap();
+    rig.tick_until_row("the row to be Working", "● Working");
+    assert_eq!(rig.state()["sessions"][0]["status"], "working");
+    // The agent asks while oxherd is not running.
+    fs::write(rig.env.root().join("ask"), "").unwrap();
+
+    let mut rig = rig.restart();
+    let bell = RecordingBell::default();
+    rig.launched.services.bell = Box::new(bell.clone());
+    rig.tick_until_row("the row to be Waiting", "◆ Waiting");
+    for _ in 0..10 {
+        rig.tick();
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(bell.rings(), 0);
+    let row = rig.row_with("Antigravity").expect("the session row");
+    assert!(row.contains("◆ Waiting"), "{row}");
 }
 
 /// FR-016, FR-017 (quickstart §3 C): ended Antigravity records stay as `Exited` rows while the
@@ -226,7 +272,7 @@ fn running_agent_stays_live_after_executable_removed() {
         &random_marker(),
     );
     rig.create_default();
-    rig.tick_until_row("the row to be Working ?", "Working ?");
+    rig.tick_until_row("the row to be Idle", "◇ Idle");
 
     fs::remove_file(rig.env.bin().join("antigravity")).unwrap();
     for _ in 0..20 {
@@ -234,7 +280,7 @@ fn running_agent_stays_live_after_executable_removed() {
         thread::sleep(Duration::from_millis(50));
     }
     let row = rig.row_with("Antigravity").expect("the session row");
-    assert!(row.contains("Working ?"), "{row}");
+    assert!(row.contains("◇ Idle"), "{row}");
     assert!(!row.contains("Exited"), "{row}");
 
     rig.confirm();

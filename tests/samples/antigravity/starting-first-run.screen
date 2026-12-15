@@ -1,5 +1,8 @@
 antigravity-version: unverified (authored reproduction)
 ready: no
+expect: waiting
+confidence: confident
+question: Which color theme do you want to use?
 ---
 ╭────────────────────────────────────────────────────╮
 │ ✻ Welcome to Antigravity!                          │

@@ -1,0 +1,19 @@
+antigravity-version: unverified (authored reproduction)
+ready: yes
+expect: idle
+confidence: confident
+---
+ Do you want to allow this?
+ ❯ 1. Yes
+   2. Yes, and do not ask again for cargo test commands
+   3. No, and tell Antigravity what to do differently
+
+● Running cargo test --lib parser
+  ⎿ 12 tests passed
+  ⎿ 0 tests failed
+● Done. The parser tests pass.
+
+╭────────────────────────────────────────────────────╮
+│ >                                                  │
+╰────────────────────────────────────────────────────╯
+  ? for shortcuts

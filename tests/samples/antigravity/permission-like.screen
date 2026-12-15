@@ -1,5 +1,8 @@
 antigravity-version: unverified (authored reproduction)
 ready: no
+expect: waiting
+confidence: confident
+question: Do you want to allow this?
 ---
 Antigravity wants to run a command:
 

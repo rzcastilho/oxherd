@@ -264,6 +264,23 @@ fn adapters_named_only_where_allowed() {
     }
 }
 
+/// The status mode is an adapter concern (FR-016): production code outside `src/adapters/` never
+/// names it. Test modules may, so this scans production sources only.
+#[test]
+fn status_mode_named_only_in_adapters() {
+    for (rel, code) in production_sources() {
+        if is_under(&rel, "adapters") {
+            continue;
+        }
+        for word in ["StatusMode", "SHIPPED_MODE"] {
+            assert!(
+                !contains_word(&code, word),
+                "`{word}` may appear in production code only under src/adapters/, found in src/{rel}"
+            );
+        }
+    }
+}
+
 /// The bell byte is written in one place (FR-020, B-11): production code spells BEL only in
 /// `ui/terminal.rs`. `status/sanitize.rs` also names it, but to recognise it as the end of a
 /// terminal string while cleaning captured screens; it writes nothing.

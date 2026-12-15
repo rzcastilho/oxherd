@@ -12,16 +12,17 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use oxherd::launch::{FixedTerminalProbe, LaunchDeps, Launched, run_launch};
+use oxherd::projects::ProjectId;
 use oxherd::sessions::{SessionId, SessionStatus};
 use oxherd::ui::Selected;
 use oxherd::ui::terminal::RecordingBell;
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
 use common::{
-    HostGuard, SENTINEL, TempEnv, canonical, fake_agent_with_screens, key, launch_env, press,
-    read_state, real_tmux, render_lines, request_exit, sample_body, seed_sessions, seed_state,
-    serialized, set_screen, set_screen_of, set_screen_text, state_dir, type_text,
-    wait_until_observed, without_time,
+    AntigravityRig, HostGuard, SENTINEL, TempEnv, canonical, fake_agent_with_screens, key,
+    launch_env, press, read_state, real_tmux, render_lines, request_exit, sample_body,
+    seed_sessions, seed_state, serialized, set_screen, set_screen_of, set_screen_text, state_dir,
+    type_text, wait_until_observed, without_time,
 };
 
 /// The locale of the user's terminal; tmux prints control characters as `_` to a client whose
@@ -895,4 +896,61 @@ fn relaunch_rings_nothing() {
     assert_eq!(bell.rings(), 0);
     rig.tick();
     assert_eq!(bell.rings(), 0, "nothing new on a later tick either");
+}
+
+/// FR-009, FR-010, FR-011, SC-001 of 013: a real tmux pane running a fake `antigravity` that shows
+/// its ready box, then a working screen, then a permission request, each when the test says so.
+/// The row shows Waiting, one bell reaches the terminal sink, `w` selects the row from the project
+/// header, and its preview starts at the question.
+#[test]
+fn antigravity_waiting_rings_and_w_jumps() {
+    let mut rig = AntigravityRig::new(
+        |env| {
+            let body = format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' '╭──────────╮' '│ >        │' '╰──────────╯'\n\
+                 while [ ! -e '{work}' ]; do /bin/sleep 0.05; done\n\
+                 printf '\\033[2J\\033[H'\n\
+                 printf '%s\\n' '● Reading src/parser.rs' '' '⠋ Working on the change… (esc to interrupt)'\n\
+                 while [ ! -e '{ask}' ]; do /bin/sleep 0.05; done\n\
+                 printf '\\033[2J\\033[H'\n\
+                 printf '%s\\n' ' Antigravity wants to run a command:' '' '   cargo test' '' \
+                 ' Do you want to allow this?' ' ❯ 1. Yes' '   2. No'\n\
+                 while :; do /bin/sleep 1; done\n",
+                work = env.root().join("work").display(),
+                ask = env.root().join("ask").display(),
+            );
+            env.write_script("antigravity", &body, 0o755);
+        },
+        "unused",
+    );
+    let bell = RecordingBell::default();
+    rig.launched.services.bell = Box::new(bell.clone());
+    rig.create_default();
+    rig.tick_until_row("the row to show Idle", "◇ Idle");
+
+    std::fs::write(rig.env.root().join("work"), "").unwrap();
+    rig.tick_until_row("the row to show Working", "● Working");
+    assert_eq!(bell.rings(), 0, "Idle to Working never rings");
+
+    std::fs::write(rig.env.root().join("ask"), "").unwrap();
+    rig.tick_until_row("the row to show Waiting", "◆ Waiting");
+    assert_eq!(bell.rings(), 1);
+    rig.tick();
+    assert_eq!(bell.rings(), 1, "nothing new on a later tick");
+
+    let id = rig.launched.app.sessions.sessions[0].id;
+    rig.launched.app.selected = Some(Selected::Project(ProjectId(1)));
+    rig.press_char('w');
+    assert_eq!(rig.launched.app.selected, Some(Selected::Session(id)));
+    let rows = rig.rows();
+    let at = rows
+        .iter()
+        .position(|row| row.contains("◆ Waiting"))
+        .unwrap();
+    assert_eq!(
+        rows[at + 1].trim(),
+        "Do you want to allow this?",
+        "{rows:#?}"
+    );
 }

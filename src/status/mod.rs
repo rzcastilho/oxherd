@@ -11,7 +11,7 @@ pub mod wake;
 
 use std::time::Duration;
 
-use crate::adapters::{Capabilities, Classification, DetectedStatus};
+use crate::adapters::{AgentTool, Capabilities, Classification, DetectedStatus, Verdict};
 use crate::sessions::SessionStatus;
 
 pub use preview::Preview;
@@ -30,6 +30,35 @@ pub enum Observed {
     NotReady,
     /// The session's tool has no detection and no readiness.
     NoDetection,
+}
+
+/// What one screen says, from the displayed `status` of the session, the `capabilities` of its
+/// adapter, the adapter's `classification` of the screen, and whether the screen is `ready`
+/// (`data-model.md` "Observed mapping"). A tool with readiness leaves Starting only through
+/// `ready`; after that, and for a tool without readiness, the classification alone decides.
+pub fn observe(
+    status: SessionStatus,
+    capabilities: Capabilities,
+    classification: Option<Classification>,
+    ready: bool,
+) -> Observed {
+    let verdict = |classification: Classification| match classification.verdict {
+        Verdict::Detected(detected) => Observed::Detected(detected),
+        Verdict::Undecidable => Observed::Undecidable,
+    };
+    if !capabilities.readiness {
+        return classification.map_or(Observed::NoDetection, verdict);
+    }
+    match (status == SessionStatus::Starting, ready, classification) {
+        (true, false, _) => Observed::NotReady,
+        (true, true, Some(classification)) => match verdict(classification) {
+            Observed::Undecidable => Observed::Ready,
+            detected => detected,
+        },
+        (_, true, None) => Observed::Ready,
+        (_, false, None) => Observed::NotReady,
+        (false, _, Some(classification)) => verdict(classification),
+    }
 }
 
 /// A verdict that differs from the displayed status and has not held long enough yet.
@@ -207,6 +236,12 @@ pub fn delivery_status(capabilities: Capabilities) -> SessionStatus {
     } else {
         SessionStatus::Working
     }
+}
+
+/// Whether the tool's adapter cannot recognize Idle (`idle: false`), so a Working row says
+/// `reduced status` (`data-model.md` "Session row flags"). It reads the declared capability only.
+pub fn reduced_status(tool: &dyn AgentTool) -> bool {
+    !tool.capabilities().idle
 }
 
 /// The wall second a row's time in status counts from (FR-025, `data-model.md` "Time in status"):
@@ -805,6 +840,236 @@ mod tests {
                 expected,
                 "idle {idle}, readiness {readiness}"
             );
+        }
+    }
+
+    // ---- observe (contracts/status-pipeline.md §1, data-model.md "Observed mapping") ----
+
+    const ALL_STATUSES: [SessionStatus; 5] = [
+        SessionStatus::Starting,
+        SessionStatus::Working,
+        SessionStatus::Waiting,
+        SessionStatus::Idle,
+        SessionStatus::Exited,
+    ];
+
+    fn caps(readiness: bool) -> Capabilities {
+        Capabilities {
+            readiness,
+            idle: true,
+        }
+    }
+
+    const ANSWERS: [Option<Classification>; 5] = [
+        None,
+        Some(Classification::working()),
+        Some(Classification::waiting(None)),
+        Some(Classification::idle()),
+        Some(Classification::undecidable()),
+    ];
+
+    fn detected_of(answer: Classification) -> Observed {
+        match answer.verdict {
+            Verdict::Detected(status) => Observed::Detected(status),
+            Verdict::Undecidable => Observed::Undecidable,
+        }
+    }
+
+    /// P1: without readiness the result is the mapping before feature 013.
+    #[test]
+    fn observe_p1_without_readiness_equals_the_old_mapping() {
+        for status in ALL_STATUSES {
+            for ready in [false, true] {
+                for answer in ANSWERS {
+                    let expected = answer.map_or(Observed::NoDetection, detected_of);
+                    assert_eq!(
+                        observe(status, caps(false), answer, ready),
+                        expected,
+                        "{status:?} ready={ready} {answer:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// P2: with readiness and no classification the result is `Ready` or `NotReady`.
+    #[test]
+    fn observe_p2_readiness_without_classification_equals_the_old_mapping() {
+        for status in ALL_STATUSES {
+            assert_eq!(
+                observe(status, caps(true), None, true),
+                Observed::Ready,
+                "{status:?}"
+            );
+            assert_eq!(
+                observe(status, caps(true), None, false),
+                Observed::NotReady,
+                "{status:?}"
+            );
+        }
+    }
+
+    /// P3: Starting and not ready is `NotReady`, whatever the classification.
+    #[test]
+    fn observe_p3_starting_not_ready_is_not_ready_for_any_answer() {
+        for answer in ANSWERS.into_iter().flatten() {
+            assert_eq!(
+                observe(SessionStatus::Starting, caps(true), Some(answer), false),
+                Observed::NotReady,
+                "{answer:?}"
+            );
+        }
+    }
+
+    /// P4: Starting and ready takes a detected verdict as it is.
+    #[test]
+    fn observe_p4_starting_ready_detected_is_detected() {
+        for status in [
+            DetectedStatus::Working,
+            DetectedStatus::Waiting,
+            DetectedStatus::Idle,
+        ] {
+            let answer = match status {
+                DetectedStatus::Working => Classification::working(),
+                DetectedStatus::Waiting => Classification::waiting(None),
+                DetectedStatus::Idle => Classification::idle(),
+            };
+            assert_eq!(
+                observe(SessionStatus::Starting, caps(true), Some(answer), true),
+                Observed::Detected(status)
+            );
+        }
+    }
+
+    /// P5: Starting and ready with an undecidable screen is `Ready`.
+    #[test]
+    fn observe_p5_starting_ready_undecidable_is_ready() {
+        assert_eq!(
+            observe(
+                SessionStatus::Starting,
+                caps(true),
+                Some(Classification::undecidable()),
+                true
+            ),
+            Observed::Ready
+        );
+    }
+
+    /// P6: after Starting, the classification alone decides and `ready` is ignored.
+    #[test]
+    fn observe_p6_after_starting_only_the_classification_counts() {
+        for status in ALL_STATUSES
+            .into_iter()
+            .filter(|status| *status != SessionStatus::Starting)
+        {
+            for ready in [false, true] {
+                for answer in ANSWERS.into_iter().flatten() {
+                    assert_eq!(
+                        observe(status, caps(true), Some(answer), ready),
+                        detected_of(answer),
+                        "{status:?} ready={ready} {answer:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The 8 rows of the table, one by one.
+    #[test]
+    fn observe_maps_the_eight_rows_of_the_table() {
+        let some = |answer| Some(answer);
+        let rows: [(bool, SessionStatus, bool, Option<Classification>, Observed); 8] = [
+            (
+                true,
+                SessionStatus::Starting,
+                false,
+                some(Classification::idle()),
+                Observed::NotReady,
+            ),
+            (
+                true,
+                SessionStatus::Starting,
+                true,
+                some(Classification::waiting(None)),
+                WAITING,
+            ),
+            (
+                true,
+                SessionStatus::Starting,
+                true,
+                some(Classification::undecidable()),
+                Observed::Ready,
+            ),
+            (
+                true,
+                SessionStatus::Working,
+                true,
+                some(Classification::idle()),
+                IDLE,
+            ),
+            (
+                false,
+                SessionStatus::Working,
+                false,
+                some(Classification::undecidable()),
+                Observed::Undecidable,
+            ),
+            (true, SessionStatus::Idle, true, None, Observed::Ready),
+            (true, SessionStatus::Idle, false, None, Observed::NotReady),
+            (
+                false,
+                SessionStatus::Starting,
+                true,
+                None,
+                Observed::NoDetection,
+            ),
+        ];
+        for (readiness, status, ready, answer, expected) in rows {
+            assert_eq!(
+                observe(status, caps(readiness), answer, ready),
+                expected,
+                "{readiness} {status:?} {ready} {answer:?}"
+            );
+        }
+    }
+
+    // ---- reduced_status (data-model.md "Session row flags", research.md R-04) ----
+
+    #[test]
+    fn reduced_status_is_true_iff_the_adapter_declares_no_idle() {
+        use crate::adapters::antigravity::{Antigravity, StatusMode};
+        use crate::adapters::claude_code::ClaudeCode;
+        use crate::adapters::{AgentTool, FakeDetection, FakeTool};
+
+        static READINESS_ONLY: FakeDetection = FakeDetection::ready_on(&[]);
+        static SCRIPTED: FakeDetection = FakeDetection::new(&[]);
+        static NO_DETECTION: FakeDetection = FakeDetection::WITHOUT_DETECTION;
+        static READINESS_AND_IDLE: FakeDetection =
+            FakeDetection::ready_on(&[]).with_capabilities(Capabilities {
+                readiness: true,
+                idle: true,
+            });
+        let cases: [(&str, &dyn AgentTool, bool); 8] = [
+            ("readiness fake", &READINESS_ONLY, true),
+            ("scripted fake", &SCRIPTED, false),
+            ("fake without detection", &NO_DETECTION, true),
+            ("readiness and idle fake", &READINESS_AND_IDLE, false),
+            ("named fake tool", &FakeTool::new("Fake", "fake"), true),
+            ("Claude Code", &ClaudeCode, false),
+            (
+                "Antigravity full",
+                &Antigravity::new(StatusMode::Full),
+                false,
+            ),
+            (
+                "Antigravity reduced",
+                &Antigravity::new(StatusMode::Reduced),
+                true,
+            ),
+        ];
+        for (name, tool, expected) in cases {
+            assert_eq!(reduced_status(tool), expected, "{name}");
+            assert_eq!(reduced_status(tool), !tool.capabilities().idle, "{name}");
         }
     }
 }

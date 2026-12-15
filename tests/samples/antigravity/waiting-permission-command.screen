@@ -1,0 +1,18 @@
+antigravity-version: unverified (authored reproduction)
+ready: no
+expect: waiting
+confidence: confident
+question: Do you want to allow this?
+---
+● Running the parser tests
+
+ Antigravity wants to run a command:
+
+   cargo test --lib parser
+
+ Do you want to allow this?
+ ❯ 1. Yes
+   2. Yes, and do not ask again for cargo test commands
+   3. No, and tell Antigravity what to do differently
+
+ Enter to confirm · Esc to cancel

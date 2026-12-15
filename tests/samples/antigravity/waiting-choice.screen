@@ -1,0 +1,17 @@
+antigravity-version: unverified (authored reproduction)
+ready: no
+expect: waiting
+confidence: confident
+question: Which approach do you prefer?
+---
+● I can fix this in two ways.
+
+  - Patch the parser in place (small diff).
+  - Split the parser into two modules (larger diff).
+
+ Which approach do you prefer?
+ ❯ 1. Patch in place
+   2. Split into modules
+   3. Show me the diff first
+
+ Enter to confirm · Esc to cancel

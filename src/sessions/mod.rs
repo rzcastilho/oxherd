@@ -65,7 +65,7 @@ impl ToolId {
     pub fn adapter(self) -> &'static dyn AgentTool {
         match self {
             Self::ClaudeCode => &ClaudeCode,
-            Self::Antigravity => &Antigravity,
+            Self::Antigravity => &Antigravity::SHIPPED,
         }
     }
 }

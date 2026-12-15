@@ -1,5 +1,8 @@
 antigravity-version: unverified (authored reproduction)
 ready: no
+expect: waiting
+confidence: confident
+question: Do you trust the files in this folder?
 ---
 ╭────────────────────────────────────────────────────╮
 │ Antigravity may read files in this folder.         │

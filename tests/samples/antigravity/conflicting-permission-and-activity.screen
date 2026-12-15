@@ -1,0 +1,18 @@
+antigravity-version: unverified (authored reproduction)
+ready: no
+expect: undecidable
+confidence: low
+---
+● Running the build
+
+⠹ Compiling oxherd… (esc to interrupt)
+
+ Antigravity wants to run a command:
+
+   cargo build
+
+ Do you want to allow this?
+ ❯ 1. Yes
+   2. No
+
+ Enter to confirm · Esc to cancel

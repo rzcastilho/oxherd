@@ -1,0 +1,14 @@
+antigravity-version: unverified (authored reproduction)
+ready: yes
+expect: working
+confidence: confident
+---
+● Editing src/parser.rs
+  ⎿ 3 lines changed
+
+⠙ Applying the change… (esc to interrupt)
+
+╭────────────────────────────────────────────────────╮
+│ > add a test for the empty case                    │
+╰────────────────────────────────────────────────────╯
+  ? for shortcuts

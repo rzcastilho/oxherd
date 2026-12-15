@@ -1061,8 +1061,17 @@ fn antigravity_row_within_1_s_of_confirm() {
     );
 }
 
-/// FR-016, SC-006: from the ready screen to Working `?`, and from the end of the agent to Exited,
-/// each within 2 s. The fake prints its box when the test says so and ends when the test says so.
+/// Ticks `rig` until a row holds `text`, as `tick_until_rows` does for a session rig: the tick
+/// does not take the spawn lock of `AntigravityRig::tick`, which parallel tests hold while they
+/// spawn, so a measured wait is the status change and not the wait for that lock.
+fn tick_unserialized_until_row(rig: &mut AntigravityRig, what: &str, text: &str) {
+    tick_until_rows(what, &mut rig.launched, 14, |rows| {
+        rows.iter().any(|row| row.contains(text))
+    });
+}
+
+/// FR-016, SC-006: from the ready screen to Idle (full status), and from the end of the agent to
+/// Exited, each within 2 s. The fake prints its box when the test says so and ends when the test says so.
 #[test]
 fn antigravity_status_change_within_2_s() {
     let mut rig = AntigravityRig::new(
@@ -1089,17 +1098,51 @@ fn antigravity_status_change_within_2_s() {
 
     let started = Instant::now();
     fs::write(rig.env.antigravity_ready_trigger(), "").unwrap();
-    rig.tick_until_row("Working ?", "Working ?");
+    tick_unserialized_until_row(&mut rig, "Idle", "◇ Idle");
     let ready = started.elapsed();
-    assert_budget(ready <= Duration::from_secs(2), ready, "ready to Working ?");
+    assert_budget(ready <= Duration::from_secs(2), ready, "ready to Idle");
 
     let started = Instant::now();
     fs::write(rig.env.root().join("end"), "").unwrap();
-    rig.tick_until_row("Exited", "Exited");
+    tick_unserialized_until_row(&mut rig, "Exited", "Exited");
     let ended = started.elapsed();
     assert_budget(
         ended <= Duration::from_secs(2),
         ended,
         "the agent end to Exited",
+    );
+}
+
+/// FR-001, SC-001 of 013: from the agent asking for permission to Waiting, within 2 s. The fake
+/// shows its ready box, then clears the screen and asks when the test says so.
+#[test]
+fn antigravity_waiting_within_2_s() {
+    let mut rig = AntigravityRig::new(
+        |env| {
+            let body = format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' '╭──────────╮' '│ >        │' '╰──────────╯'\n\
+                 while [ ! -e '{ask}' ]; do /bin/sleep 0.05; done\n\
+                 printf '\\033[2J\\033[H'\n\
+                 printf '%s\\n' ' Antigravity wants to run a command:' '' '   cargo test' '' \
+                 ' Do you want to allow this?' ' ❯ 1. Yes' '   2. No'\n\
+                 while :; do /bin/sleep 1; done\n",
+                ask = env.root().join("ask").display(),
+            );
+            env.write_script("antigravity", &body, 0o755);
+        },
+        "unused",
+    );
+    rig.create_default();
+    rig.tick_until_row("Idle", "◇ Idle");
+
+    let started = Instant::now();
+    fs::write(rig.env.root().join("ask"), "").unwrap();
+    tick_unserialized_until_row(&mut rig, "Waiting", "◆ Waiting");
+    let waiting = started.elapsed();
+    assert_budget(
+        waiting <= Duration::from_secs(2),
+        waiting,
+        "the permission request to Waiting",
     );
 }

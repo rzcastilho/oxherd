@@ -195,8 +195,8 @@ impl Rig {
     }
 
     /// A session `alpha` that takes a prompt at once: for Claude Code the Waiting screen of
-    /// [`Rig::waiting_session`]; for Antigravity the ready screen, which leaves Starting for
-    /// Working `?` after two observations (it never shows Waiting or Idle).
+    /// [`Rig::waiting_session`]; for Antigravity the ready screen, which leaves Starting for Idle
+    /// after two observations.
     fn live_session(&mut self) {
         if self.tool.command == CLAUDE_CODE.command {
             self.waiting_session();
@@ -204,7 +204,7 @@ impl Rig {
         }
         set_screen_text(&self.screens, &antigravity_sample_body("ready-empty"));
         self.create("alpha");
-        self.wait_for_status("the row to show Working ?", "Working ?", "alpha");
+        self.wait_for_status("the row to show Idle", "Idle", "alpha");
         assert!(self.out.exists());
         assert_eq!(
             self.launched.app.selected,
