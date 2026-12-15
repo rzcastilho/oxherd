@@ -85,10 +85,15 @@ impl KeyChord {
         self.code == event.code && self.modifiers == event.modifiers
     }
 
-    /// Text for the key summary: the character itself, or a name for other keys.
+    /// Text for the key summary: the character itself, or a name for other keys. Enter,
+    /// Backspace and Delete get fixed names: crossterm calls them Return, Delete and Fwd Del on
+    /// macOS, and the summary is the same on every platform.
     fn describe(&self) -> String {
         match self.code {
             KeyCode::Char(c) => c.to_string(),
+            KeyCode::Enter => "Enter".to_string(),
+            KeyCode::Backspace => "Backspace".to_string(),
+            KeyCode::Delete => "Del".to_string(),
             other => other.to_string(),
         }
     }
