@@ -7,6 +7,7 @@ pub mod elapsed;
 pub mod preview;
 pub mod sanitize;
 pub mod screen;
+pub mod wake;
 
 use std::time::Duration;
 

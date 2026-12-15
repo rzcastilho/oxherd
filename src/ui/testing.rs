@@ -5,10 +5,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::adapters::{AgentTool, Classification, ScriptedTool, ToolLookup};
-use crate::clock::FixedClock;
+use crate::clock::{Clock, FixedClock};
 use crate::process::{PollTimer, RecordingSignals};
 use crate::workspace::fake::ScriptedWorkspaces;
 use ratatui::crossterm::event::Event;
@@ -115,6 +115,35 @@ impl PollTimer for FakeTimer {
 
     fn sleep(&self, duration: Duration) {
         self.advance(duration);
+    }
+}
+
+/// A wall clock the test moves by hand, for a sleep that the poll timer does not see. Clones
+/// share one time, so a test can move it while `Services` is borrowed (research R-12).
+#[derive(Debug, Clone)]
+pub(crate) struct SharedClock {
+    now: Rc<Cell<SystemTime>>,
+}
+
+impl SharedClock {
+    pub(crate) fn new(now: SystemTime) -> Self {
+        Self {
+            now: Rc::new(Cell::new(now)),
+        }
+    }
+
+    pub(crate) fn set(&self, now: SystemTime) {
+        self.now.set(now);
+    }
+
+    pub(crate) fn advance(&self, by: Duration) {
+        self.now.set(self.now.get() + by);
+    }
+}
+
+impl Clock for SharedClock {
+    fn now(&self) -> SystemTime {
+        self.now.get()
     }
 }
 

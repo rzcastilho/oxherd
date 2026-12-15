@@ -41,7 +41,8 @@ use crate::sessions::unassigned::{UnassignedList, display_host_name};
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::settings::Settings;
 use crate::status::bell::{BellState, Candidate, qualifies};
-use crate::status::{Displayed, Observation, Observed, Preview};
+use crate::status::wake::WakeSpan;
+use crate::status::{Displayed, HOLD, Observation, Observed, Preview};
 use crate::store::{DamagedCopy, SaveError, SavedState, StateLocation, StateSink};
 use crate::workspace::{
     Availability, CreateError, CreatePlan, Inspection, Remaining, RemovalReport, RollbackReport,
@@ -1082,6 +1083,13 @@ pub struct App {
     /// The records that were alive in the launch listing and have not had their first status
     /// decision of this run yet. That decision uses the launch rule (research R-10); never saved.
     pub found_at_launch: BTreeSet<SessionId>,
+    /// The span of the latest wake while any session still uses the wake start rule (FR-011);
+    /// never saved.
+    pub wake: Option<WakeSpan>,
+    /// The sessions alive at the latest wake check whose next status change takes its start from
+    /// `wake` (research R-07). A session leaves at its first change, after `HOLD` agreeing
+    /// observations, or when it ends; never saved.
+    pub woken: BTreeSet<SessionId>,
 }
 
 /// The collaborators the main screen acts through, injected so tests can fake each of them
@@ -1289,7 +1297,9 @@ impl App {
     /// live agent. Every stop in progress takes its next step, and every live session whose agent
     /// ended becomes Exited. The statuses that changed, the Exited ones included, are written
     /// once, with no notice (the user is in the list and sees the row change). A held prompt
-    /// whose session now shows Idle is delivered, save first (see [`App::apply_tick`]). An isolated
+    /// whose session now shows Idle is delivered, save first (see [`App::apply_tick`]). A wall gap
+    /// since the last tick is a wake: the verdicts held across it are forgotten and the bell opens
+    /// its wake window. An isolated
     /// session that ended before any listing showed it alive and left its workspace untouched has
     /// the workspace removed, in the same write (research W-12). A failed query changes no status
     /// and raises the host-query notice; a stop counts the agent as still running (research
@@ -1297,13 +1307,33 @@ impl App {
     fn poll_host(&mut self, now: Duration, services: &mut Services) {
         let liveness = services.host.liveness();
         let wall = wall_seconds(services);
-        let slept = crate::status::is_wall_gap(self.last_tick_wall, wall, services.timing.poll);
+        let before = self.last_tick_wall;
+        let slept = crate::status::is_wall_gap(before, wall, services.timing.poll);
         self.last_tick_wall = Some(wall);
         if let Liveness::Unknown(failure) = &liveness {
             self.raise_host_query(failure);
         }
         if slept || matches!(liveness, Liveness::Unknown(_)) {
             self.forget_pending();
+        }
+        // The wake check opens the bell's wake window: the changes it and the next ticks find
+        // make one bell (FR-005). It asks the host for nothing more and raises no notice.
+        if slept {
+            self.bell.woke(now, services.timing.wake_window);
+        }
+        // The sessions that can have changed during the sleep take their start from its span.
+        if let (true, Some(before)) = (slept, before) {
+            self.wake = Some(WakeSpan { before, at: wall });
+            self.woken = self
+                .sessions
+                .sessions
+                .iter()
+                .filter(|session| session.status.is_live())
+                .filter(|session| {
+                    matches!(liveness.state_of(&session.handle), AgentState::Alive(_))
+                })
+                .map(|session| session.id)
+                .collect();
         }
         self.recheck = false;
         let candidates = self.first_observations(&liveness);
@@ -1317,6 +1347,10 @@ impl App {
             .map(|id| (*id, SessionStatus::Exited, wall))
             .collect();
         let seen = self.observe(&liveness, &ended, wall, services);
+        self.woken.retain(|id| !ended.contains(id));
+        if self.woken.is_empty() {
+            self.wake = None;
+        }
         changes.extend(seen.displayed);
         self.ring_bell(&seen.transitions, now, services);
         self.apply_tick(&changes, &removed, &liveness, services);
@@ -1488,6 +1522,10 @@ impl App {
             // baseline as it was.
             let decided = observation.decided;
             observation.advance(next);
+            // A woken session whose status held through `HOLD` observations did not change.
+            if observation.agreeing >= HOLD {
+                self.woken.remove(&id);
+            }
             // A record found alive at launch leaves the launch rule at its first status change, or
             // when its baseline is decided with none (FR-024).
             let at_launch = self.found_at_launch.contains(&id);
@@ -1497,16 +1535,19 @@ impl App {
             if let Some(change) = next.change {
                 observation.low_confidence = change.shown.low_confidence;
                 if let Some(since) = change.since {
-                    let since = if at_launch {
-                        let activity = match liveness {
-                            Liveness::Listing(panes) => {
-                                panes.get(handle.as_str()).and_then(|pane| pane.activity)
-                            }
-                            _ => None,
-                        };
+                    let activity = || match liveness {
+                        Liveness::Listing(panes) => {
+                            panes.get(handle.as_str()).and_then(|pane| pane.activity)
+                        }
+                        _ => None,
+                    };
+                    // The wake rule wins over the launch rule (research R-07).
+                    let since = if let (true, Some(span)) = (self.woken.remove(&id), self.wake) {
+                        span.start(change.shown.status, activity())
+                    } else if at_launch {
                         launch_status_start(
                             change.shown.status,
-                            activity,
+                            activity(),
                             saved_start,
                             self.launched_at,
                         )
@@ -3310,12 +3351,7 @@ fn launch_status_start(
     saved_start: u64,
     launched_at: u64,
 ) -> u64 {
-    match activity {
-        Some(activity) if matches!(status, SessionStatus::Waiting | SessionStatus::Idle) => {
-            activity.max(saved_start).min(launched_at)
-        }
-        _ => launched_at,
-    }
+    crate::status::wake::bounded_start(status, activity, saved_start, launched_at)
 }
 
 fn send_signal(signals: &dyn GroupSignals, pid: u32, kill: bool) -> io::Result<SignalOutcome> {
@@ -11549,6 +11585,786 @@ mod tests {
             fleet.app.handle_event(&char_key('q'), &mut fleet.services);
             assert!(fleet.app.should_quit);
             assert_eq!(fleet.bell.rings(), 1, "keys ring nothing");
+        }
+    }
+
+    mod wake {
+        use super::*;
+
+        use std::collections::BTreeSet;
+
+        use crate::process::{GroupSignal, RecordingSignals};
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::{
+            HostCall, ScriptedClient, ScriptedHost, listing, listing_named,
+        };
+        use crate::status::bell::Attached;
+        use crate::status::wake::WakeSpan;
+        use crate::ui::terminal::RecordingBell;
+        use crate::ui::testing::{
+            FakeTimer, NOW_SECONDS, SharedClock, put_screen, services_full, sessions,
+            sessions_holding,
+        };
+
+        /// The wall time the machine sleeps through in these tests.
+        const SLEPT: Duration = Duration::from_secs(3600);
+
+        struct Rig {
+            app: App,
+            services: Services,
+            host: ScriptedHost,
+            bell: RecordingBell,
+            clock: SharedClock,
+            timer: FakeTimer,
+            sink: MemorySink,
+            signals: RecordingSignals,
+            count: u64,
+        }
+
+        impl Rig {
+            /// One project `/work/api` with `count` sessions (ids 1 to `count`) in `status`, all
+            /// alive; the first poll is due at 500 ms and the wall clock stands still.
+            fn new(count: u64, status: SessionStatus) -> Self {
+                let host = ScriptedHost::new();
+                let bell = RecordingBell::default();
+                let timer = FakeTimer::default();
+                let sink = MemorySink::default();
+                let signals = RecordingSignals::new();
+                let clock = SharedClock::new(UNIX_EPOCH + Duration::from_secs(NOW_SECONDS));
+                let mut services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    signals.clone(),
+                    timer.clone(),
+                );
+                services.bell = Box::new(bell.clone());
+                services.clock = Box::new(clock.clone());
+                let names: Vec<String> = (1..=count).map(|id| format!("s{id}")).collect();
+                let rows: Vec<_> = (1..=count)
+                    .map(|id| (id, 1, names[id as usize - 1].as_str(), status))
+                    .collect();
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions(&rows);
+                app.next_poll = Some(ms(500));
+                let alive: Vec<_> = (1..=count).map(|id| (id, 100 + id as u32, false)).collect();
+                host.script_liveness([listing(&alive)]);
+                Self {
+                    app,
+                    services,
+                    host,
+                    bell,
+                    clock,
+                    timer,
+                    sink,
+                    signals,
+                    count,
+                }
+            }
+
+            /// The screen of session `id` starts with `first_row` from now on.
+            fn show(&self, id: u64, first_row: &str) {
+                put_screen(&self.host, id, first_row);
+            }
+
+            fn show_all(&self, first_row: &str) {
+                for id in 1..=self.count {
+                    self.show(id, first_row);
+                }
+            }
+
+            /// One observation tick at `at`; returns the rings it made.
+            fn tick(&mut self, at: u64) -> usize {
+                let before = self.bell.rings();
+                self.app.tick(ms(at), &mut self.services);
+                self.bell.rings() - before
+            }
+
+            fn status(&self, id: u64) -> SessionStatus {
+                self.app.sessions.get(SessionId(id)).unwrap().status
+            }
+
+            fn since(&self, id: u64) -> Option<u64> {
+                self.app.sessions.get(SessionId(id)).unwrap().status_since
+            }
+
+            /// Two ticks (500 ms and 1.0 s) that agree with `screen`, so every baseline is
+            /// decided and a later change is a real one. The timer ends at 1.0 s.
+            fn settle(&mut self, screen: &str) {
+                self.show_all(screen);
+                assert_eq!(self.tick(500), 0);
+                assert_eq!(self.tick(1000), 0);
+                self.timer.advance(ms(1000));
+                for id in 1..=self.count {
+                    assert!(self.app.observations[&SessionId(id)].decided, "{id}");
+                }
+            }
+
+            /// The machine sleeps: the wall clock moves, the poll timer does not.
+            fn sleep(&self) {
+                self.clock.advance(SLEPT);
+            }
+
+            fn host_calls(&self) -> Vec<HostCall> {
+                self.host.calls()
+            }
+        }
+
+        #[test]
+        fn lid_close_two_working_both_idle_one_bell() {
+            let mut rig = Rig::new(2, SessionStatus::Working);
+            rig.settle("working");
+            rig.sleep();
+            rig.show_all("idle");
+            // The wake check: every screen is read, no row changes yet, no bell.
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.status(2), SessionStatus::Working);
+            // The next tick shows both and rings once.
+            assert_eq!(rig.tick(2000), 1);
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.status(2), SessionStatus::Idle);
+            assert_eq!(rig.tick(2500), 0);
+            assert_eq!(rig.tick(3000), 0);
+            assert_eq!(rig.bell.rings(), 1);
+        }
+
+        #[test]
+        fn wake_with_n_sessions_changing_rings_once() {
+            for count in [2, 5, 10] {
+                let mut rig = Rig::new(count, SessionStatus::Working);
+                rig.settle("working");
+                rig.sleep();
+                // Session `id` settles on its new screen 0 to 3 ticks after the wake check;
+                // Idle and Waiting alternate. The last one shows at W + 2.0 s, the window's end.
+                for (step, at) in [1500, 2000, 2500, 3000, 3500, 4000].into_iter().enumerate() {
+                    for id in (1..=count).filter(|id| (*id as usize) % 4 == step) {
+                        rig.show(id, if id % 2 == 0 { "waiting" } else { "idle" });
+                    }
+                    rig.tick(at);
+                }
+                for id in 1..=count {
+                    let expected = if id % 2 == 0 {
+                        SessionStatus::Waiting
+                    } else {
+                        SessionStatus::Idle
+                    };
+                    assert_eq!(rig.status(id), expected, "n = {count}, session {id}");
+                }
+                assert_eq!(rig.bell.rings(), 1, "n = {count}");
+            }
+        }
+
+        #[test]
+        fn no_change_during_sleep_rings_nothing() {
+            for (status, screen) in [
+                (SessionStatus::Working, "working"),
+                (SessionStatus::Idle, "idle"),
+            ] {
+                let mut rig = Rig::new(2, status);
+                rig.settle(screen);
+                rig.sleep();
+                for at in [1500, 2000, 2500, 3000] {
+                    assert_eq!(rig.tick(at), 0, "{status:?} at {at}");
+                }
+                for id in 1..=2 {
+                    assert_eq!(rig.status(id), status);
+                    assert_eq!(rig.since(id), Some(NOW_SECONDS), "not reset by the wake");
+                }
+                assert!(rig.sink.saved().is_empty(), "{status:?}");
+            }
+        }
+
+        #[test]
+        fn wake_check_observes_every_screen_in_the_same_tick() {
+            let mut rig = Rig::new(3, SessionStatus::Working);
+            rig.settle("working");
+            let before = rig.host_calls().len();
+            rig.sleep();
+            rig.show_all("idle");
+            rig.tick(1500);
+            let handles: Vec<_> = (1..=3).map(|id| Handle::of(SessionId(id))).collect();
+            assert_eq!(
+                rig.host_calls()[before..],
+                [HostCall::Liveness, HostCall::Screens(handles)]
+            );
+            // The sighting counts as the first of the new hold.
+            for id in 1..=3 {
+                let observation = &rig.app.observations[&SessionId(id)];
+                assert!(observation.pending.is_some(), "{id}");
+                assert_eq!(observation.agreeing, 0, "{id}");
+            }
+        }
+
+        #[test]
+        fn change_found_at_wake_shows_on_the_next_tick() {
+            let mut rig = Rig::new(1, SessionStatus::Working);
+            rig.settle("working");
+            rig.sleep();
+            rig.show(1, "idle");
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(
+                rig.status(1),
+                SessionStatus::Working,
+                "never shown at W itself"
+            );
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.tick(2000), 1);
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn pre_sleep_sighting_does_not_count_after_wake() {
+            let mut rig = Rig::new(1, SessionStatus::Working);
+            rig.settle("working");
+            rig.show(1, "idle");
+            // One sighting of Idle before the sleep: not enough to show it.
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            rig.sleep();
+            // Were it kept, this tick would show Idle.
+            assert_eq!(rig.tick(2000), 0);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.tick(2500), 1);
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn wake_rows_update_individually_bell_merged() {
+            let mut rig = Rig::new(2, SessionStatus::Working);
+            rig.settle("working");
+            rig.sleep();
+            rig.show(1, "idle");
+            assert_eq!(rig.tick(1500), 0);
+            // Session 2 settles one tick later: its row follows on its own tick, with no bell.
+            rig.show(2, "waiting");
+            assert_eq!(rig.tick(2000), 1);
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.status(2), SessionStatus::Working);
+            assert_eq!(rig.tick(2500), 0);
+            assert_eq!(rig.status(2), SessionStatus::Waiting);
+            assert_eq!(rig.bell.rings(), 1);
+        }
+
+        #[test]
+        fn exited_during_sleep_is_silent() {
+            let mut rig = Rig::new(2, SessionStatus::Working);
+            rig.settle("working");
+            rig.sleep();
+            // The agent of session 2 ended while the machine slept.
+            rig.host.script_liveness([listing(&[(1, 101, false)])]);
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.status(2), SessionStatus::Exited);
+            assert_eq!(rig.since(2), Some(NOW_SECONDS + SLEPT.as_secs()));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.tick(2000), 0);
+            assert_eq!(rig.tick(2500), 0);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn bell_off_wake_rings_nothing() {
+            let mut rig = Rig::new(2, SessionStatus::Working);
+            rig.app.settings.bell_enabled = false;
+            rig.settle("working");
+            rig.sleep();
+            rig.show_all("idle");
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.tick(2000), 0);
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.status(2), SessionStatus::Idle);
+            assert_eq!(rig.bell.rings(), 0);
+        }
+
+        #[test]
+        fn after_window_change_rings_on_its_own() {
+            let mut rig = Rig::new(2, SessionStatus::Working);
+            rig.settle("working");
+            rig.sleep();
+            rig.show(1, "idle");
+            assert_eq!(rig.tick(1500), 0);
+            // The wake bell: W + 0.5 s.
+            assert_eq!(rig.tick(2000), 1);
+            // Session 2 settles late: seen at W + 2.0 s, shown at W + 2.5 s, past the window
+            // (closes at W + 2.0 s) and 2.0 s after the wake bell.
+            assert_eq!(rig.tick(2500), 0);
+            assert_eq!(rig.tick(3000), 0);
+            rig.show(2, "idle");
+            assert_eq!(rig.tick(3500), 0);
+            assert_eq!(rig.tick(4000), 1);
+            assert_eq!(rig.status(2), SessionStatus::Idle);
+            assert_eq!(rig.bell.rings(), 2);
+        }
+
+        #[test]
+        fn ring_just_before_sleep_does_not_absorb_wake_bell() {
+            let mut rig = Rig::new(2, SessionStatus::Working);
+            rig.settle("working");
+            rig.show(1, "idle");
+            assert_eq!(rig.tick(1500), 0);
+            // The ordinary bell, 0.5 s before the wake check.
+            assert_eq!(rig.tick(2000), 1);
+            rig.sleep();
+            rig.show(2, "idle");
+            assert_eq!(rig.tick(2500), 0);
+            // 1.0 s after the ordinary bell, which the ordinary interval would absorb.
+            assert_eq!(rig.tick(3000), 1);
+            assert_eq!(rig.status(2), SessionStatus::Idle);
+            assert_eq!(rig.bell.rings(), 2);
+        }
+
+        #[test]
+        fn wake_calls_only_liveness_and_screens() {
+            let mut rig = Rig::new(2, SessionStatus::Working);
+            rig.settle("working");
+            rig.sleep();
+            rig.show_all("idle");
+            for at in [1500, 2000, 2500] {
+                rig.tick(at);
+            }
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            let calls = rig.host_calls();
+            assert_eq!(
+                calls.len(),
+                10,
+                "one liveness and one screens per tick: {calls:?}"
+            );
+            assert!(
+                calls
+                    .iter()
+                    .all(|call| matches!(call, HostCall::Liveness | HostCall::Screens(_))),
+                "{calls:?}"
+            );
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.signals.calls().is_empty());
+        }
+
+        #[test]
+        fn held_prompt_sent_at_first_idle_after_wake() {
+            const HELD: &str = "run the tests";
+            let mut rig = Rig::new(1, SessionStatus::Working);
+            rig.app.sessions =
+                sessions_holding(&[(1, 1, "s1", SessionStatus::Working, Some(HELD))]);
+            rig.settle("working");
+            rig.sleep();
+            rig.show(1, "idle");
+            // The wake check sends nothing, whatever it saw.
+            rig.tick(1500);
+            assert!(rig.host.sent().is_empty());
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            // The first tick that displays Idle delivers the prompt.
+            rig.tick(2000);
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            let sent: Vec<_> = rig.host.sent().into_iter().map(|(_, text)| text).collect();
+            assert_eq!(sent, [HELD]);
+        }
+
+        #[test]
+        fn stop_in_progress_does_not_escalate_because_of_sleep() {
+            let mut rig = Rig::new(1, SessionStatus::Working);
+            rig.settle("working");
+            // A Stop started at timer 0 whose grace ends at 5.0 s.
+            rig.app.stopping.insert(SessionId(1), stopping(1, ms(5000)));
+            rig.sleep();
+            for at in [1500, 2000, 2500, 3000, 3500, 4000, 4500] {
+                rig.tick(at);
+                assert!(rig.signals.calls().is_empty(), "no kill at {at} ms");
+                assert!(rig.app.stopping.contains_key(&SessionId(1)));
+            }
+            rig.tick(5000);
+            assert_eq!(rig.signals.calls(), [(4242, GroupSignal::Kill)]);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn wake_while_attached_keeps_attached_quiet_and_rings_once() {
+            let mut rig = Rig::new(2, SessionStatus::Working);
+            rig.settle("working");
+            // The user attaches to session 1 and the machine sleeps during the attach: the
+            // first poll of the attached loop sees the gap.
+            rig.app.bell.attach_started(SessionId(1));
+            rig.sleep();
+            rig.show_all("idle");
+            let mut client = ScriptedClient::after(25);
+            wait_for_client(&mut client, &mut rig.app, &mut rig.services);
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.status(2), SessionStatus::Idle);
+            // One bell, for session 2; the attached session stayed quiet.
+            assert_eq!(rig.bell.rings(), 1);
+            assert_eq!(rig.app.bell.attached, Attached::Now(SessionId(1)));
+        }
+
+        #[test]
+        fn wake_saves_no_new_field() {
+            fn paths(value: &serde_json::Value, prefix: &str, out: &mut BTreeSet<String>) {
+                match value {
+                    serde_json::Value::Object(map) => {
+                        for (key, inner) in map {
+                            let path = format!("{prefix}.{key}");
+                            out.insert(path.clone());
+                            paths(inner, &path, out);
+                        }
+                    }
+                    serde_json::Value::Array(items) => {
+                        for item in items {
+                            paths(item, &format!("{prefix}[]"), out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let keys = |rig: &Rig| {
+                let state = rig.sink.saved().last().cloned().expect("a state was saved");
+                let mut out = BTreeSet::new();
+                paths(&serde_json::to_value(&state).unwrap(), "", &mut out);
+                out
+            };
+            let mut rig = Rig::new(2, SessionStatus::Working);
+            rig.settle("working");
+            rig.show(1, "idle");
+            rig.tick(1500);
+            rig.tick(2000);
+            let before = keys(&rig);
+            rig.sleep();
+            rig.show(2, "idle");
+            rig.tick(2500);
+            rig.tick(3000);
+            assert_eq!(rig.status(2), SessionStatus::Idle);
+            assert_eq!(rig.sink.saved().len(), 2);
+            assert_eq!(keys(&rig), before);
+        }
+
+        /// The rendered rows of the list, as the user sees them at the rig's wall time.
+        fn rendered_rows(rig: &Rig) -> Vec<String> {
+            let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+            let mut app = rig.app.clone();
+            terminal
+                .draw(|frame| crate::ui::render::render(frame, &mut app, &rig.services))
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..12)
+                .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+                .collect()
+        }
+
+        /// The row of session `name`, without its trailing blanks.
+        fn row_of(rig: &Rig, name: &str) -> String {
+            let marker = format!("  {name}  ");
+            rendered_rows(rig)
+                .into_iter()
+                .find(|row| row.contains(&marker))
+                .unwrap_or_else(|| panic!("no row for {name}"))
+                .trim_end()
+                .to_string()
+        }
+
+        /// Every later listing shows each session alive with the last output time in `activity`
+        /// (`None` for no time).
+        fn script_activity(rig: &Rig, activity: Option<u64>) {
+            let panes: Vec<_> = (1..=rig.count)
+                .map(|id| {
+                    (
+                        Handle::of(SessionId(id)).as_str().to_string(),
+                        100 + id as u32,
+                        false,
+                        activity,
+                    )
+                })
+                .collect();
+            let panes: Vec<_> = panes
+                .iter()
+                .map(|(name, pid, dead, activity)| (name.as_str(), *pid, *dead, *activity))
+                .collect();
+            rig.host.script_liveness([listing_named(&panes)]);
+        }
+
+        #[test]
+        fn waiting_forty_minutes_thirty_asleep_shows_40m() {
+            let mut rig = Rig::new(1, SessionStatus::Waiting);
+            // Ten minutes in Waiting before the sleep, then thirty asleep.
+            rig.clock.advance(Duration::from_secs(600));
+            rig.settle("waiting");
+            assert!(
+                row_of(&rig, "s1").ends_with("10m"),
+                "{}",
+                row_of(&rig, "s1")
+            );
+            rig.clock.advance(Duration::from_secs(1800));
+            rig.show(1, "waiting");
+            rig.tick(1500);
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+            assert_eq!(rig.since(1), Some(NOW_SECONDS), "not reset by the wake");
+            let row = row_of(&rig, "s1");
+            assert!(row.contains("Waiting"), "{row}");
+            assert!(row.ends_with("40m"), "{row}");
+        }
+
+        #[test]
+        fn unchanged_status_keeps_start_across_wake() {
+            for (status, screen) in [
+                (SessionStatus::Working, "working"),
+                (SessionStatus::Waiting, "waiting"),
+                (SessionStatus::Idle, "idle"),
+            ] {
+                let mut rig = Rig::new(2, status);
+                rig.settle(screen);
+                rig.sleep();
+                for at in [1500, 2000, 2500, 3000] {
+                    rig.tick(at);
+                }
+                for id in 1..=2 {
+                    assert_eq!(rig.status(id), status);
+                    assert_eq!(rig.since(id), Some(NOW_SECONDS), "{status:?} {id}");
+                }
+                assert!(rig.sink.saved().is_empty(), "{status:?}");
+            }
+        }
+
+        #[test]
+        fn changed_during_sleep_starts_at_activity_clamped() {
+            let before = NOW_SECONDS;
+            let at = NOW_SECONDS + SLEPT.as_secs();
+            // (status before the sleep, screen after it, last output time, expected start)
+            let cases = [
+                (
+                    SessionStatus::Working,
+                    "idle",
+                    Some(before + 1000),
+                    before + 1000,
+                ),
+                (
+                    SessionStatus::Working,
+                    "waiting",
+                    Some(before + 1000),
+                    before + 1000,
+                ),
+                (SessionStatus::Working, "idle", Some(before), before),
+                (SessionStatus::Working, "idle", Some(at), at),
+                (SessionStatus::Working, "idle", Some(before - 50), before),
+                (SessionStatus::Working, "waiting", Some(0), before),
+                (SessionStatus::Working, "idle", Some(at + 400), at),
+                (SessionStatus::Working, "idle", None, at),
+                (SessionStatus::Working, "waiting", None, at),
+                (SessionStatus::Idle, "working", Some(before + 1000), at),
+                (SessionStatus::Waiting, "working", None, at),
+            ];
+            for (from, screen, activity, expected) in cases {
+                let mut rig = Rig::new(1, from);
+                rig.settle(match from {
+                    SessionStatus::Idle => "idle",
+                    SessionStatus::Waiting => "waiting",
+                    _ => "working",
+                });
+                rig.sleep();
+                script_activity(&rig, activity);
+                rig.show(1, screen);
+                rig.tick(1500);
+                rig.tick(2000);
+                assert_ne!(rig.status(1), from, "{from:?} to {screen}");
+                assert_eq!(
+                    rig.since(1),
+                    Some(expected),
+                    "{from:?} to {screen} with activity {activity:?}"
+                );
+                assert_eq!(
+                    rig.sink.saved().last().unwrap().sessions[0].status_since,
+                    Some(expected)
+                );
+            }
+        }
+
+        #[test]
+        fn woken_launch_record_uses_wake_rule() {
+            let mut rig = Rig::new(1, SessionStatus::Working);
+            rig.settle("working");
+            // A record found alive at launch that has not had a change yet. The launch rule
+            // would bound the start by the launch time, ten seconds before the saved start.
+            rig.app.launched_at = NOW_SECONDS - 10;
+            rig.app.found_at_launch = BTreeSet::from([SessionId(1)]);
+            rig.sleep();
+            script_activity(&rig, Some(NOW_SECONDS + 1000));
+            rig.show(1, "idle");
+            rig.tick(1500);
+            rig.tick(2000);
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.since(1), Some(NOW_SECONDS + 1000));
+            assert!(rig.app.found_at_launch.is_empty());
+            assert!(rig.app.woken.is_empty());
+        }
+
+        #[test]
+        fn woken_leaves_after_hold_agreeing_observations() {
+            let mut rig = Rig::new(2, SessionStatus::Working);
+            rig.settle("working");
+            rig.sleep();
+            rig.tick(1500);
+            let both = BTreeSet::from([SessionId(1), SessionId(2)]);
+            assert_eq!(rig.app.woken, both);
+            assert_eq!(
+                rig.app.wake,
+                Some(WakeSpan {
+                    before: NOW_SECONDS,
+                    at: NOW_SECONDS + SLEPT.as_secs(),
+                })
+            );
+            // One agreeing observation is not enough; the second one confirms no change.
+            assert_eq!(rig.app.observations[&SessionId(1)].agreeing, 1);
+            assert_eq!(rig.app.woken, both);
+            rig.tick(2000);
+            assert!(rig.app.woken.is_empty());
+            assert_eq!(rig.app.wake, None);
+            // A later change takes the ordinary start, not the wake rule.
+            rig.clock.advance(Duration::from_secs(30));
+            rig.show(1, "idle");
+            rig.tick(2500);
+            rig.tick(3000);
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.since(1), Some(NOW_SECONDS + SLEPT.as_secs() + 30));
+        }
+
+        #[test]
+        fn woken_leaves_when_session_ends() {
+            let mut rig = Rig::new(2, SessionStatus::Working);
+            rig.settle("working");
+            rig.sleep();
+            // Session 2 flaps, so it does not confirm "unchanged" and stays woken.
+            rig.show(2, "idle");
+            rig.tick(1500);
+            assert_eq!(rig.app.woken.len(), 2);
+            // Session 1 ends; the listing shows only session 2.
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.show(2, "working");
+            rig.tick(2000);
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(rig.app.woken, BTreeSet::from([SessionId(2)]));
+            assert!(rig.app.wake.is_some());
+            // The last woken session ends too: nothing uses the wake rule any more.
+            rig.host.script_liveness([listing(&[])]);
+            rig.tick(2500);
+            assert_eq!(rig.status(2), SessionStatus::Exited);
+            assert!(rig.app.woken.is_empty());
+            assert_eq!(rig.app.wake, None);
+        }
+
+        #[test]
+        fn slow_settle_after_window_still_uses_wake_start() {
+            let mut rig = Rig::new(1, SessionStatus::Working);
+            rig.settle("working");
+            rig.sleep();
+            script_activity(&rig, Some(NOW_SECONDS + 1000));
+            // The screen flaps, so no verdict holds twice in a row until W + 2.5 s, which is
+            // after the 2 s window and before any `HOLD` agreeing observations.
+            for (at, screen) in [
+                (1500, "idle"),
+                (2000, "working"),
+                (2500, "idle"),
+                (3000, "working"),
+                (3500, "idle"),
+            ] {
+                rig.show(1, screen);
+                rig.tick(at);
+                assert_eq!(rig.status(1), SessionStatus::Working, "at {at}");
+                assert_eq!(rig.app.woken.len(), 1, "at {at}");
+            }
+            rig.tick(4000);
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.since(1), Some(NOW_SECONDS + 1000));
+            assert!(rig.app.woken.is_empty());
+        }
+
+        #[test]
+        fn backward_clock_is_not_a_wake_and_shows_0s() {
+            let mut rig = Rig::new(1, SessionStatus::Working);
+            rig.settle("working");
+            // The wall clock steps back 100 s: not a wake, and the saved start is now ahead.
+            rig.clock
+                .set(UNIX_EPOCH + Duration::from_secs(NOW_SECONDS - 100));
+            rig.show(1, "working");
+            rig.tick(1500);
+            rig.tick(2000);
+            assert_eq!(rig.app.wake, None);
+            assert!(rig.app.woken.is_empty());
+            assert_eq!(rig.app.bell.wake, None);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.since(1), Some(NOW_SECONDS));
+            let row = row_of(&rig, "s1");
+            assert!(row.contains("Working"), "{row}");
+            assert!(row.ends_with("0s") && !row.ends_with("10s"), "{row}");
+        }
+
+        /// What an agent prints when the network dropped during sleep, under its status line.
+        const NETWORK_ERROR: &str = "API Error: Unable to connect to API (ConnectionRefused)";
+
+        /// Session `id` shows `status_row` (a key of the scripted tool) over the network error.
+        fn show_network_error(rig: &Rig, id: u64, status_row: &str) {
+            rig.host
+                .set_screen(&Handle::of(SessionId(id)), &[status_row, NETWORK_ERROR]);
+        }
+
+        /// Nothing but `ticks` liveness and screens pairs reached the host since `before`, and no
+        /// notice, signal, or sent text came of the error (FR-013).
+        fn assert_no_reaction(rig: &Rig, before: usize, ticks: usize) {
+            let calls = rig.host_calls();
+            assert_eq!(calls.len() - before, 2 * ticks, "{calls:?}");
+            assert!(
+                calls[before..]
+                    .iter()
+                    .all(|call| matches!(call, HostCall::Liveness | HostCall::Screens(_))),
+                "{calls:?}"
+            );
+            assert!(rig.host.sent().is_empty());
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.signals.calls().is_empty());
+        }
+
+        #[test]
+        fn network_error_screen_after_wake_shows_ordinary_status() {
+            let mut rig = Rig::new(2, SessionStatus::Working);
+            rig.settle("working");
+            let before = rig.host_calls().len();
+            rig.sleep();
+            // Both agents lost the network: one is back at its prompt, one asks what to do.
+            show_network_error(&rig, 1, "idle");
+            show_network_error(&rig, 2, "waiting");
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            // The wake bell rules of Story 1: the change shows on the next tick, one ring.
+            assert_eq!(rig.tick(2000), 1);
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.status(2), SessionStatus::Waiting);
+            assert_eq!(rig.tick(2500), 0);
+            assert!(!rig.app.observations[&SessionId(1)].low_confidence);
+            assert_no_reaction(&rig, before, 3);
+        }
+
+        #[test]
+        fn ambiguous_screen_after_wake_shows_working() {
+            // A session that was Working stays Working; one that was Idle or Waiting moves to
+            // Working, and none of them is shown as Waiting or rings.
+            for (status, screen) in [
+                (SessionStatus::Working, "working"),
+                (SessionStatus::Idle, "idle"),
+                (SessionStatus::Waiting, "waiting"),
+            ] {
+                let mut rig = Rig::new(1, status);
+                rig.settle(screen);
+                let before = rig.host_calls().len();
+                rig.sleep();
+                show_network_error(&rig, 1, "undecidable");
+                for at in [1500, 2000, 2500, 3000] {
+                    assert_eq!(rig.tick(at), 0, "{status:?} at {at}");
+                    // The row keeps its status until the ordinary hold passes, then Working.
+                    let shown = rig.status(1);
+                    assert!(
+                        shown == status || shown == SessionStatus::Working,
+                        "{status:?} at {at}: {shown:?}"
+                    );
+                }
+                assert_eq!(rig.status(1), SessionStatus::Working, "{status:?}");
+                assert!(rig.app.observations[&SessionId(1)].low_confidence);
+                assert_no_reaction(&rig, before, 4);
+            }
         }
     }
 

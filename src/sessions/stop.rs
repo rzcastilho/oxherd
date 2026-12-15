@@ -20,6 +20,8 @@ pub struct SessionTiming {
     pub detach_quiet: Duration,
     /// The longest sleep of the attached loop between two checks of the tmux client.
     pub attach_check: Duration,
+    /// The closed interval after a wake check in which at most one bell rings (feature 009).
+    pub wake_window: Duration,
 }
 
 impl Default for SessionTiming {
@@ -31,6 +33,7 @@ impl Default for SessionTiming {
             coalesce: Duration::from_secs(1),
             detach_quiet: Duration::from_secs(1),
             attach_check: Duration::from_millis(50),
+            wake_window: Duration::from_secs(2),
         }
     }
 }
@@ -179,6 +182,7 @@ mod tests {
         coalesce: Duration::from_secs(1),
         detach_quiet: Duration::from_secs(1),
         attach_check: Duration::from_millis(50),
+        wake_window: Duration::from_secs(2),
     };
 
     fn ms(n: u64) -> Duration {
