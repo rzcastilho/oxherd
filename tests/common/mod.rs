@@ -394,6 +394,10 @@ pub fn git_output(dir: &Path, args: &[&str]) -> String {
                 "user.email=t@t",
                 "-c",
                 "init.defaultBranch=main",
+                // No background maintenance after a commit: its lock file in `.git/objects`
+                // would come and go between the snapshots a test compares.
+                "-c",
+                "maintenance.auto=false",
             ])
             .args(args)
             .output()
