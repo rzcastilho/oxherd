@@ -152,7 +152,8 @@ fn dialog_question(rows: &[String], non_empty: &[usize], zone: &[usize]) -> Opti
 }
 
 /// Whether `row` is the input line of an empty prompt: `>` or `❯`, alone or before a `Try "…"`
-/// placeholder.
+/// placeholder. Claude Code separates the pointer from the placeholder with a no-break space
+/// (U+00A0), so any whitespace counts as the separator.
 fn is_prompt(inner: &str) -> bool {
     match inner
         .strip_prefix('>')
@@ -160,8 +161,8 @@ fn is_prompt(inner: &str) -> bool {
     {
         Some("") => true,
         Some(rest) => rest
-            .strip_prefix(' ')
-            .is_some_and(|text| text.starts_with("Try \"")),
+            .strip_prefix(char::is_whitespace)
+            .is_some_and(|text| text.trim_start().starts_with("Try \"")),
         None => false,
     }
 }
@@ -422,6 +423,20 @@ mod tests {
         assert_eq!(verdict(&rows), IDLE);
         let rows = ["╭────╮", "│ ❯ Try \"fix it\" │", "╰────╯"];
         assert_eq!(verdict(&rows), IDLE);
+    }
+
+    #[test]
+    fn a_placeholder_after_a_no_break_space_is_ready() {
+        // Claude Code draws its pointer and placeholder as `❯\u{a0}Try "…"`.
+        let rows = [
+            FRAME,
+            "❯\u{a0}Try \"how does mod.rs work?\"",
+            FRAME,
+            "  ~/project on main",
+        ];
+        assert_eq!(verdict(&rows), IDLE);
+        let rows = [FRAME, "❯\u{a0}fix the login", FRAME];
+        assert_eq!(verdict(&rows), Verdict::Undecidable);
     }
 
     #[test]
