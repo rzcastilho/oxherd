@@ -1,0 +1,13 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: undecidable
+confidence: low
+---
+╭────────────────────────────────────────────────────╮
+│ ✻ Welcome to Claude Code!                          │
+│                                                    │
+│   /help for help, /status for your current setup   │
+│                                                    │
+│   cwd: /home/dev/sample-app                        │
+╰────────────────────────────────────────────────────╯
+
+  Loading workspace…

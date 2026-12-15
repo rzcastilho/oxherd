@@ -5,7 +5,8 @@ version = 1
 [image]
 # git, curl, ca-certificates, build-essential and make ship in the base image.
 # tmux: session host under test. pkg-config: native crate builds.
-apt = ["tmux", "pkg-config"]
+# procps: pgrep for the post-test residue check (quickstart).
+apt = ["tmux", "pkg-config", "procps"]
 # Sessions run unprivileged: let them write the cargo registry and git caches.
 setup = ["chmod -R a+rwX /opt/rust-cargo"]
 

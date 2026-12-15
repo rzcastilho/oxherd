@@ -1,0 +1,4299 @@
+//! Main screen rendering.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+
+use std::path::Path;
+
+use super::editor::{FORM_PROMPT_LINES, INPUT_LINES};
+use super::form::{FormFocus, FormIsolation, SessionForm};
+use super::keys::{Action, KeyBindings, SummaryState};
+use super::{
+    App, DeleteDecision, Mode, Notice, NoticeKind, Prompt, QuickPrompt, Selected, Services,
+    confirm_clean_line, confirm_delete_line, confirm_remove_line, confirm_stop_line, dirty_line,
+    prompt_selection_line, unverified_lines, wall_seconds,
+};
+use crate::projects::{Project, ProjectId};
+use crate::session_counts::{SessionCounts, StatusCounts};
+use crate::sessions::{Location, Session, SessionId, SessionStatus};
+use crate::status::elapsed::{format_elapsed, slow_start};
+use crate::status::sanitize::sanitize;
+
+/// The list rows kept visible above the Quick prompt panel while the window has room for them.
+const PANEL_LIST_ROWS: u16 = 3;
+
+/// Shown in the middle of the empty list.
+const HINT: &str = "Add a project to begin";
+
+/// The columns a preview line is indented by.
+const PREVIEW_INDENT: usize = 8;
+
+/// The columns the lines of the form's initial prompt are indented by.
+const PROMPT_INDENT: usize = 2;
+
+/// Draws the main screen: the list area, the notice area, the input area, and the key summary on
+/// the last row. No colors or text styles are used in this slice. Everything shown comes from
+/// `app`, except the time in status, which counts up to the clock of `services`.
+pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
+    let area = frame.area();
+    let notice_lines = wrapped_notice_lines(app, area.width);
+    let notice_height = u16::try_from(notice_lines.len()).unwrap_or(u16::MAX);
+    // Input modes: error lines above the input row, then the row itself. A removal waiting for
+    // `y`: the question only. Nothing while browsing.
+    let mut form_cursor = None;
+    let panel = match &app.mode {
+        Mode::QuickPrompt(quick) => {
+            let warning = app
+                .observations
+                .get(&quick.target)
+                .is_some_and(|observation| observation.selection);
+            Some(panel_layout(quick, warning, area, notice_height))
+        }
+        _ => None,
+    };
+    let input_lines = match &app.mode {
+        Mode::Input(prompt) => wrapped_error_lines(prompt, area.width),
+        Mode::ConfirmRemove(id) => wrapped_confirm_lines(app, *id, area.width),
+        Mode::ConfirmStop(id) => wrapped_stop_lines(app, *id, area.width),
+        Mode::ConfirmDelete(decision) => wrapped_delete_lines(app, decision, area.width),
+        Mode::CreateFailed(failure) => failure
+            .lines()
+            .iter()
+            .flat_map(|line| wrap(line, usize::from(area.width)))
+            .collect(),
+        Mode::NewSession(form) => {
+            let (lines, cursor) = form_block(app, form, area.width);
+            form_cursor = cursor;
+            lines
+        }
+        Mode::QuickPrompt(_) | Mode::Browse => Vec::new(),
+    };
+    let input_height = match &app.mode {
+        Mode::Input(_) => u16::try_from(input_lines.len() + 1).unwrap_or(u16::MAX),
+        Mode::ConfirmRemove(_)
+        | Mode::ConfirmStop(_)
+        | Mode::ConfirmDelete(_)
+        | Mode::CreateFailed(_)
+        | Mode::NewSession(_) => u16::try_from(input_lines.len()).unwrap_or(u16::MAX),
+        Mode::QuickPrompt(_) => panel.as_ref().map_or(0, |panel| panel.height),
+        Mode::Browse => 0,
+    };
+
+    let [list, notices, input, summary] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(notice_height),
+        Constraint::Length(input_height),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    if app.projects.projects.is_empty() {
+        render_hint(frame, list);
+    } else {
+        scroll_to_selection(app, usize::from(list.height));
+        render_rows(frame, list, app, wall_seconds(services));
+    }
+    frame.render_widget(
+        Paragraph::new(notice_lines.into_iter().map(Line::from).collect::<Vec<_>>()),
+        notices,
+    );
+    match &app.mode {
+        Mode::Input(prompt) => render_input(frame, input, prompt, input_lines),
+        Mode::ConfirmRemove(_)
+        | Mode::ConfirmStop(_)
+        | Mode::ConfirmDelete(_)
+        | Mode::CreateFailed(_) => frame.render_widget(
+            Paragraph::new(input_lines.into_iter().map(Line::from).collect::<Vec<_>>()),
+            input,
+        ),
+        Mode::NewSession(_) => render_form(frame, input, input_lines, form_cursor),
+        Mode::QuickPrompt(quick) => {
+            if let Some(panel) = panel {
+                render_quick_prompt(frame, input, quick, panel);
+            }
+        }
+        Mode::Browse => {}
+    }
+    let any_waiting = app
+        .sessions
+        .sessions
+        .iter()
+        .any(|session| session.status == SessionStatus::Waiting);
+    frame.render_widget(
+        Paragraph::new(app.bindings.summary_for(summary_state(app), any_waiting)),
+        summary,
+    );
+}
+
+/// How tall the Quick prompt panel is and what goes in it (contracts/main-screen.md §2).
+struct PanelLayout {
+    /// The selection warning of the session, shown on the first line inside the border.
+    warning: Option<String>,
+    /// The in-input messages, wrapped inside the border.
+    errors: Vec<String>,
+    /// The lines of the text area: [`INPUT_LINES`], fewer when the window has no room, never
+    /// below one.
+    text_height: u16,
+    /// The whole panel, borders included.
+    height: u16,
+}
+
+/// The size of the panel for a window `area`, under `notice_height` rows of notices: the borders,
+/// the warning line when `warning` is set, the text area, and the error lines. The text area gives
+/// way first, so the list keeps [`PANEL_LIST_ROWS`] rows while the window has them to spare
+/// (research Q-13).
+fn panel_layout(quick: &QuickPrompt, warning: bool, area: Rect, notice_height: u16) -> PanelLayout {
+    let inner_width = usize::from(area.width.saturating_sub(2));
+    let errors: Vec<String> = quick
+        .errors
+        .iter()
+        .flat_map(|line| wrap(line, inner_width))
+        .collect();
+    let chrome = 2 + u16::from(warning) + u16::try_from(errors.len()).unwrap_or(u16::MAX);
+    let below_list = 1 + notice_height;
+    let room = area
+        .height
+        .saturating_sub(below_list + PANEL_LIST_ROWS + chrome);
+    let text_height = room.clamp(1, INPUT_LINES);
+    PanelLayout {
+        height: chrome
+            .saturating_add(text_height)
+            .min(area.height.saturating_sub(below_list)),
+        warning: warning.then(|| prompt_selection_line(&quick.name)),
+        errors,
+        text_height,
+    }
+}
+
+/// The Quick prompt panel: a border titled `Prompt to "<name>"`, the text area under it, and the
+/// error lines below that. Nothing wraps; the terminal cursor goes on the editor's cursor.
+fn render_quick_prompt(frame: &mut Frame, area: Rect, quick: &QuickPrompt, panel: PanelLayout) {
+    // The title sits in the top border, between its corners.
+    let room = usize::from(area.width.saturating_sub(2));
+    let fixed = Span::raw("Prompt to \"\"").width();
+    let name = truncate_name(&quick.name, room.saturating_sub(fixed));
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .title(format!("Prompt to \"{name}\""));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
+        return;
+    }
+    // The warning is one line, clipped at the border (a `Paragraph` does not wrap by default).
+    let warning_height = u16::from(panel.warning.is_some()).min(inner.height);
+    if let Some(warning) = panel.warning {
+        frame.render_widget(
+            Paragraph::new(Line::from(warning)),
+            Rect::new(inner.x, inner.y, inner.width, warning_height),
+        );
+    }
+    let text_top = inner.y + warning_height;
+    let below_warning = inner.height - warning_height;
+    let text_height = panel.text_height.min(below_warning);
+    let view = quick
+        .editor
+        .view(usize::from(inner.width), usize::from(text_height));
+    frame.render_widget(
+        Paragraph::new(view.lines.into_iter().map(Line::from).collect::<Vec<_>>()),
+        Rect::new(inner.x, text_top, inner.width, text_height),
+    );
+    frame.render_widget(
+        Paragraph::new(panel.errors.into_iter().map(Line::from).collect::<Vec<_>>()),
+        Rect::new(
+            inner.x,
+            text_top + text_height,
+            inner.width,
+            below_warning - text_height,
+        ),
+    );
+    let (row, column) = view.cursor;
+    if row < text_height && column < inner.width {
+        frame.set_cursor_position(Position::new(inner.x + column, text_top + row));
+    }
+}
+
+/// The inline error lines of `prompt`, wrapped to `width`.
+fn wrapped_error_lines(prompt: &Prompt, width: u16) -> Vec<String> {
+    prompt
+        .errors
+        .iter()
+        .flat_map(|line| wrap(line, usize::from(width)))
+        .collect()
+}
+
+/// M-CONFIRM for project `id`, wrapped to `width`; nothing when the project is gone.
+fn wrapped_confirm_lines(app: &App, id: ProjectId, width: u16) -> Vec<String> {
+    app.projects
+        .index_of(id)
+        .map(|index| {
+            wrap(
+                &confirm_remove_line(&app.projects.projects[index]),
+                usize::from(width),
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// M-S-CONFIRM-STOP for session `id`, wrapped to `width`; nothing when the session is gone.
+fn wrapped_stop_lines(app: &App, id: SessionId, width: u16) -> Vec<String> {
+    app.sessions
+        .get(id)
+        .map(|session| wrap(&confirm_stop_line(&session.name), usize::from(width)))
+        .unwrap_or_default()
+}
+
+/// The delete question of `decision`, wrapped to `width`: M-S-CONFIRM-DELETE or -RUNNING,
+/// M-W-CONFIRM-CLEAN or -RUNNING, M-W-DIRTY, or M-W-UNVERIFIED; nothing when the session is gone.
+fn wrapped_delete_lines(app: &App, decision: &DeleteDecision, width: u16) -> Vec<String> {
+    let Some(session) = app.sessions.get(decision.id()) else {
+        return Vec::new();
+    };
+    let running = session.status.is_live();
+    let width = usize::from(width);
+    let name = session.name.as_str();
+    match decision {
+        DeleteDecision::Plain { .. } => wrap(&confirm_delete_line(name, running), width),
+        DeleteDecision::Clean { .. } => wrap(&confirm_clean_line(name, running), width),
+        DeleteDecision::Dirty {
+            changed, unmerged, ..
+        } => wrap(&dirty_line(name, *changed, *unmerged, running), width),
+        DeleteDecision::Unverified { detail, .. } => session
+            .workspace
+            .as_ref()
+            .map(|workspace| unverified_lines(name, workspace, detail))
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|line| wrap(line, width))
+            .collect(),
+    }
+}
+
+/// The error lines, then one row `<prompt><text>` that never wraps: a long text scrolls so the
+/// cursor stays visible and the prompt stays put. The terminal cursor goes on the input cursor.
+fn render_input(frame: &mut Frame, area: Rect, prompt: &Prompt, errors: Vec<String>) {
+    let Some(row) = area.height.checked_sub(1) else {
+        return;
+    };
+    let error_area = Rect::new(area.x, area.y, area.width, row);
+    frame.render_widget(
+        Paragraph::new(errors.into_iter().map(Line::from).collect::<Vec<_>>()),
+        error_area,
+    );
+
+    let label = prompt.kind.label();
+    let label_width = Span::raw(label).width();
+    let room = usize::from(area.width).saturating_sub(label_width);
+    let (visible, column) = prompt.input.window(room);
+    let input_row = Rect::new(area.x, area.y + row, area.width, 1);
+    frame.render_widget(Paragraph::new(format!("{label}{visible}")), input_row);
+
+    let x = u16::try_from(label_width + column).unwrap_or(u16::MAX);
+    if x < area.width {
+        frame.set_cursor_position(Position::new(area.x + x, input_row.y));
+    }
+}
+
+/// The rows of the new-session form block (contracts/main-screen.md "New-session form"): the
+/// title, the tool, the name, the isolated switch with its reason line or uncommitted-changes
+/// note, then the shared-files warning and the inline error lines; and where the terminal cursor goes (row and column inside the block) while the
+/// name is focused. The name row is the only one that never wraps: it scrolls so the cursor stays
+/// visible.
+fn form_block(app: &App, form: &SessionForm, width: u16) -> (Vec<String>, Option<(usize, usize)>) {
+    let width = usize::from(width);
+    let project = app
+        .projects
+        .index_of(form.project)
+        .map(|index| &app.projects.projects[index]);
+    let name = project.map_or("", |project| project.name.as_str());
+    let mut lines = wrap(&format!("New session in \"{name}\""), width);
+    let marker = |focus| if form.focus == focus { "> " } else { "  " };
+    let tool = form.chosen_tool().map_or("", |choice| choice.display_name);
+    lines.push(format!("{}Tool: {tool}", marker(FormFocus::Tool)));
+    let label = format!("{}Name: ", marker(FormFocus::Name));
+    let label_width = Span::raw(label.as_str()).width();
+    let (visible, column) = form.name.window(width.saturating_sub(label_width));
+    let mut cursor = (form.focus == FormFocus::Name).then_some((lines.len(), label_width + column));
+    lines.push(format!("{label}{visible}"));
+    let path = project.map_or("", |project| project.path.as_str());
+    let switch = if form.isolated { "on" } else { "off" };
+    lines.push(format!(
+        "{}Isolated workspace: {switch}",
+        marker(FormFocus::Isolated)
+    ));
+    match &form.isolation {
+        FormIsolation::Unavailable(reason) => {
+            lines.extend(wrap(&reason.reason_line(Path::new(path)), width));
+        }
+        FormIsolation::Available {
+            uncommitted: Some(true),
+            ..
+        } if form.isolated => lines.extend(wrap(
+            &format!("Uncommitted changes in {path} are not carried into the workspace."),
+            width,
+        )),
+        FormIsolation::Available { .. } => {}
+    }
+    if form.shared_warning && !form.isolated {
+        lines.extend(wrap(
+            &format!("Another agent is running in {path}; both agents will share its files."),
+            width,
+        ));
+    }
+    lines.push(format!(
+        "{}Initial prompt (optional):",
+        marker(FormFocus::Prompt)
+    ));
+    let view = form.prompt.view(
+        width.saturating_sub(PROMPT_INDENT),
+        usize::from(FORM_PROMPT_LINES),
+    );
+    if form.focus == FormFocus::Prompt {
+        cursor = Some((
+            lines.len() + usize::from(view.cursor.0),
+            PROMPT_INDENT + usize::from(view.cursor.1),
+        ));
+    }
+    lines.extend(
+        view.lines
+            .into_iter()
+            .map(|line| format!("{}{line}", " ".repeat(PROMPT_INDENT))),
+    );
+    lines.extend(form.errors.iter().flat_map(|line| wrap(line, width)));
+    (lines, cursor)
+}
+
+/// The form block, with the terminal cursor in the name text while the name is focused.
+fn render_form(frame: &mut Frame, area: Rect, lines: Vec<String>, cursor: Option<(usize, usize)>) {
+    frame.render_widget(
+        Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>()),
+        area,
+    );
+    let Some((row, column)) = cursor else {
+        return;
+    };
+    let (Ok(row), Ok(column)) = (u16::try_from(row), u16::try_from(column)) else {
+        return;
+    };
+    if row < area.height && column < area.width {
+        frame.set_cursor_position(Position::new(area.x + column, area.y + row));
+    }
+}
+
+/// Which key summary the bottom row shows.
+pub(super) fn summary_state(app: &App) -> SummaryState {
+    match &app.mode {
+        Mode::Browse if app.projects.projects.is_empty() => SummaryState::BrowseEmpty,
+        Mode::Browse => match app.selected {
+            Some(Selected::Session(id)) => match app.sessions.get(id).map(|s| s.status) {
+                Some(status) if status.is_live() => SummaryState::BrowseRunning,
+                Some(_) => SummaryState::BrowseExited,
+                None => SummaryState::Browse,
+            },
+            _ => SummaryState::Browse,
+        },
+        Mode::Input(_) => SummaryState::Input,
+        Mode::QuickPrompt(_) => SummaryState::QuickPrompt,
+        Mode::NewSession(form) if form.focus == FormFocus::Prompt => SummaryState::NewSessionPrompt,
+        Mode::NewSession(form) if form.isolation_enabled() => SummaryState::NewSessionIsolated,
+        Mode::NewSession(_) => SummaryState::NewSession,
+        Mode::ConfirmRemove(_) => SummaryState::ConfirmRemove,
+        Mode::ConfirmStop(_) => SummaryState::ConfirmStop,
+        Mode::ConfirmDelete(DeleteDecision::Dirty { .. }) => SummaryState::ConfirmDeleteDirty,
+        Mode::ConfirmDelete(DeleteDecision::Unverified { .. }) => {
+            SummaryState::ConfirmDeleteUnverified
+        }
+        Mode::ConfirmDelete(_) => SummaryState::ConfirmDelete,
+        Mode::CreateFailed(_) => SummaryState::CreateFailed,
+    }
+}
+
+/// Moves `app.offset` the least that shows the selected row in a window of `height` rows
+/// (research P-13), then keeps the window from starting past `rows - height`. Both count visible
+/// rows: headers and the sessions of unfolded projects (S-16).
+fn scroll_to_selection(app: &mut App, height: usize) {
+    let rows = app.visible_rows();
+    let selected = app
+        .selected
+        .and_then(|selected| rows.iter().position(|row| *row == selected));
+    if let Some(selected) = selected {
+        if selected < app.offset {
+            app.offset = selected;
+        } else if height > 0 && selected >= app.offset + height {
+            app.offset = selected + 1 - height;
+        }
+    }
+    app.offset = app.offset.min(rows.len().saturating_sub(height));
+}
+
+/// One row per visible row from `app.offset`, as many as the list area has rows. `now` is the wall
+/// second the time in status counts up to. The preview of the selected session goes right under
+/// its row and pushes the rows after it down.
+fn render_rows(frame: &mut Frame, list: Rect, app: &App, now: u64) {
+    let visible = app.visible_rows();
+    let free = usize::from(list.height).saturating_sub(visible.len());
+    let rows = visible.into_iter().skip(app.offset);
+    let width = usize::from(list.width);
+    let mut y = 0_u16;
+    for row in rows {
+        if y >= list.height {
+            break;
+        }
+        let selected = app.selected == Some(row);
+        let line = match row {
+            Selected::Project(id) => app.projects.index_of(id).map(|index| {
+                let project = &app.projects.projects[index];
+                header_line(
+                    project,
+                    selected,
+                    app.sessions.counts(project.id),
+                    &app.bindings,
+                    width,
+                )
+            }),
+            Selected::Session(id) => app.sessions.get(id).map(|session| {
+                let stopping = app.stopping.contains_key(&session.id);
+                // Before a session has a saved start of its status, its time counts from the
+                // first observation of this run (from its creation while Starting).
+                let since = crate::status::status_start(
+                    session.status,
+                    session.status_since,
+                    session.created_at,
+                    app.observations
+                        .get(&session.id)
+                        .and_then(|observation| observation.first_observed),
+                    now,
+                );
+                let time = format_elapsed(now.saturating_sub(since));
+                let slow = slow_start(session.status, since, now);
+                let low_confidence = app
+                    .observations
+                    .get(&session.id)
+                    .is_some_and(|observation| observation.low_confidence);
+                session_line(
+                    session,
+                    selected,
+                    stopping,
+                    Flags {
+                        low_confidence,
+                        slow_start: slow,
+                    },
+                    &time,
+                    width,
+                )
+            }),
+        };
+        let Some(line) = line else {
+            continue;
+        };
+        // A paragraph without wrapping clips at the right edge of its area.
+        frame.render_widget(
+            Paragraph::new(line),
+            Rect::new(list.x, list.y + y, list.width, 1),
+        );
+        y += 1;
+        if let (true, Selected::Session(id)) = (selected, row) {
+            for line in preview_lines(app, id, free, width) {
+                frame.render_widget(
+                    Paragraph::new(line),
+                    Rect::new(list.x, list.y + y, list.width, 1),
+                );
+                y += 1;
+            }
+        }
+    }
+}
+
+/// The preview lines under the selected session `id` (contracts/main-screen.md "Preview"): each
+/// indented by [`PREVIEW_INDENT`] and cut with `…` to the list `width`, never wrapped. At most
+/// `free` lines (the rows the list does not use), dropped from the bottom; none for an Exited
+/// session or one that has not been observed yet.
+fn preview_lines(app: &App, id: SessionId, free: usize, width: usize) -> Vec<String> {
+    let available = width.saturating_sub(PREVIEW_INDENT);
+    app.preview_lines(id)
+        .unwrap_or_default()
+        .iter()
+        .take(free)
+        .map(|line| {
+            // The tracker already cleans every screen row; cleaning again here keeps the buffer
+            // free of control characters whatever reaches the preview (FR-016).
+            let line = sanitize(line);
+            format!("{:PREVIEW_INDENT$}{}", "", truncate_name(&line, available))
+        })
+        .collect()
+}
+
+/// What a session row flags after its status label.
+#[derive(Clone, Copy, Default)]
+struct Flags {
+    low_confidence: bool,
+    slow_start: bool,
+}
+
+/// The row of a session (contracts/main-screen.md "Session row") for a list area `width` columns
+/// wide: marker, four spaces of indent, status symbol and label, name, tool, and the location
+/// (`project dir`, the branch of the workspace, or `workspace removed`). A session that is being
+/// stopped adds `  stopping…` after the location. A row that is too wide narrows in one order
+/// (research L-10, FR-020): the time, then the tool, then the location (`  stopping…` stays), then
+/// the name is cut to a prefix and `…`. What is still too wide is clipped by the paragraph.
+///
+/// `time` is the time in status, the last column; a row that is too wide drops it first.
+/// `flags` put ` ?` (low confidence, FR-010) or ` slow start` (FR-011) after the label; they are
+/// part of the head, so no narrowing drops them.
+fn session_line(
+    session: &Session,
+    selected: bool,
+    stopping: bool,
+    flags: Flags,
+    time: &str,
+    width: usize,
+) -> String {
+    let marker = if selected { "> " } else { "  " };
+    let (symbol, label) = match session.status {
+        SessionStatus::Starting => ('◌', "Starting"),
+        SessionStatus::Working => ('●', "Working"),
+        SessionStatus::Waiting => ('◆', "Waiting"),
+        SessionStatus::Idle => ('◇', "Idle"),
+        SessionStatus::Exited => ('○', "Exited"),
+    };
+    let flag = if flags.low_confidence && session.status == SessionStatus::Working {
+        " ?"
+    } else if flags.slow_start && session.status == SessionStatus::Starting {
+        " slow start"
+    } else {
+        ""
+    };
+    let head = format!("{marker}    {symbol} {label}{flag}  ");
+    let tool = format!("  {}", session.tool.display_name());
+    let stop = if stopping { "  stopping…" } else { "" };
+    let workspace = match session.location() {
+        Location::ProjectDir => None,
+        Location::Branch(branch) => Some(branch),
+        Location::Removed => Some("workspace removed"),
+    };
+    let fits = |text: &str| Span::raw(text).width() <= width;
+    let location = match workspace {
+        None => "  project dir".to_string(),
+        Some(location) => format!("  {location}"),
+    };
+    let name = session.name.as_str();
+    let without_time = format!("{head}{name}{tool}{location}{stop}");
+    let full = format!("{without_time}  {time}");
+    if fits(&full) {
+        return full;
+    }
+    if fits(&without_time) {
+        return without_time;
+    }
+    let without_tool = format!("{head}{name}{location}{stop}");
+    if fits(&without_tool) {
+        return without_tool;
+    }
+    let available =
+        width.saturating_sub(Span::raw(head.as_str()).width() + Span::raw(stop).width());
+    let without_location = format!("{head}{name}{stop}");
+    if fits(&without_location) {
+        return without_location;
+    }
+    format!("{head}{}{stop}", truncate_name(name, available))
+}
+
+/// The header row of a project (contracts/main-screen.md "Group header row") for a list area
+/// `width` columns wide: the name is cut first so the counts stay readable; what is still too
+/// wide is clipped by the paragraph.
+fn header_line(
+    project: &Project,
+    selected: bool,
+    counts: StatusCounts,
+    bindings: &KeyBindings,
+    width: usize,
+) -> String {
+    let marker = if selected { "> " } else { "  " };
+    let fold = if project.folded { '▸' } else { '▾' };
+    let mut tail = format!(
+        "  Starting {}  Working {}  Waiting {}  Idle {}  Exited {}",
+        counts.starting, counts.working, counts.waiting, counts.idle, counts.exited,
+    );
+    // A folded group hides its sessions, so it says when one of them waits (FR-017).
+    if project.folded && counts.waiting > 0 {
+        tail.push_str("  ! waiting");
+    }
+    if !project.repository {
+        tail.push_str("  no isolation");
+    }
+    if counts.total() == 0 {
+        let key = bindings.key_for(Action::NewSession).unwrap_or_default();
+        tail.push_str(&format!("  no sessions · {key} New session"));
+    }
+    // Marker, fold sign, and the space after it take 4 columns.
+    let available = width.saturating_sub(4 + Span::raw(&tail).width());
+    let name = truncate_name(&project.name, available);
+    format!("{marker}{fold} {name}{tail}")
+}
+
+/// `name` if it fits in `available` columns; otherwise its longest prefix of at most
+/// `available - 1` columns followed by `…`, or just `…` when `available < 2`. The cut is made on
+/// grapheme clusters, so a wide character, a combining sequence, or a ZWJ emoji is never split
+/// (research L-09, FR-021).
+fn truncate_name(name: &str, available: usize) -> String {
+    let span = Span::raw(name);
+    if span.width() <= available {
+        return name.to_string();
+    }
+    let room = available.saturating_sub(1);
+    let mut cut = String::new();
+    let mut used = 0;
+    if available >= 2 {
+        for grapheme in span.styled_graphemes(Style::default()) {
+            let grapheme_width = Span::raw(grapheme.symbol).width();
+            if used + grapheme_width > room {
+                break;
+            }
+            used += grapheme_width;
+            cut.push_str(grapheme.symbol);
+        }
+    }
+    cut.push('…');
+    cut
+}
+
+/// Places the hint at row `floor((height - 1) / 2)` and column `floor((width - 22) / 2)` of `list`.
+fn render_hint(frame: &mut Frame, list: Rect) {
+    if list.height == 0 {
+        return;
+    }
+    let hint_width = u16::try_from(Span::raw(HINT).width()).unwrap_or(u16::MAX);
+    let row = (list.height - 1) / 2;
+    let column = list.width.saturating_sub(hint_width) / 2;
+    let area = Rect::new(
+        list.x + column,
+        list.y + row,
+        hint_width.min(list.width - column),
+        1,
+    );
+    frame.render_widget(Paragraph::new(HINT), area);
+}
+
+/// Every notice line wrapped to `width`, ordered by kind: `DamagedState`, `StateWrite`,
+/// `HostQuery`, `Session`, `Project`, `MissingTools`.
+fn wrapped_notice_lines(app: &App, width: u16) -> Vec<String> {
+    const ORDER: [NoticeKind; 6] = [
+        NoticeKind::DamagedState,
+        NoticeKind::StateWrite,
+        NoticeKind::HostQuery,
+        NoticeKind::Session,
+        NoticeKind::Project,
+        NoticeKind::MissingTools,
+    ];
+    ORDER
+        .into_iter()
+        .flat_map(|kind| app.notices.iter().filter(move |notice| notice.kind == kind))
+        .flat_map(|notice: &Notice| notice.lines.iter())
+        .flat_map(|line| wrap(line, usize::from(width)))
+        .collect()
+}
+
+/// Greedy word wrap: a line breaks at the last space that fits. A word wider than `width`
+/// is split at the width. An empty line stays one empty line.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0;
+    for word in text.split(' ').filter(|word| !word.is_empty()) {
+        let word_width = Span::raw(word).width();
+        if current_width > 0 && current_width + 1 + word_width <= width {
+            current.push(' ');
+            current.push_str(word);
+            current_width += 1 + word_width;
+            continue;
+        }
+        if current_width > 0 {
+            lines.push(std::mem::take(&mut current));
+        }
+        let mut rest = word;
+        while Span::raw(rest).width() > width {
+            let split = split_at_width(rest, width);
+            lines.push(rest[..split].to_string());
+            rest = &rest[split..];
+        }
+        current = rest.to_string();
+        current_width = Span::raw(rest).width();
+    }
+    if current_width > 0 || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Byte index after the longest prefix of `text` that is at most `width` columns wide
+/// (at least one character, so the caller always makes progress).
+fn split_at_width(text: &str, width: usize) -> usize {
+    let mut used = 0;
+    for (index, ch) in text.char_indices() {
+        let ch_width = Span::raw(ch.to_string()).width();
+        if used + ch_width > width && index > 0 {
+            return index;
+        }
+        used += ch_width;
+    }
+    text.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::ToolPresence;
+    use crate::projects::name::NameError;
+    use crate::projects::{ProjectId, ProjectList};
+    use crate::sessions::stop::{SessionTiming, StopThen, Stopping};
+    use crate::sessions::{SessionId, SessionStatus};
+    use crate::store::DamagedCopy;
+    use crate::ui::testing::{NOW_SECONDS, select_index, selected_index, services, sessions};
+    use crate::ui::{CreateFailure, DeleteDecision, Selected};
+    use crate::ui::{Dismiss, name_error_lines};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::time::Duration;
+
+    /// Pads each expected line with blanks to the screen width, as the buffer holds them.
+    fn screen(width: usize, lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|line| format!("{line:<width$}")).collect()
+    }
+
+    fn draw(app: &App, width: u16, height: u16) -> Terminal<TestBackend> {
+        draw_with(app, &services(), width, height)
+    }
+
+    fn draw_with(app: &App, services: &Services, width: u16, height: u16) -> Terminal<TestBackend> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut app = app.clone();
+        terminal
+            .draw(|frame| render(frame, &mut app, services))
+            .unwrap();
+        terminal
+    }
+
+    /// An app listing `(path, repository, folded)` in order, the project at `selected` selected.
+    fn app_with_projects(projects: &[(&str, bool, bool)], selected: usize) -> App {
+        let mut list = ProjectList::default();
+        for &(path, repository, folded) in projects {
+            list = list.with_added(path, repository).unwrap();
+            if folded {
+                let id = ProjectId(list.next_id - 1);
+                list = list.with_toggled_fold(id);
+            }
+        }
+        let mut app = App::with_projects(Vec::new(), list);
+        select_index(&mut app, selected);
+        app
+    }
+
+    #[test]
+    fn empty_main_screen_at_40x7() {
+        let terminal = draw(&App::default(), 40, 7);
+        terminal.backend().assert_buffer_lines(screen(
+            40,
+            &[
+                "",
+                "",
+                "         Add a project to begin",
+                "",
+                "",
+                "",
+                "a Add project  q Quit",
+            ],
+        ));
+    }
+
+    #[test]
+    fn hint_is_recentered_after_a_resize() {
+        let mut app = App::default();
+        let mut terminal = draw(&app, 40, 7);
+        terminal.backend_mut().resize(50, 7);
+        terminal
+            .draw(|frame| render(frame, &mut app, &services()))
+            .unwrap();
+        terminal.backend().assert_buffer_lines(screen(
+            50,
+            &[
+                "",
+                "",
+                "              Add a project to begin",
+                "",
+                "",
+                "",
+                "a Add project  q Quit",
+            ],
+        ));
+    }
+
+    #[test]
+    fn key_summary_stays_on_the_last_row_when_the_height_changes() {
+        let terminal = draw(&App::default(), 30, 10);
+        // List height 9 → hint row 4; width 30 → hint column 4.
+        terminal.backend().assert_buffer_lines(screen(
+            30,
+            &[
+                "",
+                "",
+                "",
+                "",
+                "    Add a project to begin",
+                "",
+                "",
+                "",
+                "",
+                "a Add project  q Quit",
+            ],
+        ));
+    }
+
+    #[test]
+    fn notices_take_rows_above_the_key_summary() {
+        let notice = Notice {
+            kind: NoticeKind::MissingTools,
+            lines: vec!["Something is missing".to_string()],
+            dismiss: Dismiss::Never,
+        };
+        let terminal = draw(&App::new(vec![notice]), 40, 7);
+        // List height 5 → hint row 2.
+        terminal.backend().assert_buffer_lines(screen(
+            40,
+            &[
+                "",
+                "",
+                "         Add a project to begin",
+                "",
+                "",
+                "Something is missing",
+                "a Add project  q Quit",
+            ],
+        ));
+    }
+
+    /// Claude Code then Antigravity; `true` means the tool was found.
+    fn app_with_tools(claude: bool, antigravity: bool) -> App {
+        let presence = |display_name, command, installed: bool| ToolPresence {
+            display_name,
+            command,
+            found: installed.then(|| std::path::PathBuf::from("/usr/bin").join(command)),
+        };
+        let tools = [
+            presence("Claude Code", "claude", claude),
+            presence("Antigravity", "antigravity", antigravity),
+        ];
+        App::new(Notice::missing_tools(&tools).into_iter().collect())
+    }
+
+    #[test]
+    fn antigravity_missing_at_60x8() {
+        let terminal = draw(&app_with_tools(true, false), 60, 8);
+        // List height 5 → hint row 2; width 60 → hint column 19.
+        terminal.backend().assert_buffer_lines(screen(
+            60,
+            &[
+                "",
+                "",
+                "                   Add a project to begin",
+                "",
+                "",
+                "Antigravity (antigravity) not found: sessions using",
+                "Antigravity cannot be created; install it and restart oxherd",
+                "a Add project  q Quit",
+            ],
+        ));
+    }
+
+    #[test]
+    fn claude_code_missing_at_60x8() {
+        let terminal = draw(&app_with_tools(false, true), 60, 8);
+        terminal.backend().assert_buffer_lines(screen(
+            60,
+            &[
+                "",
+                "",
+                "                   Add a project to begin",
+                "",
+                "",
+                "Claude Code (claude) not found: sessions using Claude Code",
+                "cannot be created; install it and restart oxherd",
+                "a Add project  q Quit",
+            ],
+        ));
+    }
+
+    #[test]
+    fn neither_tool_found_wraps_at_60_columns() {
+        let terminal = draw(&app_with_tools(false, false), 60, 9);
+        // List height 5 → hint row 2.
+        terminal.backend().assert_buffer_lines(screen(
+            60,
+            &[
+                "",
+                "",
+                "                   Add a project to begin",
+                "",
+                "",
+                "No supported agent tool found (Claude Code: claude,",
+                "Antigravity: antigravity): no sessions can be created;",
+                "install Claude Code or Antigravity and restart oxherd",
+                "a Add project  q Quit",
+            ],
+        ));
+    }
+
+    #[test]
+    fn both_tools_found_adds_no_rows() {
+        let terminal = draw(&app_with_tools(true, true), 40, 7);
+        terminal.backend().assert_buffer_lines(screen(
+            40,
+            &[
+                "",
+                "",
+                "         Add a project to begin",
+                "",
+                "",
+                "",
+                "a Add project  q Quit",
+            ],
+        ));
+    }
+
+    #[test]
+    fn damaged_and_missing_tool_notices_wrap_at_60x9_with_damaged_first() {
+        let copy = DamagedCopy {
+            path: std::path::PathBuf::from("/s/oxherd/state.json.damaged-20261214T090807Z"),
+            error: "expected value at line 1 column 1".to_string(),
+        };
+        // The missing-tools notice is queued first on purpose: the contract orders by kind.
+        let mut app = app_with_tools(true, false);
+        app.notices.push(Notice::damaged_state(&copy));
+
+        let terminal = draw(&app, 60, 9);
+
+        // List height 3 → hint row 1; width 60 → hint column 19.
+        terminal.backend().assert_buffer_lines(screen(
+            60,
+            &[
+                "",
+                "                   Add a project to begin",
+                "",
+                "Saved state could not be read; defaults were loaded. Damaged",
+                "copy kept at /s/oxherd/state.json.damaged-20261214T090807Z",
+                "expected value at line 1 column 1",
+                "Antigravity (antigravity) not found: sessions using",
+                "Antigravity cannot be created; install it and restart oxherd",
+                "a Add project  q Quit",
+            ],
+        ));
+    }
+
+    #[test]
+    fn a_dismissed_damaged_notice_gives_its_rows_back() {
+        use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let copy = DamagedCopy {
+            path: std::path::PathBuf::from("/s/state.json.damaged-x"),
+            error: "bad".to_string(),
+        };
+        let mut app = App::new(vec![Notice::damaged_state(&copy)]);
+        app.handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            &mut services(),
+        );
+
+        draw(&app, 40, 7).backend().assert_buffer_lines(screen(
+            40,
+            &[
+                "",
+                "",
+                "         Add a project to begin",
+                "",
+                "",
+                "",
+                "a Add project  q Quit",
+            ],
+        ));
+    }
+
+    #[test]
+    fn damaged_state_notice_is_drawn_above_missing_tools() {
+        let notice = |kind, text: &str| Notice {
+            kind,
+            lines: vec![text.to_string()],
+            dismiss: Dismiss::Never,
+        };
+        let app = App::new(vec![
+            notice(NoticeKind::MissingTools, "tools"),
+            notice(NoticeKind::DamagedState, "damaged"),
+        ]);
+        assert_eq!(wrapped_notice_lines(&app, 40), ["damaged", "tools"]);
+    }
+
+    /// All orderings of `items`.
+    fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut all = Vec::new();
+        for i in 0..items.len() {
+            let mut rest = items.to_vec();
+            let first = rest.remove(i);
+            for mut tail in permutations(&rest) {
+                tail.insert(0, first.clone());
+                all.push(tail);
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn every_queue_order_of_the_four_notice_kinds_draws_in_contract_order() {
+        let notice = |kind, text: &str| Notice {
+            kind,
+            lines: vec![text.to_string()],
+            dismiss: Dismiss::OnNextNonQuitKey,
+        };
+        let queued = [
+            notice(NoticeKind::DamagedState, "damaged"),
+            notice(NoticeKind::StateWrite, "write"),
+            notice(NoticeKind::Project, "project"),
+            notice(NoticeKind::MissingTools, "tools"),
+        ];
+        let orders = permutations(&queued);
+        assert_eq!(orders.len(), 24);
+        for order in orders {
+            let terminal = draw(&App::new(order.clone()), 60, 9);
+            // List height 4 → hint row 1; width 60 → hint column 19.
+            terminal.backend().assert_buffer_lines(screen(
+                60,
+                &[
+                    "",
+                    "                   Add a project to begin",
+                    "",
+                    "",
+                    "damaged",
+                    "write",
+                    "project",
+                    "tools",
+                    "a Add project  q Quit",
+                ],
+            ));
+        }
+    }
+
+    #[test]
+    fn wrap_breaks_at_word_boundaries() {
+        assert_eq!(
+            wrap(
+                "Antigravity (antigravity) not found: sessions using Antigravity cannot",
+                60
+            ),
+            [
+                "Antigravity (antigravity) not found: sessions using",
+                "Antigravity cannot"
+            ]
+        );
+    }
+
+    #[test]
+    fn wrap_keeps_a_line_that_fits_exactly() {
+        let text = "x".repeat(10);
+        assert_eq!(wrap(&text, 10), [text]);
+    }
+
+    #[test]
+    fn wrap_splits_a_word_wider_than_the_width() {
+        assert_eq!(wrap("abcdefgh ij", 3), ["abc", "def", "gh", "ij"]);
+    }
+
+    #[test]
+    fn wrap_keeps_an_empty_line() {
+        assert_eq!(wrap("", 10), [""]);
+    }
+
+    // ---- group headers ----
+
+    const SUMMARY_BROWSE: &str = "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  q Quit";
+    const SUMMARY_WORKING: &str =
+        "n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  q Quit";
+    const SUMMARY_EXITED: &str = "n New session  X Delete  ↑↓ Select  f Fold  q Quit";
+    const SUMMARY_FORM: &str = "Enter Create  Tab Next field  Esc Cancel";
+
+    #[test]
+    fn two_projects_at_110x8_as_in_the_contract() {
+        // `api` is a selected repository; `notes` is a folded non-repository.
+        let app = app_with_projects(
+            &[
+                ("/home/dev/code/api", true, false),
+                ("/home/dev/notes", false, true),
+            ],
+            0,
+        );
+
+        draw(&app, 110, 8).backend().assert_buffer_lines(screen(
+            110,
+            &[
+                "> ▾ api  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session",
+                "  ▸ notes  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no isolation  no sessions · n New session",
+                "",
+                "",
+                "",
+                "",
+                "",
+                SUMMARY_BROWSE,
+            ],
+        ));
+    }
+
+    #[test]
+    fn a_project_with_sessions_shows_its_counts_and_no_empty_marker() {
+        let app = app_with_projects(&[("/home/dev/web", true, false)], 0);
+        let app = App {
+            sessions: sessions(&[
+                (1, 1, "a", SessionStatus::Working),
+                (2, 1, "b", SessionStatus::Working),
+                (3, 1, "c", SessionStatus::Working),
+            ]),
+            ..app
+        };
+
+        let terminal = draw_with(&app, &services(), 110, 8);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                "> ▾ web  Starting 0  Working 3  Waiting 0  Idle 0  Exited 0",
+                "      ● Working  a  Claude Code  project dir  0s",
+                "      ● Working  b  Claude Code  project dir  0s",
+                "      ● Working  c  Claude Code  project dir  0s",
+                "",
+                "",
+                "",
+                SUMMARY_BROWSE,
+            ],
+        ));
+    }
+
+    #[test]
+    fn a_folded_header_still_shows_its_counts() {
+        let app = app_with_projects(&[("/home/dev/web", true, true)], 0);
+        let app = App {
+            sessions: sessions(&[
+                (1, 1, "a", SessionStatus::Exited),
+                (2, 1, "b", SessionStatus::Exited),
+            ]),
+            ..app
+        };
+
+        let terminal = draw_with(&app, &services(), 80, 3);
+
+        terminal.backend().assert_buffer_lines(screen(
+            80,
+            &[
+                "> ▸ web  Starting 0  Working 0  Waiting 0  Idle 0  Exited 2",
+                "",
+                "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Rem",
+            ],
+        ));
+    }
+
+    #[test]
+    fn the_hint_is_drawn_only_when_the_list_is_empty() {
+        let app = app_with_projects(&[("/home/dev/web", true, false)], 0);
+        let rows = draw(&app, 110, 8);
+        let text: String = rows
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(!text.contains("Add a project to begin"), "{text}");
+    }
+
+    #[test]
+    fn rows_start_at_the_offset() {
+        let mut app = app_with_projects(
+            &[
+                ("/a/one", true, false),
+                ("/a/two", true, false),
+                ("/a/three", true, false),
+            ],
+            2,
+        );
+        app.offset = 1;
+
+        let terminal = draw(&app, 110, 3);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                "  ▾ two  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session",
+                "> ▾ three  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session",
+                SUMMARY_BROWSE,
+            ],
+        ));
+    }
+
+    #[test]
+    fn a_header_wider_than_the_screen_is_clipped_and_never_wraps() {
+        let app = app_with_projects(&[("/a/one", true, false), ("/a/two", true, false)], 0);
+
+        let terminal = draw(&app, 30, 4);
+
+        terminal.backend().assert_buffer_lines(screen(
+            30,
+            &[
+                "> ▾ …  Starting 0  Working 0",
+                "  ▾ …  Starting 0  Working 0",
+                "",
+                "a Add project  n New session",
+            ],
+        ));
+    }
+
+    // ---- input area ----
+
+    use crate::projects::path::PathError;
+    use crate::ui::Prompt;
+    use crate::ui::input::TextInput;
+
+    fn add_prompt(text: &str, errors: Vec<String>) -> Prompt {
+        Prompt {
+            input: TextInput::with_text(text.to_string()),
+            errors,
+            ..Prompt::add_path()
+        }
+    }
+
+    fn with_input(mut app: App, prompt: Prompt) -> App {
+        app.mode = Mode::Input(prompt);
+        app
+    }
+
+    #[test]
+    fn add_input_open_after_a_failed_confirm_at_110x8() {
+        let errors = PathError::Unresolvable {
+            attempted: std::path::PathBuf::from("/home/dev/code/nope"),
+            os: "No such file or directory (os error 2)".to_string(),
+        }
+        .lines();
+        let app = with_input(
+            app_with_projects(&[("/home/dev/code/api", true, false)], 0),
+            add_prompt("~/code/nope", errors),
+        );
+
+        let mut terminal = draw(&app, 110, 8);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                "> ▾ api  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session",
+                "",
+                "",
+                "",
+                "Cannot open /home/dev/code/nope. No project was added. Check the path and press Enter, or press Esc to cancel.",
+                "No such file or directory (os error 2)",
+                "Add project path: ~/code/nope",
+                "Enter Confirm  Esc Cancel",
+            ],
+        ));
+        assert!(terminal.backend().cursor_visible());
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(29, 6));
+    }
+
+    #[test]
+    fn an_open_input_with_no_error_is_one_row_above_the_summary() {
+        let app = with_input(App::default(), add_prompt("~/co", Vec::new()));
+
+        let mut terminal = draw(&app, 40, 7);
+
+        // List height 5 → hint row 2.
+        terminal.backend().assert_buffer_lines(screen(
+            40,
+            &[
+                "",
+                "",
+                "         Add a project to begin",
+                "",
+                "",
+                "Add project path: ~/co",
+                "Enter Confirm  Esc Cancel",
+            ],
+        ));
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(22, 5));
+    }
+
+    #[test]
+    fn an_input_wider_than_the_screen_scrolls_with_the_cursor_visible() {
+        let app = with_input(
+            App::default(),
+            add_prompt("/very/long/path/to/some/where/deep", Vec::new()),
+        );
+
+        let mut terminal = draw(&app, 40, 7);
+
+        terminal.backend().assert_buffer_lines(screen(
+            40,
+            &[
+                "",
+                "",
+                "         Add a project to begin",
+                "",
+                "",
+                "Add project path: th/to/some/where/deep",
+                "Enter Confirm  Esc Cancel",
+            ],
+        ));
+        // The prompt stays; the cursor is on the last column.
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(39, 5));
+    }
+
+    #[test]
+    fn the_cursor_follows_an_edit_in_the_middle_of_the_text() {
+        let mut prompt = add_prompt("~/code/api", Vec::new());
+        prompt.input.cursor = 2;
+        let app = with_input(App::default(), prompt);
+
+        let mut terminal = draw(&app, 40, 7);
+
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(20, 5));
+    }
+
+    #[test]
+    fn long_inline_errors_wrap_above_the_input_row_and_below_the_notices() {
+        let notice = Notice {
+            kind: NoticeKind::MissingTools,
+            lines: vec!["Something is missing".to_string()],
+            dismiss: Dismiss::Never,
+        };
+        let app = with_input(
+            App::new(vec![notice]),
+            add_prompt("", PathError::Empty.lines()),
+        );
+
+        let terminal = draw(&app, 60, 9);
+
+        // List height 9 − 1 notice − 3 input rows − 1 summary = 4 → hint row 1.
+        terminal.backend().assert_buffer_lines(screen(
+            60,
+            &[
+                "",
+                "                   Add a project to begin",
+                "",
+                "",
+                "Something is missing",
+                "No path entered. No project was added. Type a directory path",
+                "and press Enter, or press Esc to cancel.",
+                "Add project path:",
+                "Enter Confirm  Esc Cancel",
+            ],
+        ));
+    }
+
+    #[test]
+    fn no_cursor_is_shown_while_browsing() {
+        let app = app_with_projects(&[("/home/dev/code/api", true, false)], 0);
+
+        let terminal = draw(&app, 110, 8);
+
+        assert!(!terminal.backend().cursor_visible());
+    }
+
+    // ---- truncation and scrolling ----
+
+    const LONG_NAME: &str = "a-really-long-project-directory-name-for-tests";
+
+    #[test]
+    fn a_long_name_is_truncated_with_an_ellipsis_at_110_columns() {
+        let app = app_with_projects(
+            &[
+                (&format!("/home/dev/{LONG_NAME}"), true, false),
+                ("/home/dev/web", true, false),
+            ],
+            1,
+        );
+        let app = App {
+            sessions: sessions(&[
+                (1, 2, "a", SessionStatus::Working),
+                (2, 2, "b", SessionStatus::Working),
+                (3, 2, "c", SessionStatus::Working),
+            ]),
+            ..app
+        };
+
+        let terminal = draw_with(&app, &services(), 110, 4);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                "  ▾ a-really-long-project-di…  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session",
+                "> ▾ web  Starting 0  Working 3  Waiting 0  Idle 0  Exited 0",
+                "      ● Working  a  Claude Code  project dir  0s",
+                SUMMARY_BROWSE,
+            ],
+        ));
+    }
+
+    #[test]
+    fn at_80_columns_the_name_is_an_ellipsis_and_the_row_is_clipped() {
+        let app = app_with_projects(&[(&format!("/home/dev/{LONG_NAME}"), true, false)], 0);
+
+        let terminal = draw(&app, 80, 2);
+
+        terminal.backend().assert_buffer_lines(screen(
+            80,
+            &[
+                "> ▾ …  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New s",
+                "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Rem",
+            ],
+        ));
+    }
+
+    #[test]
+    fn a_name_that_fits_exactly_is_not_truncated() {
+        // 4 + 3 + 81 columns.
+        let app = app_with_projects(&[("/a/web", true, false)], 0);
+
+        let terminal = draw(&app, 88, 2);
+
+        terminal.backend().assert_buffer_lines(screen(
+            88,
+            &[
+                "> ▾ web  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session",
+                "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  q Q",
+            ],
+        ));
+    }
+
+    #[test]
+    fn a_wide_character_is_never_split_by_the_cut() {
+        // Ten two-column characters at width 99: available = 99 - 4 - 81 = 14, so the prefix may
+        // use 13 columns: six wide characters (12), then `…`; the 13th column stays blank.
+        let app = app_with_projects(&[("/a/界界界界界界界界界界", true, false)], 0);
+
+        let terminal = draw(&app, 99, 2);
+
+        let buffer = terminal.backend().buffer();
+        let mut row = String::new();
+        let mut skip = 0;
+        for x in 0..99 {
+            if skip > 0 {
+                // The cell after a wide character belongs to it.
+                skip -= 1;
+                continue;
+            }
+            let symbol = buffer[(x, 0)].symbol();
+            skip = Span::raw(symbol).width().saturating_sub(1);
+            row.push_str(symbol);
+        }
+        assert!(row.starts_with("> ▾ 界界界界界界…  Starting 0"), "{row}");
+    }
+
+    /// An app listing `count` projects `p1`, `p2`, …, the one at `selected` selected.
+    fn app_with_count(count: usize, selected: usize) -> App {
+        let projects: Vec<(String, bool, bool)> = (1..=count)
+            .map(|n| (format!("/a/p{n}"), true, false))
+            .collect();
+        let refs: Vec<(&str, bool, bool)> = projects
+            .iter()
+            .map(|(path, repository, folded)| (path.as_str(), *repository, *folded))
+            .collect();
+        app_with_projects(&refs, selected)
+    }
+
+    /// Draws `app` into `terminal` (kept between calls, as the run loop does) and returns the
+    /// names of the header rows, in order.
+    fn redraw(terminal: &mut Terminal<TestBackend>, app: &mut App) -> Vec<String> {
+        terminal
+            .draw(|frame| render(frame, app, &services()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let area = buffer.area;
+        (0..area.height)
+            .filter_map(|y| {
+                let row: String = (0..area.width).map(|x| buffer[(x, y)].symbol()).collect();
+                let after_fold: String = row.chars().skip(4).collect();
+                after_fold.split_whitespace().next().map(str::to_string)
+            })
+            .filter(|name| name.starts_with('p'))
+            .collect()
+    }
+
+    #[test]
+    fn scrolling_down_then_up_moves_the_window_one_row_per_step() {
+        // 3 list rows over 5 projects.
+        let mut terminal = Terminal::new(TestBackend::new(110, 4)).unwrap();
+        let mut app = app_with_count(5, 0);
+
+        let steps = [
+            (0, 0, ["p1", "p2", "p3"]),
+            (1, 0, ["p1", "p2", "p3"]),
+            (2, 0, ["p1", "p2", "p3"]),
+            (3, 1, ["p2", "p3", "p4"]),
+            (4, 2, ["p3", "p4", "p5"]),
+            (3, 2, ["p3", "p4", "p5"]),
+            (2, 2, ["p3", "p4", "p5"]),
+            (1, 1, ["p2", "p3", "p4"]),
+            (0, 0, ["p1", "p2", "p3"]),
+        ];
+        for (selected, offset, names) in steps {
+            select_index(&mut app, selected);
+            assert_eq!(
+                redraw(&mut terminal, &mut app),
+                names,
+                "selected {selected}"
+            );
+            assert_eq!(app.offset, offset, "selected {selected}");
+        }
+    }
+
+    #[test]
+    fn growing_the_window_clamps_the_offset_back() {
+        let mut terminal = Terminal::new(TestBackend::new(110, 4)).unwrap();
+        let mut app = app_with_count(5, 4);
+        redraw(&mut terminal, &mut app);
+        assert_eq!(app.offset, 2);
+
+        terminal.backend_mut().resize(110, 8);
+        let names = redraw(&mut terminal, &mut app);
+
+        assert_eq!(app.offset, 0);
+        assert_eq!(names, ["p1", "p2", "p3", "p4", "p5"]);
+    }
+
+    #[test]
+    fn shrinking_the_window_keeps_the_selection_visible() {
+        let mut terminal = Terminal::new(TestBackend::new(110, 8)).unwrap();
+        let mut app = app_with_count(5, 4);
+        redraw(&mut terminal, &mut app);
+        assert_eq!(app.offset, 0);
+
+        terminal.backend_mut().resize(110, 3);
+        let names = redraw(&mut terminal, &mut app);
+
+        assert_eq!(names, ["p4", "p5"]);
+        assert_eq!(app.offset, 3);
+    }
+
+    #[test]
+    fn a_list_area_of_height_zero_draws_no_header_and_keeps_the_selection() {
+        let mut terminal = Terminal::new(TestBackend::new(110, 1)).unwrap();
+        let mut app = app_with_count(3, 2);
+
+        let names = redraw(&mut terminal, &mut app);
+
+        assert!(names.is_empty());
+        assert_eq!(selected_index(&app), Some(2));
+        terminal
+            .backend()
+            .assert_buffer_lines(screen(110, &[SUMMARY_BROWSE]));
+    }
+
+    /// One project `p1` with `sessions` sessions `s1`, `s2`, … and, optionally, a second project
+    /// `p2` after them; the rows are drawn by `redraw_rows`.
+    fn app_with_session_rows(sessions_of_p1: u64, second_project: bool) -> App {
+        let mut projects = vec![("/a/p1", true, false)];
+        if second_project {
+            projects.push(("/a/p2", true, false));
+        }
+        let mut app = app_with_projects(&projects, 0);
+        let rows: Vec<(u64, u64, String)> = (1..=sessions_of_p1)
+            .map(|n| (n, 1, format!("s{n}")))
+            .collect();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(id, project, name)| (*id, *project, name.as_str(), SessionStatus::Working))
+            .collect();
+        app.sessions = sessions(&rows);
+        app
+    }
+
+    /// Draws `app` and returns the first word after the marker, indent and symbol of each
+    /// non-empty list row.
+    fn redraw_rows(terminal: &mut Terminal<TestBackend>, app: &mut App) -> Vec<String> {
+        terminal
+            .draw(|frame| render(frame, app, &services()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let area = buffer.area;
+        (0..area.height.saturating_sub(1))
+            .filter_map(|y| {
+                let row: String = (0..area.width).map(|x| buffer[(x, y)].symbol()).collect();
+                let words: Vec<&str> = row.split_whitespace().collect();
+                match words.as_slice() {
+                    [] => None,
+                    // `> ▾ p1 Starting …` or `▾ p1 …`
+                    [
+                        ..,
+                        "Starting",
+                        _,
+                        "Working",
+                        _,
+                        "Waiting",
+                        _,
+                        "Idle",
+                        _,
+                        "Exited",
+                        _,
+                    ]
+                    | [.., "sessions", "·", "n", "New", "session"] => words
+                        .iter()
+                        .find(|word| word.starts_with('p'))
+                        .map(|word| (*word).to_string()),
+                    // `> ● Working s3 Claude Code project dir`
+                    _ => words
+                        .iter()
+                        .find(|word| word.starts_with('s') && word.len() <= 3)
+                        .map(|word| (*word).to_string()),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scrolling_counts_session_rows_and_moves_one_row_per_step() {
+        // 3 list rows over p1 + 5 sessions + p2 = 7 rows.
+        let mut terminal = Terminal::new(TestBackend::new(110, 4)).unwrap();
+        let mut app = app_with_session_rows(5, true);
+
+        let rows = app.visible_rows();
+        assert_eq!(rows.len(), 7);
+        let steps: [(usize, usize, [&str; 3]); 8] = [
+            (0, 0, ["p1", "s1", "s2"]),
+            (2, 0, ["p1", "s1", "s2"]),
+            (3, 1, ["s1", "s2", "s3"]),
+            (5, 3, ["s3", "s4", "s5"]),
+            (6, 4, ["s4", "s5", "p2"]),
+            (4, 4, ["s4", "s5", "p2"]),
+            (3, 3, ["s3", "s4", "s5"]),
+            (0, 0, ["p1", "s1", "s2"]),
+        ];
+        for (selected, offset, names) in steps {
+            app.selected = Some(rows[selected]);
+            assert_eq!(
+                redraw_rows(&mut terminal, &mut app),
+                names,
+                "selected row {selected}"
+            );
+            assert_eq!(app.offset, offset, "selected row {selected}");
+        }
+    }
+
+    #[test]
+    fn folding_shrinks_the_rows_and_clamps_the_offset() {
+        let mut terminal = Terminal::new(TestBackend::new(110, 4)).unwrap();
+        let mut app = app_with_session_rows(5, true);
+        app.selected = Some(Selected::Project(ProjectId(2)));
+        redraw_rows(&mut terminal, &mut app);
+        assert_eq!(app.offset, 4);
+
+        app.projects = app.projects.with_toggled_fold(ProjectId(1));
+        let names = redraw_rows(&mut terminal, &mut app);
+
+        // Two rows are left; the window starts at 0 and shows both.
+        assert_eq!(app.offset, 0);
+        assert_eq!(names, ["p1", "p2"]);
+    }
+
+    #[test]
+    fn a_selected_session_row_is_marked_and_its_header_is_not() {
+        let mut terminal = Terminal::new(TestBackend::new(110, 5)).unwrap();
+        let mut app = app_with_session_rows(2, false);
+        app.selected = Some(Selected::Session(SessionId(2)));
+
+        terminal
+            .draw(|frame| render(frame, &mut app, &services()))
+            .unwrap();
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                "  ▾ p1  Starting 0  Working 2  Waiting 0  Idle 0  Exited 0",
+                "      ● Working  s1  Claude Code  project dir  0s",
+                ">     ● Working  s2  Claude Code  project dir  0s",
+                "",
+                SUMMARY_WORKING,
+            ],
+        ));
+    }
+
+    #[test]
+    fn an_exited_session_row_uses_the_hollow_symbol() {
+        let mut terminal = Terminal::new(TestBackend::new(110, 4)).unwrap();
+        let mut app = app_with_session_rows(1, false);
+        app.sessions =
+            app.sessions
+                .with_displayed(&[(SessionId(1), SessionStatus::Exited, NOW_SECONDS)]);
+
+        terminal
+            .draw(|frame| render(frame, &mut app, &services()))
+            .unwrap();
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                "> ▾ p1  Starting 0  Working 0  Waiting 0  Idle 0  Exited 1",
+                "      ○ Exited  s1  Claude Code  project dir  0s",
+                "",
+                SUMMARY_BROWSE,
+            ],
+        ));
+    }
+
+    #[test]
+    fn the_sessions_of_a_folded_project_are_not_drawn() {
+        let mut terminal = Terminal::new(TestBackend::new(110, 4)).unwrap();
+        let mut app = app_with_session_rows(2, false);
+        app.projects = app.projects.with_toggled_fold(ProjectId(1));
+
+        terminal
+            .draw(|frame| render(frame, &mut app, &services()))
+            .unwrap();
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                "> ▸ p1  Starting 0  Working 2  Waiting 0  Idle 0  Exited 0",
+                "",
+                "",
+                SUMMARY_BROWSE,
+            ],
+        ));
+    }
+
+    // ---- rename and removal ----
+
+    const HEADER_API: &str =
+        "> ▾ api  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session";
+    const SUMMARY_INPUT: &str = "Enter Confirm  Esc Cancel";
+    const SUMMARY_CONFIRM: &str = "y Remove  any other key Cancel";
+
+    fn api_app() -> App {
+        app_with_projects(&[("/home/dev/code/api", true, false)], 0)
+    }
+
+    fn rename_prompt(text: &str, errors: Vec<String>) -> Prompt {
+        Prompt {
+            input: TextInput::with_text(text.to_string()),
+            errors,
+            ..Prompt::rename(ProjectId(1), "api")
+        }
+    }
+
+    #[test]
+    fn rename_input_open_pre_filled_at_110x8() {
+        let mut app = api_app();
+        app.mode = Mode::Input(Prompt::rename(ProjectId(1), "api"));
+
+        let mut terminal = draw(&app, 110, 8);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "",
+                "",
+                "",
+                "",
+                "Rename project: api",
+                SUMMARY_INPUT,
+            ],
+        ));
+        assert!(terminal.backend().cursor_visible());
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(19, 6));
+    }
+
+    #[test]
+    fn a_rename_error_sits_above_the_input_row_at_110_columns() {
+        let cases: [(NameError, Vec<&str>); 3] = [
+            (
+                NameError::Empty,
+                vec![
+                    "The name is empty. The name \"api\" was kept. Type a name and press Enter, or press Esc to cancel.",
+                ],
+            ),
+            (
+                NameError::ControlCharacters,
+                vec![
+                    "The name contains control characters. The name \"api\" was kept. Remove them and press Enter, or press Esc to",
+                    "cancel.",
+                ],
+            ),
+            (
+                NameError::TooLong { length: 256 },
+                vec![
+                    "The name is longer than 255 characters (256). The name \"api\" was kept. Shorten it and press Enter, or press",
+                    "Esc to cancel.",
+                ],
+            ),
+        ];
+        for (error, expected_errors) in cases {
+            let mut app = api_app();
+            app.mode = Mode::Input(rename_prompt("new", name_error_lines(error, "api")));
+
+            let terminal = draw(&app, 110, 8);
+
+            // Header, blanks to fill the list, the error lines, the input row, the summary.
+            let blanks = 8 - 1 - expected_errors.len() - 2;
+            let mut expected = vec![HEADER_API];
+            expected.extend(std::iter::repeat_n("", blanks));
+            expected.extend(expected_errors);
+            expected.push("Rename project: new");
+            expected.push(SUMMARY_INPUT);
+            terminal
+                .backend()
+                .assert_buffer_lines(screen(110, &expected));
+        }
+    }
+
+    #[test]
+    fn the_confirmation_wraps_at_60_columns_with_no_input_row_and_no_cursor() {
+        let mut app = app_with_projects(
+            &[(
+                "/home/dev/workspaces/customer-portal/backend/services/api",
+                true,
+                false,
+            )],
+            0,
+        );
+        app.mode = Mode::ConfirmRemove(ProjectId(1));
+
+        let terminal = draw(&app, 60, 9);
+
+        terminal.backend().assert_buffer_lines(screen(
+            60,
+            &[
+                // At 60 columns the name is reduced to `…` and the row is clipped.
+                "> ▾ …  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  n",
+                "",
+                "",
+                "",
+                "",
+                "Remove project \"api\" from oxherd? Files in",
+                "/home/dev/workspaces/customer-portal/backend/services/api",
+                "are not touched.",
+                SUMMARY_CONFIRM,
+            ],
+        ));
+        assert!(!terminal.backend().cursor_visible());
+    }
+
+    #[test]
+    fn the_confirmation_of_a_vanished_project_draws_no_rows() {
+        let mut app = api_app();
+        app.mode = Mode::ConfirmRemove(ProjectId(9));
+
+        let terminal = draw(&app, 110, 8);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[HEADER_API, "", "", "", "", "", "", SUMMARY_CONFIRM],
+        ));
+    }
+
+    #[test]
+    fn each_mode_shows_its_key_summary_and_browse_comes_back() {
+        let mut app = api_app();
+        let last_row = |app: &App| draw(app, 110, 8).backend().buffer().clone();
+        let summary = |app: &App| {
+            let buffer = last_row(app);
+            (0..110u16)
+                .map(|x| buffer[(x, 7)].symbol().to_string())
+                .collect::<String>()
+        };
+
+        assert_eq!(summary(&app), format!("{SUMMARY_BROWSE:<110}"));
+        app.mode = Mode::Input(Prompt::rename(ProjectId(1), "api"));
+        assert_eq!(summary(&app), format!("{SUMMARY_INPUT:<110}"));
+        app.mode = Mode::ConfirmRemove(ProjectId(1));
+        assert_eq!(summary(&app), format!("{SUMMARY_CONFIRM:<110}"));
+        app.mode = Mode::Browse;
+        assert_eq!(summary(&app), format!("{SUMMARY_BROWSE:<110}"));
+        assert_eq!(
+            summary(&App::default()),
+            format!("{:<110}", "a Add project  q Quit")
+        );
+    }
+
+    #[test]
+    fn the_refusal_notice_is_drawn_above_the_key_summary() {
+        let mut app = api_app();
+        let notice = Notice::remove_refused(&app.projects.projects[0], 3);
+        app.notices.push(notice);
+
+        let terminal = draw(&app, 110, 8);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "",
+                "",
+                "",
+                "",
+                "Cannot remove \"api\": it has 3 sessions. Nothing was changed. Delete its sessions first.",
+                SUMMARY_BROWSE,
+            ],
+        ));
+    }
+
+    // ---- session rows, counts and the new-session form (003, US1) ----
+
+    use crate::sessions::ToolId;
+    use crate::ui::form::{FormFocus, SessionForm, ToolChoice};
+    use ratatui::layout::Position;
+
+    fn claude() -> ToolChoice {
+        ToolChoice {
+            id: ToolId::ClaudeCode,
+            display_name: "Claude Code",
+        }
+    }
+
+    fn form_app(shared_warning: bool) -> App {
+        let mut app = api_app();
+        app.mode = Mode::NewSession(SessionForm::new(
+            ProjectId(1),
+            vec![claude()],
+            "session-1".to_string(),
+            shared_warning,
+        ));
+        app
+    }
+
+    fn form_mut(app: &mut App) -> &mut SessionForm {
+        match &mut app.mode {
+            Mode::NewSession(form) => form,
+            other => panic!("not the form: {other:?}"),
+        }
+    }
+
+    /// A project of one session row at `width` columns: `row` is the whole session row.
+    fn session_row_at(width: u16, name: &str, status: SessionStatus) -> String {
+        let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
+        app.sessions = sessions(&[(1, 1, name, status)]);
+        app.selected = Some(Selected::Session(SessionId(1)));
+        let terminal = draw(&app, width, 4);
+        let buffer = terminal.backend().buffer();
+        let mut row = String::new();
+        let mut skip = 0;
+        for x in 0..width {
+            if skip > 0 {
+                // The cell after a wide character belongs to it.
+                skip -= 1;
+                continue;
+            }
+            let symbol = buffer[(x, 1)].symbol();
+            skip = Span::raw(symbol).width().saturating_sub(1);
+            row.push_str(symbol);
+        }
+        row
+    }
+
+    #[test]
+    fn one_project_with_a_running_and_an_exited_session_at_110x12_as_in_the_contract() {
+        let mut app = app_with_projects(
+            &[
+                ("/home/dev/code/api", true, false),
+                ("/home/dev/notes", false, true),
+            ],
+            0,
+        );
+        app.sessions = sessions(&[
+            (1, 1, "fix-login", SessionStatus::Exited),
+            (2, 1, "session-1", SessionStatus::Working),
+        ]);
+        app.selected = Some(Selected::Session(SessionId(2)));
+
+        let terminal = draw(&app, 110, 12);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                "  ▾ api  Starting 0  Working 1  Waiting 0  Idle 0  Exited 1",
+                "      ○ Exited  fix-login  Claude Code  project dir  0s",
+                ">     ● Working  session-1  Claude Code  project dir  0s",
+                "  ▸ notes  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no isolation  no sessions · n New session",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                SUMMARY_WORKING,
+            ],
+        ));
+    }
+
+    #[test]
+    fn a_stopping_row_adds_the_marker_after_project_dir() {
+        let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
+        app.sessions = sessions(&[
+            (1, 1, "one", SessionStatus::Working),
+            (2, 1, "two", SessionStatus::Working),
+        ]);
+        app.selected = Some(Selected::Session(SessionId(1)));
+        app.stopping.insert(
+            SessionId(1),
+            Stopping::requested(
+                SessionId(1),
+                4242,
+                Duration::ZERO,
+                &SessionTiming::default(),
+                StopThen::MarkExited,
+            ),
+        );
+
+        let terminal = draw(&app, 110, 5);
+
+        // The summary of a stopping row is the one of its status.
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                "  ▾ p1  Starting 0  Working 2  Waiting 0  Idle 0  Exited 0",
+                ">     ● Working  one  Claude Code  project dir  stopping…  0s",
+                "      ● Working  two  Claude Code  project dir  0s",
+                "",
+                SUMMARY_WORKING,
+            ],
+        ));
+    }
+
+    #[test]
+    fn a_stopping_row_at_30_columns_keeps_the_marker_and_cuts_the_name() {
+        let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
+        app.sessions = sessions(&[(1, 1, "fix-login-in-checkout", SessionStatus::Working)]);
+        app.selected = Some(Selected::Session(SessionId(1)));
+        app.stopping.insert(
+            SessionId(1),
+            Stopping::requested(
+                SessionId(1),
+                4242,
+                Duration::ZERO,
+                &SessionTiming::default(),
+                StopThen::MarkExited,
+            ),
+        );
+
+        let terminal = draw(&app, 30, 4);
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..30u16).map(|x| buffer[(x, 1)].symbol()).collect();
+
+        assert_eq!(row, ">     ● Working  f…  stopping…");
+    }
+
+    #[test]
+    fn the_stop_confirmation_names_the_session_and_has_its_own_summary() {
+        let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
+        app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+        app.selected = Some(Selected::Session(SessionId(1)));
+        app.mode = Mode::ConfirmStop(SessionId(1));
+
+        let terminal = draw(&app, 110, 6);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                "  ▾ p1  Starting 0  Working 1  Waiting 0  Idle 0  Exited 0",
+                ">     ● Working  one  Claude Code  project dir  0s",
+                "",
+                "",
+                "Stop \"one\"? Its agent will be ended. Files are not touched.",
+                "y Stop  any other key Cancel",
+            ],
+        ));
+        assert!(!terminal.backend().cursor_visible());
+    }
+
+    #[test]
+    fn the_stop_confirmation_wraps_and_a_vanished_session_draws_no_question() {
+        let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
+        app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+        app.mode = Mode::ConfirmStop(SessionId(1));
+
+        let terminal = draw(&app, 30, 6);
+        terminal.backend().assert_buffer_lines(screen(
+            30,
+            &[
+                "> ▾ …  Starting 0  Working 1",
+                "      ● Working  one",
+                "",
+                "Stop \"one\"? Its agent will be",
+                "ended. Files are not touched.",
+                "y Stop  any other key Cancel",
+            ],
+        ));
+
+        app.mode = Mode::ConfirmStop(SessionId(9));
+        let terminal = draw(&app, 30, 6);
+        terminal.backend().assert_buffer_lines(screen(
+            30,
+            &[
+                "> ▾ …  Starting 0  Working 1",
+                "      ● Working  one",
+                "",
+                "",
+                "",
+                "y Stop  any other key Cancel",
+            ],
+        ));
+    }
+
+    #[test]
+    fn a_row_that_fits_with_its_tool_keeps_everything() {
+        // 6 indent + 9 status + 2 + 1 name + 2 + 11 tool + 13 tail.
+        let row = session_row_at(44, "a", SessionStatus::Working);
+        assert_eq!(row, ">     ● Working  a  Claude Code  project dir");
+    }
+
+    #[test]
+    fn a_row_one_column_short_drops_the_tool_first() {
+        let row = session_row_at(43, "a", SessionStatus::Working);
+        assert_eq!(row.trim_end(), ">     ● Working  a  project dir");
+    }
+
+    #[test]
+    fn then_the_name_is_cut_to_a_prefix_and_an_ellipsis() {
+        // The location goes before the name is cut: 17 columns of head leave 19 for the name,
+        // eighteen characters and `…`.
+        let row = session_row_at(36, "fix-login-in-checkout", SessionStatus::Working);
+        assert_eq!(row, ">     ● Working  fix-login-in-check…");
+    }
+
+    #[test]
+    fn at_30_columns_the_name_takes_all_the_room_after_the_head() {
+        let row = session_row_at(30, "fix-login-in-checkout", SessionStatus::Working);
+        assert_eq!(row, ">     ● Working  fix-login-in…");
+        assert_eq!(Span::raw(row.as_str()).width(), 30);
+    }
+
+    #[test]
+    fn a_wide_name_is_never_split_by_the_cut() {
+        // Seven columns are left for the name: three wide characters fit with the ellipsis (7).
+        let row = session_row_at(24, "日本語日本語", SessionStatus::Working);
+        assert_eq!(row.trim_end(), ">     ● Working  日本語…");
+    }
+
+    #[test]
+    fn an_exited_row_has_the_hollow_symbol_and_the_same_columns() {
+        let row = session_row_at(60, "old", SessionStatus::Exited);
+        assert_eq!(
+            row.trim_end(),
+            ">     ○ Exited  old  Claude Code  project dir  0s"
+        );
+    }
+
+    #[test]
+    fn counts_of_an_unfolded_and_a_folded_group_come_from_the_session_records() {
+        let mut app = app_with_projects(&[("/a/p1", true, false), ("/a/p2", true, true)], 0);
+        app.sessions = sessions(&[
+            (1, 1, "a", SessionStatus::Working),
+            (2, 2, "b", SessionStatus::Working),
+            (3, 2, "c", SessionStatus::Exited),
+        ]);
+
+        let terminal = draw(&app, 110, 5);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                "> ▾ p1  Starting 0  Working 1  Waiting 0  Idle 0  Exited 0",
+                "      ● Working  a  Claude Code  project dir  0s",
+                "  ▸ p2  Starting 0  Working 1  Waiting 0  Idle 0  Exited 1",
+                "",
+                SUMMARY_BROWSE,
+            ],
+        ));
+    }
+
+    #[test]
+    fn no_sessions_shows_only_for_a_project_with_no_session_record() {
+        let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
+        app.sessions = sessions(&[(1, 1, "gone", SessionStatus::Exited)]);
+
+        let terminal = draw(&app, 110, 3);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                "> ▾ p1  Starting 0  Working 0  Waiting 0  Idle 0  Exited 1",
+                "      ○ Exited  gone  Claude Code  project dir  0s",
+                SUMMARY_BROWSE,
+            ],
+        ));
+    }
+
+    #[test]
+    fn form_prompt_field_three_lines() {
+        let mut app = form_app(false);
+        let form = form_mut(&mut app);
+        form.focus = FormFocus::Prompt;
+        form.prompt
+            .insert_str("one\ntwo\nthree\nfour\nfive")
+            .unwrap();
+
+        let mut terminal = draw(&app, 110, 12);
+
+        // The field shows its last three lines, the cursor's line at the bottom, and the key
+        // summary is the one for the prompt field.
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "  Name: session-1",
+                "  Isolated workspace: off",
+                "Isolation unavailable: git was not found on the search path.",
+                "> Initial prompt (optional):",
+                "  three",
+                "  four",
+                "  five",
+                "Enter Create  Ctrl+J New line  Tab Next field  Esc Cancel",
+            ],
+        ));
+        // The cursor is at the end of `five`: two columns of indent and four characters.
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(6, 10));
+    }
+
+    #[test]
+    fn the_plain_form_at_110x8() {
+        let app = form_app(false);
+
+        let terminal = draw(&app, 110, 10);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "> Name: session-1",
+                "  Isolated workspace: off",
+                "Isolation unavailable: git was not found on the search path.",
+                "  Initial prompt (optional):",
+                "",
+                SUMMARY_FORM,
+            ],
+        ));
+    }
+
+    #[test]
+    fn the_terminal_cursor_is_in_the_name_text() {
+        let mut terminal = draw(&form_app(false), 110, 10);
+
+        // Row 4 holds the name; `> Name: ` is 8 columns and `session-1` 9 more.
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(17, 4));
+    }
+
+    #[test]
+    fn the_focus_marker_moves_to_the_tool_and_the_cursor_leaves_the_name() {
+        let mut app = form_app(false);
+        form_mut(&mut app).focus = FormFocus::Tool;
+
+        let mut terminal = draw(&app, 110, 10);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "New session in \"api\"",
+                "> Tool: Claude Code",
+                "  Name: session-1",
+                "  Isolated workspace: off",
+                "Isolation unavailable: git was not found on the search path.",
+                "  Initial prompt (optional):",
+                "",
+                SUMMARY_FORM,
+            ],
+        ));
+        assert_ne!(
+            terminal.get_cursor_position().ok(),
+            Some(Position::new(17, 4))
+        );
+    }
+
+    #[test]
+    fn the_shared_files_warning_is_the_line_after_the_isolated_line() {
+        let app = form_app(true);
+
+        let terminal = draw(&app, 110, 11);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "> Name: session-1",
+                "  Isolated workspace: off",
+                "Isolation unavailable: git was not found on the search path.",
+                "Another agent is running in /home/dev/code/api; both agents will share its files.",
+                "  Initial prompt (optional):",
+                "",
+                SUMMARY_FORM,
+            ],
+        ));
+    }
+
+    #[test]
+    fn inline_error_lines_follow_the_form_and_wrap_to_the_width() {
+        let mut app = form_app(false);
+        let long = "long ".repeat(30);
+        form_mut(&mut app).errors = vec!["Name is required.".to_string(), long.trim().to_string()];
+        let first = "long ".repeat(22);
+        let second = "long ".repeat(8);
+
+        let terminal = draw(&app, 110, 13);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "> Name: session-1",
+                "  Isolated workspace: off",
+                "Isolation unavailable: git was not found on the search path.",
+                "  Initial prompt (optional):",
+                "",
+                "Name is required.",
+                first.trim_end(),
+                second.trim_end(),
+                SUMMARY_FORM,
+            ],
+        ));
+    }
+
+    #[test]
+    fn a_long_name_scrolls_so_the_cursor_stays_in_view() {
+        let mut app = form_app(false);
+        form_mut(&mut app).name = TextInput::with_text("n".repeat(60));
+
+        let mut terminal = draw(&app, 30, 10);
+
+        // `> Name: ` leaves 22 columns; the window ends at the cursor, which has a column of its own.
+        terminal.backend().assert_buffer_lines(screen(
+            30,
+            &[
+                "> ▾ …  Starting 0  Working 0",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "> Name: nnnnnnnnnnnnnnnnnnnnn",
+                "  Isolated workspace: off",
+                "Isolation unavailable: git was",
+                "not found on the search path.",
+                "  Initial prompt (optional):",
+                "",
+                "Enter Create  Tab Next field",
+            ],
+        ));
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(29, 3));
+    }
+
+    #[test]
+    fn a_session_notice_is_drawn_between_the_state_write_and_the_project_notices() {
+        let mut app = api_app();
+        app.notices = vec![
+            Notice::remove_refused(&app.projects.projects[0], 1),
+            Notice::session_limit(10, 10),
+            Notice::no_tool(&["claude"]),
+        ];
+        app.notices.push(Notice {
+            kind: NoticeKind::StateWrite,
+            lines: vec!["write".to_string()],
+            dismiss: Dismiss::Never,
+        });
+
+        let terminal = draw(&app, 400, 8);
+
+        let buffer = terminal.backend().buffer();
+        let row = |y: u16| -> String { (0..400u16).map(|x| buffer[(x, y)].symbol()).collect() };
+        assert!(row(3).starts_with("write"), "{}", row(3));
+        assert!(
+            row(4).starts_with("Cannot create a session: 10 of 10"),
+            "{}",
+            row(4)
+        );
+        assert!(
+            row(5).starts_with("Cannot create a session: no supported"),
+            "{}",
+            row(5)
+        );
+        assert!(row(6).starts_with("Cannot remove"), "{}", row(6));
+    }
+
+    #[test]
+    fn the_summary_follows_the_selected_row() {
+        let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
+        app.sessions = sessions(&[
+            (1, 1, "run", SessionStatus::Working),
+            (2, 1, "end", SessionStatus::Exited),
+        ]);
+        let summary = |app: &App| -> String {
+            let buffer = draw(app, 110, 5).backend().buffer().clone();
+            let row: String = (0..110u16).map(|x| buffer[(x, 4)].symbol()).collect();
+            row.trim_end().to_string()
+        };
+
+        assert_eq!(summary(&app), SUMMARY_BROWSE);
+        app.selected = Some(Selected::Session(SessionId(1)));
+        assert_eq!(summary(&app), SUMMARY_WORKING);
+        app.selected = Some(Selected::Session(SessionId(2)));
+        assert_eq!(summary(&app), SUMMARY_EXITED);
+    }
+
+    // ---- isolated workspaces: locations and the switch (004, US1) ----
+
+    use crate::ui::form::FormIsolation;
+    use crate::workspace::{ObjectId, Remaining, RollbackReport, Unavailable, Workspace};
+
+    const SUMMARY_FORM_ISOLATED: &str =
+        "Enter Create  Tab Next field  Space Toggle isolation  Esc Cancel";
+
+    fn base() -> ObjectId {
+        ObjectId::parse(&"a".repeat(40)).unwrap()
+    }
+
+    fn workspace(name: &str, removed: bool) -> Workspace {
+        Workspace {
+            path: format!("/home/dev/code/api-oxherd/{name}").into(),
+            branch: format!("oxherd/{name}"),
+            base: base(),
+            removed,
+        }
+    }
+
+    /// The row of one isolated session at `width` columns.
+    fn isolated_row_at(
+        width: u16,
+        name: &str,
+        status: SessionStatus,
+        removed: bool,
+        stopping: bool,
+    ) -> String {
+        let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
+        app.sessions = sessions(&[(1, 1, name, status)]);
+        app.sessions.sessions[0].isolated = true;
+        app.sessions.sessions[0].workspace = Some(workspace(name, removed));
+        app.selected = Some(Selected::Session(SessionId(1)));
+        if stopping {
+            app.stopping.insert(
+                SessionId(1),
+                Stopping::requested(
+                    SessionId(1),
+                    4242,
+                    Duration::ZERO,
+                    &SessionTiming::default(),
+                    StopThen::MarkExited,
+                ),
+            );
+        }
+        let terminal = draw(&app, width, 4);
+        let buffer = terminal.backend().buffer();
+        (0..width)
+            .map(|x| buffer[(x, 1)].symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn a_workspace_row_shows_the_branch_and_a_removed_one_says_so_at_100_columns() {
+        assert_eq!(
+            isolated_row_at(100, "fix-login", SessionStatus::Working, false, false),
+            ">     ● Working  fix-login  Claude Code  oxherd/fix-login  0s"
+        );
+        assert_eq!(
+            isolated_row_at(100, "quick", SessionStatus::Exited, true, false),
+            ">     ○ Exited  quick  Claude Code  workspace removed  0s"
+        );
+    }
+
+    #[test]
+    fn a_workspace_row_drops_the_tool_then_the_location_then_cuts_the_name() {
+        // 40 columns: without the tool the branch still fits only for the removed row.
+        assert_eq!(
+            isolated_row_at(40, "fix-login", SessionStatus::Working, false, false),
+            ">     ● Working  fix-login"
+        );
+        assert_eq!(
+            isolated_row_at(40, "quick", SessionStatus::Exited, true, false),
+            ">     ○ Exited  quick  workspace removed"
+        );
+        // 24 columns: the location is gone too; a long name is cut last.
+        assert_eq!(
+            isolated_row_at(24, "quick", SessionStatus::Exited, true, false),
+            ">     ○ Exited  quick"
+        );
+        assert_eq!(
+            isolated_row_at(
+                24,
+                "fix-login-in-checkout",
+                SessionStatus::Working,
+                false,
+                false
+            ),
+            ">     ● Working  fix-lo…"
+        );
+    }
+
+    #[test]
+    fn a_stopping_workspace_row_keeps_its_marker_after_the_branch() {
+        assert_eq!(
+            isolated_row_at(100, "fix-login", SessionStatus::Working, false, true),
+            ">     ● Working  fix-login  Claude Code  oxherd/fix-login  stopping…  0s"
+        );
+    }
+
+    #[test]
+    fn a_project_dir_row_follows_the_one_narrowing_order_at_40_and_24_columns() {
+        assert_eq!(
+            session_row_at(40, "fix-login", SessionStatus::Working).trim_end(),
+            ">     ● Working  fix-login  project dir"
+        );
+        assert_eq!(
+            session_row_at(24, "fix-login", SessionStatus::Working).trim_end(),
+            ">     ● Working  fix-lo…"
+        );
+    }
+
+    fn isolation_form(uncommitted: Option<bool>, isolated: bool, shared: bool) -> App {
+        let mut app = form_app(shared);
+        let form = form_mut(&mut app);
+        form.isolation = FormIsolation::Available {
+            base: base(),
+            uncommitted,
+        };
+        form.isolated = isolated;
+        app
+    }
+
+    #[test]
+    fn the_form_with_the_switch_on_has_its_own_key_summary() {
+        let app = isolation_form(Some(false), true, false);
+
+        let terminal = draw(&app, 110, 10);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "> Name: session-1",
+                "  Isolated workspace: on",
+                "  Initial prompt (optional):",
+                "",
+                SUMMARY_FORM_ISOLATED,
+            ],
+        ));
+    }
+
+    #[test]
+    fn the_form_with_the_switch_off_shows_it_off_and_no_note() {
+        let app = isolation_form(Some(true), false, false);
+
+        let terminal = draw(&app, 110, 10);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "> Name: session-1",
+                "  Isolated workspace: off",
+                "  Initial prompt (optional):",
+                "",
+                SUMMARY_FORM_ISOLATED,
+            ],
+        ));
+    }
+
+    #[test]
+    fn the_uncommitted_note_shows_only_with_the_switch_on_and_changes_found() {
+        let note = "Uncommitted changes in /home/dev/code/api are not carried into the workspace.";
+        let with_note = draw(&isolation_form(Some(true), true, false), 110, 11);
+        with_note.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "> Name: session-1",
+                "  Isolated workspace: on",
+                note,
+                "  Initial prompt (optional):",
+                "",
+                SUMMARY_FORM_ISOLATED,
+            ],
+        ));
+        // No changes, or a check that failed: no note.
+        for uncommitted in [Some(false), None] {
+            let terminal = draw(&isolation_form(uncommitted, true, false), 110, 11);
+            let buffer = terminal.backend().buffer();
+            let text: String = (0..11u16)
+                .flat_map(|y| (0..110u16).map(move |x| (x, y)))
+                .map(|position| buffer[position].symbol())
+                .collect();
+            assert!(!text.contains("Uncommitted"), "{uncommitted:?}");
+        }
+    }
+
+    #[test]
+    fn the_shared_files_warning_is_hidden_while_the_new_session_would_be_isolated() {
+        let isolated = isolation_form(Some(false), true, true);
+        let terminal = draw(&isolated, 110, 10);
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..10u16)
+            .flat_map(|y| (0..110u16).map(move |x| (x, y)))
+            .map(|position| buffer[position].symbol())
+            .collect();
+        assert!(!text.contains("Another agent"));
+
+        let shared = isolation_form(Some(false), false, true);
+        let terminal = draw(&shared, 110, 11);
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "> Name: session-1",
+                "  Isolated workspace: off",
+                "Another agent is running in /home/dev/code/api; both agents will share its files.",
+                "  Initial prompt (optional):",
+                "",
+                SUMMARY_FORM_ISOLATED,
+            ],
+        ));
+    }
+
+    #[test]
+    fn the_focus_marker_moves_to_the_switch_and_the_cursor_leaves_the_name() {
+        let mut app = isolation_form(Some(false), true, false);
+        form_mut(&mut app).focus = FormFocus::Isolated;
+
+        let mut terminal = draw(&app, 110, 10);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "  Name: session-1",
+                "> Isolated workspace: on",
+                "  Initial prompt (optional):",
+                "",
+                SUMMARY_FORM_ISOLATED,
+            ],
+        ));
+        assert_ne!(
+            terminal.get_cursor_position().ok(),
+            Some(Position::new(17, 5))
+        );
+    }
+
+    #[test]
+    fn the_disabled_switch_shows_its_reason_line_and_the_003_key_summary() {
+        let mut app = form_app(false);
+        form_mut(&mut app).isolation = FormIsolation::Unavailable(Unavailable::NoCommits);
+
+        let terminal = draw(&app, 110, 10);
+
+        terminal.backend().assert_buffer_lines(screen(
+            110,
+            &[
+                HEADER_API,
+                "",
+                "New session in \"api\"",
+                "  Tool: Claude Code",
+                "> Name: session-1",
+                "  Isolated workspace: off",
+                "Isolation unavailable: the repository has no commits yet.",
+                "  Initial prompt (optional):",
+                "",
+                SUMMARY_FORM,
+            ],
+        ));
+    }
+    /// The form of `api` with isolation unavailable for `reason`.
+    fn unavailable_form(reason: Unavailable, shared: bool) -> App {
+        let mut app = form_app(shared);
+        form_mut(&mut app).isolation = FormIsolation::Unavailable(reason);
+        app
+    }
+
+    #[test]
+    fn each_unavailable_reason_shows_its_line_directly_under_the_switch() {
+        let lines = [
+            (
+                Unavailable::GitMissing,
+                "Isolation unavailable: git was not found on the search path.",
+            ),
+            (
+                Unavailable::NotTopFolder,
+                "Isolation unavailable: /home/dev/code/api is not the top folder of a git repository.",
+            ),
+            (
+                Unavailable::NoCommits,
+                "Isolation unavailable: the repository has no commits yet.",
+            ),
+            (
+                Unavailable::NoParent,
+                "Isolation unavailable: /home/dev/code/api has no parent folder for the workspace folder.",
+            ),
+        ];
+        for (reason, line) in lines {
+            let app = unavailable_form(reason, false);
+            assert_eq!(
+                bottom_rows(&app, 110, 5),
+                [
+                    "  Isolated workspace: off",
+                    line,
+                    "  Initial prompt (optional):",
+                    "",
+                    SUMMARY_FORM
+                ],
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reason_lines_wrap_at_40_columns() {
+        let cases: [(Unavailable, &[&str]); 4] = [
+            (
+                Unavailable::GitMissing,
+                &[
+                    "Isolation unavailable: git was not found",
+                    "on the search path.",
+                ],
+            ),
+            (
+                Unavailable::NotTopFolder,
+                &[
+                    "Isolation unavailable:",
+                    "/home/dev/code/api is not the top folder",
+                    "of a git repository.",
+                ],
+            ),
+            (
+                Unavailable::NoCommits,
+                &[
+                    "Isolation unavailable: the repository",
+                    "has no commits yet.",
+                ],
+            ),
+            (
+                Unavailable::NoParent,
+                &[
+                    "Isolation unavailable:",
+                    "/home/dev/code/api has no parent folder",
+                    "for the workspace folder.",
+                ],
+            ),
+        ];
+        for (reason, reason_rows) in cases {
+            let app = unavailable_form(reason, false);
+            let mut expected = vec!["  Isolated workspace: off"];
+            expected.extend_from_slice(reason_rows);
+            expected.extend(["  Initial prompt (optional):", "", SUMMARY_FORM]);
+            assert_eq!(
+                bottom_rows(&app, 40, expected.len()),
+                expected,
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shared_files_warning_follows_the_reason_line_and_the_003_key_summary_stays() {
+        let app = unavailable_form(Unavailable::NoCommits, true);
+        assert_eq!(
+            bottom_rows(&app, 40, 9),
+            [
+                "  Isolated workspace: off",
+                "Isolation unavailable: the repository",
+                "has no commits yet.",
+                "Another agent is running in",
+                "/home/dev/code/api; both agents will",
+                "share its files.",
+                "  Initial prompt (optional):",
+                "",
+                SUMMARY_FORM,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_disabled_switch_never_shows_the_uncommitted_note() {
+        let app = unavailable_form(Unavailable::NotTopFolder, false);
+        let rows = bottom_rows(&app, 110, 12).join("\n");
+        assert!(!rows.contains("Uncommitted changes"));
+    }
+
+    /// An app with one isolated session `fix-login` of the given status (the workspace folder
+    /// `/home/dev/code/api-oxherd/fix-login`) and the delete question of `decision` open.
+    fn delete_app(status: SessionStatus, decision: DeleteDecision) -> App {
+        let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
+        app.sessions = sessions(&[(1, 1, "fix-login", status)]);
+        app.sessions.sessions[0].isolated = true;
+        app.sessions.sessions[0].workspace = Some(workspace("fix-login", false));
+        app.selected = Some(Selected::Session(SessionId(1)));
+        app.mode = Mode::ConfirmDelete(decision);
+        app
+    }
+
+    /// The last `count` rows of the screen drawn at `width` columns, trailing blanks cut.
+    fn bottom_rows(app: &App, width: u16, count: usize) -> Vec<String> {
+        let terminal = draw(app, width, 12);
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..12u16)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        rows[rows.len() - count..].to_vec()
+    }
+
+    const SUMMARY_CLEAN: &str = "y Delete  any other key Cancel";
+    const SUMMARY_DIRTY: &str =
+        "k Keep workspace and branch  d Delete everything  any other key Cancel";
+    const SUMMARY_UNVERIFIED: &str = "k Remove session, keep workspace  any other key Cancel";
+
+    #[test]
+    fn the_plain_delete_question_is_the_003_text() {
+        let mut app = delete_app(
+            SessionStatus::Working,
+            DeleteDecision::Plain { id: SessionId(1) },
+        );
+        assert_eq!(
+            bottom_rows(&app, 110, 2),
+            [
+                "Delete \"fix-login\"? Its agent is still running and will be ended first. Files are not touched.",
+                SUMMARY_CLEAN,
+            ]
+        );
+        app.sessions = sessions(&[(1, 1, "fix-login", SessionStatus::Exited)]);
+        assert_eq!(
+            bottom_rows(&app, 110, 2),
+            [
+                "Delete \"fix-login\"? Files are not touched.",
+                SUMMARY_CLEAN
+            ]
+        );
+    }
+
+    #[test]
+    fn the_clean_delete_question_names_the_workspace_and_the_branch() {
+        let exited = delete_app(
+            SessionStatus::Exited,
+            DeleteDecision::Clean { id: SessionId(1) },
+        );
+        assert_eq!(
+            bottom_rows(&exited, 110, 2),
+            [
+                "Delete \"fix-login\"? Its workspace and branch oxherd/fix-login will be removed.",
+                SUMMARY_CLEAN,
+            ]
+        );
+        let running = delete_app(
+            SessionStatus::Working,
+            DeleteDecision::Clean { id: SessionId(1) },
+        );
+        assert_eq!(
+            bottom_rows(&running, 160, 2),
+            [
+                "Delete \"fix-login\"? Its agent is still running and will be ended first. Its workspace and branch oxherd/fix-login will be removed.",
+                SUMMARY_CLEAN,
+            ]
+        );
+        assert_eq!(
+            bottom_rows(&running, 60, 4),
+            [
+                "Delete \"fix-login\"? Its agent is still running and will be",
+                "ended first. Its workspace and branch oxherd/fix-login will",
+                "be removed.",
+                SUMMARY_CLEAN,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_dirty_delete_question_counts_and_offers_keep_or_delete_everything() {
+        let dirty = |status, changed, unmerged| {
+            delete_app(
+                status,
+                DeleteDecision::Dirty {
+                    id: SessionId(1),
+                    changed,
+                    unmerged,
+                },
+            )
+        };
+        assert_eq!(
+            bottom_rows(&dirty(SessionStatus::Exited, 3, 0), 110, 2),
+            [
+                "\"fix-login\" has 3 changed files that exist nowhere else.",
+                SUMMARY_DIRTY
+            ]
+        );
+        assert_eq!(
+            bottom_rows(&dirty(SessionStatus::Working, 1, 1), 160, 2),
+            [
+                "\"fix-login\" has 1 changed file and 1 unmerged commit that exist nowhere else. Its agent is still running and will be ended first.",
+                SUMMARY_DIRTY
+            ]
+        );
+        assert_eq!(
+            bottom_rows(&dirty(SessionStatus::Exited, 0, 2), 40, 3),
+            [
+                "\"fix-login\" has 2 unmerged commits that",
+                "exist nowhere else.",
+                &SUMMARY_DIRTY[..40]
+            ]
+        );
+    }
+
+    #[test]
+    fn the_unverified_delete_question_shows_the_text_of_the_failed_check_line_by_line() {
+        let app = delete_app(
+            SessionStatus::Exited,
+            DeleteDecision::Unverified {
+                id: SessionId(1),
+                detail: "fatal: bad object HEAD\nerror: could not read the index".to_string(),
+            },
+        );
+        assert_eq!(
+            bottom_rows(&app, 200, 4),
+            [
+                "Could not verify the workspace of \"fix-login\", so it will not be deleted. Its folder /home/dev/code/api-oxherd/fix-login and branch oxherd/fix-login are left as they are.",
+                "fatal: bad object HEAD",
+                "error: could not read the index",
+                SUMMARY_UNVERIFIED,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_vanished_session_draws_no_delete_question_but_keeps_the_summary() {
+        let mut app = delete_app(
+            SessionStatus::Exited,
+            DeleteDecision::Dirty {
+                id: SessionId(9),
+                changed: 1,
+                unmerged: 0,
+            },
+        );
+        app.sessions = sessions(&[(1, 1, "fix-login", SessionStatus::Exited)]);
+        assert_eq!(bottom_rows(&app, 80, 2), ["", SUMMARY_DIRTY]);
+    }
+
+    /// The creation-failure dialog of project `api` for session `fix-login`.
+    fn failed_app(detail: Option<&str>, leftovers: RollbackReport) -> App {
+        let mut app = api_app();
+        let form = SessionForm::new(ProjectId(1), vec![claude()], "fix-login".to_string(), false);
+        app.mode = Mode::CreateFailed(CreateFailure {
+            form,
+            name: "fix-login".to_string(),
+            what: "the worktree /home/dev/code/api-oxherd/fix-login could not be created"
+                .to_string(),
+            detail: detail.map(str::to_string),
+            leftovers,
+        });
+        app
+    }
+
+    const SUMMARY_FAILED: &str =
+        "n Different name  p Run in project directory  any other key Cancel";
+    const FAILED_SUMMARY_LINE: &str = "Could not create an isolated workspace for \"fix-login\": the worktree /home/dev/code/api-oxherd/fix-login could not be created. Nothing was created and the repository is unchanged.";
+
+    #[test]
+    fn the_creation_failure_dialog_without_an_os_line_is_one_line_and_the_key_summary() {
+        let app = failed_app(None, RollbackReport::default());
+        assert_eq!(
+            bottom_rows(&app, 220, 2),
+            [FAILED_SUMMARY_LINE, SUMMARY_FAILED]
+        );
+    }
+
+    #[test]
+    fn the_creation_failure_dialog_shows_the_os_text_on_its_own_line() {
+        let app = failed_app(
+            Some("fatal: could not write: No space left on device"),
+            RollbackReport::default(),
+        );
+        assert_eq!(
+            bottom_rows(&app, 220, 3),
+            [
+                FAILED_SUMMARY_LINE,
+                "fatal: could not write: No space left on device",
+                SUMMARY_FAILED,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_creation_failure_dialog_shows_a_multi_line_os_text_line_by_line() {
+        let app = failed_app(
+            Some("fatal: cannot lock ref\nerror: unable to create file"),
+            RollbackReport::default(),
+        );
+        assert_eq!(
+            bottom_rows(&app, 220, 4),
+            [
+                FAILED_SUMMARY_LINE,
+                "fatal: cannot lock ref",
+                "error: unable to create file",
+                SUMMARY_FAILED,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_creation_failure_dialog_wraps_the_summary_to_the_width() {
+        let app = failed_app(None, RollbackReport::default());
+        assert_eq!(
+            bottom_rows(&app, 60, 5),
+            [
+                "Could not create an isolated workspace for \"fix-login\": the",
+                "worktree /home/dev/code/api-oxherd/fix-login could not be",
+                "created. Nothing was created and the repository is",
+                "unchanged.",
+                SUMMARY_FAILED[..60].trim_end(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_rollback_dialog_lists_what_remains_and_the_text_of_each_failed_undo() {
+        let app = failed_app(
+            Some("fatal: boom"),
+            RollbackReport {
+                remaining: vec![
+                    Remaining::Folder {
+                        path: std::path::PathBuf::from("/home/dev/code/api-oxherd/fix-login"),
+                        detail: "Permission denied (os error 13)".to_string(),
+                    },
+                    Remaining::Branch {
+                        name: "oxherd/fix-login".to_string(),
+                        checked_out_at: None,
+                        detail: "error: cannot delete branch".to_string(),
+                    },
+                ],
+            },
+        );
+        assert_eq!(
+            bottom_rows(&app, 400, 4),
+            [
+                "Could not create an isolated workspace for \"fix-login\": the worktree /home/dev/code/api-oxherd/fix-login could not be created. Undoing the attempt also failed; these remain: folder /home/dev/code/api-oxherd/fix-login, branch oxherd/fix-login. Remove them yourself, or press n or p to continue without them.",
+                "Permission denied (os error 13)",
+                "error: cannot delete branch",
+                SUMMARY_FAILED,
+            ]
+        );
+    }
+
+    // ---- isolated workspaces: Delete notices (004, US5) ----
+
+    /// An app browsing with one Exited session left and the notice of a Delete of `fix-login`
+    /// whose removal answered `report`.
+    fn deleted_app(report: &crate::workspace::RemovalReport) -> App {
+        let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
+        app.sessions = sessions(&[(2, 1, "other", SessionStatus::Exited)]);
+        app.selected = Some(Selected::Session(SessionId(2)));
+        app.notices.extend(Notice::workspace_deleted(
+            "fix-login",
+            &workspace("fix-login", false),
+            report,
+        ));
+        app
+    }
+
+    #[test]
+    fn the_gone_branch_notice_names_the_folder_and_the_leftover_branch() {
+        let app = deleted_app(&crate::workspace::RemovalReport {
+            folder_already_gone: true,
+            stale_registration_removed: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            bottom_rows(&app, 400, 2),
+            [
+                "Deleted \"fix-login\". Its workspace folder /home/dev/code/api-oxherd/fix-login was already gone; removed the stale registration and the leftover branch oxherd/fix-login.",
+                SUMMARY_EXITED,
+            ]
+        );
+        let app = deleted_app(&crate::workspace::RemovalReport {
+            folder_already_gone: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            bottom_rows(&app, 400, 2)[0],
+            "Deleted \"fix-login\". Its workspace folder /home/dev/code/api-oxherd/fix-login was already gone; removed the leftover branch oxherd/fix-login."
+        );
+    }
+
+    #[test]
+    fn the_gone_all_notice_wraps_to_the_width() {
+        let app = deleted_app(&crate::workspace::RemovalReport {
+            folder_already_gone: true,
+            branch_already_gone: true,
+            stale_registration_removed: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            bottom_rows(&app, 400, 2)[0],
+            "Deleted \"fix-login\". Its workspace folder /home/dev/code/api-oxherd/fix-login and branch oxherd/fix-login were already gone; removed the stale registration."
+        );
+        assert_eq!(
+            bottom_rows(&app, 60, 5),
+            [
+                "Deleted \"fix-login\". Its workspace folder",
+                "/home/dev/code/api-oxherd/fix-login and branch",
+                "oxherd/fix-login were already gone; removed the stale",
+                "registration.",
+                SUMMARY_EXITED,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_remains_notice_lists_a_folder_and_a_branch_with_the_text_of_each_step() {
+        let app = deleted_app(&crate::workspace::RemovalReport {
+            remaining: vec![
+                Remaining::Folder {
+                    path: std::path::PathBuf::from("/home/dev/code/api-oxherd/fix-login"),
+                    detail: "fatal: cannot remove a locked working tree".to_string(),
+                },
+                Remaining::Branch {
+                    name: "oxherd/fix-login".to_string(),
+                    checked_out_at: None,
+                    detail: "error: cannot delete branch".to_string(),
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            bottom_rows(&app, 400, 4),
+            [
+                "Deleted \"fix-login\", but part of its workspace could not be removed. Still on disk: folder /home/dev/code/api-oxherd/fix-login, branch oxherd/fix-login. Nothing else was changed. Remove them yourself when you no longer need them.",
+                "fatal: cannot remove a locked working tree",
+                "error: cannot delete branch",
+                SUMMARY_EXITED,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_remains_notice_says_where_the_branch_is_checked_out() {
+        let app = deleted_app(&crate::workspace::RemovalReport {
+            folder_already_gone: true,
+            remaining: vec![Remaining::Branch {
+                name: "oxherd/fix-login".to_string(),
+                checked_out_at: Some(std::path::PathBuf::from("/home/dev/code/second")),
+                detail: "error: Cannot delete branch 'oxherd/fix-login' checked out at '/home/dev/code/second'".to_string(),
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            bottom_rows(&app, 400, 3),
+            [
+                "Deleted \"fix-login\", but part of its workspace could not be removed. Still on disk: branch oxherd/fix-login (checked out at /home/dev/code/second). Nothing else was changed. Remove them yourself when you no longer need them.",
+                "error: Cannot delete branch 'oxherd/fix-login' checked out at '/home/dev/code/second'",
+                SUMMARY_EXITED,
+            ]
+        );
+    }
+
+    /// The rows of the list that show a session, trimmed of trailing blanks, at 110 columns.
+    fn session_rows(app: &App) -> Vec<String> {
+        let terminal = draw(app, 110, 12);
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .filter(|row| row.contains("Claude Code"))
+            .collect()
+    }
+
+    fn app_with_statuses(statuses: &[SessionStatus]) -> App {
+        let mut app = app_with_projects(&[("/a/p1", true, false)], 0);
+        let rows: Vec<_> = statuses
+            .iter()
+            .enumerate()
+            .map(|(index, status)| (index as u64 + 1, 1, "s", *status))
+            .collect();
+        app.sessions = sessions(&rows);
+        app
+    }
+
+    #[test]
+    fn five_distinct_symbols_and_labels() {
+        let app = app_with_statuses(&[
+            SessionStatus::Starting,
+            SessionStatus::Working,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+            SessionStatus::Exited,
+        ]);
+        assert_eq!(
+            session_rows(&app),
+            [
+                "      ◌ Starting  s  Claude Code  project dir  0s",
+                "      ● Working  s  Claude Code  project dir  0s",
+                "      ◆ Waiting  s  Claude Code  project dir  0s",
+                "      ◇ Idle  s  Claude Code  project dir  0s",
+                "      ○ Exited  s  Claude Code  project dir  0s",
+            ]
+        );
+    }
+
+    #[test]
+    fn low_confidence_flag_after_label() {
+        let mut app = app_with_statuses(&[SessionStatus::Working, SessionStatus::Working]);
+        app.observations.insert(
+            SessionId(1),
+            crate::status::Observation {
+                low_confidence: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            session_rows(&app),
+            [
+                "      ● Working ?  s  Claude Code  project dir  0s",
+                "      ● Working  s  Claude Code  project dir  0s",
+            ]
+        );
+    }
+
+    #[test]
+    fn low_confidence_flag_survives_narrowing() {
+        let app = app_with_statuses(&[SessionStatus::Working]);
+        let session = &app.sessions.sessions[0];
+        for width in [60, 40, 24, 18, 14] {
+            let row = session_line(
+                session,
+                false,
+                false,
+                Flags {
+                    low_confidence: true,
+                    ..Default::default()
+                },
+                "0s",
+                width,
+            );
+            assert!(row.contains("Working ?"), "{row:?} at {width}");
+        }
+    }
+
+    #[test]
+    fn marker_absent_unless_working() {
+        for status in [
+            SessionStatus::Starting,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+            SessionStatus::Exited,
+        ] {
+            let mut app = app_with_statuses(&[status]);
+            app.observations.insert(
+                SessionId(1),
+                crate::status::Observation {
+                    low_confidence: true,
+                    ..Default::default()
+                },
+            );
+            assert!(!session_rows(&app)[0].contains('?'), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn slow_start_after_30_seconds() {
+        let mut app = app_with_statuses(&[SessionStatus::Starting; 3]);
+        let ago = [30, 31, 5];
+        for (session, ago) in app.sessions.sessions.iter_mut().zip(ago) {
+            session.status_since = Some(NOW_SECONDS - ago);
+        }
+        assert_eq!(
+            session_rows(&app),
+            [
+                "      ◌ Starting  s  Claude Code  project dir  30s",
+                "      ◌ Starting slow start  s  Claude Code  project dir  31s",
+                "      ◌ Starting  s  Claude Code  project dir  5s",
+            ]
+        );
+    }
+
+    #[test]
+    fn slow_start_survives_relaunch() {
+        // The start of the status was saved by an earlier run of the manager.
+        let mut app = app_with_statuses(&[SessionStatus::Starting]);
+        app.sessions.sessions[0].status_since = Some(NOW_SECONDS - 600);
+        assert_eq!(
+            session_rows(&app),
+            ["      ◌ Starting slow start  s  Claude Code  project dir  10m"]
+        );
+    }
+
+    #[test]
+    fn slow_start_cleared_when_ready() {
+        for status in [
+            SessionStatus::Working,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+            SessionStatus::Exited,
+        ] {
+            let mut app = app_with_statuses(&[status]);
+            app.sessions.sessions[0].status_since = Some(NOW_SECONDS - 600);
+            assert!(!session_rows(&app)[0].contains("slow start"), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn slow_start_survives_narrowing() {
+        let app = app_with_statuses(&[SessionStatus::Starting]);
+        let session = &app.sessions.sessions[0];
+        for width in [60, 40, 24, 18, 14] {
+            let row = session_line(
+                session,
+                false,
+                false,
+                Flags {
+                    slow_start: true,
+                    ..Default::default()
+                },
+                "0s",
+                width,
+            );
+            assert!(row.contains("Starting slow start"), "{row:?} at {width}");
+        }
+    }
+
+    #[test]
+    fn header_counts_all_five() {
+        let app = app_with_statuses(&[
+            SessionStatus::Starting,
+            SessionStatus::Working,
+            SessionStatus::Working,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+            SessionStatus::Idle,
+            SessionStatus::Idle,
+            SessionStatus::Exited,
+        ]);
+        let unfolded = draw(&app, 110, 12);
+        let header = "> ▾ p1  Starting 1  Working 2  Waiting 1  Idle 3  Exited 1";
+        assert_eq!(
+            unfolded.backend().buffer().content()[..header.chars().count()]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>(),
+            header
+        );
+        let mut folded = app.clone();
+        folded.projects = folded.projects.with_toggled_fold(ProjectId(1));
+        let folded = draw(&folded, 110, 12);
+        let header = "> ▸ p1  Starting 1  Working 2  Waiting 1  Idle 3  Exited 1";
+        assert_eq!(
+            folded.backend().buffer().content()[..header.chars().count()]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>(),
+            header
+        );
+    }
+
+    #[test]
+    fn time_column_formats() {
+        let mut app = app_with_statuses(&[SessionStatus::Working; 5]);
+        let ago = [45, 720, 10_800, 172_800 + 5, 0];
+        for (session, ago) in app.sessions.sessions.iter_mut().zip(ago) {
+            session.status_since = Some(NOW_SECONDS - ago);
+        }
+        // A session with no saved start counts from its first observation.
+        app.sessions.sessions[4].status_since = None;
+        app.observations.insert(
+            SessionId(5),
+            crate::status::Observation {
+                first_observed: Some(NOW_SECONDS - 90),
+                ..Default::default()
+            },
+        );
+        let times: Vec<_> = session_rows(&app)
+            .iter()
+            .map(|row| row.rsplit("  ").next().unwrap().to_string())
+            .collect();
+        assert_eq!(times, ["45s", "12m", "3h", "2d", "1m"]);
+    }
+
+    #[test]
+    fn a_clock_behind_the_start_shows_zero_seconds() {
+        let mut app = app_with_statuses(&[SessionStatus::Working]);
+        app.sessions.sessions[0].status_since = Some(NOW_SECONDS + 500);
+        assert_eq!(
+            session_rows(&app),
+            ["      ● Working  s  Claude Code  project dir  0s"]
+        );
+    }
+
+    #[test]
+    fn the_time_column_is_dropped_first_when_the_row_is_too_wide() {
+        let app = app_with_statuses(&[SessionStatus::Idle]);
+        let wide = "      ◇ Idle  s  Claude Code  project dir  0s"
+            .chars()
+            .count();
+        let rows = |width: u16| {
+            let terminal = draw(&app, width, 4);
+            let buffer = terminal.backend().buffer();
+            (0..width)
+                .map(|x| buffer[(x, 1)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        };
+        assert_eq!(
+            rows(wide as u16),
+            "      ◇ Idle  s  Claude Code  project dir  0s"
+        );
+        assert_eq!(
+            rows(wide as u16 - 1),
+            "      ◇ Idle  s  Claude Code  project dir"
+        );
+    }
+
+    /// Every row of the screen at `width` x `height`, trimmed of trailing blanks.
+    fn screen_rows(app: &App, width: u16, height: u16) -> Vec<String> {
+        let terminal = draw(app, width, height);
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut skip = 0;
+                for x in 0..width {
+                    if skip > 0 {
+                        // The cell after a wide character belongs to it.
+                        skip -= 1;
+                        continue;
+                    }
+                    let symbol = buffer[(x, y)].symbol();
+                    skip = Span::raw(symbol).width().saturating_sub(1);
+                    row.push_str(symbol);
+                }
+                row.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    /// The preview of session `id`: `tail` rows and, when given, the `question` rows.
+    fn with_preview(app: &mut App, id: u64, tail: &[&str], question: Option<&[&str]>) {
+        let owned = |rows: &[&str]| rows.iter().map(|row| row.to_string()).collect::<Vec<_>>();
+        app.observations.insert(
+            SessionId(id),
+            crate::status::Observation {
+                hash: Some(1),
+                preview: crate::status::Preview {
+                    tail: owned(tail),
+                    question: question.map(owned),
+                },
+                ..Default::default()
+            },
+        );
+    }
+
+    fn select_session(app: &mut App, id: u64) {
+        app.selected = Some(Selected::Session(SessionId(id)));
+    }
+
+    #[test]
+    fn preview_under_selected_row() {
+        let mut app = app_with_statuses(&[SessionStatus::Working, SessionStatus::Idle]);
+        with_preview(&mut app, 1, &["one", "two", "three"], None);
+        select_session(&mut app, 1);
+        let rows = screen_rows(&app, 60, 10);
+        assert_eq!(
+            rows[1..6],
+            [
+                ">     ● Working  s  Claude Code  project dir  0s",
+                "        one",
+                "        two",
+                "        three",
+                "      ◇ Idle  s  Claude Code  project dir  0s",
+            ]
+        );
+    }
+
+    #[test]
+    fn waiting_preview_starts_at_question() {
+        let mut app = app_with_statuses(&[SessionStatus::Waiting]);
+        with_preview(
+            &mut app,
+            1,
+            &["tail"],
+            Some(&["Do you want to proceed?", "1. Yes", "2. No"]),
+        );
+        select_session(&mut app, 1);
+        let rows = screen_rows(&app, 60, 10);
+        assert_eq!(
+            rows[2..5],
+            [
+                "        Do you want to proceed?",
+                "        1. Yes",
+                "        2. No"
+            ]
+        );
+    }
+
+    #[test]
+    fn preview_shrinks_before_rows_hide() {
+        let mut app = app_with_statuses(&[SessionStatus::Working, SessionStatus::Idle]);
+        with_preview(&mut app, 1, &["one", "two", "three"], None);
+        select_session(&mut app, 1);
+        // Height 6: the list has 5 rows, 3 are used, so 2 are free.
+        let rows = screen_rows(&app, 60, 6);
+        assert!(rows[2].ends_with("one") && rows[3].ends_with("two"));
+        assert!(rows[4].contains("◇ Idle"));
+        // No free row: no preview, and no row is pushed out.
+        let rows = screen_rows(&app, 60, 4);
+        assert!(rows[1].contains("● Working") && rows[2].contains("◇ Idle"));
+        assert!(rows.iter().all(|row| !row.contains("one")));
+    }
+
+    #[test]
+    fn no_preview_for_exited_or_header() {
+        let mut app = app_with_statuses(&[SessionStatus::Exited, SessionStatus::Idle]);
+        with_preview(&mut app, 1, &["gone"], None);
+        with_preview(&mut app, 2, &["here"], None);
+        select_session(&mut app, 1);
+        assert!(
+            screen_rows(&app, 60, 10)
+                .iter()
+                .all(|row| !row.contains("gone"))
+        );
+        app.selected = Some(Selected::Project(ProjectId(1)));
+        assert!(
+            screen_rows(&app, 60, 10)
+                .iter()
+                .all(|row| !row.contains("here"))
+        );
+        app.selected = None;
+        assert!(
+            screen_rows(&app, 60, 10)
+                .iter()
+                .all(|row| !row.contains("here"))
+        );
+    }
+
+    #[test]
+    fn no_preview_before_the_first_observation() {
+        let mut app = app_with_statuses(&[SessionStatus::Working]);
+        select_session(&mut app, 1);
+        let rows = screen_rows(&app, 60, 6);
+        assert_eq!(rows[2], "");
+    }
+
+    #[test]
+    fn preview_lines_are_cut_with_an_ellipsis_to_the_list_width() {
+        let mut app = app_with_statuses(&[SessionStatus::Idle]);
+        with_preview(&mut app, 1, &["abcdefghijkl"], None);
+        select_session(&mut app, 1);
+        let rows = screen_rows(&app, 16, 5);
+        assert_eq!(rows[2], "        abcdefg…");
+    }
+
+    #[test]
+    fn folded_header_shows_waiting_marker() {
+        let mut app = app_with_statuses(&[SessionStatus::Waiting, SessionStatus::Idle]);
+        app.projects = app.projects.with_toggled_fold(ProjectId(1));
+        let header = screen_rows(&app, 100, 4)[0].clone();
+        assert_eq!(
+            header,
+            "> ▸ p1  Starting 0  Working 0  Waiting 1  Idle 1  Exited 0  ! waiting"
+        );
+    }
+
+    #[test]
+    fn the_waiting_marker_comes_before_no_isolation_and_costs_the_name_first() {
+        let mut app = app_with_projects(&[("/a/a-long-project-name", false, true)], 0);
+        app.sessions = sessions(&[(1, 1, "s", SessionStatus::Waiting)]);
+        let header = screen_rows(&app, 100, 4)[0].clone();
+        assert!(
+            header.ends_with("Exited 0  ! waiting  no isolation"),
+            "{header}"
+        );
+        let narrow = screen_rows(&app, 90, 4)[0].clone();
+        assert!(narrow.ends_with("! waiting  no isolation"), "{narrow}");
+        assert!(narrow.contains('…'), "{narrow}");
+    }
+
+    #[test]
+    fn unfolded_header_has_no_marker() {
+        let app = app_with_statuses(&[SessionStatus::Waiting]);
+        assert!(!screen_rows(&app, 100, 4)[0].contains("! waiting"));
+    }
+
+    #[test]
+    fn a_folded_header_without_a_waiting_session_has_no_marker() {
+        let mut app = app_with_statuses(&[SessionStatus::Working, SessionStatus::Idle]);
+        app.projects = app.projects.with_toggled_fold(ProjectId(1));
+        assert!(!screen_rows(&app, 100, 4)[0].contains("! waiting"));
+    }
+
+    #[test]
+    fn wide_and_combining_never_split() {
+        // CJK: two columns each; `…` takes one.
+        assert_eq!(truncate_name("日本語日本語", 12), "日本語日本語");
+        assert_eq!(truncate_name("日本語日本語", 11), "日本語日本…");
+        assert_eq!(truncate_name("日本語日本語", 8), "日本語…");
+        // The cut never ends in the middle of a wide character: 7 columns leave 6 for the prefix.
+        assert_eq!(truncate_name("日本語日本語", 6), "日本…");
+        // Combining marks stay with their base: `e` + U+0301 is one grapheme of one column.
+        let combining = "e\u{301}e\u{301}e\u{301}e\u{301}";
+        assert_eq!(truncate_name(combining, 4), combining);
+        assert_eq!(truncate_name(combining, 3), "e\u{301}e\u{301}…");
+        assert_eq!(truncate_name(combining, 2), "e\u{301}…");
+        // A ZWJ family emoji is one grapheme and is kept or dropped whole.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let name = format!("{family}{family}x");
+        let family_width = Span::raw(family).width();
+        let cut = truncate_name(&name, family_width + 1);
+        assert_eq!(cut, format!("{family}…"));
+        assert_eq!(truncate_name(&name, family_width), "…");
+        // An exact fit is not cut; width 0 and 1 leave only the ellipsis.
+        assert_eq!(truncate_name("abc", 3), "abc");
+        assert_eq!(truncate_name("abcd", 3), "ab…");
+        assert_eq!(truncate_name("abc", 1), "…");
+        assert_eq!(truncate_name("abc", 0), "…");
+        assert_eq!(truncate_name("", 0), "");
+    }
+
+    /// The session row for a one-session project, the session low-confidence and stopping as given.
+    fn narrowing_row(
+        width: usize,
+        name: &str,
+        low_confidence: bool,
+        stopping: bool,
+        location: Option<&str>,
+    ) -> String {
+        let mut app = app_with_statuses(&[SessionStatus::Working]);
+        app.sessions.sessions[0].name = name.to_string();
+        if let Some(branch) = location {
+            app.sessions.sessions[0].isolated = true;
+            app.sessions.sessions[0].workspace = Some(workspace(branch, false));
+        }
+        session_line(
+            &app.sessions.sessions[0],
+            true,
+            stopping,
+            Flags {
+                low_confidence,
+                ..Default::default()
+            },
+            "12m",
+            width,
+        )
+    }
+
+    #[test]
+    fn narrowing_order_drops_time_then_tool_then_location_then_cuts_the_name() {
+        let name = "a-very-long-session-name";
+        let widths_and_rows = [
+            (
+                200,
+                ">     ● Working  a-very-long-session-name  Claude Code  project dir  12m",
+            ),
+            (
+                71,
+                ">     ● Working  a-very-long-session-name  Claude Code  project dir",
+            ),
+            (60, ">     ● Working  a-very-long-session-name  project dir"),
+            (50, ">     ● Working  a-very-long-session-name"),
+            (30, ">     ● Working  a-very-long-…"),
+        ];
+        for (width, expected) in widths_and_rows {
+            assert_eq!(
+                narrowing_row(width, name, false, false, None),
+                expected,
+                "width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrowing_order_is_the_same_for_a_workspace_row() {
+        let name = "fix-login";
+        let widths_and_rows = [
+            (
+                100,
+                ">     ● Working  fix-login  Claude Code  oxherd/fix-login  12m",
+            ),
+            (
+                60,
+                ">     ● Working  fix-login  Claude Code  oxherd/fix-login",
+            ),
+            (50, ">     ● Working  fix-login  oxherd/fix-login"),
+            (30, ">     ● Working  fix-login"),
+            (22, ">     ● Working  fix-…"),
+        ];
+        for (width, expected) in widths_and_rows {
+            assert_eq!(
+                narrowing_row(width, name, false, false, Some(name)),
+                expected,
+                "width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrowing_order_30_columns_with_low_confidence_flag() {
+        assert_eq!(
+            narrowing_row(30, "a-very-long-session-name", true, false, None),
+            ">     ● Working ?  a-very-lon…"
+        );
+    }
+
+    #[test]
+    fn narrowing_order_keeps_the_head_and_an_ellipsis_at_any_width() {
+        for width in 0..40 {
+            let row = narrowing_row(width, "a-very-long-session-name", true, false, None);
+            let head = ">     ● Working ?  ";
+            assert!(
+                row.starts_with(head) || head.starts_with(&row) || Span::raw(&row).width() <= width,
+                "{row:?} at {width}"
+            );
+            assert!(
+                row.contains("Working ?") || width < 17,
+                "{row:?} at {width}"
+            );
+        }
+        assert_eq!(
+            narrowing_row(18, "a-very-long-session-name", true, false, None),
+            ">     ● Working ?  …"
+        );
+    }
+
+    #[test]
+    fn stopping_marker_with_live_label() {
+        let mut app = app_with_statuses(&[SessionStatus::Waiting]);
+        app.sessions.sessions[0].name = "fix-login-in-checkout".to_string();
+        app.stopping.insert(
+            SessionId(1),
+            Stopping::requested(
+                SessionId(1),
+                4242,
+                Duration::ZERO,
+                &SessionTiming::default(),
+                StopThen::MarkExited,
+            ),
+        );
+        select_session(&mut app, 1);
+        // The label follows the screen while the stop is in progress.
+        assert_eq!(
+            screen_rows(&app, 100, 4)[1],
+            ">     ◆ Waiting  fix-login-in-checkout  Claude Code  project dir  stopping…  0s"
+        );
+        // Narrow: the marker stays after the cut name; time, tool, and location are gone.
+        assert_eq!(
+            screen_rows(&app, 38, 4)[1],
+            ">     ◆ Waiting  fix-login…  stopping…"
+        );
+        app.sessions.sessions[0].status = SessionStatus::Working;
+        assert_eq!(
+            screen_rows(&app, 38, 4)[1],
+            ">     ● Working  fix-login…  stopping…"
+        );
+    }
+
+    /// Ten sessions of one project: long names, wide characters, the third one Waiting.
+    fn ten_sessions() -> App {
+        let mut app = app_with_projects(&[("/home/dev/code/api", true, false)], 0);
+        let statuses = [
+            SessionStatus::Working,
+            SessionStatus::Idle,
+            SessionStatus::Waiting,
+            SessionStatus::Starting,
+            SessionStatus::Working,
+            SessionStatus::Idle,
+            SessionStatus::Exited,
+            SessionStatus::Working,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+        ];
+        let names = [
+            "fix-login",
+            "a-really-long-session-name-for-the-checkout-flow",
+            "add-tests",
+            "日本語のセッション名前",
+            "cafe\u{301}-cafe\u{301}",
+            "docs",
+            "old",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}-family",
+            "review",
+            "tail",
+        ];
+        let rows: Vec<_> = statuses
+            .iter()
+            .zip(names)
+            .enumerate()
+            .map(|(index, (status, name))| (index as u64 + 1, 1, name, *status))
+            .collect();
+        app.sessions = sessions(&rows);
+        with_preview(
+            &mut app,
+            3,
+            &["tail"],
+            Some(&[
+                "Do you want to proceed?",
+                "❯ 1. Yes",
+                "  2. Yes, and don't ask again for cargo test commands in /work/api/with/a/very/long/path/that/never/ends",
+                "  3. No, and tell Claude what to do differently (esc)",
+            ]),
+        );
+        select_session(&mut app, 3);
+        app
+    }
+
+    #[test]
+    fn snapshot_80x24_ten_sessions() {
+        let app = ten_sessions();
+        let rows = screen_rows(&app, 80, 24);
+        assert_eq!(
+            rows,
+            [
+                "  ▾ api  Starting 1  Working 3  Waiting 2  Idle 3  Exited 1",
+                "      ● Working  fix-login  Claude Code  project dir  0s",
+                "      ◇ Idle  a-really-long-session-name-for-the-checkout-flow  project dir",
+                ">     ◆ Waiting  add-tests  Claude Code  project dir  0s",
+                "        Do you want to proceed?",
+                "        ❯ 1. Yes",
+                "          2. Yes, and don't ask again for cargo test commands in /work/api/with…",
+                "          3. No, and tell Claude what to do differently (esc)",
+                "      ◌ Starting  日本語のセッション名前  Claude Code  project dir  0s",
+                "      ● Working  cafe\u{301}-cafe\u{301}  Claude Code  project dir  0s",
+                "      ◇ Idle  docs  Claude Code  project dir  0s",
+                "      ○ Exited  old  Claude Code  project dir  0s",
+                "      ● Working  \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}-family  Claude Code  project dir  0s",
+                "      ◆ Waiting  review  Claude Code  project dir  0s",
+                "      ◇ Idle  tail  Claude Code  project dir  0s",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "w Next waiting  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑",
+            ]
+        );
+        // The paragraph clips the long row at the edge: no row is wider than the screen.
+        for row in &rows {
+            assert!(Span::raw(row.as_str()).width() <= 80, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn resize_keeps_selection() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = ten_sessions();
+        select_session(&mut app, 9);
+        for (width, height) in [(80, 24), (30, 6), (20, 4), (120, 40), (80, 24)] {
+            terminal.backend_mut().resize(width, height);
+            terminal
+                .draw(|frame| render(frame, &mut app, &services()))
+                .unwrap();
+            assert_eq!(
+                app.selected,
+                Some(Selected::Session(SessionId(9))),
+                "{width}x{height}"
+            );
+            let buffer = terminal.backend().buffer();
+            // The selected row is drawn whenever the list has a row for it.
+            if height >= 24 {
+                let drawn = (0..height).any(|y| buffer[(0, y)].symbol() == ">");
+                assert!(drawn, "{width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_control_character_reaches_the_buffer() {
+        let mut app = app_with_statuses(&[SessionStatus::Waiting]);
+        with_preview(
+            &mut app,
+            1,
+            &[
+                "ok\u{1b}[31m red \u{1b}[0m\u{1b}[2J done",
+                "title\u{1b}]0;pwned\u{7}after",
+                "bell\u{7}del\u{7f}end",
+                "csi\u{9b}31mc1\u{9d}x\u{9c}",
+            ],
+            Some(&["ask\u{1b}[?25l?", "\u{1b}]52;c;AAAA\u{7}1. yes"]),
+        );
+        select_session(&mut app, 1);
+        for width in [80, 30, 12] {
+            let terminal = draw(&app, width, 10);
+            let buffer = terminal.backend().buffer();
+            for y in 0..10 {
+                for x in 0..width {
+                    let symbol = buffer[(x, y)].symbol();
+                    assert!(
+                        !symbol.chars().any(char::is_control),
+                        "control character at {x},{y} of {width}: {symbol:?}"
+                    );
+                }
+            }
+        }
+        let rows = screen_rows(&app, 80, 10);
+        assert_eq!(rows[2], "        ask?");
+        assert_eq!(rows[3], "        1. yes");
+    }
+
+    /// An app over `/home/dev/code/api` with `fix-login` (id 1, `status`) selected, and the Quick
+    /// prompt input open on it holding `text`, the cursor at its end.
+    fn quick_prompt_app(status: SessionStatus, text: &str) -> App {
+        let mut app = api_app();
+        app.sessions = sessions(&[(1, 1, "fix-login", status)]);
+        app.selected = Some(Selected::Session(SessionId(1)));
+        let mut quick = QuickPrompt::new(SessionId(1), "fix-login".to_string());
+        quick.editor.insert_str(text).unwrap();
+        app.mode = Mode::QuickPrompt(quick);
+        app
+    }
+
+    /// `text` as a row of the 80-column panel: between the side borders.
+    fn panel_row(text: &str) -> String {
+        format!("│{text:<78}│")
+    }
+
+    #[test]
+    fn quick_prompt_panel_80x24_snapshot() {
+        let app = quick_prompt_app(
+            SessionStatus::Waiting,
+            "first line of the prompt\nsecond line",
+        );
+
+        let terminal = draw(&app, 80, 24);
+
+        let mut lines = vec![
+            "  ▾ api  Starting 0  Working 0  Waiting 1  Idle 0  Exited 0".to_string(),
+            ">     ◆ Waiting  fix-login  Claude Code  project dir  0s".to_string(),
+        ];
+        lines.resize(16, String::new());
+        lines.extend([
+            format!("┌Prompt to \"fix-login\"{}┐", "─".repeat(57)),
+            panel_row("first line of the prompt"),
+            panel_row("second line"),
+            panel_row(""),
+            panel_row(""),
+            panel_row(""),
+            format!("└{}┘", "─".repeat(78)),
+            "Enter Send  Ctrl+J New line  Esc Cancel".to_string(),
+        ]);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        terminal.backend().assert_buffer_lines(screen(80, &lines));
+        // The cursor is after the last character typed: row 2 of the text area.
+        assert!(terminal.backend().cursor_visible());
+        terminal
+            .backend()
+            .clone()
+            .assert_cursor_position(Position::new(12, 18));
+    }
+
+    #[test]
+    fn quick_prompt_panel_with_a_two_line_error_still_fits_at_80x24() {
+        let mut app = quick_prompt_app(SessionStatus::Working, "text");
+        if let Mode::QuickPrompt(quick) = &mut app.mode {
+            quick.errors = vec![
+                "Could not send to \"fix-login\": can't find pane: oxherd-1. Nothing was sent; your text is still here. Try again, or Esc to discard it."
+                    .to_string(),
+            ];
+        }
+
+        let terminal = draw(&app, 80, 24);
+
+        let rows: Vec<String> = (0..24)
+            .map(|y| {
+                (0..80)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        // Borders, five text lines, two error lines, and the summary: ten rows from the bottom.
+        assert!(
+            rows[14].starts_with("┌Prompt to \"fix-login\""),
+            "{rows:#?}"
+        );
+        assert!(rows[15].starts_with("│text"));
+        assert_eq!(
+            rows[20],
+            panel_row(
+                "Could not send to \"fix-login\": can't find pane: oxherd-1. Nothing was sent;"
+            )
+        );
+        assert_eq!(
+            rows[21],
+            panel_row("your text is still here. Try again, or Esc to discard it.")
+        );
+        assert!(rows[22].starts_with('└'));
+        assert_eq!(
+            rows[23].trim_end(),
+            "Enter Send  Ctrl+J New line  Esc Cancel"
+        );
+        // The list above keeps its header and its session row.
+        assert!(rows[0].starts_with("  ▾ api"));
+        assert!(rows[1].contains("Working  fix-login"));
+    }
+
+    /// `app` with the latest screen of session 1 a selection dialog (or not).
+    fn with_selection(mut app: App, selection: bool) -> App {
+        app.observations.insert(
+            SessionId(1),
+            crate::status::Observation {
+                selection,
+                ..Default::default()
+            },
+        );
+        app
+    }
+
+    /// The text of row `y` of `terminal`, `width` columns wide.
+    fn row_text(terminal: &Terminal<TestBackend>, width: u16, y: u16) -> String {
+        (0..width)
+            .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+            .collect()
+    }
+
+    #[test]
+    fn quick_prompt_panel_with_a_selection_warning_80x24_snapshot() {
+        let app = with_selection(
+            quick_prompt_app(
+                SessionStatus::Waiting,
+                "first line of the prompt\nsecond line",
+            ),
+            true,
+        );
+
+        let terminal = draw(&app, 80, 24);
+
+        // The warning is one line at the top of the panel, clipped at the right border.
+        let warning: String = prompt_selection_line("fix-login")
+            .chars()
+            .take(78)
+            .collect();
+        assert!(warning.ends_with("Esc, then"), "{warning}");
+        let mut lines = vec![
+            "  ▾ api  Starting 0  Working 0  Waiting 1  Idle 0  Exited 0".to_string(),
+            ">     ◆ Waiting  fix-login  Claude Code  project dir  0s".to_string(),
+        ];
+        lines.resize(15, String::new());
+        lines.extend([
+            format!("┌Prompt to \"fix-login\"{}┐", "─".repeat(57)),
+            panel_row(&warning),
+            panel_row("first line of the prompt"),
+            panel_row("second line"),
+            panel_row(""),
+            panel_row(""),
+            panel_row(""),
+            format!("└{}┘", "─".repeat(78)),
+            "Enter Send  Ctrl+J New line  Esc Cancel".to_string(),
+        ]);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        terminal.backend().assert_buffer_lines(screen(80, &lines));
+        // The cursor still follows the text, one row lower than without the warning.
+        terminal
+            .backend()
+            .clone()
+            .assert_cursor_position(Position::new(12, 18));
+    }
+
+    #[test]
+    fn selection_warning_shows_only_while_the_selection_is_observed() {
+        let observed = with_selection(quick_prompt_app(SessionStatus::Waiting, "text"), true);
+        let gone = with_selection(quick_prompt_app(SessionStatus::Waiting, "text"), false);
+        let never = quick_prompt_app(SessionStatus::Waiting, "text");
+
+        let shown = |app: &App| {
+            let terminal = draw(app, 80, 24);
+            (0..24).any(|y| row_text(&terminal, 80, y).contains("is asking for a selection"))
+        };
+
+        assert!(shown(&observed));
+        assert!(!shown(&gone));
+        assert!(!shown(&never));
+        // Another session's selection is not this input's warning.
+        let mut other = quick_prompt_app(SessionStatus::Waiting, "text");
+        other.observations.insert(
+            SessionId(2),
+            crate::status::Observation {
+                selection: true,
+                ..Default::default()
+            },
+        );
+        assert!(!shown(&other));
+        // The text is the same with and without the warning.
+        let terminal = draw(&observed, 80, 24);
+        assert!((0..24).any(|y| row_text(&terminal, 80, y) == panel_row("text")));
+    }
+
+    #[test]
+    fn selection_warning_with_a_two_line_error_still_fits_at_80x24() {
+        let mut app = with_selection(quick_prompt_app(SessionStatus::Waiting, "text"), true);
+        if let Mode::QuickPrompt(quick) = &mut app.mode {
+            quick.errors = vec![
+                "Could not send to \"fix-login\": can't find pane: oxherd-1. Nothing was sent; your text is still here. Try again, or Esc to discard it."
+                    .to_string(),
+            ];
+        }
+
+        let terminal = draw(&app, 80, 24);
+
+        let rows: Vec<String> = (0..24).map(|y| row_text(&terminal, 80, y)).collect();
+        // Borders, the warning, five text lines, two error lines, and the summary.
+        assert!(rows[13].starts_with("┌Prompt to"), "{rows:#?}");
+        assert!(rows[14].contains("is asking for a selection"), "{rows:#?}");
+        assert!(rows[15].starts_with("│text"), "{rows:#?}");
+        assert!(rows[20].contains("Could not send to"), "{rows:#?}");
+        assert!(rows[21].contains("your text is still here"), "{rows:#?}");
+        assert!(rows[22].starts_with('└'), "{rows:#?}");
+        assert_eq!(
+            rows[23].trim_end(),
+            "Enter Send  Ctrl+J New line  Esc Cancel"
+        );
+        // The list above keeps its header and its session row.
+        assert!(rows[0].starts_with("  ▾ api"));
+        assert!(rows[1].contains("Waiting  fix-login"));
+    }
+
+    #[test]
+    fn selection_warning_in_a_narrow_or_short_window_is_clipped_not_wrapped() {
+        let app = with_selection(quick_prompt_app(SessionStatus::Waiting, "x"), true);
+
+        let terminal = draw(&app, 40, 24);
+        let warning: String = prompt_selection_line("fix-login")
+            .chars()
+            .take(38)
+            .collect();
+        assert!(
+            (0..24).any(|y| row_text(&terminal, 40, y) == format!("│{warning}│")),
+            "clipped at the border"
+        );
+
+        // A window with almost no room still draws the panel, the warning, and the summary.
+        let terminal = draw(&app, 40, 7);
+        let rows: Vec<String> = (0..7).map(|y| row_text(&terminal, 40, y)).collect();
+        assert!(rows[6].starts_with("Enter Send"), "{rows:#?}");
+        assert!(
+            rows.iter().any(|row| row.contains("is asking for a")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn panel_scrolls_vertically_and_horizontally() {
+        // Eight lines: the view keeps the cursor's line (the last) visible as the bottom one.
+        let text = (1..=8)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let app = quick_prompt_app(SessionStatus::Idle, &text);
+        let terminal = draw(&app, 80, 24);
+        let buffer = terminal.backend().buffer();
+        let row = |y: u16| -> String { (0..80).map(|x| buffer[(x, y)].symbol()).collect() };
+        for (y, n) in (17..=21).zip(4..=8) {
+            assert_eq!(row(y), panel_row(&format!("line {n}")), "row {y}");
+        }
+        terminal
+            .backend()
+            .clone()
+            .assert_cursor_position(Position::new(7, 21));
+
+        // A line wider than the panel is windowed, not wrapped: the cursor at its end stays on a
+        // column of its own, 38 columns inside the 40-column panel.
+        let line = "0123456789".repeat(5);
+        let app = quick_prompt_app(SessionStatus::Idle, &line);
+        let terminal = draw(&app, 40, 24);
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..40).map(|x| buffer[(x, 17)].symbol()).collect();
+        assert_eq!(row, format!("│{:<38}│", &line[13..]));
+        terminal
+            .backend()
+            .clone()
+            .assert_cursor_position(Position::new(38, 17));
+    }
+
+    #[test]
+    fn quick_prompt_panel_title_cuts_a_long_name_and_the_panel_fits_a_small_window() {
+        let mut app = quick_prompt_app(SessionStatus::Idle, "x");
+        if let Mode::QuickPrompt(quick) = &mut app.mode {
+            quick.name = "n".repeat(60);
+        }
+        let terminal = draw(&app, 40, 24);
+        let buffer = terminal.backend().buffer();
+        let top: String = (0..40).map(|x| buffer[(x, 16)].symbol()).collect();
+        // The title takes the 38 columns between the corners: `Prompt to "` and `"` around the
+        // name, cut to the 26 columns left.
+        assert_eq!(top, format!("┌Prompt to \"{}…\"┐", "n".repeat(25)));
+
+        // A window too small for the list rows still draws the panel and the summary.
+        let terminal = draw(&app, 40, 7);
+        let buffer = terminal.backend().buffer();
+        let last: String = (0..40).map(|x| buffer[(x, 6)].symbol()).collect();
+        assert!(last.starts_with("Enter Send"), "{last}");
+        let first_panel: String = (0..40).map(|x| buffer[(x, 3)].symbol()).collect();
+        assert!(first_panel.starts_with("┌Prompt to"), "{first_panel}");
+    }
+}

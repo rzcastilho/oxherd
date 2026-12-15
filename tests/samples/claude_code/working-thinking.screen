@@ -1,0 +1,14 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: working
+confidence: confident
+---
+> Add a retry to the sample fetch helper
+
+● I'll read src/lib.rs first and then add the retry.
+
+✻ Thinking… (12s · ↑ 340 tokens · esc to interrupt)
+
+╭────────────────────────────────────────────────────╮
+│ >                                                  │
+╰────────────────────────────────────────────────────╯
+  ? for shortcuts

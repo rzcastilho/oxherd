@@ -1,0 +1,31 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: idle
+confidence: confident
+---
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+● Proceeding with the change.
+  step 01: sample check passed
+  step 02: sample check passed
+  step 03: sample check passed
+  step 04: sample check passed
+  step 05: sample check passed
+  step 06: sample check passed
+  step 07: sample check passed
+  step 08: sample check passed
+  step 09: sample check passed
+  step 10: sample check passed
+  step 11: sample check passed
+  step 12: sample check passed
+  step 13: sample check passed
+  step 14: sample check passed
+  step 15: sample check passed
+  step 16: sample check passed
+● Done. All sample checks passed.
+
+────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────
+  ? for shortcuts

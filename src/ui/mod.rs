@@ -1,0 +1,12843 @@
+//! Main screen state and event loop.
+
+pub mod editor;
+pub mod form;
+pub mod input;
+pub mod keys;
+pub mod render;
+pub mod terminal;
+#[cfg(test)]
+pub(crate) mod testing;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+use ratatui::Terminal;
+use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use crate::adapters::{AgentTool, Classification, ToolLookup, ToolPresence, Verdict};
+use crate::clock::Clock;
+use crate::process::{GroupSignals, PollTimer, SignalOutcome};
+use crate::projects::name::{NameError, validate_name};
+pub use crate::projects::path::PathContext;
+use crate::projects::path::interpret_path;
+use crate::projects::probe::DirProbe;
+use crate::projects::{Duplicate, Project, ProjectId, ProjectList};
+use crate::session_host::config::hint_text;
+use crate::session_host::{
+    AgentState, AttachClient, CreateRequest, Handle, HostFailure, Liveness, Screens, SessionGateway,
+};
+use crate::sessions::name::{propose_name, validate_session_name};
+use crate::sessions::prompt::PromptText;
+use crate::sessions::stop::{SessionTiming, StopStep, StopThen, Stopping, step};
+use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
+use crate::settings::Settings;
+use crate::status::bell::{BellState, Candidate, qualifies};
+use crate::status::{Displayed, Observation, Observed, Preview};
+use crate::store::{DamagedCopy, SaveError, SavedState, StateLocation, StateSink};
+use crate::workspace::{
+    Availability, CreateError, CreatePlan, Inspection, Remaining, RemovalReport, RollbackReport,
+    Workspace, WorkspaceGateway,
+};
+
+use self::editor::{PromptEditor, TooLong};
+use self::form::{FormFocus, FormIsolation, SessionForm, ToolChoice};
+use self::input::TextInput;
+use self::keys::{Action, KeyBindings, is_force_quit};
+use self::terminal::{BellOutput, CrosstermControl, NoScreen, Screen, TerminalSession};
+
+/// What a notice reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    MissingTools,
+    DamagedState,
+    /// A save of the project list failed or could not be confirmed.
+    StateWrite,
+    /// The session host could not be asked which agents run; at most one exists.
+    HostQuery,
+    /// A refusal or an outcome of a session action.
+    Session,
+    /// A duplicate add or a refused removal.
+    Project,
+}
+
+/// When a notice leaves the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dismiss {
+    /// Stays for the whole run.
+    Never,
+    /// Goes away on the next key press that is not Quit.
+    OnNextNonQuitKey,
+}
+
+/// A message shown above the key summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    /// The first line is the manager's summary; the lines after it are verbatim detail.
+    pub lines: Vec<String>,
+    pub dismiss: Dismiss,
+}
+
+impl Notice {
+    /// The notice for tools that were not found, or `None` when every tool was.
+    ///
+    /// One missing tool is named with what it blocks; with every tool missing, the notice says
+    /// that no session can be created at all. (With two supported tools, those are the only
+    /// cases.)
+    pub fn missing_tools(tools: &[ToolPresence]) -> Option<Self> {
+        let missing: Vec<&ToolPresence> =
+            tools.iter().filter(|tool| tool.found.is_none()).collect();
+        let line = match missing.as_slice() {
+            [] => return None,
+            [tool] => format!(
+                "{name} ({command}) not found: sessions using {name} cannot be created; install it and restart oxherd",
+                name = tool.display_name,
+                command = tool.command,
+            ),
+            _ => {
+                let listed: Vec<String> = tools
+                    .iter()
+                    .map(|tool| format!("{}: {}", tool.display_name, tool.command))
+                    .collect();
+                let names: Vec<&str> = tools.iter().map(|tool| tool.display_name).collect();
+                format!(
+                    "No supported agent tool found ({}): no sessions can be created; install {} and restart oxherd",
+                    listed.join(", "),
+                    names.join(" or "),
+                )
+            }
+        };
+        Some(Self {
+            kind: NoticeKind::MissingTools,
+            lines: vec![line],
+            dismiss: Dismiss::Never,
+        })
+    }
+
+    /// The notice for a saved state that could not be read: where the damaged copy was kept,
+    /// then the reason, verbatim, one line per line of the error.
+    pub fn damaged_state(copy: &DamagedCopy) -> Self {
+        let summary = format!(
+            "Saved state could not be read; defaults were loaded. Damaged copy kept at {}",
+            copy.path.display()
+        );
+        let mut lines = vec![summary];
+        lines.extend(copy.error.lines().map(str::to_string));
+        Self {
+            kind: NoticeKind::DamagedState,
+            lines,
+            dismiss: Dismiss::OnNextNonQuitKey,
+        }
+    }
+
+    /// M-DUP: the path is already registered; the existing project was selected instead.
+    pub fn duplicate_project(existing: &Project) -> Self {
+        Self {
+            kind: NoticeKind::Project,
+            lines: vec![format!(
+                "{} is already registered as \"{}\"; selected it",
+                existing.path, existing.name
+            )],
+            dismiss: Dismiss::OnNextNonQuitKey,
+        }
+    }
+
+    /// M-REFUSE: the project still has sessions, so it was not removed.
+    pub fn remove_refused(project: &Project, sessions: u64) -> Self {
+        let count = if sessions == 1 {
+            "1 session".to_string()
+        } else {
+            format!("{sessions} sessions")
+        };
+        Self {
+            kind: NoticeKind::Project,
+            lines: vec![format!(
+                "Cannot remove \"{}\": it has {count}. Nothing was changed. Delete its sessions first.",
+                project.name
+            )],
+            dismiss: Dismiss::OnNextNonQuitKey,
+        }
+    }
+
+    /// M-SAVE as a notice (fold and remove): the change was not applied.
+    pub fn save_failed(location: &StateLocation, source: &io::Error) -> Self {
+        Self::state_write(save_failed_lines(location, source))
+    }
+
+    /// M-SAVE-UNCONFIRMED: the file was replaced but the directory flush failed.
+    pub fn save_unconfirmed(location: &StateLocation, source: &io::Error) -> Self {
+        let summary = format!(
+            "The project list was saved to {}, but the save could not be confirmed on disk. The change is shown, but may be lost if the machine stops before the next save. Check free space and permissions on {}.",
+            location.state_file.display(),
+            location.dir.display(),
+        );
+        Self::state_write(with_os_lines(summary, source))
+    }
+
+    /// M-RECHECK-SAVE: the launch re-check could not save the repository flags it found.
+    pub fn recheck_save_failed(location: &StateLocation, source: &io::Error) -> Self {
+        let summary = format!(
+            "Could not save updated repository flags to {}. Saved state was left unchanged; the updated flags are used for this run only. Free disk space or fix permissions on {}, then restart oxherd.",
+            location.state_file.display(),
+            location.dir.display(),
+        );
+        Self::state_write(with_os_lines(summary, source))
+    }
+
+    /// M-S-LIMIT: no session can be created while the limit is reached.
+    pub fn session_limit(count: usize, limit: usize) -> Self {
+        Self::session(vec![limit_line(count, limit)])
+    }
+
+    /// M-S-NO-TOOL: none of the tools a session can use is installed. `commands` are the names
+    /// that were looked for.
+    pub fn no_tool(commands: &[&str]) -> Self {
+        Self::session(vec![format!(
+            "Cannot create a session: no supported agent tool is installed (looked for: {}). Nothing was created. Install Claude Code, then press n again.",
+            commands.join(", ")
+        )])
+    }
+
+    /// M-S-EXITED: Attach or Stop on a session whose agent has ended.
+    pub fn session_exited(name: &str) -> Self {
+        Self::session(vec![format!(
+            "\"{name}\" has exited; only Delete (X) is available."
+        )])
+    }
+
+    /// M-S-ENDED: the agent ended while the user was attached to it.
+    pub fn session_ended(name: &str) -> Self {
+        Self::session(vec![format!(
+            "The agent in \"{name}\" ended. The session is now Exited; press X to delete it."
+        )])
+    }
+
+    /// M-S-STOPPING: Attach, Stop, or Delete on a session whose agent is being ended.
+    pub fn session_stopping(name: &str) -> Self {
+        Self::session(vec![session_stopping_line(name)])
+    }
+
+    /// M-S-KILL-FAILED: the agent could not be ended, so the session was left running. `detail` is
+    /// the OS text, when there is one.
+    pub fn kill_failed(name: &str, detail: Option<&str>) -> Self {
+        let summary = format!(
+            "Could not end the agent in \"{name}\". The session was left running. Try Stop again, or end the process yourself."
+        );
+        Self::session(match detail {
+            Some(detail) => with_detail_lines(summary, detail),
+            None => vec![summary],
+        })
+    }
+
+    /// M-S-SAVE-DELETE: the record could not be removed from saved state, so it was kept.
+    pub fn delete_failed(name: &str, location: &StateLocation, source: &io::Error) -> Self {
+        let summary = format!(
+            "Could not delete \"{name}\": saved state could not be written to {}. The session was kept and saved state was left unchanged. Free disk space or fix permissions on {}, then press X again.",
+            location.state_file.display(),
+            location.dir.display(),
+        );
+        Self::state_write(with_os_lines(summary, source))
+    }
+
+    /// M-W-AUTO-REMAINS: the agent ended before it changed anything, but removing its workspace
+    /// failed in part. `report` holds what is still on disk and git's or the OS's text for each.
+    pub fn workspace_auto_remains(name: &str, report: &RemovalReport) -> Self {
+        let summary = format!(
+            "The agent in \"{name}\" ended before it changed anything, but its workspace could not be removed. Still on disk: {}. The session is Exited; press X to delete it.",
+            remaining_items(&report.remaining),
+        );
+        let mut lines = vec![summary];
+        lines.extend(remaining_detail_lines(&report.remaining));
+        Self::session(lines)
+    }
+
+    /// M-W-REMAINS, M-W-GONE-BRANCH, or M-W-GONE-ALL: what a Delete found or left of the
+    /// workspace of `name`. `None` when everything was present and removed, which says nothing.
+    pub fn workspace_deleted(
+        name: &str,
+        workspace: &Workspace,
+        report: &RemovalReport,
+    ) -> Option<Self> {
+        let target = workspace.path.display();
+        let branch = &workspace.branch;
+        let registration = if report.stale_registration_removed {
+            "the stale registration and "
+        } else {
+            ""
+        };
+        if !report.remaining.is_empty() {
+            let summary = format!(
+                "Deleted \"{name}\", but part of its workspace could not be removed. Still on disk: {}. Nothing else was changed. Remove them yourself when you no longer need them.",
+                remaining_items(&report.remaining),
+            );
+            let mut lines = vec![summary];
+            lines.extend(remaining_detail_lines(&report.remaining));
+            return Some(Self::session(lines));
+        }
+        if !report.folder_already_gone {
+            return None;
+        }
+        let summary = if report.branch_already_gone {
+            let registration = if report.stale_registration_removed {
+                "; removed the stale registration"
+            } else {
+                ""
+            };
+            format!(
+                "Deleted \"{name}\". Its workspace folder {target} and branch {branch} were already gone{registration}."
+            )
+        } else {
+            format!(
+                "Deleted \"{name}\". Its workspace folder {target} was already gone; removed {registration}the leftover branch {branch}."
+            )
+        };
+        Some(Self::session(vec![summary]))
+    }
+
+    /// M-S-HOST-QUERY: the host could not say which agents run, so no status changed.
+    pub fn host_query(failure: &HostFailure) -> Self {
+        Self {
+            kind: NoticeKind::HostQuery,
+            lines: with_detail_lines(
+                "Could not ask the session host which agents are running. Session statuses were left unchanged. oxherd asks again every half second; if this keeps happening, quit and restart oxherd.".to_string(),
+                &failure.detail,
+            ),
+            dismiss: Dismiss::OnNextNonQuitKey,
+        }
+    }
+
+    /// M-L-SCREENS: the host could not capture the agents' screens, so no status changed.
+    pub fn screens_failed(failure: &HostFailure) -> Self {
+        Self {
+            kind: NoticeKind::HostQuery,
+            lines: with_detail_lines(
+                "Could not read the agents' screens from the session host. Session statuses were left unchanged. oxherd tries again every half second; if this keeps happening, quit and restart oxherd.".to_string(),
+                &failure.detail,
+            ),
+            dismiss: Dismiss::OnNextNonQuitKey,
+        }
+    }
+
+    /// M-L-NONE-WAITING: `w` found no Waiting session.
+    pub fn none_waiting() -> Self {
+        Self::session(vec!["No session is waiting.".to_string()])
+    }
+
+    /// M-S-SAVE-STATUS: new statuses are shown but could not be written.
+    pub fn save_status_failed(location: &StateLocation, source: &io::Error) -> Self {
+        let summary = format!(
+            "Could not save session statuses to {}. The new statuses are shown, but saved state was left unchanged; they are saved with the next change. Free disk space or fix permissions on {}.",
+            location.state_file.display(),
+            location.dir.display(),
+        );
+        Self::state_write(with_os_lines(summary, source))
+    }
+
+    /// FR-025 sent: a Quick prompt reached the session host. The text is never repeated.
+    pub fn prompt_sent(name: &str) -> Self {
+        Self::session(vec![format!("Prompt sent to \"{name}\".")])
+    }
+
+    /// FR-025 held: a Quick prompt to a Starting session is kept until the agent is ready.
+    pub fn prompt_held(name: &str) -> Self {
+        Self::session(vec![format!(
+            "Prompt held for \"{name}\"; it will be sent when the agent is ready."
+        )])
+    }
+
+    /// FR-025 held prompt delivered: the observation tick sent it.
+    pub fn held_prompt_sent(name: &str) -> Self {
+        Self::session(vec![format!("Held prompt sent to \"{name}\".")])
+    }
+
+    /// FR-025 held prompt delivery failure, raised once per prompt. `failure.detail` is the
+    /// host's text, verbatim.
+    pub fn held_prompt_failed(name: &str, failure: &HostFailure) -> Self {
+        Self::session(vec![format!(
+            "Could not send the held prompt to \"{name}\": {}. It stays held and will be retried; attach to check the agent.",
+            failure.detail
+        )])
+    }
+
+    fn session(lines: Vec<String>) -> Self {
+        Self {
+            kind: NoticeKind::Session,
+            lines,
+            dismiss: Dismiss::OnNextNonQuitKey,
+        }
+    }
+
+    fn state_write(lines: Vec<String>) -> Self {
+        Self {
+            kind: NoticeKind::StateWrite,
+            lines,
+            dismiss: Dismiss::OnNextNonQuitKey,
+        }
+    }
+}
+
+/// M-SAVE: the summary line, then the OS error verbatim, one line per line of the error.
+/// Shown inline under the add and rename inputs, and as a notice for fold and remove.
+pub fn save_failed_lines(location: &StateLocation, source: &io::Error) -> Vec<String> {
+    let summary = format!(
+        "Could not save the project list to {}. The project list was left unchanged. Free disk space or fix permissions on {}, then try again.",
+        location.state_file.display(),
+        location.dir.display(),
+    );
+    with_os_lines(summary, source)
+}
+
+/// M-S-STOPPING: the one text of the notice and of the Quick prompt input (003 verbatim).
+pub fn session_stopping_line(name: &str) -> String {
+    format!("\"{name}\" is being stopped; wait until it shows Exited.")
+}
+
+/// FR-025 second pending refused: the input stays open.
+pub fn prompt_already_held_line(name: &str) -> String {
+    format!(
+        "\"{name}\" already has a held prompt; this one was not sent. Your text is still here; Esc discards it."
+    )
+}
+
+/// FR-025 exited during input: the input stays open.
+pub fn prompt_exited_line(name: &str) -> String {
+    format!("\"{name}\" has exited; nothing was sent. Your text is still here; Esc discards it.")
+}
+
+/// FR-025 delivery failure: the input stays open. `detail` is the host's text, verbatim.
+pub fn prompt_send_failed_line(name: &str, detail: &str) -> String {
+    format!(
+        "Could not send to \"{name}\": {detail}. Nothing was sent; your text is still here. Try again, or Esc to discard it."
+    )
+}
+
+/// FR-025 selection warning, shown inside the input while the agent asks for a selection.
+pub fn prompt_selection_line(name: &str) -> String {
+    format!(
+        "\"{name}\" is asking for a selection; typed text may not answer it. Esc, then Enter on the session to attach."
+    )
+}
+
+/// FR-025 limit refused, in the input or in the form.
+pub fn prompt_limit_line() -> String {
+    "Text is limited to 50,000 characters; that addition was not inserted. Shorten the text or paste a smaller part."
+        .to_string()
+}
+
+fn with_os_lines(summary: String, source: &io::Error) -> Vec<String> {
+    with_detail_lines(summary, &source.to_string())
+}
+
+/// The summary line, then `detail` verbatim, one line per line of it.
+fn with_detail_lines(summary: String, detail: &str) -> Vec<String> {
+    let mut lines = vec![summary];
+    lines.extend(detail.lines().map(str::to_string));
+    lines
+}
+
+/// M-S-LIMIT.
+fn limit_line(count: usize, limit: usize) -> String {
+    format!(
+        "Cannot create a session: {count} of {limit} sessions are not Exited (limit {limit}). Nothing was created. Stop or delete a session first; the limit will be adjustable in Settings in a later release."
+    )
+}
+
+/// M-S-NO-DIR: the project directory is gone or is not a directory; `source` is the OS error when
+/// there was one.
+fn no_dir_lines(path: &str, source: Option<&io::Error>) -> Vec<String> {
+    let summary = format!(
+        "Cannot create a session: {path} does not exist or is not a directory. Nothing was created. Restore the directory, then try again."
+    );
+    match source {
+        Some(source) => with_os_lines(summary, source),
+        None => vec![summary],
+    }
+}
+
+/// M-S-START-TOOL.
+fn start_tool_lines(name: &str) -> Vec<String> {
+    vec![format!(
+        "Could not create session \"{name}\": the executable \"claude\" was not found on PATH. Nothing was created and no agent is left running. Install Claude Code, then press Enter again."
+    )]
+}
+
+/// M-S-START-QUERY.
+fn start_query_lines(name: &str, failure: &HostFailure) -> Vec<String> {
+    with_detail_lines(
+        format!(
+            "Could not create session \"{name}\": the session host could not be asked which agents are running. Nothing was created and no agent is left running. Press Enter to try again; if this keeps happening, quit and restart oxherd."
+        ),
+        &failure.detail,
+    )
+}
+
+/// M-S-START-HOST.
+fn start_host_lines(name: &str, failure: &HostFailure) -> Vec<String> {
+    with_detail_lines(
+        format!(
+            "Could not create session \"{name}\": the session host could not start the agent. Nothing was created and no agent is left running. Press Enter to try again, or press Esc to cancel."
+        ),
+        &failure.detail,
+    )
+}
+
+/// M-S-START-SAVE.
+fn start_save_lines(name: &str, location: &StateLocation, source: &io::Error) -> Vec<String> {
+    with_os_lines(
+        format!(
+            "Could not create session \"{name}\": saved state could not be written to {}. Nothing was created and no agent is left running. Free disk space or fix permissions on {}, then press Enter again.",
+            location.state_file.display(),
+            location.dir.display(),
+        ),
+        source,
+    )
+}
+
+/// M-S-ROLLBACK: the save failed and the agent that was started could not be ended. The OS text
+/// of the failed kill comes first, then the one of the failed save.
+fn rollback_lines(
+    name: &str,
+    location: &StateLocation,
+    kill: &io::Error,
+    save: &io::Error,
+) -> Vec<String> {
+    let mut lines = with_os_lines(
+        format!(
+            "Could not create session \"{name}\": saved state could not be written to {}, and the agent that was started could not be ended. Nothing was saved; the agent may still be running in the session host. Quit oxherd and end the process yourself.",
+            location.state_file.display(),
+        ),
+        kill,
+    );
+    lines.extend(save.to_string().lines().map(str::to_string));
+    lines
+}
+
+/// The items of M-W-REMAINS, comma-separated: `folder <path>` and `branch oxherd/<name>`, with
+/// `(checked out at <path>)` when git named the worktree that holds the branch.
+fn remaining_items(remaining: &[Remaining]) -> String {
+    remaining
+        .iter()
+        .map(|item| match item {
+            Remaining::Folder { path, .. } => format!("folder {}", path.display()),
+            Remaining::Branch {
+                name,
+                checked_out_at: Some(path),
+                ..
+            } => format!("branch {name} (checked out at {})", path.display()),
+            Remaining::Branch { name, .. } => format!("branch {name}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The verbatim text of each failed step, one line per line of it, in the order of `remaining`.
+fn remaining_detail_lines(remaining: &[Remaining]) -> Vec<String> {
+    remaining
+        .iter()
+        .flat_map(|item| match item {
+            Remaining::Folder { detail, .. } | Remaining::Branch { detail, .. } => detail.lines(),
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// A workspace that could not be created (data-model.md "Creation failure"): the form it came
+/// from, and what the dialog of FR-009 says. Transient; never saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateFailure {
+    /// The form as it was confirmed, so `n` can reopen it with the same tool, name, and switch.
+    pub form: SessionForm,
+    /// The session name the workspace was for.
+    pub name: String,
+    /// The `<what failed>` clause.
+    pub what: String,
+    /// The verbatim git or OS text; `None` for a pre-check collision.
+    pub detail: Option<String>,
+    /// What undoing the attempt could not remove; empty means the repository is unchanged.
+    pub leftovers: RollbackReport,
+}
+
+impl CreateFailure {
+    fn new(form: &SessionForm, name: &str, error: CreateError) -> Self {
+        let mut form = form.clone();
+        form.errors.clear();
+        Self {
+            form,
+            name: name.to_string(),
+            what: error.what,
+            detail: error.detail,
+            leftovers: error.rollback,
+        }
+    }
+
+    /// M-W-CREATE-FAILED followed by the verbatim text, or M-W-ROLLBACK followed by the verbatim
+    /// text of each undo step that failed.
+    pub fn lines(&self) -> Vec<String> {
+        let name = &self.name;
+        let what = &self.what;
+        if self.leftovers.is_clean() {
+            let summary = format!(
+                "Could not create an isolated workspace for \"{name}\": {what}. Nothing was created and the repository is unchanged."
+            );
+            return match &self.detail {
+                Some(detail) => with_detail_lines(summary, detail),
+                None => vec![summary],
+            };
+        }
+        let mut lines = vec![format!(
+            "Could not create an isolated workspace for \"{name}\": {what}. Undoing the attempt also failed; these remain: {}. Remove them yourself, or press n or p to continue without them.",
+            remaining_items(&self.leftovers.remaining),
+        )];
+        lines.extend(remaining_detail_lines(&self.leftovers.remaining));
+        lines
+    }
+}
+
+/// The sentence that ends the summary line of a start that failed after its workspace existed.
+const WORKSPACE_REMOVED_AGAIN: &str = " The isolated workspace was removed again.";
+
+/// `lines` (a 003 start failure) told that its workspace is gone again, or what could not be
+/// undone: the sentence goes at the end of the summary line, the failed steps' text at the end.
+fn with_rollback_outcome(mut lines: Vec<String>, rollback: &RollbackReport) -> Vec<String> {
+    if let Some(summary) = lines.first_mut() {
+        if rollback.is_clean() {
+            summary.push_str(WORKSPACE_REMOVED_AGAIN);
+        } else {
+            summary.push_str(&format!(
+                " The isolated workspace could not be removed again; these remain: {}. Remove them yourself.",
+                remaining_items(&rollback.remaining),
+            ));
+        }
+    }
+    lines.extend(remaining_detail_lines(&rollback.remaining));
+    lines
+}
+
+/// M-NAME-*: why a new display name was refused, naming the name that was kept. Shown inline
+/// under the rename input.
+pub fn name_error_lines(error: NameError, old: &str) -> Vec<String> {
+    let line = match error {
+        NameError::Empty => format!(
+            "The name is empty. The name \"{old}\" was kept. Type a name and press Enter, or press Esc to cancel."
+        ),
+        NameError::ControlCharacters => format!(
+            "The name contains control characters. The name \"{old}\" was kept. Remove them and press Enter, or press Esc to cancel."
+        ),
+        NameError::TooLong { length } => format!(
+            "The name is longer than 255 characters ({length}). The name \"{old}\" was kept. Shorten it and press Enter, or press Esc to cancel."
+        ),
+    };
+    vec![line]
+}
+
+/// M-CONFIRM: the question shown while a removal waits for `y`.
+pub fn confirm_remove_line(project: &Project) -> String {
+    format!(
+        "Remove project \"{}\" from oxherd? Files in {} are not touched.",
+        project.name, project.path
+    )
+}
+
+/// M-S-CONFIRM-STOP: the question shown while a stop waits for `y`.
+pub fn confirm_stop_line(name: &str) -> String {
+    format!("Stop \"{name}\"? Its agent will be ended. Files are not touched.")
+}
+
+/// M-S-CONFIRM-DELETE, or M-S-CONFIRM-DELETE-RUNNING while the agent still runs: the question
+/// shown while a delete waits for `y`.
+pub fn confirm_delete_line(name: &str, running: bool) -> String {
+    if running {
+        format!(
+            "Delete \"{name}\"? Its agent is still running and will be ended first. Files are not touched."
+        )
+    } else {
+        format!("Delete \"{name}\"? Files are not touched.")
+    }
+}
+
+/// M-W-CONFIRM-CLEAN, or M-W-CONFIRM-CLEAN-RUNNING while the agent still runs: the question shown
+/// when the workspace holds nothing that exists nowhere else.
+pub fn confirm_clean_line(name: &str, running: bool) -> String {
+    let ended_first = if running {
+        " Its agent is still running and will be ended first."
+    } else {
+        ""
+    };
+    format!(
+        "Delete \"{name}\"?{ended_first} Its workspace and branch oxherd/{name} will be removed."
+    )
+}
+
+/// M-W-DIRTY: what would be lost, with the clause of a zero count left out, and the note that
+/// the agent is ended first while it runs.
+pub fn dirty_line(name: &str, changed: u64, unmerged: u64, running: bool) -> String {
+    let counted = |count: u64, one: &str, many: &str| {
+        format!("{count} {}", if count == 1 { one } else { many })
+    };
+    let mut parts = Vec::new();
+    if changed > 0 {
+        parts.push(counted(changed, "changed file", "changed files"));
+    }
+    if unmerged > 0 {
+        parts.push(counted(unmerged, "unmerged commit", "unmerged commits"));
+    }
+    let mut line = format!(
+        "\"{name}\" has {} that exist nowhere else.",
+        parts.join(" and ")
+    );
+    if running {
+        line.push_str(" Its agent is still running and will be ended first.");
+    }
+    line
+}
+
+/// M-W-UNVERIFIED: the workspace could not be checked, so Delete only offers to keep it. `detail`
+/// follows verbatim, one line per line of it.
+pub fn unverified_lines(name: &str, workspace: &Workspace, detail: &str) -> Vec<String> {
+    with_detail_lines(
+        format!(
+            "Could not verify the workspace of \"{name}\", so it will not be deleted. Its folder {} and branch {} are left as they are.",
+            workspace.path.display(),
+            workspace.branch,
+        ),
+        detail,
+    )
+}
+
+/// What an open text input is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptKind {
+    /// The path of a project to register.
+    AddPath,
+    /// The new display name of a project.
+    Rename(ProjectId),
+}
+
+impl PromptKind {
+    /// The text before the input on its row.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AddPath => "Add project path: ",
+            Self::Rename(_) => "Rename project: ",
+        }
+    }
+}
+
+/// An open text input: what it is for, what was typed, and why the last confirm was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    pub kind: PromptKind,
+    pub input: TextInput,
+    /// Shown above the input row; empty until a confirm fails.
+    pub errors: Vec<String>,
+}
+
+impl Prompt {
+    /// An empty input for adding a project.
+    pub fn add_path() -> Self {
+        Self {
+            kind: PromptKind::AddPath,
+            input: TextInput::default(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// An input for renaming project `id`, holding its current name with the cursor at the end.
+    pub fn rename(id: ProjectId, current: &str) -> Self {
+        Self {
+            kind: PromptKind::Rename(id),
+            input: TextInput::with_text(current.to_string()),
+            errors: Vec::new(),
+        }
+    }
+}
+
+/// The open Quick prompt input: the session it is for, and the text not yet sent (data-model.md
+/// §3). Its `Debug` output never shows the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickPrompt {
+    /// The session that was selected when the input opened. It never changes.
+    pub target: SessionId,
+    /// The session's name when the input opened, for the title and the messages.
+    pub name: String,
+    pub editor: PromptEditor,
+    /// In-input messages; the next key that changes the text or the cursor clears them.
+    pub errors: Vec<String>,
+}
+
+impl QuickPrompt {
+    fn new(target: SessionId, name: String) -> Self {
+        Self {
+            target,
+            name,
+            editor: PromptEditor::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// Applies a key to the text. A key that changes nothing keeps the messages; one that
+    /// would pass the limit leaves the text as it was and shows the limit message.
+    fn edit(&mut self, key: KeyEvent) {
+        let before = (!self.errors.is_empty()).then(|| self.editor.clone());
+        match self.editor.apply_key(key) {
+            Ok(()) => {
+                if before.is_some_and(|before| before != self.editor) {
+                    self.errors.clear();
+                }
+            }
+            Err(TooLong) => self.errors = vec![prompt_limit_line()],
+        }
+    }
+
+    /// Inserts pasted text at the cursor, or refuses it whole with the limit message.
+    fn paste(&mut self, text: &str) {
+        match self.editor.insert_str(text) {
+            Ok(()) => self.errors.clear(),
+            Err(TooLong) => self.errors = vec![prompt_limit_line()],
+        }
+    }
+}
+
+/// What the keyboard is doing right now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// Moving through the project list.
+    #[default]
+    Browse,
+    /// Typing into a text input.
+    Input(Prompt),
+    /// Waiting for `y` to remove the project; any other key cancels.
+    ConfirmRemove(ProjectId),
+    /// The new-session form is open.
+    NewSession(SessionForm),
+    /// Typing a prompt for the agent of a session.
+    QuickPrompt(QuickPrompt),
+    /// Waiting for `y` to stop the agent of the session; any other key cancels.
+    ConfirmStop(SessionId),
+    /// Waiting for the answer to the delete question of this decision; any key that is not one of
+    /// its answers cancels.
+    ConfirmDelete(DeleteDecision),
+    /// A workspace could not be created: `n` asks for another name, `p` runs in the project
+    /// directory, any other key cancels.
+    CreateFailed(CreateFailure),
+}
+
+/// What Delete asks about one session, from what its workspace holds (data-model.md "Delete
+/// decision"). Transient: never saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteDecision {
+    /// No workspace, or one already removed: the 003 question, no git.
+    Plain { id: SessionId },
+    /// The workspace holds nothing that exists nowhere else (both counts 0).
+    Clean { id: SessionId },
+    /// The workspace holds changed files or commits that exist nowhere else.
+    Dirty {
+        id: SessionId,
+        changed: u64,
+        unmerged: u64,
+    },
+    /// The workspace could not be checked; `detail` is the verbatim text.
+    Unverified { id: SessionId, detail: String },
+}
+
+impl DeleteDecision {
+    pub fn id(&self) -> SessionId {
+        match self {
+            Self::Plain { id }
+            | Self::Clean { id }
+            | Self::Dirty { id, .. }
+            | Self::Unverified { id, .. } => *id,
+        }
+    }
+
+    /// The decision for what `inspection` found; `FolderGone` counts only its commits.
+    fn from_inspection(id: SessionId, inspection: Inspection) -> Self {
+        match inspection {
+            Inspection::Present {
+                changed, unmerged, ..
+            } => Self::counted(id, changed, unmerged),
+            Inspection::FolderGone { unmerged, .. } => Self::counted(id, 0, unmerged),
+            Inspection::Unverified { detail } => Self::Unverified { id, detail },
+        }
+    }
+
+    fn counted(id: SessionId, changed: u64, unmerged: u64) -> Self {
+        if changed == 0 && unmerged == 0 {
+            Self::Clean { id }
+        } else {
+            Self::Dirty {
+                id,
+                changed,
+                unmerged,
+            }
+        }
+    }
+
+    /// What a key answers: `y` for a plain or clean question, `k` and `d` for a dirty one, `k`
+    /// for an unverified one. No modifier acts; every other key cancels.
+    fn intent_for(&self, key: &KeyEvent) -> Option<DeleteIntent> {
+        if !key.modifiers.is_empty() {
+            return None;
+        }
+        let KeyCode::Char(pressed) = key.code else {
+            return None;
+        };
+        let (choice, told_changed, told_unmerged) = match (self, pressed) {
+            (Self::Plain { .. } | Self::Clean { .. }, 'y') => (DeleteChoice::Delete, 0, 0),
+            (
+                Self::Dirty {
+                    changed, unmerged, ..
+                },
+                'd',
+            ) => (DeleteChoice::DeleteEverything, *changed, *unmerged),
+            (
+                Self::Dirty {
+                    changed, unmerged, ..
+                },
+                'k',
+            ) => (DeleteChoice::Keep, *changed, *unmerged),
+            (Self::Unverified { .. }, 'k') => (DeleteChoice::Keep, 0, 0),
+            _ => return None,
+        };
+        Some(DeleteIntent {
+            choice,
+            told_changed,
+            told_unmerged,
+        })
+    }
+
+    /// Whether a new check found more to lose than the user was told, or could not check at all
+    /// (FR-018).
+    fn exceeds(&self, told: &DeleteIntent) -> bool {
+        match self {
+            Self::Plain { .. } | Self::Clean { .. } => false,
+            Self::Dirty {
+                changed, unmerged, ..
+            } => *changed > told.told_changed || *unmerged > told.told_unmerged,
+            Self::Unverified { .. } => true,
+        }
+    }
+}
+
+/// What the user chose in a delete decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteChoice {
+    /// `y`: remove the workspace and branch only when git agrees nothing is lost.
+    Delete,
+    /// `d`: remove them even though work is lost.
+    DeleteEverything,
+    /// `k`: remove the session only; the workspace and branch stay.
+    Keep,
+}
+
+/// A delete choice waiting for the agent to end, with the counts the user was shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteIntent {
+    pub choice: DeleteChoice,
+    pub told_changed: u64,
+    pub told_unmerged: u64,
+}
+
+/// Work the run loop does for the screen, because only it owns the terminal (research S-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Give the whole terminal to the agent of this session until the user detaches.
+    Attach(SessionId),
+}
+
+/// A row of the list: a project header or one of its sessions. Selection is by id, so it survives
+/// insertions and removals (research S-16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selected {
+    Project(ProjectId),
+    Session(SessionId),
+}
+
+/// Main screen state: plain values only, so it stays comparable. Collaborators are in [`Services`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct App {
+    pub notices: Vec<Notice>,
+    pub bindings: KeyBindings,
+    pub should_quit: bool,
+    pub projects: ProjectList,
+    /// The recorded sessions; loaded from saved state and written with every change.
+    pub sessions: SessionList,
+    /// The selected row; `None` with no projects. Not persisted.
+    pub selected: Option<Selected>,
+    /// Index into [`App::visible_rows`] of the first row shown (research P-13, S-16).
+    pub offset: usize,
+    pub mode: Mode,
+    /// The stops in progress, by session (research S-11). Dropped, never finished, on quit.
+    pub stopping: BTreeMap<SessionId, Stopping>,
+    /// When the next liveness query is due, on the timer's clock; `None` until one is scheduled.
+    pub next_poll: Option<Duration>,
+    /// What the run loop must do next; taken by the loop.
+    pub effect: Option<Effect>,
+    /// Isolated sessions created in this run that no listing has shown alive yet (research W-12).
+    /// Only these can be removed automatically; never saved, so a restart removes nothing.
+    pub unobserved: BTreeSet<SessionId>,
+    /// The delete choices waiting for their agent to end, by session. Dropped, never finished, on
+    /// quit.
+    pub pending_delete: BTreeMap<SessionId, DeleteIntent>,
+    /// What the tracker keeps of each live session's screen (research L-03, L-04); never saved.
+    pub observations: BTreeMap<SessionId, Observation>,
+    /// The wall second of the previous observation tick: a long gap since it means the machine
+    /// slept, and no verdict seen before it still counts (FR-009).
+    pub last_tick_wall: Option<u64>,
+    /// The saved settings, carried unchanged by every write of saved state.
+    pub settings: Settings,
+    /// What the attention bell remembers between ticks; never saved.
+    pub bell: BellState,
+    /// The sessions whose held prompt already got its one failure notice (FR-013). A session
+    /// leaves when its prompt is delivered or discarded; never saved.
+    pub held_failures: BTreeSet<SessionId>,
+}
+
+/// The collaborators the main screen acts through, injected so tests can fake each of them
+/// (research P-12).
+#[derive(Debug)]
+pub struct Services {
+    /// Where every change of the project list is written.
+    pub sink: Box<dyn StateSink>,
+    /// Read-only directory checks of the add input.
+    pub dirs: Box<dyn DirProbe>,
+    pub paths: PathContext,
+    /// Names the state file and directory in messages.
+    pub location: StateLocation,
+    /// The private session host: the only way to list, start, remove, and attach agents.
+    pub host: Box<dyn SessionGateway>,
+    /// Hang-up and kill of an agent's process group.
+    pub signals: Box<dyn GroupSignals>,
+    /// Looks the session tools up on `PATH` on every call.
+    pub tools: ToolLookup,
+    /// The git gateway of isolated workspaces: the only way to create, inspect, and remove them.
+    pub workspaces: Box<dyn WorkspaceGateway>,
+    /// Monotonic time of polls and stop deadlines.
+    pub timer: Box<dyn PollTimer>,
+    /// The time `created_at` is taken from.
+    pub clock: Box<dyn Clock>,
+    pub timing: SessionTiming,
+    /// The most sessions that may be non-Exited at once.
+    pub limit: usize,
+    /// The names of the environment variables an agent receives (`LaunchEnv.agent_env`, names only).
+    pub agent_env_names: Vec<OsString>,
+    /// Columns and rows of the terminal, for the size an agent starts with.
+    pub terminal_size: fn() -> (u16, u16),
+    /// The adapter that reads the screen of a session's tool: the only way a screen is classified.
+    pub adapter: fn(ToolId) -> &'static dyn AgentTool,
+    /// The attention bell: the only way a bell reaches the terminal.
+    pub bell: Box<dyn BellOutput>,
+}
+
+/// What [`App::commit`] did with a change.
+#[derive(Debug)]
+pub enum CommitOutcome {
+    /// Saved and applied.
+    Applied,
+    /// Applied because the new file is in place, but the save could not be confirmed on disk; the
+    /// notice says so and the caller raises it.
+    AppliedUnconfirmed(Notice),
+    /// Not saved, so not applied.
+    NotApplied(SaveError),
+}
+
+/// A displayed status change of one session in one tick, as the attention bell sees it.
+#[derive(Clone, Copy)]
+struct Transition {
+    id: SessionId,
+    from: SessionStatus,
+    to: SessionStatus,
+    /// Whether the session's baseline was decided before this change (FR-012).
+    decided: bool,
+}
+
+/// What one observation found: the displayed statuses that changed, with the wall second each
+/// began, and every such change as a [`Transition`], for the attention bell.
+#[derive(Default)]
+struct TickChanges {
+    displayed: Vec<(SessionId, SessionStatus, u64)>,
+    transitions: Vec<Transition>,
+}
+
+/// A held prompt that is due for delivery in this tick.
+struct DuePrompt {
+    id: SessionId,
+    name: String,
+    handle: Handle,
+    prompt: PromptText,
+}
+
+impl App {
+    pub fn new(notices: Vec<Notice>) -> Self {
+        Self {
+            notices,
+            ..Self::default()
+        }
+    }
+
+    /// The main screen over a loaded project list: the first project is selected, if any.
+    pub fn with_projects(notices: Vec<Notice>, projects: ProjectList) -> Self {
+        let selected = projects
+            .projects
+            .first()
+            .map(|project| Selected::Project(project.id));
+        Self {
+            notices,
+            projects,
+            selected,
+            ..Self::default()
+        }
+    }
+
+    /// Writes `next` to saved state and shows it only if the write committed (FR-017, P-11): a
+    /// failure before the rename leaves the list as it was; one after it applies the list, since
+    /// the file on disk already holds it.
+    pub fn commit(&mut self, services: &mut Services, next: ProjectList) -> CommitOutcome {
+        match services
+            .sink
+            .save(&SavedState::from((&next, &self.sessions, &self.settings)))
+        {
+            Ok(()) => {
+                self.projects = next;
+                CommitOutcome::Applied
+            }
+            Err(error) if error.committed => {
+                self.projects = next;
+                CommitOutcome::AppliedUnconfirmed(Notice::save_unconfirmed(
+                    &services.location,
+                    &error.source,
+                ))
+            }
+            Err(error) => CommitOutcome::NotApplied(error),
+        }
+    }
+
+    /// [`App::commit`] for the session list: writes `next` and shows it only if the write
+    /// committed (Q-10). A failure before the rename leaves the sessions as they were.
+    fn commit_sessions(&mut self, services: &mut Services, next: SessionList) -> CommitOutcome {
+        match services
+            .sink
+            .save(&SavedState::from((&self.projects, &next, &self.settings)))
+        {
+            Ok(()) => {
+                self.sessions = next;
+                CommitOutcome::Applied
+            }
+            Err(error) if error.committed => {
+                self.sessions = next;
+                CommitOutcome::AppliedUnconfirmed(Notice::save_unconfirmed(
+                    &services.location,
+                    &error.source,
+                ))
+            }
+            Err(error) => CommitOutcome::NotApplied(error),
+        }
+    }
+
+    /// Whether anything can change by itself: a session that is not Exited, or a stop in progress.
+    fn has_live_work(&self) -> bool {
+        !self.stopping.is_empty()
+            || self
+                .sessions
+                .sessions
+                .iter()
+                .any(|session| session.status.is_live())
+    }
+
+    /// How long the loop may wait for input from `now` on: until the next observation tick while
+    /// any session is not Exited or a stop runs (at once when none is scheduled yet), or until the
+    /// earliest stop deadline if that comes first; `None` (wait for input) when nothing can
+    /// change by itself (research S-12).
+    pub fn next_wake(&self, now: Duration) -> Option<Duration> {
+        if !self.has_live_work() {
+            return None;
+        }
+        let poll = self.next_poll.unwrap_or(now);
+        let due = self
+            .stopping
+            .values()
+            .map(|stopping| stopping.deadline)
+            .fold(poll, Duration::min);
+        Some(due.saturating_sub(now))
+    }
+
+    /// Runs what time has made due. The poll schedule follows the live work: it starts at `now`
+    /// plus one poll interval when work appears, moves on by one interval each time it comes
+    /// due, and is dropped when there is none. A due poll asks the host once which agents run
+    /// (research S-09, S-12).
+    pub fn tick(&mut self, now: Duration, services: &mut Services) {
+        if !self.has_live_work() {
+            self.next_poll = None;
+            self.last_tick_wall = None;
+            return;
+        }
+        let poll_due = matches!(self.next_poll, Some(due) if now >= due);
+        // A stop whose deadline has passed does not wait for the next poll to escalate.
+        let stop_due = self
+            .stopping
+            .values()
+            .any(|stopping| now >= stopping.deadline);
+        if self.next_poll.is_none() || poll_due || stop_due {
+            self.next_poll = Some(now + services.timing.poll);
+        }
+        if poll_due || stop_due {
+            self.poll_host(now, services);
+        }
+    }
+
+    /// One observation tick (research L-02): one liveness query, then one screen capture of every
+    /// live agent. Every stop in progress takes its next step, and every live session whose agent
+    /// ended becomes Exited. The statuses that changed, the Exited ones included, are written
+    /// once, with no notice (the user is in the list and sees the row change). A held prompt
+    /// whose session now shows Idle is delivered, save first (see [`App::apply_tick`]). An isolated
+    /// session that ended before any listing showed it alive and left its workspace untouched has
+    /// the workspace removed, in the same write (research W-12). A failed query changes no status
+    /// and raises the host-query notice; a stop counts the agent as still running (research
+    /// S-11).
+    fn poll_host(&mut self, now: Duration, services: &mut Services) {
+        let liveness = services.host.liveness();
+        let wall = wall_seconds(services);
+        let slept = crate::status::is_wall_gap(self.last_tick_wall, wall, services.timing.poll);
+        self.last_tick_wall = Some(wall);
+        if let Liveness::Unknown(failure) = &liveness {
+            self.raise_host_query(failure);
+        }
+        if slept || matches!(liveness, Liveness::Unknown(_)) {
+            self.forget_pending();
+        }
+        let candidates = self.first_observations(&liveness);
+        self.advance_stops(now, &liveness, services);
+        let ended = self.sessions.ended_by(&liveness);
+        let removed = self.remove_untouched_workspaces(&candidates, &ended, services);
+        let mut changes: Vec<_> = ended
+            .iter()
+            .map(|id| (*id, SessionStatus::Exited, wall))
+            .collect();
+        let seen = self.observe(&liveness, &ended, wall, services);
+        changes.extend(seen.displayed);
+        self.ring_bell(&seen.transitions, now, services);
+        self.apply_tick(&changes, &removed, &liveness, services);
+    }
+
+    /// The preview lines of session `id` for its displayed status: the question of a Waiting
+    /// session that has one, otherwise the tail of its screen (FR-015). `None` before the first
+    /// observation and for an Exited session.
+    pub fn preview_lines(&self, id: SessionId) -> Option<&[String]> {
+        let status = self.sessions.get(id)?.status;
+        if status == SessionStatus::Exited {
+            return None;
+        }
+        let observation = self.observations.get(&id)?;
+        observation.hash?;
+        Some(observation.preview.lines(status == SessionStatus::Waiting))
+    }
+
+    /// The bytes of preview text the tracker keeps: bounded per live session, whatever the agents
+    /// print (FR-023, SC-008).
+    pub fn retained_bytes(&self) -> usize {
+        self.observations
+            .values()
+            .map(|observation| observation.preview.retained_bytes())
+            .sum()
+    }
+
+    /// One decision of the attention bell for the tick's `transitions`, taken between the
+    /// observation and the write of the changes: at most one bell, rung here and never in a draw
+    /// (`contracts/bell.md`). The rows, counts, and saved state do not depend on it (FR-010).
+    fn ring_bell(&mut self, transitions: &[Transition], now: Duration, services: &mut Services) {
+        let candidates: Vec<Candidate> = transitions
+            .iter()
+            .map(|transition| Candidate {
+                id: transition.id,
+                qualifies: qualifies(transition.from, transition.to),
+                decided: transition.decided,
+                stopping: self.stopping.contains_key(&transition.id),
+            })
+            .collect();
+        let ring = self.bell.decide(
+            &candidates,
+            now,
+            self.settings.bell_enabled,
+            services.timing.coalesce,
+        );
+        if ring {
+            services.bell.ring();
+        }
+    }
+
+    /// Classifies the screen of every live session the listing shows alive, with one capture call
+    /// (research L-01, L-02), and returns the displayed statuses that changed with the wall
+    /// second they began, and the status each of them changed from. A screen equal to the last
+    /// one reuses its verdict (research L-03). An ended session loses its observation.
+    fn observe(
+        &mut self,
+        liveness: &Liveness,
+        ended: &[SessionId],
+        wall: u64,
+        services: &mut Services,
+    ) -> TickChanges {
+        self.observations.retain(|id, _| {
+            !ended.contains(id)
+                && self
+                    .sessions
+                    .get(*id)
+                    .is_some_and(|session| session.status.is_live())
+        });
+        let alive: Vec<(SessionId, ToolId, Handle)> = self
+            .sessions
+            .sessions
+            .iter()
+            .filter(|session| session.status.is_live())
+            .filter(|session| matches!(liveness.state_of(&session.handle), AgentState::Alive(_)))
+            .map(|session| (session.id, session.tool, session.handle.clone()))
+            .collect();
+        // A selection is claimed only for a screen seen in this tick.
+        for (id, observation) in &mut self.observations {
+            if !alive.iter().any(|(alive_id, ..)| alive_id == id) {
+                observation.selection = false;
+            }
+        }
+        if alive.is_empty() {
+            return TickChanges::default();
+        }
+        let handles: Vec<Handle> = alive.iter().map(|(_, _, handle)| handle.clone()).collect();
+        let mut screens = match services.host.screens(&handles) {
+            Screens::Captured(screens) => screens,
+            Screens::Failed(failure) => {
+                self.forget_pending();
+                for observation in self.observations.values_mut() {
+                    observation.selection = false;
+                }
+                // A stop in progress ends its agent on purpose, and the last agent's end takes
+                // the host server with it, so a capture that fails then is no news (FR-027).
+                if !alive.iter().any(|(id, ..)| self.stopping.contains_key(id)) {
+                    self.raise_screens_failed(&failure);
+                }
+                return TickChanges::default();
+            }
+        };
+        let mut seen = TickChanges::default();
+        for (id, tool, handle) in alive {
+            let Some(screen) = screens.remove(&handle) else {
+                if let Some(observation) = self.observations.get_mut(&id) {
+                    observation.forget_pending();
+                    observation.selection = false;
+                }
+                continue;
+            };
+            let Some(session) = self.sessions.get(id) else {
+                continue;
+            };
+            let observation = self.observations.entry(id).or_default();
+            observation.first_observed.get_or_insert(wall);
+            if observation.hash != Some(screen.hash) {
+                observation.hash = Some(screen.hash);
+                let adapter = (services.adapter)(tool);
+                observation.last = adapter.classify(&screen);
+                observation.selection = adapter.is_selection_dialog(&screen);
+                observation.preview =
+                    Preview::from_screen(&screen, observation.last.and_then(|last| last.question));
+            }
+            let observed = match observation.last {
+                None => Observed::NoDetection,
+                Some(Classification {
+                    verdict: Verdict::Detected(status),
+                    ..
+                }) => Observed::Detected(status),
+                Some(Classification {
+                    verdict: Verdict::Undecidable,
+                    ..
+                }) => Observed::Undecidable,
+            };
+            let from = session.status;
+            let displayed = Displayed {
+                status: from,
+                low_confidence: observation.low_confidence,
+            };
+            let next = crate::status::step(displayed, observation.pending, observed, wall);
+            // Read before `advance`: the change that decides the baseline is checked against the
+            // baseline as it was.
+            let decided = observation.decided;
+            observation.advance(next);
+            if let Some(change) = next.change {
+                observation.low_confidence = change.shown.low_confidence;
+                if let Some(since) = change.since {
+                    seen.displayed.push((id, change.shown.status, since));
+                    seen.transitions.push(Transition {
+                        id,
+                        from,
+                        to: change.shown.status,
+                        decided,
+                    });
+                }
+            }
+        }
+        seen
+    }
+
+    /// Settles `unobserved` against one listing: a session shown alive, a session that is being
+    /// stopped (the user saw it run), and a session no longer Working are not unobserved any
+    /// more. What is left and is shown ended is the set whose workspace may be removed; one the
+    /// listing could not speak for stays in `unobserved` for the next listing.
+    fn first_observations(&mut self, liveness: &Liveness) -> Vec<SessionId> {
+        let mut ended = Vec::new();
+        for id in self.unobserved.clone() {
+            let state = self.sessions.get(id).and_then(|session| {
+                (session.status.is_live() && !self.stopping.contains_key(&id))
+                    .then(|| liveness.state_of(&session.handle))
+            });
+            match state {
+                Some(AgentState::Unknown) => {}
+                Some(AgentState::Ended) => {
+                    self.unobserved.remove(&id);
+                    ended.push(id);
+                }
+                Some(AgentState::Alive(_)) | None => {
+                    self.unobserved.remove(&id);
+                }
+            }
+        }
+        ended
+    }
+
+    /// FR-012: of `candidates` (isolated sessions whose agent ended before it was seen running),
+    /// the ones in `ended` whose workspace is untouched lose it: worktree, then branch, without
+    /// `--force`. Returns the sessions whose workspace was removed completely; a step that failed
+    /// raises M-W-AUTO-REMAINS and the session keeps its branch on its row.
+    fn remove_untouched_workspaces(
+        &mut self,
+        candidates: &[SessionId],
+        ended: &[SessionId],
+        services: &mut Services,
+    ) -> Vec<SessionId> {
+        let mut removed = Vec::new();
+        for id in candidates.iter().filter(|id| ended.contains(id)) {
+            let Some(session) = self.sessions.get(*id) else {
+                continue;
+            };
+            let Some(workspace) = session.workspace.as_ref().filter(|w| !w.removed) else {
+                continue;
+            };
+            let Some(project) = self.project_path_of(session) else {
+                continue;
+            };
+            let inspection = services.workspaces.inspect(&project, workspace);
+            if !inspection.is_untouched(&workspace.base) {
+                continue;
+            }
+            let report = services.workspaces.remove(&project, workspace, false);
+            if report.remaining.is_empty() {
+                removed.push(*id);
+            } else {
+                self.notices
+                    .push(Notice::workspace_auto_remains(&session.name, &report));
+            }
+        }
+        removed
+    }
+
+    /// Takes the next step of every stop in progress (research S-11). An ended agent finishes its
+    /// stop here and is shown as Exited by the caller; the kill goes out when the grace is over;
+    /// a kill that did not end the agent in time, or could not be sent, drops the stop and says so.
+    fn advance_stops(&mut self, now: Duration, liveness: &Liveness, services: &mut Services) {
+        let stops: Vec<Stopping> = self.stopping.values().copied().collect();
+        for stopping in stops {
+            let Some(session) = self.sessions.get(stopping.id) else {
+                self.stopping.remove(&stopping.id);
+                self.pending_delete.remove(&stopping.id);
+                continue;
+            };
+            let name = session.name.clone();
+            match step(now, liveness.state_of(&session.handle), &stopping) {
+                StopStep::Wait => {}
+                StopStep::Ended => {
+                    self.stopping.remove(&stopping.id);
+                    if stopping.then == StopThen::Delete {
+                        self.finish_delete(stopping.id, liveness, services);
+                    }
+                }
+                StopStep::SendKill => {
+                    match send_signal(services.signals.as_ref(), stopping.pid, true) {
+                        // `Gone` is the group having ended already: the next listing confirms it.
+                        Ok(_) => {
+                            self.stopping
+                                .insert(stopping.id, stopping.forced(now, &services.timing));
+                        }
+                        Err(error) => {
+                            self.stopping.remove(&stopping.id);
+                            self.pending_delete.remove(&stopping.id);
+                            self.notices
+                                .push(Notice::kill_failed(&name, Some(&error.to_string())));
+                        }
+                    }
+                }
+                StopStep::Failed => {
+                    self.stopping.remove(&stopping.id);
+                    self.pending_delete.remove(&stopping.id);
+                    self.notices.push(Notice::kill_failed(&name, None));
+                }
+            }
+        }
+    }
+
+    /// Applies one terminal event. The caller redraws after every event, so a resize needs no
+    /// work here. Only key presses act, and a paste goes into an open input; mouse and focus
+    /// events are ignored.
+    pub fn handle_event(&mut self, event: &Event, services: &mut Services) {
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key, services),
+            Event::Paste(text) => match &mut self.mode {
+                Mode::Input(prompt) => prompt.input.insert_str(text),
+                Mode::NewSession(form) => {
+                    if form.paste(text).is_err() {
+                        form.errors = vec![prompt_limit_line()];
+                    }
+                }
+                Mode::QuickPrompt(quick) => quick.paste(text),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// One key press. `Ctrl+C` quits from every mode; any other press first removes the notices
+    /// that go on the next key, then acts.
+    fn handle_key(&mut self, key: &KeyEvent, services: &mut Services) {
+        if is_force_quit(key) {
+            self.quit();
+            return;
+        }
+        match &self.mode {
+            Mode::Browse => {
+                let action = self.bindings.action_for(key);
+                if action == Some(Action::Quit) {
+                    self.quit();
+                    return;
+                }
+                self.dismiss_notices();
+                match action {
+                    Some(Action::AddProject) => self.mode = Mode::Input(Prompt::add_path()),
+                    Some(Action::NewSession) => self.open_new_session(services),
+                    Some(Action::QuickPrompt) => self.open_quick_prompt(services),
+                    Some(Action::Attach) => self.request_attach(),
+                    Some(Action::Stop) => self.request_stop(),
+                    Some(Action::Rename) => self.open_rename(),
+                    Some(Action::Remove) => self.request_delete_or_remove(services),
+                    Some(Action::SelectUp) => self.select_previous(),
+                    Some(Action::SelectDown) => self.select_next(),
+                    Some(Action::Fold) => self.toggle_fold(services),
+                    Some(Action::NextWaiting) => self.select_next_waiting(services),
+                    _ => {}
+                }
+            }
+            Mode::Input(_) => {
+                self.dismiss_notices();
+                self.handle_input_key(key, services);
+            }
+            Mode::NewSession(_) => {
+                self.dismiss_notices();
+                self.handle_form_key(key, services);
+            }
+            Mode::QuickPrompt(_) => {
+                self.dismiss_notices();
+                self.handle_quick_prompt_key(key, services);
+            }
+            Mode::ConfirmRemove(id) => {
+                let id = *id;
+                self.dismiss_notices();
+                if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
+                    self.remove_confirmed(id, services);
+                } else {
+                    self.mode = Mode::Browse;
+                }
+            }
+            Mode::ConfirmStop(id) => {
+                let id = *id;
+                self.dismiss_notices();
+                if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
+                    self.stop_confirmed(id, services);
+                } else {
+                    self.mode = Mode::Browse;
+                }
+            }
+            Mode::ConfirmDelete(decision) => {
+                let decision = decision.clone();
+                self.dismiss_notices();
+                match decision.intent_for(key) {
+                    Some(intent) => self.delete_confirmed(decision.id(), intent, services),
+                    None => self.mode = Mode::Browse,
+                }
+            }
+            Mode::CreateFailed(failure) => {
+                let failure = failure.clone();
+                self.dismiss_notices();
+                match key.code {
+                    KeyCode::Char('n') if key.modifiers.is_empty() => {
+                        self.reopen_form(failure.form, services);
+                    }
+                    KeyCode::Char('p') if key.modifiers.is_empty() => {
+                        self.run_in_project_dir(failure.form, services);
+                    }
+                    _ => self.mode = Mode::Browse,
+                }
+            }
+        }
+    }
+
+    /// Quit leaves every agent as it is. A stop in progress is abandoned: the hang-up already sent
+    /// is not undone, and nothing more is sent or written (research S-11).
+    fn quit(&mut self) {
+        self.stopping.clear();
+        self.pending_delete.clear();
+        self.should_quit = true;
+    }
+
+    /// The rows of the list, top to bottom: each project header, then, when the project is
+    /// unfolded, its sessions in creation order.
+    pub fn visible_rows(&self) -> Vec<Selected> {
+        let mut rows = Vec::new();
+        for project in &self.projects.projects {
+            rows.push(Selected::Project(project.id));
+            if !project.folded {
+                rows.extend(
+                    self.sessions
+                        .in_project(project.id)
+                        .map(|session| Selected::Session(session.id)),
+                );
+            }
+        }
+        rows
+    }
+
+    /// The project of the selected row: the project itself, or the one a session belongs to.
+    pub fn selected_project(&self) -> Option<&Project> {
+        let id = match self.selected? {
+            Selected::Project(id) => id,
+            Selected::Session(id) => self.sessions.get(id)?.project,
+        };
+        self.projects
+            .index_of(id)
+            .map(|index| &self.projects.projects[index])
+    }
+
+    /// The selected project, only when the selected row is its header.
+    fn selected_header(&self) -> Option<&Project> {
+        match self.selected? {
+            Selected::Project(id) => self
+                .projects
+                .index_of(id)
+                .map(|index| &self.projects.projects[index]),
+            Selected::Session(_) => None,
+        }
+    }
+
+    /// Moves the selection up one row; the first stays selected (no wrap). A selection that is no
+    /// row any more (nothing is selected, or its row is gone) goes to the first row.
+    fn select_previous(&mut self) {
+        self.select_by(|index, _| index.saturating_sub(1));
+    }
+
+    /// Moves the selection down one row; the last stays selected (no wrap).
+    fn select_next(&mut self) {
+        self.select_by(|index, last| (index + 1).min(last));
+    }
+
+    fn select_by(&mut self, target: impl Fn(usize, usize) -> usize) {
+        let rows = self.visible_rows();
+        let Some(last) = rows.len().checked_sub(1) else {
+            return;
+        };
+        let current = self
+            .selected
+            .and_then(|selected| rows.iter().position(|row| *row == selected));
+        self.selected = Some(rows[current.map_or(0, |index| target(index, last))]);
+    }
+
+    /// Every session in list order whatever the folding: the sessions of each project, projects
+    /// in their order (research L-14).
+    pub fn list_order(&self) -> Vec<SessionId> {
+        self.projects
+            .projects
+            .iter()
+            .flat_map(|project| self.sessions.in_project(project.id))
+            .map(|session| session.id)
+            .collect()
+    }
+
+    /// `w` (FR-018): selects the next Waiting session after the selection, wrapping once. A
+    /// header starts before the first session of its project and nothing selected starts at the
+    /// top. The project of the session it finds is unfolded and saved like `f` does. When the
+    /// selected session is the only one waiting nothing changes; when none is, a notice says so.
+    fn select_next_waiting(&mut self, services: &mut Services) {
+        let order = self.list_order();
+        let start = match self.selected {
+            None => 0,
+            Some(Selected::Session(id)) => order
+                .iter()
+                .position(|candidate| *candidate == id)
+                .map_or(0, |index| index + 1),
+            Some(Selected::Project(id)) => order
+                .iter()
+                .position(|candidate| {
+                    self.sessions
+                        .get(*candidate)
+                        .is_some_and(|session| session.project == id)
+                })
+                .unwrap_or_else(|| self.sessions_before(id)),
+        };
+        let waiting = (0..order.len())
+            .map(|step| order[(start + step) % order.len()])
+            .find(|id| {
+                self.sessions
+                    .get(*id)
+                    .is_some_and(|session| session.status == SessionStatus::Waiting)
+            });
+        let Some(id) = waiting else {
+            self.notices.push(Notice::none_waiting());
+            return;
+        };
+        if self.selected == Some(Selected::Session(id)) {
+            return;
+        }
+        let Some(project) = self.sessions.get(id).map(|session| session.project) else {
+            return;
+        };
+        let folded = self
+            .projects
+            .index_of(project)
+            .is_some_and(|index| self.projects.projects[index].folded);
+        if folded {
+            let next = self.projects.with_toggled_fold(project);
+            match self.commit(services, next) {
+                CommitOutcome::Applied => {}
+                CommitOutcome::AppliedUnconfirmed(notice) => self.notices.push(notice),
+                CommitOutcome::NotApplied(error) => {
+                    self.notices
+                        .push(Notice::save_failed(&services.location, &error.source));
+                    return;
+                }
+            }
+        }
+        // The next draw scrolls the row into view.
+        self.selected = Some(Selected::Session(id));
+    }
+
+    /// How many sessions belong to projects listed before project `id`: where the sessions of a
+    /// project without any would start in [`App::list_order`].
+    fn sessions_before(&self, id: ProjectId) -> usize {
+        self.projects
+            .projects
+            .iter()
+            .take_while(|project| project.id != id)
+            .map(|project| self.sessions.in_project(project.id).count())
+            .sum()
+    }
+
+    /// Folds or unfolds the project of the selected row and saves the list. On a session row the
+    /// project is folded and its header is selected. A failed save leaves the list as it was and
+    /// says so in a notice.
+    fn toggle_fold(&mut self, services: &mut Services) {
+        let Some(project) = self.selected_project() else {
+            return;
+        };
+        let (id, from_session) = (project.id, self.selected_header().is_none());
+        let next = self.projects.with_toggled_fold(id);
+        match self.commit(services, next) {
+            CommitOutcome::Applied => {}
+            CommitOutcome::AppliedUnconfirmed(notice) => self.notices.push(notice),
+            CommitOutcome::NotApplied(error) => {
+                self.notices
+                    .push(Notice::save_failed(&services.location, &error.source));
+                return;
+            }
+        }
+        if from_session {
+            self.selected = Some(Selected::Project(id));
+        }
+    }
+
+    /// Opens the rename input for the selected project, holding its current name. A session row
+    /// does nothing.
+    fn open_rename(&mut self) {
+        if let Some(project) = self.selected_header() {
+            self.mode = Mode::Input(Prompt::rename(project.id, &project.name));
+        }
+    }
+
+    /// `X` on a project header: asks for confirmation when the project has no sessions, and says
+    /// why not otherwise.
+    fn request_remove(&mut self) {
+        if self.refuse_if_stopping() {
+            return;
+        }
+        let Some(project) = self.selected_header() else {
+            return;
+        };
+        let sessions = self.sessions.total_in(project.id) as u64;
+        if sessions == 0 {
+            self.mode = Mode::ConfirmRemove(project.id);
+        } else {
+            self.notices.push(Notice::remove_refused(project, sessions));
+        }
+    }
+
+    /// `y` in the confirmation: counts are read again, because sessions may have appeared since
+    /// `X` (P-10). Then the list without the project is saved. The key leaves the confirmation
+    /// either way.
+    fn remove_confirmed(&mut self, id: ProjectId, services: &mut Services) {
+        self.mode = Mode::Browse;
+        let Some(index) = self.projects.index_of(id) else {
+            return;
+        };
+        let sessions = self.sessions.total_in(id) as u64;
+        if sessions > 0 {
+            let notice = Notice::remove_refused(&self.projects.projects[index], sessions);
+            self.notices.push(notice);
+            return;
+        }
+        let next = self.projects.without(id);
+        match self.commit(services, next) {
+            CommitOutcome::Applied => self.select_after_removal(index),
+            CommitOutcome::AppliedUnconfirmed(notice) => {
+                self.select_after_removal(index);
+                self.notices.push(notice);
+            }
+            CommitOutcome::NotApplied(error) => self
+                .notices
+                .push(Notice::save_failed(&services.location, &error.source)),
+        }
+    }
+
+    /// Selects what took the place of the removed project at `index`, else the one before it.
+    fn select_after_removal(&mut self, index: usize) {
+        let projects = &self.projects.projects;
+        self.selected = projects
+            .get(index)
+            .or_else(|| index.checked_sub(1).and_then(|before| projects.get(before)))
+            .map(|project| Selected::Project(project.id));
+    }
+
+    fn dismiss_notices(&mut self) {
+        self.notices
+            .retain(|notice| notice.dismiss != Dismiss::OnNextNonQuitKey);
+    }
+
+    /// A key press while a text input is open.
+    fn handle_input_key(&mut self, key: &KeyEvent, services: &mut Services) {
+        let Mode::Input(prompt) = &mut self.mode else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Browse,
+            KeyCode::Enter => self.confirm_input(services),
+            KeyCode::Backspace => prompt.input.backspace(),
+            KeyCode::Left => prompt.input.left(),
+            KeyCode::Right => prompt.input.right(),
+            // Printable text only: Ctrl and Alt chords do nothing.
+            KeyCode::Char(c) if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
+                prompt.input.insert_char(c);
+            }
+            _ => {}
+        }
+    }
+
+    /// Enter in the open input.
+    fn confirm_input(&mut self, services: &mut Services) {
+        let Mode::Input(prompt) = &self.mode else {
+            return;
+        };
+        match prompt.kind {
+            PromptKind::AddPath => {
+                let text = prompt.input.text.clone();
+                self.confirm_add(&text, services);
+            }
+            PromptKind::Rename(id) => {
+                let text = prompt.input.text.clone();
+                self.confirm_rename(id, &text, services);
+            }
+        }
+    }
+
+    /// Renames project `id` to the name typed into the rename input, or says in the input why
+    /// not. A name that is the same after trimming closes the input and writes nothing.
+    fn confirm_rename(&mut self, id: ProjectId, text: &str, services: &mut Services) {
+        let Some(current) = self
+            .projects
+            .index_of(id)
+            .map(|index| self.projects.projects[index].name.clone())
+        else {
+            self.mode = Mode::Browse;
+            return;
+        };
+        let name = match validate_name(text) {
+            Ok(name) => name,
+            Err(error) => {
+                self.show_input_errors(name_error_lines(error, &current));
+                return;
+            }
+        };
+        if name == current {
+            self.mode = Mode::Browse;
+            return;
+        }
+        let next = self.projects.with_renamed(id, &name);
+        match self.commit(services, next) {
+            CommitOutcome::Applied => self.mode = Mode::Browse,
+            CommitOutcome::AppliedUnconfirmed(notice) => {
+                self.mode = Mode::Browse;
+                self.notices.push(notice);
+            }
+            CommitOutcome::NotApplied(error) => {
+                self.show_input_errors(save_failed_lines(&services.location, &error.source));
+            }
+        }
+    }
+
+    /// Registers the directory typed into the add input, or says in the input why not.
+    fn confirm_add(&mut self, text: &str, services: &mut Services) {
+        let valid = match interpret_path(text, &services.paths, services.dirs.as_ref()) {
+            Ok(valid) => valid,
+            Err(error) => {
+                self.show_input_errors(error.lines());
+                return;
+            }
+        };
+        let next = match self.projects.with_added(&valid.canonical, valid.repository) {
+            Ok(next) => next,
+            Err(Duplicate { index }) => {
+                self.mode = Mode::Browse;
+                self.selected = Some(Selected::Project(self.projects.projects[index].id));
+                self.notices
+                    .push(Notice::duplicate_project(&self.projects.projects[index]));
+                return;
+            }
+        };
+        let outcome = self.commit(services, next);
+        match outcome {
+            CommitOutcome::Applied => self.show_added(),
+            CommitOutcome::AppliedUnconfirmed(notice) => {
+                self.show_added();
+                self.notices.push(notice);
+            }
+            CommitOutcome::NotApplied(error) => {
+                self.show_input_errors(save_failed_lines(&services.location, &error.source));
+            }
+        }
+    }
+
+    /// Closes the input and selects the project that was just added at the bottom.
+    fn show_added(&mut self) {
+        self.mode = Mode::Browse;
+        self.selected = self
+            .projects
+            .projects
+            .last()
+            .map(|project| Selected::Project(project.id));
+    }
+
+    /// Replaces the inline error lines of the open input.
+    fn show_input_errors(&mut self, errors: Vec<String>) {
+        if let Mode::Input(prompt) = &mut self.mode {
+            prompt.errors = errors;
+        }
+    }
+
+    /// `n`: opens the form for the project of the selected row, or says why not: no tool is
+    /// installed (FR-002), or the limit is reached (FR-006). With no projects nothing happens.
+    fn open_new_session(&mut self, services: &Services) {
+        self.open_session_form(services, FormFocus::Name, false);
+    }
+
+    /// The form of `n` and of `p` on a header: the refusals in the order of
+    /// contracts/main-screen.md §1, then the form with the keys going to `focus`. With
+    /// `check_dir` the project directory is checked too, as `p` has no later chance to say so
+    /// before the user has typed a task.
+    fn open_session_form(&mut self, services: &Services, focus: FormFocus, check_dir: bool) {
+        let Some((project, path)) = self
+            .selected_project()
+            .map(|project| (project.id, PathBuf::from(&project.path)))
+        else {
+            return;
+        };
+        let tools = tool_choices(services);
+        if tools.is_empty() {
+            self.notices
+                .push(Notice::no_tool(&services.tools.commands()));
+            return;
+        }
+        let live = self.sessions.live_count();
+        if live >= services.limit {
+            self.notices
+                .push(Notice::session_limit(live, services.limit));
+            return;
+        }
+        if check_dir {
+            let lines = match services.dirs.metadata_is_dir(&path) {
+                Ok(true) => None,
+                Ok(false) => Some(no_dir_lines(&path.to_string_lossy(), None)),
+                Err(error) => Some(no_dir_lines(&path.to_string_lossy(), Some(&error))),
+            };
+            if let Some(lines) = lines {
+                self.notices.push(Notice::session(lines));
+                return;
+            }
+        }
+        let proposal = propose_name(
+            self.sessions
+                .in_project(project)
+                .map(|session| session.name.as_str()),
+        );
+        let shared = self.sessions.shares_project_dir(project);
+        let isolation = form_isolation(services, &path);
+        self.mode = Mode::NewSession(
+            SessionForm::new(project, tools, proposal, shared)
+                .with_isolation(isolation)
+                .with_focus(focus),
+        );
+    }
+
+    /// `p` on a project header: the new-session form with the focus on the initial prompt. On a
+    /// session row that is not Exited: opens the Quick prompt input for it, empty. With no
+    /// projects, nothing happens.
+    fn open_quick_prompt(&mut self, services: &Services) {
+        let Some(Selected::Session(id)) = self.selected else {
+            if matches!(self.selected, Some(Selected::Project(_))) {
+                self.open_session_form(services, FormFocus::Prompt, true);
+            }
+            return;
+        };
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        if !session.status.is_live() {
+            self.notices.push(Notice::session_exited(&session.name));
+            return;
+        }
+        if self.is_being_stopped(id) {
+            self.notices.push(Notice::session_stopping(&session.name));
+            return;
+        }
+        let quick = QuickPrompt::new(id, session.name.clone());
+        self.mode = Mode::QuickPrompt(quick);
+    }
+
+    /// Whether session `id` has a Stop or a Delete in progress.
+    fn is_being_stopped(&self, id: SessionId) -> bool {
+        self.stopping.contains_key(&id) || self.pending_delete.contains_key(&id)
+    }
+
+    /// A key press while the Quick prompt input is open: `Esc` drops the text, `Enter` sends it,
+    /// and everything else edits it. `Tab` and the other chords the editor ignores do nothing.
+    fn handle_quick_prompt_key(&mut self, key: &KeyEvent, services: &mut Services) {
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Browse,
+            KeyCode::Enter if key.modifiers.is_empty() => self.confirm_quick_prompt(services),
+            _ => {
+                if let Mode::QuickPrompt(quick) = &mut self.mode {
+                    quick.edit(*key);
+                }
+            }
+        }
+    }
+
+    /// Enter in the Quick prompt input (contracts/main-screen.md §4). An empty text closes the
+    /// input with nothing sent and no notice. A Starting session holds the text until its agent
+    /// is ready. A Working, Waiting, or Idle session is sent the text at once: on success the
+    /// input closes, the target is selected, and the notice says so; on failure the input stays
+    /// open with the text and the host's error.
+    fn confirm_quick_prompt(&mut self, services: &mut Services) {
+        let Mode::QuickPrompt(quick) = &self.mode else {
+            return;
+        };
+        let Some(prompt) = quick.editor.submission() else {
+            self.mode = Mode::Browse;
+            return;
+        };
+        let (target, name) = (quick.target, quick.name.clone());
+        if let Err(line) = self.check_prompt_target(target, &name, services) {
+            self.quick_prompt_errors(vec![line]);
+            return;
+        }
+        let Some(session) = self.sessions.get(target) else {
+            return;
+        };
+        if session.status == SessionStatus::Starting {
+            self.hold_quick_prompt(target, &name, prompt, services);
+            return;
+        }
+        match services.host.send_text(&session.handle, &prompt) {
+            Ok(()) => self.close_quick_prompt(target, Notice::prompt_sent(&name)),
+            Err(failure) => {
+                self.quick_prompt_errors(vec![prompt_send_failed_line(&name, &failure.detail)]);
+            }
+        }
+    }
+
+    /// Rows 2 to 4 of contracts/main-screen.md §4: the line that refuses the send, or `Ok` when
+    /// the target may be written to. The host is asked once and nothing is written (research
+    /// Q-12): an ended pane, no server, an Exited row, or a vanished session is "exited", and a
+    /// listing that failed is a host failure with the host's own text.
+    fn check_prompt_target(
+        &self,
+        target: SessionId,
+        name: &str,
+        services: &Services,
+    ) -> Result<(), String> {
+        if self.is_being_stopped(target) {
+            return Err(session_stopping_line(name));
+        }
+        let Some(session) = self.sessions.get(target) else {
+            return Err(prompt_exited_line(name));
+        };
+        if session.status == SessionStatus::Exited {
+            return Err(prompt_exited_line(name));
+        }
+        match services.host.liveness() {
+            Liveness::Unknown(failure) => Err(prompt_send_failed_line(name, &failure.detail)),
+            liveness => match liveness.state_of(&session.handle) {
+                AgentState::Alive(_) => Ok(()),
+                AgentState::Ended | AgentState::Unknown => Err(prompt_exited_line(name)),
+            },
+        }
+    }
+
+    /// Rows 5 and 6 of contracts/main-screen.md §4: a prompt for a Starting session becomes its
+    /// pending prompt, saved before it is announced (Q-10). A second one is refused, and a save
+    /// that did not commit holds nothing; both keep the input open with the text.
+    fn hold_quick_prompt(
+        &mut self,
+        target: SessionId,
+        name: &str,
+        prompt: PromptText,
+        services: &mut Services,
+    ) {
+        let already = self
+            .sessions
+            .get(target)
+            .is_some_and(|session| session.pending_prompt.is_some());
+        if already {
+            self.quick_prompt_errors(vec![prompt_already_held_line(name)]);
+            return;
+        }
+        let next = self.sessions.with_pending(target, Some(prompt));
+        match self.commit_sessions(services, next) {
+            CommitOutcome::Applied => {}
+            CommitOutcome::AppliedUnconfirmed(notice) => self.notices.push(notice),
+            CommitOutcome::NotApplied(error) => {
+                self.quick_prompt_errors(save_failed_lines(&services.location, &error.source));
+                return;
+            }
+        }
+        self.close_quick_prompt(target, Notice::prompt_held(name));
+    }
+
+    /// Closes the Quick prompt input after a send or a hold: the target is selected, the list has
+    /// the focus, and `notice` says what happened.
+    fn close_quick_prompt(&mut self, target: SessionId, notice: Notice) {
+        self.mode = Mode::Browse;
+        self.selected = Some(Selected::Session(target));
+        self.notices.push(notice);
+    }
+
+    /// Shows `lines` in the open Quick prompt input, which keeps its text.
+    fn quick_prompt_errors(&mut self, lines: Vec<String>) {
+        if let Mode::QuickPrompt(quick) = &mut self.mode {
+            quick.errors = lines;
+        }
+    }
+
+    /// A key press while the new-session form is open: `Esc` closes it and writes nothing,
+    /// `Enter` creates the session, everything else edits the form.
+    fn handle_form_key(&mut self, key: &KeyEvent, services: &mut Services) {
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Browse,
+            KeyCode::Enter => self.confirm_session(services),
+            _ => {
+                if let Mode::NewSession(form) = &mut self.mode {
+                    // The limit message goes at the next key, which may add it again.
+                    if form.errors == [prompt_limit_line()] {
+                        form.errors.clear();
+                    }
+                    if form.handle_key(key).is_err() {
+                        form.errors = vec![prompt_limit_line()];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Enter in the form (research S-03): the name is checked first, then the limit again, then
+    /// the agent is started. A failure keeps the form open with its text; a limit that was
+    /// reached in the meantime closes it and says so in a notice.
+    fn confirm_session(&mut self, services: &mut Services) {
+        let Mode::NewSession(form) = &self.mode else {
+            return;
+        };
+        let form = form.clone();
+        let Some(project) = self
+            .projects
+            .index_of(form.project)
+            .map(|index| self.projects.projects[index].clone())
+        else {
+            self.mode = Mode::Browse;
+            return;
+        };
+        let existing = self
+            .sessions
+            .in_project(project.id)
+            .map(|session| session.name.as_str());
+        let name = match validate_session_name(&form.name.text, existing) {
+            Ok(name) => name,
+            Err(error) => {
+                self.show_form_errors(vec![error.to_string()]);
+                return;
+            }
+        };
+        let live = self.sessions.live_count();
+        if live >= services.limit {
+            self.mode = Mode::Browse;
+            self.notices
+                .push(Notice::session_limit(live, services.limit));
+            return;
+        }
+        match self.start_session(&form, &project, &name, services) {
+            Ok(()) => {}
+            Err(StartError::Inline(lines)) => self.show_form_errors(lines),
+            Err(StartError::Workspace(error)) => {
+                self.mode = Mode::CreateFailed(CreateFailure::new(&form, &name, error));
+            }
+        }
+    }
+
+    /// `n` in the creation-failure dialog: the form again with the same tool, name, and switch
+    /// state, focus on the name, and the live check of the project run anew. Nothing is created.
+    fn reopen_form(&mut self, form: SessionForm, services: &Services) {
+        let Some(path) = self
+            .projects
+            .index_of(form.project)
+            .map(|index| PathBuf::from(&self.projects.projects[index].path))
+        else {
+            self.mode = Mode::Browse;
+            return;
+        };
+        let switch = form.isolated;
+        let mut form = form.with_isolation(form_isolation(services, &path));
+        form.isolated = switch && form.isolation_enabled();
+        form.focus = FormFocus::Name;
+        form.errors.clear();
+        form.shared_warning = self.sessions.shares_project_dir(form.project);
+        self.mode = Mode::NewSession(form);
+    }
+
+    /// `p` in the creation-failure dialog: the 003 creation in the project directory with the
+    /// same name and tool. A failure leaves the form open with the switch off and the 003 lines.
+    fn run_in_project_dir(&mut self, mut form: SessionForm, services: &mut Services) {
+        form.isolated = false;
+        form.errors.clear();
+        self.mode = Mode::NewSession(form);
+        self.confirm_session(services);
+    }
+
+    /// Steps 3 to 8 of S-03: the tool and the directory are checked, a workspace is made when the
+    /// switch is on, the host is asked for a free id, the agent is started, and the record is
+    /// saved. A failure after the workspace exists ends the agent again and rolls the workspace
+    /// back. `Err` carries the inline lines; the form stays open.
+    fn start_session(
+        &mut self,
+        form: &SessionForm,
+        project: &Project,
+        name: &str,
+        services: &mut Services,
+    ) -> Result<(), StartError> {
+        let tool = form.chosen_tool().ok_or_else(|| start_tool_lines(name))?;
+        let program = services
+            .tools
+            .installed()
+            .into_iter()
+            .find(|presence| ToolId::parse(presence.command) == Some(tool.id))
+            .and_then(|presence| presence.found)
+            .ok_or_else(|| start_tool_lines(name))?;
+        let dir = Path::new(&project.path);
+        match services.dirs.metadata_is_dir(dir) {
+            Ok(true) => {}
+            Ok(false) => return Err(no_dir_lines(&project.path, None).into()),
+            Err(error) => return Err(no_dir_lines(&project.path, Some(&error)).into()),
+        }
+        // The switch is only ever on while isolation was available when the form opened; the
+        // gateway checks again, so a project that stopped qualifying fails here (FR-002).
+        let made = if form.isolated {
+            let plan = CreatePlan {
+                project: PathBuf::from(&project.path),
+                name: name.to_string(),
+            };
+            let made = services
+                .workspaces
+                .create(&plan)
+                .map_err(StartError::Workspace)?;
+            Some(made)
+        } else {
+            None
+        };
+        let workspace = made.as_ref().map(|(workspace, _)| workspace);
+        match self.start_agent(form, program, project, name, workspace, services) {
+            Ok(()) => Ok(()),
+            Err(failure) => Err(StartError::Inline(match made {
+                None => failure.lines,
+                Some((workspace, ledger)) => {
+                    if failure.agent_may_run {
+                        // The agent may still be using the folder: leave it, and say so.
+                        let mut lines = failure.lines;
+                        if let Some(summary) = lines.first_mut() {
+                            summary.push_str(&format!(
+                                " Its isolated workspace {} was left in place.",
+                                workspace.path.display()
+                            ));
+                        }
+                        lines
+                    } else {
+                        let rollback = services.workspaces.rollback(&ledger);
+                        with_rollback_outcome(failure.lines, &rollback)
+                    }
+                }
+            })),
+        }
+    }
+
+    /// Steps 5 to 8 of S-03: the host is asked for a free id, the agent is started in the
+    /// workspace folder (or the project directory), and the record is saved, with the form's
+    /// initial prompt held when it has one. A save that did not commit ends the agent again.
+    fn start_agent(
+        &mut self,
+        form: &SessionForm,
+        program: PathBuf,
+        project: &Project,
+        name: &str,
+        workspace: Option<&Workspace>,
+        services: &mut Services,
+    ) -> Result<(), StartFailure> {
+        let tool = form
+            .chosen_tool()
+            .ok_or_else(|| StartFailure::ended(start_tool_lines(name)))?;
+        let pending_prompt = form.prompt.submission();
+        let id = match services.host.liveness() {
+            Liveness::Unknown(failure) => {
+                return Err(StartFailure::ended(start_query_lines(name, &failure)));
+            }
+            Liveness::NoServer => self.sessions.first_free_id(|_| false),
+            Liveness::Listing(panes) => self
+                .sessions
+                .first_free_id(|id| panes.contains_key(Handle::of(id).as_str())),
+        };
+        let handle = Handle::of(id);
+        let request = CreateRequest {
+            handle: handle.clone(),
+            program,
+            dir: workspace.map_or_else(|| PathBuf::from(&project.path), |w| w.path.clone()),
+            size: (services.terminal_size)(),
+            hint: hint_text(name, &project.name),
+            env_names: services.agent_env_names.clone(),
+        };
+        let created = services
+            .host
+            .create(&request)
+            .map_err(|failure| StartFailure::ended(start_host_lines(name, &failure)))?;
+        let created_at = wall_seconds(services);
+        let session = Session {
+            id,
+            project: project.id,
+            name: name.to_string(),
+            tool: tool.id,
+            isolated: workspace.is_some(),
+            workspace: workspace.cloned(),
+            handle: handle.clone(),
+            status: SessionStatus::Starting,
+            status_since: Some(created_at),
+            created_at,
+            // Held in the same save that adds the session: a failed save holds nothing (Q-12).
+            pending_prompt,
+        };
+        let sessions = self.sessions.with_added(session);
+        let projects = if project.folded {
+            self.projects.with_toggled_fold(project.id)
+        } else {
+            self.projects.clone()
+        };
+        match services
+            .sink
+            .save(&SavedState::from((&projects, &sessions, &self.settings)))
+        {
+            Ok(()) => {}
+            Err(error) if error.committed => self
+                .notices
+                .push(Notice::save_unconfirmed(&services.location, &error.source)),
+            Err(error) => {
+                // The record never existed, so the agent that was just started must not outlive
+                // it: end it, then drop its host entry.
+                return Err(match services.signals.kill(created.pid) {
+                    Ok(_) => {
+                        // A host entry that cannot be removed is dead and unrecorded: the next
+                        // creation skips its handle (S-02).
+                        let _ = services.host.remove(&handle);
+                        StartFailure::ended(start_save_lines(
+                            name,
+                            &services.location,
+                            &error.source,
+                        ))
+                    }
+                    Err(kill) => StartFailure {
+                        lines: rollback_lines(name, &services.location, &kill, &error.source),
+                        agent_may_run: true,
+                    },
+                });
+            }
+        }
+        self.projects = projects;
+        self.sessions = sessions;
+        if workspace.is_some() {
+            self.unobserved.insert(id);
+        }
+        self.selected = Some(Selected::Session(id));
+        self.mode = Mode::Browse;
+        Ok(())
+    }
+
+    /// `Enter` on a session row: a Working session is attached by the run loop; an Exited one says
+    /// that only Delete is left. A header does nothing.
+    fn request_attach(&mut self) {
+        let Some(Selected::Session(id)) = self.selected else {
+            return;
+        };
+        if self.refuse_if_stopping() {
+            return;
+        }
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        match session.status {
+            status if status.is_live() => self.effect = Some(Effect::Attach(id)),
+            _ => self.notices.push(Notice::session_exited(&session.name)),
+        }
+    }
+
+    /// When the selected row is a session that is being stopped: says so in a notice and returns
+    /// true, so the caller changes nothing (FR-020).
+    fn refuse_if_stopping(&mut self) -> bool {
+        let Some(Selected::Session(id)) = self.selected else {
+            return false;
+        };
+        if !self.stopping.contains_key(&id) {
+            return false;
+        }
+        if let Some(session) = self.sessions.get(id) {
+            self.notices.push(Notice::session_stopping(&session.name));
+        }
+        true
+    }
+
+    /// `S` on a session row: a Working session asks for confirmation; an Exited one says that only
+    /// Delete is left; one that is being stopped says so. A header does nothing.
+    fn request_stop(&mut self) {
+        let Some(Selected::Session(id)) = self.selected else {
+            return;
+        };
+        if self.refuse_if_stopping() {
+            return;
+        }
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        match session.status {
+            status if status.is_live() => self.mode = Mode::ConfirmStop(id),
+            _ => self.notices.push(Notice::session_exited(&session.name)),
+        }
+    }
+
+    /// `X`: on a session row asks to delete it; on a header it is the project removal of 002.
+    fn request_delete_or_remove(&mut self, services: &mut Services) {
+        match self.selected {
+            Some(Selected::Session(id)) => self.request_delete(id, services),
+            _ => self.request_remove(),
+        }
+    }
+
+    /// The directory of the project `session` belongs to.
+    fn project_path_of(&self, session: &Session) -> Option<PathBuf> {
+        self.projects
+            .index_of(session.project)
+            .map(|index| PathBuf::from(&self.projects.projects[index].path))
+    }
+
+    /// `X` on a session row: a session with a workspace is inspected, and the question says what
+    /// would be lost (FR-014, FR-015, FR-023); one without, or whose workspace was removed, asks
+    /// the 003 question without touching git. A session that is being stopped says so instead.
+    fn request_delete(&mut self, id: SessionId, services: &mut Services) {
+        if self.refuse_if_stopping() {
+            return;
+        }
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let decision = match (
+            session.workspace.as_ref().filter(|w| !w.removed),
+            self.project_path_of(session),
+        ) {
+            (Some(workspace), Some(project)) => DeleteDecision::from_inspection(
+                id,
+                services.workspaces.inspect(&project, workspace),
+            ),
+            _ => DeleteDecision::Plain { id },
+        };
+        self.mode = Mode::ConfirmDelete(decision);
+    }
+
+    /// An answer in the delete question: the host is asked first, because the agent may have ended
+    /// (or, for an Exited row, a leftover may still run). An agent that is gone has its record
+    /// removed at once; a live one gets the hang-up and a stop that ends in the removal, with
+    /// `intent` kept until then; a failed query changes nothing. The key leaves the question
+    /// either way.
+    fn delete_confirmed(&mut self, id: SessionId, intent: DeleteIntent, services: &mut Services) {
+        self.mode = Mode::Browse;
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let name = session.name.clone();
+        if self.stopping.contains_key(&id) {
+            self.notices.push(Notice::session_stopping(&name));
+            return;
+        }
+        let liveness = services.host.liveness();
+        match liveness.state_of(&session.handle) {
+            AgentState::Ended => {
+                self.pending_delete.insert(id, intent);
+                self.finish_delete(id, &liveness, services);
+            }
+            AgentState::Unknown => {
+                if let Liveness::Unknown(failure) = &liveness {
+                    self.raise_host_query(failure);
+                }
+            }
+            AgentState::Alive(pid) => match send_signal(services.signals.as_ref(), pid, false) {
+                // `Gone` is the group having ended already: the next listing confirms it.
+                Ok(_) => {
+                    let stopping = Stopping::requested(
+                        id,
+                        pid,
+                        services.timer.now(),
+                        &services.timing,
+                        StopThen::Delete,
+                    );
+                    self.pending_delete.insert(id, intent);
+                    self.stopping.insert(id, stopping);
+                    self.discard_held_prompt(id, services);
+                }
+                Err(error) => self
+                    .notices
+                    .push(Notice::kill_failed(&name, Some(&error.to_string()))),
+            },
+        }
+    }
+
+    /// The agent of session `id` is gone. A session with a workspace that is being deleted is
+    /// checked again first, and when more would be lost than the user was told (or the check
+    /// fails) the question is asked again and nothing is removed (FR-018). Then the host entry is
+    /// removed if the listing still shows one, the record is removed with one write, and only
+    /// after that the workspace is removed (`force` only for "delete everything"); the next
+    /// visible row (else the previous one) is selected when this row was. A write that fails
+    /// keeps the record, shown as Exited since its agent has ended, says so, and removes nothing.
+    fn finish_delete(&mut self, id: SessionId, liveness: &Liveness, services: &mut Services) {
+        let intent = self.pending_delete.remove(&id);
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let name = session.name.clone();
+        let handle = session.handle.clone();
+        let tracked = session
+            .workspace
+            .clone()
+            .filter(|workspace| !workspace.removed)
+            .zip(self.project_path_of(session));
+        // Without a recorded choice nothing is removed from disk.
+        let choice = intent.map_or(DeleteChoice::Keep, |intent| intent.choice);
+        if let (Some((workspace, project)), Some(told)) = (&tracked, intent)
+            && told.choice != DeleteChoice::Keep
+        {
+            let now = DeleteDecision::from_inspection(
+                id,
+                services.workspaces.inspect(project, workspace),
+            );
+            if now.exceeds(&told) {
+                // A form or input the user has open is not replaced; they ask again with X.
+                if self.mode == Mode::Browse {
+                    self.mode = Mode::ConfirmDelete(now);
+                }
+                return;
+            }
+        }
+        let shown =
+            matches!(liveness, Liveness::Listing(panes) if panes.contains_key(handle.as_str()));
+        if shown {
+            // A host entry that cannot be removed is dead and unrecorded: the next creation skips
+            // its handle (S-02).
+            let _ = services.host.remove(&handle);
+        }
+        let rows = self.visible_rows();
+        let next = self.sessions.without(id);
+        let state = SavedState::from((&self.projects, &next, &self.settings));
+        if let Err(error) = services.sink.save(&state) {
+            self.sessions = self.sessions.with_displayed(&[(
+                id,
+                SessionStatus::Exited,
+                wall_seconds(services),
+            )]);
+            self.notices.push(Notice::delete_failed(
+                &name,
+                &services.location,
+                &error.source,
+            ));
+            return;
+        }
+        self.sessions = next;
+        self.observations.remove(&id);
+        self.held_failures.remove(&id);
+        if self.selected == Some(Selected::Session(id)) {
+            let position = rows.iter().position(|row| *row == Selected::Session(id));
+            let rows = self.visible_rows();
+            self.selected = position.and_then(|index| {
+                rows.get(index)
+                    .or_else(|| index.checked_sub(1).and_then(|before| rows.get(before)))
+                    .copied()
+            });
+        }
+        if let Some((workspace, project)) = tracked
+            && choice != DeleteChoice::Keep
+        {
+            let report = services.workspaces.remove(
+                &project,
+                &workspace,
+                choice == DeleteChoice::DeleteEverything,
+            );
+            // The session has left the list whatever the report says; nothing is retried
+            // (FR-021, FR-022).
+            self.notices
+                .extend(Notice::workspace_deleted(&name, &workspace, &report));
+        }
+    }
+
+    /// `y` in the stop confirmation: the host is asked first, because the agent may have ended
+    /// since `S`. An ended agent becomes Exited with one write; a live one gets the hang-up and a
+    /// stop in progress; a failed query changes nothing. The key leaves the confirmation either way.
+    fn stop_confirmed(&mut self, id: SessionId, services: &mut Services) {
+        self.mode = Mode::Browse;
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let name = session.name.clone();
+        if !session.status.is_live() {
+            self.notices.push(Notice::session_exited(&name));
+            return;
+        }
+        if self.stopping.contains_key(&id) {
+            self.notices.push(Notice::session_stopping(&name));
+            return;
+        }
+        let liveness = services.host.liveness();
+        match liveness.state_of(&session.handle) {
+            AgentState::Ended => {
+                self.mark_exited(&[id], services);
+                self.notices.push(Notice::session_exited(&name));
+            }
+            AgentState::Unknown => {
+                if let Liveness::Unknown(failure) = &liveness {
+                    self.raise_host_query(failure);
+                }
+            }
+            AgentState::Alive(pid) => match send_signal(services.signals.as_ref(), pid, false) {
+                // `Gone` is the group having ended already: the next listing confirms it.
+                Ok(_) => {
+                    let stopping = Stopping::requested(
+                        id,
+                        pid,
+                        services.timer.now(),
+                        &services.timing,
+                        StopThen::MarkExited,
+                    );
+                    self.stopping.insert(id, stopping);
+                    self.discard_held_prompt(id, services);
+                }
+                Err(error) => self
+                    .notices
+                    .push(Notice::kill_failed(&name, Some(&error.to_string()))),
+            },
+        }
+    }
+
+    /// What the host says after the user came back from an attach (research S-13, S-17). An agent
+    /// that ended becomes Exited with one write and a notice; one that still runs changes
+    /// nothing; a failed query raises the host-query notice and changes nothing. The same row
+    /// stays selected.
+    pub fn after_attach(&mut self, id: SessionId, liveness: Liveness, services: &mut Services) {
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        // The user was in the agent's terminal: it has been seen running.
+        self.unobserved.remove(&id);
+        // What the agent did while the user was in it shows at the next tick, which runs at once.
+        self.next_poll = Some(services.timer.now());
+        if !session.status.is_live() {
+            return;
+        }
+        match liveness.state_of(&session.handle) {
+            AgentState::Alive(_) => {}
+            AgentState::Unknown => {
+                if let Liveness::Unknown(failure) = &liveness {
+                    self.raise_host_query(failure);
+                }
+            }
+            AgentState::Ended => {
+                let ended = Notice::session_ended(&session.name);
+                self.mark_exited(&[id], services);
+                self.notices.push(ended);
+            }
+        }
+    }
+
+    /// Shows `ids` as Exited and writes the lists once. A write that fails leaves the statuses
+    /// shown and says so; they are written with the next change.
+    fn mark_exited(&mut self, ids: &[SessionId], services: &mut Services) {
+        self.mark_ended(ids, &[], services);
+    }
+
+    /// [`App::mark_exited`] that also records the workspaces of `removed` as removed, in the same
+    /// write.
+    fn mark_ended(&mut self, ids: &[SessionId], removed: &[SessionId], services: &mut Services) {
+        let now = wall_seconds(services);
+        let changes: Vec<_> = ids
+            .iter()
+            .map(|id| (*id, SessionStatus::Exited, now))
+            .collect();
+        for id in ids {
+            self.observations.remove(id);
+        }
+        // Not an observation: no agent counts as alive here, so no held prompt is delivered.
+        self.apply_tick(&changes, removed, &Liveness::NoServer, services);
+    }
+
+    /// Shows `changes` (status and start of the time in status), records the workspaces of
+    /// `removed` as removed, delivers the held prompts that are due, and writes the lists once.
+    /// A write that fails leaves the statuses shown and says so; they are written with the next
+    /// change.
+    ///
+    /// Delivery is at most once (contracts/delivery.md, research Q-09). A session is due when it
+    /// holds a prompt, now displays Idle, `liveness` shows its agent alive, and no stop or delete
+    /// of it is under way. The due prompts are cleared in the state that is saved, in the same
+    /// write as the changes, and only after that write succeeded is each sent. A write that fails
+    /// sends nothing; the prompts stay held and are tried again at the next observation. A send
+    /// that fails puts its prompt back, saves again, and says so once per prompt. A tick with no
+    /// change and nothing due writes nothing.
+    fn apply_tick(
+        &mut self,
+        changes: &[(SessionId, SessionStatus, u64)],
+        removed: &[SessionId],
+        liveness: &Liveness,
+        services: &mut Services,
+    ) {
+        let mut shown = self.sessions.with_displayed(changes);
+        for id in removed {
+            shown = shown.with_workspace_removed(*id);
+        }
+        // A prompt that is gone (Exited, delivered, discarded) is no longer waiting for its notice.
+        self.held_failures.retain(|id| {
+            shown
+                .get(*id)
+                .is_some_and(|session| session.pending_prompt.is_some())
+        });
+        let due = self.due_prompts(&shown, liveness);
+        if changes.is_empty() && due.is_empty() {
+            return;
+        }
+        // Whatever the write does, the statuses are shown and the prompts are still held.
+        self.sessions = shown.clone();
+        let cleared = due
+            .iter()
+            .fold(shown, |list, due| list.with_pending(due.id, None));
+        let state = SavedState::from((&self.projects, &cleared, &self.settings));
+        if let Err(error) = services.sink.save(&state) {
+            self.raise_save_status_failed(services, &error.source);
+            return;
+        }
+        self.sessions = cleared;
+        let mut failed = false;
+        for due in due {
+            match services.host.send_text(&due.handle, &due.prompt) {
+                Ok(()) => {
+                    self.held_failures.remove(&due.id);
+                    self.notices.push(Notice::held_prompt_sent(&due.name));
+                }
+                Err(failure) => {
+                    failed = true;
+                    self.sessions = self.sessions.with_pending(due.id, Some(due.prompt));
+                    if self.held_failures.insert(due.id) {
+                        self.notices
+                            .push(Notice::held_prompt_failed(&due.name, &failure));
+                    }
+                }
+            }
+        }
+        if failed {
+            let state = SavedState::from((&self.projects, &self.sessions, &self.settings));
+            if let Err(error) = services.sink.save(&state) {
+                self.raise_save_status_failed(services, &error.source);
+            }
+        }
+    }
+
+    /// The held prompts of `sessions` that [`App::apply_tick`] may deliver now, in session order.
+    fn due_prompts(&self, sessions: &SessionList, liveness: &Liveness) -> Vec<DuePrompt> {
+        sessions
+            .sessions
+            .iter()
+            .filter(|session| session.status == SessionStatus::Idle)
+            .filter(|session| matches!(liveness.state_of(&session.handle), AgentState::Alive(_)))
+            .filter(|session| {
+                !self.stopping.contains_key(&session.id)
+                    && !self.pending_delete.contains_key(&session.id)
+            })
+            .filter_map(|session| {
+                Some(DuePrompt {
+                    id: session.id,
+                    name: session.name.clone(),
+                    handle: session.handle.clone(),
+                    prompt: session.pending_prompt.clone()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Raises M-S-SAVE-STATUS unless the same notice is showing already: a write that keeps
+    /// failing is tried at every observation, and must not stack a notice each time.
+    fn raise_save_status_failed(&mut self, services: &Services, source: &io::Error) {
+        let notice = Notice::save_status_failed(&services.location, source);
+        if !self.notices.contains(&notice) {
+            self.notices.push(notice);
+        }
+    }
+
+    /// Discards the held prompt of session `id` and forgets its failure notice (research Q-14):
+    /// a Stop or a Delete has begun. The change is written once; a write that fails leaves the
+    /// prompt discarded in memory and says so.
+    fn discard_held_prompt(&mut self, id: SessionId, services: &mut Services) {
+        self.held_failures.remove(&id);
+        if self
+            .sessions
+            .get(id)
+            .is_none_or(|session| session.pending_prompt.is_none())
+        {
+            return;
+        }
+        self.sessions = self.sessions.with_pending(id, None);
+        let state = SavedState::from((&self.projects, &self.sessions, &self.settings));
+        if let Err(error) = services.sink.save(&state) {
+            self.raise_save_status_failed(services, &error.source);
+        }
+    }
+
+    /// Replaces the host-query notice, if any: at most one exists.
+    fn raise_host_query(&mut self, failure: &HostFailure) {
+        self.notices
+            .retain(|notice| notice.kind != NoticeKind::HostQuery);
+        self.notices.push(Notice::host_query(failure));
+    }
+
+    /// Raises M-L-SCREENS in place of any other host-query notice (at most one exists).
+    fn raise_screens_failed(&mut self, failure: &HostFailure) {
+        self.notices
+            .retain(|notice| notice.kind != NoticeKind::HostQuery);
+        self.notices.push(Notice::screens_failed(failure));
+    }
+
+    /// An observation that failed leaves no verdict half held: every live session starts its hold
+    /// again (FR-009).
+    fn forget_pending(&mut self) {
+        for observation in self.observations.values_mut() {
+            observation.forget_pending();
+        }
+    }
+
+    /// Replaces the inline error lines of the open form.
+    fn show_form_errors(&mut self, errors: Vec<String>) {
+        if let Mode::NewSession(form) = &mut self.mode {
+            form.errors = errors;
+        }
+    }
+}
+
+/// Sends the hang-up, or the kill when `kill` is set, to the process group of an agent. A pid of 1
+/// or less is refused here, before any signal goes out, so no stop can ever reach the manager's
+/// own group or every process (research S-10).
+/// The injected clock as seconds since the Unix epoch (0 before it).
+fn wall_seconds(services: &Services) -> u64 {
+    services
+        .clock
+        .now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+fn send_signal(signals: &dyn GroupSignals, pid: u32, kill: bool) -> io::Result<SignalOutcome> {
+    if pid <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to signal process group {pid}"),
+        ));
+    }
+    if kill {
+        signals.kill(pid)
+    } else {
+        signals.hangup(pid)
+    }
+}
+
+/// The size of the real terminal, as a new agent starts with; 80 by 24 when it cannot be read.
+pub fn terminal_size() -> (u16, u16) {
+    ratatui::crossterm::terminal::size().unwrap_or((80, 24))
+}
+
+/// Why `start_session` did not start the agent.
+enum StartError {
+    /// The form stays open and shows these lines.
+    Inline(Vec<String>),
+    /// The workspace could not be created: the creation-failure dialog takes over.
+    Workspace(CreateError),
+}
+
+impl From<Vec<String>> for StartError {
+    fn from(lines: Vec<String>) -> Self {
+        Self::Inline(lines)
+    }
+}
+
+/// A start that failed after the first host query: the inline lines, and whether the agent that
+/// was started could not be ended (so nothing it may be using can be removed).
+struct StartFailure {
+    lines: Vec<String>,
+    agent_may_run: bool,
+}
+
+impl StartFailure {
+    /// No agent runs any more.
+    fn ended(lines: Vec<String>) -> Self {
+        Self {
+            lines,
+            agent_may_run: false,
+        }
+    }
+}
+
+/// What the live check says about isolation for the project at `path`: availability, and, only
+/// when it is available, the one uncommitted-changes check (a failed check shows no note).
+fn form_isolation(services: &Services, path: &Path) -> FormIsolation {
+    let availability = services.workspaces.availability(path);
+    let uncommitted = match availability {
+        Availability::Available { .. } => services.workspaces.has_uncommitted(path).ok(),
+        Availability::Unavailable(_) => None,
+    };
+    FormIsolation::from_checks(availability, uncommitted)
+}
+
+/// The session tools that are installed now, as the form offers them.
+fn tool_choices(services: &Services) -> Vec<ToolChoice> {
+    services
+        .tools
+        .installed()
+        .into_iter()
+        // A session tool's command is also its stored id.
+        .filter_map(|presence| {
+            ToolId::parse(presence.command).map(|id| ToolChoice {
+                id,
+                display_name: presence.display_name,
+            })
+        })
+        .collect()
+}
+
+/// Where terminal events come from.
+pub trait EventSource {
+    /// The next event, waiting at most `timeout`: `Ok(None)` means the wait timed out. With no
+    /// timeout the call blocks until an event arrives.
+    fn next(&mut self, timeout: Option<Duration>) -> io::Result<Option<Event>>;
+}
+
+/// A scripted source for tests: events in order, then an end-of-input error. The timeout is
+/// ignored: this source never times out.
+impl EventSource for VecDeque<Event> {
+    fn next(&mut self, _timeout: Option<Duration>) -> io::Result<Option<Event>> {
+        self.pop_front()
+            .map(Some)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+    }
+}
+
+/// Terminal events from crossterm: `poll` for the timeout, then `read`. With no timeout the
+/// call blocks in `read`, so an idle screen wakes up for nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CrosstermEvents;
+
+impl EventSource for CrosstermEvents {
+    fn next(&mut self, timeout: Option<Duration>) -> io::Result<Option<Event>> {
+        match timeout {
+            None => event::read().map(Some),
+            Some(timeout) => {
+                if event::poll(timeout)? {
+                    event::read().map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+
+/// [`run_with_screen`] with no terminal to hand over: an attach still runs the host's client, but
+/// nothing leaves the main screen first. For loops that have no real terminal.
+pub fn run<B, E>(
+    app: &mut App,
+    services: &mut Services,
+    events: &mut E,
+    terminal: &mut Terminal<B>,
+) -> io::Result<()>
+where
+    B: Backend,
+    B::Error: Send + Sync + 'static,
+    E: EventSource + ?Sized,
+{
+    run_with_screen(app, services, events, terminal, &NoScreen)
+}
+
+/// Draws, waits for one event or for the next time-driven wake-up, handles the event, runs
+/// [`App::tick`], and performs the effect the event asked for, until Quit. Quit ends the loop
+/// right after its event: nothing is ticked, drawn or read after it.
+pub fn run_with_screen<B, E>(
+    app: &mut App,
+    services: &mut Services,
+    events: &mut E,
+    terminal: &mut Terminal<B>,
+    screen: &dyn Screen,
+) -> io::Result<()>
+where
+    B: Backend,
+    B::Error: Send + Sync + 'static,
+    E: EventSource + ?Sized,
+{
+    loop {
+        terminal
+            .draw(|frame| render::render(frame, app, services))
+            .map_err(io::Error::other)?;
+        let timeout = app.next_wake(services.timer.now());
+        if let Some(event) = events.next(timeout)? {
+            app.handle_event(&event, services);
+            if app.should_quit {
+                return Ok(());
+            }
+        }
+        app.tick(services.timer.now(), services);
+        if let Some(effect) = app.effect.take() {
+            perform(effect, app, services, terminal, screen)?;
+        }
+    }
+}
+
+/// Waits for the tmux client of an attach in small steps and keeps observing meanwhile, so the
+/// other sessions still ring (`contracts/session-host.md`). No event is read and nothing is
+/// drawn. A failed check does not take the terminal back early: it falls back to a blocking
+/// wait.
+fn wait_for_client(client: &mut dyn AttachClient, app: &mut App, services: &mut Services) {
+    loop {
+        match client.try_wait() {
+            Ok(true) => return,
+            Err(_) => {
+                let _ = client.wait();
+                return;
+            }
+            Ok(false) => {
+                let now = services.timer.now();
+                app.tick(now, services);
+                let check = services.timing.attach_check;
+                services
+                    .timer
+                    .sleep(app.next_wake(now).map_or(check, |wake| wake.min(check)));
+            }
+        }
+    }
+}
+
+/// Does what `effect` asks. An attach hands the terminal to the host's client: suspend, attach,
+/// wait for the client while observing, resume, clear, then one question to the host. No event is
+/// read in between, so the manager consumes no input while the agent has the terminal (research
+/// S-13).
+fn perform<B>(
+    effect: Effect,
+    app: &mut App,
+    services: &mut Services,
+    terminal: &mut Terminal<B>,
+    screen: &dyn Screen,
+) -> io::Result<()>
+where
+    B: Backend,
+    B::Error: Send + Sync + 'static,
+{
+    let Effect::Attach(id) = effect;
+    let Some(session) = app.sessions.get(id) else {
+        return Ok(());
+    };
+    let handle = session.handle.clone();
+    let project_name = app
+        .projects
+        .index_of(session.project)
+        .map_or("", |index| app.projects.projects[index].name.as_str());
+    let hint = hint_text(&session.name, project_name);
+    app.bell.attach_started(id);
+    screen.suspend()?;
+    // A client that could not even start leaves the user on the list; the question to the host
+    // below says whether the agent still runs.
+    if let Ok(mut client) = services.host.attach(&handle, &hint) {
+        wait_for_client(client.as_mut(), app, services);
+    }
+    screen.resume()?;
+    terminal.clear().map_err(io::Error::other)?;
+    // Also after a client that did not start: the quiet window is the same.
+    app.bell
+        .detached(id, services.timer.now() + services.timing.detach_quiet);
+    let liveness = services.host.liveness();
+    app.after_attach(id, liveness, services);
+    Ok(())
+}
+
+/// Runs the main screen on the real terminal. The terminal is restored before this returns,
+/// also when the loop fails, so the caller can print the error on a normal screen.
+pub fn run_main_screen(app: &mut App, services: &mut Services) -> io::Result<()> {
+    let session = TerminalSession::open(Arc::new(CrosstermControl))?;
+    let result = Terminal::new(CrosstermBackend::new(io::stdout())).and_then(|mut terminal| {
+        run_with_screen(app, services, &mut CrosstermEvents, &mut terminal, &session)
+    });
+    drop(session);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{
+        MemorySink, location, select_index, selected_index, send_failure, services, services_with,
+    };
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
+        Event::Key(KeyEvent::new(code, modifiers))
+    }
+
+    fn key_of_kind(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> Event {
+        Event::Key(KeyEvent::new_with_kind(code, modifiers, kind))
+    }
+
+    fn presence(
+        display_name: &'static str,
+        command: &'static str,
+        installed: bool,
+    ) -> ToolPresence {
+        ToolPresence {
+            display_name,
+            command,
+            found: installed.then(|| std::path::PathBuf::from("/usr/bin").join(command)),
+        }
+    }
+
+    /// Claude Code then Antigravity, as `SUPPORTED_TOOLS` orders them.
+    fn both_tools(claude: bool, antigravity: bool) -> Vec<ToolPresence> {
+        vec![
+            presence("Claude Code", "claude", claude),
+            presence("Antigravity", "antigravity", antigravity),
+        ]
+    }
+
+    fn only_line(notice: Notice) -> String {
+        assert_eq!(notice.kind, NoticeKind::MissingTools);
+        assert_eq!(notice.dismiss, Dismiss::Never);
+        assert_eq!(notice.lines.len(), 1);
+        notice.lines.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn both_tools_found_means_no_notice() {
+        assert_eq!(Notice::missing_tools(&both_tools(true, true)), None);
+    }
+
+    #[test]
+    fn no_tools_to_check_means_no_notice() {
+        assert_eq!(Notice::missing_tools(&[]), None);
+    }
+
+    #[test]
+    fn missing_antigravity_names_only_antigravity() {
+        let notice = Notice::missing_tools(&both_tools(true, false)).unwrap();
+        assert_eq!(
+            only_line(notice),
+            "Antigravity (antigravity) not found: sessions using Antigravity cannot be created; install it and restart oxherd"
+        );
+    }
+
+    #[test]
+    fn missing_claude_code_names_only_claude_code() {
+        let notice = Notice::missing_tools(&both_tools(false, true)).unwrap();
+        assert_eq!(
+            only_line(notice),
+            "Claude Code (claude) not found: sessions using Claude Code cannot be created; install it and restart oxherd"
+        );
+    }
+
+    #[test]
+    fn neither_tool_found_says_no_session_can_be_created() {
+        let notice = Notice::missing_tools(&both_tools(false, false)).unwrap();
+        assert_eq!(
+            only_line(notice),
+            "No supported agent tool found (Claude Code: claude, Antigravity: antigravity): no sessions can be created; install Claude Code or Antigravity and restart oxherd"
+        );
+    }
+
+    fn damaged_copy(error: &str) -> DamagedCopy {
+        DamagedCopy {
+            path: std::path::PathBuf::from("/s/oxherd/state.json.damaged-20261214T090807Z"),
+            error: error.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_damaged_state_notice_names_the_copy_and_quotes_the_error() {
+        let notice = Notice::damaged_state(&damaged_copy("expected value at line 1 column 1"));
+        assert_eq!(notice.kind, NoticeKind::DamagedState);
+        assert_eq!(notice.dismiss, Dismiss::OnNextNonQuitKey);
+        assert_eq!(
+            notice.lines,
+            [
+                "Saved state could not be read; defaults were loaded. Damaged copy kept at /s/oxherd/state.json.damaged-20261214T090807Z",
+                "expected value at line 1 column 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_multi_line_error_keeps_each_line() {
+        let notice = Notice::damaged_state(&damaged_copy("first\nsecond\n"));
+        assert_eq!(&notice.lines[1..], ["first", "second"]);
+    }
+
+    #[test]
+    fn messages_are_exact() {
+        // Notices: one line each, the 003 notice rules (shown until the next non-quit key).
+        for (notice, text) in [
+            (
+                Notice::prompt_sent("fix-login"),
+                "Prompt sent to \"fix-login\".",
+            ),
+            (
+                Notice::prompt_held("fix-login"),
+                "Prompt held for \"fix-login\"; it will be sent when the agent is ready.",
+            ),
+            (
+                Notice::held_prompt_sent("fix-login"),
+                "Held prompt sent to \"fix-login\".",
+            ),
+            (
+                Notice::held_prompt_failed(
+                    "fix-login",
+                    &send_failure("no server running on /tmp/x"),
+                ),
+                "Could not send the held prompt to \"fix-login\": no server running on /tmp/x. It stays held and will be retried; attach to check the agent.",
+            ),
+        ] {
+            assert_eq!(notice.kind, NoticeKind::Session);
+            assert_eq!(notice.dismiss, Dismiss::OnNextNonQuitKey);
+            assert_eq!(notice.lines, [text]);
+        }
+
+        // In-input and in-form lines.
+        assert_eq!(
+            prompt_already_held_line("fix-login"),
+            "\"fix-login\" already has a held prompt; this one was not sent. Your text is still here; Esc discards it."
+        );
+        assert_eq!(
+            prompt_exited_line("fix-login"),
+            "\"fix-login\" has exited; nothing was sent. Your text is still here; Esc discards it."
+        );
+        assert_eq!(
+            prompt_send_failed_line("fix-login", "can't find pane: oxherd-3"),
+            "Could not send to \"fix-login\": can't find pane: oxherd-3. Nothing was sent; your text is still here. Try again, or Esc to discard it."
+        );
+        assert_eq!(
+            prompt_selection_line("fix-login"),
+            "\"fix-login\" is asking for a selection; typed text may not answer it. Esc, then Enter on the session to attach."
+        );
+        assert_eq!(
+            prompt_limit_line(),
+            "Text is limited to 50,000 characters; that addition was not inserted. Shorten the text or paste a smaller part."
+        );
+
+        // The being-stopped and exited texts are the 003 ones, in the notice and in the input.
+        assert_eq!(
+            session_stopping_line("fix-login"),
+            "\"fix-login\" is being stopped; wait until it shows Exited."
+        );
+        assert_eq!(
+            Notice::session_stopping("fix-login").lines,
+            [session_stopping_line("fix-login")]
+        );
+        assert_eq!(
+            Notice::session_exited("fix-login").lines,
+            ["\"fix-login\" has exited; only Delete (X) is available."]
+        );
+    }
+
+    #[test]
+    fn no_message_contains_prompt_text() {
+        use super::editor::PromptEditor;
+        use crate::sessions::prompt::PromptText;
+
+        // A message constructor takes a name and a host failure, never a `PromptText` or a
+        // `PromptEditor` (data-model.md §11). The sentinel is the prompt; it is held where a
+        // constructor could never reach it, and every message built around it stays clean.
+        let sentinel = "SENTINEL-prompt-text-7f3a";
+        let mut editor = PromptEditor::new();
+        editor.insert_str(sentinel).unwrap();
+        let held = PromptText::parse(sentinel).unwrap();
+        let failure = send_failure("host says no");
+
+        let mut messages = vec![
+            prompt_already_held_line("s"),
+            prompt_exited_line("s"),
+            prompt_send_failed_line("s", &failure.detail),
+            prompt_selection_line("s"),
+            prompt_limit_line(),
+            session_stopping_line("s"),
+        ];
+        for notice in [
+            Notice::prompt_sent("s"),
+            Notice::prompt_held("s"),
+            Notice::held_prompt_sent("s"),
+            Notice::held_prompt_failed("s", &failure),
+        ] {
+            messages.extend(notice.lines);
+        }
+
+        for message in &messages {
+            assert!(!message.contains(sentinel), "{message}");
+        }
+        // Their own `Debug` output is clean too, so a stray `{:?}` leaks nothing.
+        for debug in [format!("{editor:?}"), format!("{held:?}")] {
+            assert!(!debug.contains(sentinel), "{debug}");
+        }
+    }
+
+    fn damaged_notice() -> Notice {
+        Notice::damaged_state(&damaged_copy("bad"))
+    }
+
+    #[test]
+    fn an_ordinary_key_press_dismisses_the_damaged_notice_only() {
+        let mut app = App::new(vec![damaged_notice(), missing_tools_notice()]);
+        app.handle_event(
+            &key(KeyCode::Char('x'), KeyModifiers::NONE),
+            &mut services(),
+        );
+        assert_eq!(app.notices, [missing_tools_notice()]);
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn a_non_character_key_dismisses_too() {
+        let mut app = App::new(vec![damaged_notice()]);
+        app.handle_event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut services());
+        assert!(app.notices.is_empty());
+    }
+
+    #[test]
+    fn release_repeat_resize_mouse_focus_and_paste_do_not_dismiss() {
+        let mut app = App::new(vec![damaged_notice()]);
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            app.handle_event(
+                &key_of_kind(KeyCode::Char('x'), KeyModifiers::NONE, kind),
+                &mut services(),
+            );
+        }
+        app.handle_event(&Event::Resize(50, 10), &mut services());
+        app.handle_event(&Event::FocusGained, &mut services());
+        app.handle_event(&Event::Paste("x".to_string()), &mut services());
+        assert_eq!(app.notices, [damaged_notice()]);
+    }
+
+    #[test]
+    fn quit_keys_exit_without_dismissing() {
+        for event in [
+            key(KeyCode::Char('q'), KeyModifiers::NONE),
+            key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            let mut app = App::new(vec![damaged_notice()]);
+            app.handle_event(&event, &mut services());
+            assert!(app.should_quit);
+            assert_eq!(app.notices, [damaged_notice()]);
+        }
+    }
+
+    #[test]
+    fn missing_tools_survives_every_key() {
+        let mut app = App::new(vec![missing_tools_notice()]);
+        app.handle_event(
+            &key(KeyCode::Char('x'), KeyModifiers::NONE),
+            &mut services(),
+        );
+        app.handle_event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut services());
+        assert_eq!(app.notices, [missing_tools_notice()]);
+    }
+
+    fn missing_tools_notice() -> Notice {
+        Notice {
+            kind: NoticeKind::MissingTools,
+            lines: vec!["Antigravity (antigravity) not found".to_string()],
+            dismiss: Dismiss::Never,
+        }
+    }
+
+    /// Reads and handles events until Quit, as the run loop does, and returns the app.
+    fn drain(mut app: App, events: &mut VecDeque<Event>) -> App {
+        while !app.should_quit {
+            let event = events.next(None).unwrap().unwrap();
+            app.handle_event(&event, &mut services());
+        }
+        app
+    }
+
+    #[test]
+    fn q_quits() {
+        let mut app = App::default();
+        app.handle_event(
+            &key(KeyCode::Char('q'), KeyModifiers::NONE),
+            &mut services(),
+        );
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn ctrl_c_quits() {
+        let mut app = App::default();
+        app.handle_event(
+            &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut services(),
+        );
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn shift_q_does_not_quit() {
+        let mut app = App::default();
+        app.handle_event(
+            &key(KeyCode::Char('Q'), KeyModifiers::SHIFT),
+            &mut services(),
+        );
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn other_keys_do_not_quit() {
+        let mut app = App::default();
+        app.handle_event(
+            &key(KeyCode::Char('x'), KeyModifiers::NONE),
+            &mut services(),
+        );
+        app.handle_event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut services());
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn key_releases_and_repeats_do_not_quit() {
+        let mut app = App::default();
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            app.handle_event(
+                &key_of_kind(KeyCode::Char('q'), KeyModifiers::NONE, kind),
+                &mut services(),
+            );
+            app.handle_event(
+                &key_of_kind(KeyCode::Char('c'), KeyModifiers::CONTROL, kind),
+                &mut services(),
+            );
+        }
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn resize_changes_nothing() {
+        let mut app = App::new(vec![missing_tools_notice()]);
+        let before = app.clone();
+        app.handle_event(&Event::Resize(50, 10), &mut services());
+        assert_eq!(app, before);
+    }
+
+    #[test]
+    fn mouse_focus_and_paste_are_ignored() {
+        use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+        let mut app = App::default();
+        app.handle_event(&Event::FocusGained, &mut services());
+        app.handle_event(&Event::FocusLost, &mut services());
+        app.handle_event(&Event::Paste("q".to_string()), &mut services());
+        app.handle_event(
+            &Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut services(),
+        );
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn quit_works_while_a_notice_is_shown() {
+        let mut app = App::new(vec![missing_tools_notice()]);
+        app.handle_event(
+            &key(KeyCode::Char('q'), KeyModifiers::NONE),
+            &mut services(),
+        );
+        assert!(app.should_quit);
+
+        let mut app = App::new(vec![missing_tools_notice()]);
+        app.handle_event(
+            &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut services(),
+        );
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn quit_after_exactly_one_event_reads_nothing_more() {
+        let mut events = VecDeque::from([
+            key(KeyCode::Char('q'), KeyModifiers::NONE),
+            key(KeyCode::Char('x'), KeyModifiers::NONE),
+        ]);
+        let app = drain(App::default(), &mut events);
+        assert!(app.should_quit);
+        assert_eq!(events.len(), 1, "the second event must stay unread");
+    }
+
+    #[test]
+    fn scripted_source_ends_with_an_error() {
+        let mut events = VecDeque::new();
+        let error = events.next(None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn run_redraws_after_a_resize() {
+        let mut terminal = Terminal::new(TestBackend::new(40, 7)).unwrap();
+        let mut events = VecDeque::from([
+            Event::Resize(40, 7),
+            key(KeyCode::Char('x'), KeyModifiers::NONE),
+            key(KeyCode::Char('q'), KeyModifiers::NONE),
+        ]);
+        run(
+            &mut App::default(),
+            &mut services(),
+            &mut events,
+            &mut terminal,
+        )
+        .unwrap();
+        // One draw before each of the three reads; none after Quit.
+        assert_eq!(terminal.get_frame().count(), 3);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn run_ends_on_q_without_another_draw_or_read() {
+        let mut terminal = Terminal::new(TestBackend::new(40, 7)).unwrap();
+        let mut events = VecDeque::from([
+            key(KeyCode::Char('q'), KeyModifiers::NONE),
+            key(KeyCode::Char('x'), KeyModifiers::NONE),
+        ]);
+        let mut app = App::default();
+        run(&mut app, &mut services(), &mut events, &mut terminal).unwrap();
+        assert!(app.should_quit);
+        assert_eq!(terminal.get_frame().count(), 1);
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn run_leaves_the_screen_drawn_before_the_last_event() {
+        let mut terminal = Terminal::new(TestBackend::new(40, 7)).unwrap();
+        let mut events = VecDeque::from([key(KeyCode::Char('q'), KeyModifiers::NONE)]);
+        run(
+            &mut App::default(),
+            &mut services(),
+            &mut events,
+            &mut terminal,
+        )
+        .unwrap();
+        terminal.backend().assert_buffer_lines([
+            " ".repeat(40),
+            " ".repeat(40),
+            format!("{:<40}", "         Add a project to begin"),
+            " ".repeat(40),
+            " ".repeat(40),
+            " ".repeat(40),
+            format!("{:<40}", "a Add project  q Quit"),
+        ]);
+    }
+
+    #[test]
+    fn run_returns_an_event_source_error() {
+        let mut terminal = Terminal::new(TestBackend::new(40, 7)).unwrap();
+        let mut events: VecDeque<Event> = VecDeque::new();
+        let error = run(
+            &mut App::default(),
+            &mut services(),
+            &mut events,
+            &mut terminal,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    // ---- the change protocol and its messages ----
+
+    fn list_with_api() -> ProjectList {
+        ProjectList::default()
+            .with_added("/tmp/x/api", true)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_failing_sink_leaves_the_list_as_it_was() {
+        let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+        let mut services = services_with(sink.clone());
+        let mut app = App::default();
+
+        let outcome = app.commit(&mut services, list_with_api());
+
+        let CommitOutcome::NotApplied(error) = outcome else {
+            panic!("expected NotApplied, got {outcome:?}");
+        };
+        assert!(!error.committed);
+        assert_eq!(app.projects, ProjectList::default());
+        assert!(sink.saved().is_empty());
+    }
+
+    #[test]
+    fn a_committed_failure_applies_the_list_and_returns_the_unconfirmed_notice() {
+        let sink = MemorySink::failing(true, "Input/output error (os error 5)");
+        let mut services = services_with(sink.clone());
+        let mut app = App::default();
+
+        let outcome = app.commit(&mut services, list_with_api());
+
+        let CommitOutcome::AppliedUnconfirmed(notice) = outcome else {
+            panic!("expected AppliedUnconfirmed, got {outcome:?}");
+        };
+        assert_eq!(app.projects, list_with_api());
+        assert_eq!(notice.kind, NoticeKind::StateWrite);
+        assert_eq!(notice.dismiss, Dismiss::OnNextNonQuitKey);
+        assert_eq!(notice.lines.len(), 2);
+        assert_eq!(sink.saved().len(), 1);
+    }
+
+    #[test]
+    fn a_successful_save_applies_the_list_and_writes_the_whole_state() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = App::default();
+
+        let outcome = app.commit(&mut services, list_with_api());
+
+        assert!(matches!(outcome, CommitOutcome::Applied), "{outcome:?}");
+        assert_eq!(app.projects, list_with_api());
+        assert_eq!(
+            sink.saved(),
+            [SavedState::from((
+                &list_with_api(),
+                &SessionList::default(),
+                &Settings::default()
+            ))]
+        );
+    }
+
+    #[test]
+    fn the_save_failed_text_is_exact_with_a_two_line_os_error() {
+        let source = io::Error::other("Disk full\nsecond line");
+        let notice = Notice::save_failed(&location(), &source);
+        assert_eq!(notice.kind, NoticeKind::StateWrite);
+        assert_eq!(notice.dismiss, Dismiss::OnNextNonQuitKey);
+        assert_eq!(
+            notice.lines,
+            [
+                "Could not save the project list to /s/oxherd/state.json. The project list was left unchanged. Free disk space or fix permissions on /s/oxherd, then try again.",
+                "Disk full",
+                "second line",
+            ]
+        );
+        assert_eq!(save_failed_lines(&location(), &source), notice.lines);
+    }
+
+    #[test]
+    fn the_save_unconfirmed_text_is_exact_with_a_two_line_os_error() {
+        let source = io::Error::other("Disk full\nsecond line");
+        let notice = Notice::save_unconfirmed(&location(), &source);
+        assert_eq!(notice.kind, NoticeKind::StateWrite);
+        assert_eq!(
+            notice.lines,
+            [
+                "The project list was saved to /s/oxherd/state.json, but the save could not be confirmed on disk. The change is shown, but may be lost if the machine stops before the next save. Check free space and permissions on /s/oxherd.",
+                "Disk full",
+                "second line",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_recheck_save_text_is_exact_with_a_two_line_os_error() {
+        let source = io::Error::other("Disk full\nsecond line");
+        let notice = Notice::recheck_save_failed(&location(), &source);
+        assert_eq!(notice.kind, NoticeKind::StateWrite);
+        assert_eq!(
+            notice.lines,
+            [
+                "Could not save updated repository flags to /s/oxherd/state.json. Saved state was left unchanged; the updated flags are used for this run only. Free disk space or fix permissions on /s/oxherd, then restart oxherd.",
+                "Disk full",
+                "second line",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_app_browses_with_no_selection_and_no_scroll() {
+        let app = App::new(Vec::new());
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.selected, None);
+        assert_eq!(app.offset, 0);
+        assert_eq!(app.projects, ProjectList::default());
+    }
+
+    #[test]
+    fn state_write_and_project_notices_go_on_the_next_key_and_tools_stay() {
+        let mut app = App::new(vec![
+            Notice::save_failed(&location(), &io::Error::other("x")),
+            Notice {
+                kind: NoticeKind::Project,
+                lines: vec!["dup".to_string()],
+                dismiss: Dismiss::OnNextNonQuitKey,
+            },
+            missing_tools_notice(),
+        ]);
+        app.handle_event(
+            &key(KeyCode::Char('x'), KeyModifiers::NONE),
+            &mut services(),
+        );
+        assert_eq!(app.notices, [missing_tools_notice()]);
+    }
+
+    // ---- the add flow ----
+
+    use super::testing::services_over;
+    use crate::projects::probe::fake::{Fault, ScriptedProbe};
+    use crate::projects::{Project, ProjectId};
+
+    fn char_key(c: char) -> Event {
+        key(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    fn type_chars(app: &mut App, services: &mut Services, text: &str) {
+        for c in text.chars() {
+            app.handle_event(&char_key(c), services);
+        }
+    }
+
+    fn enter(app: &mut App, services: &mut Services) {
+        app.handle_event(&key(KeyCode::Enter, KeyModifiers::NONE), services);
+    }
+
+    fn open_prompt(app: &App) -> &Prompt {
+        match &app.mode {
+            Mode::Input(prompt) => prompt,
+            other => panic!("expected an open input, found {other:?}"),
+        }
+    }
+
+    /// Services whose probe canonicalizes every path to `canonical`.
+    fn services_for(sink: &MemorySink, canonical: &str) -> Services {
+        services_over(sink.clone(), ScriptedProbe::ok(canonical))
+    }
+
+    /// An app in Browse over projects at `paths`, the first selected.
+    fn app_over(paths: &[&str]) -> App {
+        let list = paths.iter().fold(ProjectList::default(), |list, path| {
+            list.with_added(path, true).unwrap()
+        });
+        App::with_projects(Vec::new(), list)
+    }
+
+    /// Opens the add input and types `text` into it.
+    fn with_typed(app: &mut App, services: &mut Services, text: &str) {
+        app.handle_event(&char_key('a'), services);
+        type_chars(app, services, text);
+    }
+
+    #[test]
+    fn a_opens_an_empty_add_input_with_or_without_projects() {
+        for mut app in [App::default(), app_over(&["/a/one"])] {
+            app.handle_event(&char_key('a'), &mut services());
+            assert_eq!(app.mode, Mode::Input(Prompt::add_path()));
+        }
+    }
+
+    #[test]
+    fn printable_characters_including_q_and_shifted_ones_are_inserted() {
+        let mut app = App::default();
+        let mut services = services();
+        app.handle_event(&char_key('a'), &mut services);
+
+        type_chars(&mut app, &mut services, "q~/é");
+        app.handle_event(&key(KeyCode::Char('A'), KeyModifiers::SHIFT), &mut services);
+
+        assert_eq!(open_prompt(&app).input.text, "q~/éA");
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn control_and_alt_chords_insert_nothing() {
+        let mut app = App::default();
+        let mut services = services();
+        app.handle_event(&char_key('a'), &mut services);
+
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            app.handle_event(&key(KeyCode::Char('x'), modifiers), &mut services);
+        }
+
+        assert_eq!(app.mode, Mode::Input(Prompt::add_path()));
+    }
+
+    #[test]
+    fn paste_inserts_at_the_cursor_control_characters_included() {
+        let mut app = App::default();
+        let mut services = services();
+        with_typed(&mut app, &mut services, "ad");
+        app.handle_event(&key(KeyCode::Left, KeyModifiers::NONE), &mut services);
+
+        app.handle_event(&Event::Paste("b\nc".to_string()), &mut services);
+
+        assert_eq!(open_prompt(&app).input.text, "ab\ncd");
+        assert_eq!(open_prompt(&app).input.cursor, 4);
+    }
+
+    #[test]
+    fn paste_outside_an_input_is_ignored_and_dismisses_nothing() {
+        let mut app = App::new(vec![damaged_notice()]);
+        app.handle_event(&Event::Paste("~/x".to_string()), &mut services());
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.notices, [damaged_notice()]);
+    }
+
+    #[test]
+    fn backspace_and_arrows_edit_the_input() {
+        let mut app = App::default();
+        let mut services = services();
+        with_typed(&mut app, &mut services, "abc");
+
+        app.handle_event(&key(KeyCode::Left, KeyModifiers::NONE), &mut services);
+        app.handle_event(&key(KeyCode::Backspace, KeyModifiers::NONE), &mut services);
+        assert_eq!(open_prompt(&app).input.text, "ac");
+        app.handle_event(&key(KeyCode::Right, KeyModifiers::NONE), &mut services);
+        app.handle_event(&key(KeyCode::Right, KeyModifiers::NONE), &mut services);
+        assert_eq!(open_prompt(&app).input.cursor, 2);
+    }
+
+    #[test]
+    fn keys_that_do_nothing_in_the_input_leave_it_as_it_was() {
+        let mut app = App::default();
+        let mut services = services();
+        with_typed(&mut app, &mut services, "abc");
+        let before = app.clone();
+
+        for code in [
+            KeyCode::Tab,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Delete,
+            KeyCode::F(1),
+        ] {
+            app.handle_event(&key(code, KeyModifiers::NONE), &mut services);
+        }
+
+        assert_eq!(app, before);
+    }
+
+    #[test]
+    fn escape_closes_the_input_and_writes_nothing() {
+        let sink = MemorySink::default();
+        let mut services = services_for(&sink, "/canonical/api");
+        let mut app = app_over(&["/a/one"]);
+        let before = app.projects.clone();
+        with_typed(&mut app, &mut services, "~/code/api");
+
+        app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE), &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.projects, before);
+        assert!(sink.saved().is_empty());
+    }
+
+    #[test]
+    fn ctrl_c_quits_from_the_input_writing_nothing() {
+        let sink = MemorySink::default();
+        let mut services = services_for(&sink, "/canonical/api");
+        let mut app = App::new(vec![damaged_notice()]);
+        with_typed(&mut app, &mut services, "~/code/api");
+        // Typing dismissed the notice; raise one again to see that Ctrl+C leaves it.
+        app.notices.push(damaged_notice());
+
+        app.handle_event(
+            &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut services,
+        );
+
+        assert!(app.should_quit);
+        assert!(app.projects.projects.is_empty());
+        assert!(sink.saved().is_empty());
+        assert_eq!(app.notices, [damaged_notice()]);
+    }
+
+    #[test]
+    fn enter_on_a_path_error_keeps_the_input_and_shows_the_inline_lines() {
+        let sink = MemorySink::default();
+        let mut probe = ScriptedProbe::ok("/canonical/api");
+        probe.canonicalize = Err(Fault::new(
+            io::ErrorKind::NotFound,
+            "No such file or directory (os error 2)",
+        ));
+        let mut services = services_over(sink.clone(), probe);
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/code/nope");
+
+        enter(&mut app, &mut services);
+
+        let prompt = open_prompt(&app);
+        assert_eq!(prompt.input.text, "~/code/nope");
+        assert_eq!(
+            prompt.errors,
+            [
+                "Cannot open /home/dev/code/nope. No project was added. Check the path and press Enter, or press Esc to cancel.",
+                "No such file or directory (os error 2)",
+            ]
+        );
+        assert!(app.projects.projects.is_empty());
+        assert!(sink.saved().is_empty());
+    }
+
+    #[test]
+    fn enter_on_empty_text_is_the_empty_error() {
+        let mut app = App::default();
+        let mut services = services();
+        app.handle_event(&char_key('a'), &mut services);
+
+        enter(&mut app, &mut services);
+
+        assert_eq!(open_prompt(&app).errors.len(), 1);
+        assert!(open_prompt(&app).errors[0].starts_with("No path entered."));
+    }
+
+    #[test]
+    fn a_later_confirm_replaces_the_inline_error() {
+        let mut app = App::default();
+        let mut services = services();
+        app.handle_event(&char_key('a'), &mut services);
+        enter(&mut app, &mut services);
+        assert!(open_prompt(&app).errors[0].starts_with("No path entered."));
+
+        type_chars(&mut app, &mut services, "/x");
+        enter(&mut app, &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.projects.projects.len(), 1);
+    }
+
+    #[test]
+    fn a_valid_path_is_saved_then_shown_unfolded_at_the_bottom_and_selected() {
+        let sink = MemorySink::default();
+        let mut services = services_for(&sink, "/canonical/api");
+        let mut app = app_over(&["/a/one", "/a/two"]);
+        select_index(&mut app, 0);
+        with_typed(&mut app, &mut services, "~/code/api");
+
+        enter(&mut app, &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.projects.projects.len(), 3);
+        let added = &app.projects.projects[2];
+        assert_eq!(
+            *added,
+            Project {
+                id: ProjectId(3),
+                name: "api".to_string(),
+                path: "/canonical/api".to_string(),
+                repository: true,
+                folded: false,
+            }
+        );
+        assert_eq!(selected_index(&app), Some(2));
+        assert_eq!(
+            sink.saved(),
+            [SavedState::from((
+                &app.projects,
+                &app.sessions,
+                &app.settings
+            ))]
+        );
+    }
+
+    #[test]
+    fn the_first_project_of_an_empty_list_is_selected() {
+        let sink = MemorySink::default();
+        let mut services = services_for(&sink, "/canonical/api");
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "/canonical/api");
+
+        enter(&mut app, &mut services);
+
+        assert_eq!(selected_index(&app), Some(0));
+    }
+
+    #[test]
+    fn a_duplicate_selects_the_existing_project_keeps_its_fold_and_writes_nothing() {
+        let sink = MemorySink::default();
+        let mut services = services_for(&sink, "/Canonical/API");
+        let mut app = app_over(&["/canonical/api", "/a/two"]);
+        let folded = app.projects.with_toggled_fold(ProjectId(1));
+        app.projects = folded;
+        select_index(&mut app, 1);
+        let before = app.projects.clone();
+        with_typed(&mut app, &mut services, "~/code/api");
+
+        enter(&mut app, &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(selected_index(&app), Some(0));
+        assert_eq!(app.projects, before);
+        assert!(app.projects.projects[0].folded);
+        assert!(sink.saved().is_empty());
+        assert_eq!(
+            app.notices,
+            [Notice {
+                kind: NoticeKind::Project,
+                lines: vec![
+                    "/canonical/api is already registered as \"api\"; selected it".to_string()
+                ],
+                dismiss: Dismiss::OnNextNonQuitKey,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_failing_sink_keeps_the_input_and_its_text_and_shows_the_save_error() {
+        let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+        let mut services = services_for(&sink, "/canonical/api");
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/code/api");
+
+        enter(&mut app, &mut services);
+
+        let prompt = open_prompt(&app);
+        assert_eq!(prompt.input.text, "~/code/api");
+        assert_eq!(
+            prompt.errors,
+            save_failed_lines(
+                &location(),
+                &io::Error::other("No space left on device (os error 28)")
+            )
+        );
+        assert_eq!(app.projects, ProjectList::default());
+        assert_eq!(app.selected, None);
+        assert!(app.notices.is_empty());
+    }
+
+    #[test]
+    fn an_unconfirmed_save_adds_the_project_and_raises_the_notice() {
+        let sink = MemorySink::failing(true, "Input/output error (os error 5)");
+        let mut services = services_for(&sink, "/canonical/api");
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/code/api");
+
+        enter(&mut app, &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.projects.projects.len(), 1);
+        assert_eq!(selected_index(&app), Some(0));
+        assert_eq!(app.notices.len(), 1);
+        assert_eq!(app.notices[0].kind, NoticeKind::StateWrite);
+    }
+
+    #[test]
+    fn a_key_press_dismisses_dismissible_notices_before_acting_and_a_new_one_survives() {
+        let sink = MemorySink::default();
+        let mut services = services_for(&sink, "/canonical/api");
+        let mut app = app_over(&["/canonical/api"]);
+        app.notices = vec![
+            damaged_notice(),
+            Notice::save_failed(&location(), &io::Error::other("x")),
+            missing_tools_notice(),
+        ];
+
+        // `a` dismisses the two dismissible notices and opens the input.
+        app.handle_event(&char_key('a'), &mut services);
+        assert_eq!(app.notices, [missing_tools_notice()]);
+        assert!(matches!(app.mode, Mode::Input(_)));
+
+        // Confirming a duplicate dismisses (nothing left) and then raises M-DUP.
+        type_chars(&mut app, &mut services, "/canonical/api");
+        enter(&mut app, &mut services);
+        let kinds: Vec<_> = app.notices.iter().map(|notice| notice.kind).collect();
+        assert_eq!(kinds, [NoticeKind::MissingTools, NoticeKind::Project]);
+
+        // The next key press removes it.
+        app.handle_event(&char_key('x'), &mut services);
+        assert_eq!(app.notices, [missing_tools_notice()]);
+    }
+
+    #[test]
+    fn typing_in_the_input_dismisses_notices_too() {
+        let mut app = App::new(vec![damaged_notice()]);
+        let mut services = services();
+        app.handle_event(&char_key('a'), &mut services);
+        app.notices.push(damaged_notice());
+
+        app.handle_event(&char_key('q'), &mut services);
+
+        assert!(app.notices.is_empty());
+        assert!(!app.should_quit);
+    }
+
+    // ---- navigation and fold ----
+
+    fn selected_after(app: &mut App, services: &mut Services, keys: &[char]) -> Option<usize> {
+        for &c in keys {
+            app.handle_event(&char_key(c), services);
+        }
+        selected_index(app)
+    }
+
+    #[test]
+    fn down_and_up_move_the_selection_and_stop_at_both_ends() {
+        let mut services = services();
+        let mut app = app_over(&["/a/one", "/a/two", "/a/three"]);
+        let down = key(KeyCode::Down, KeyModifiers::NONE);
+        let up = key(KeyCode::Up, KeyModifiers::NONE);
+
+        for expected in [1, 2, 2, 2] {
+            app.handle_event(&down, &mut services);
+            assert_eq!(selected_index(&app), Some(expected));
+        }
+        for expected in [1, 0, 0, 0] {
+            app.handle_event(&up, &mut services);
+            assert_eq!(selected_index(&app), Some(expected));
+        }
+    }
+
+    #[test]
+    fn j_and_k_are_down_and_up() {
+        let mut services = services();
+        let mut app = app_over(&["/a/one", "/a/two"]);
+
+        assert_eq!(
+            selected_after(&mut app, &mut services, &['j', 'j']),
+            Some(1)
+        );
+        assert_eq!(
+            selected_after(&mut app, &mut services, &['k', 'k']),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn navigation_with_no_projects_does_nothing() {
+        let mut services = services();
+        let mut app = App::default();
+        let before = app.clone();
+
+        selected_after(&mut app, &mut services, &['j', 'k', 'f']);
+        app.handle_event(&key(KeyCode::Down, KeyModifiers::NONE), &mut services);
+        app.handle_event(&key(KeyCode::Up, KeyModifiers::NONE), &mut services);
+
+        assert_eq!(app, before);
+    }
+
+    #[test]
+    fn navigation_writes_nothing() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_over(&["/a/one", "/a/two"]);
+
+        selected_after(&mut app, &mut services, &['j', 'k', 'j']);
+
+        assert!(sink.saved().is_empty());
+    }
+
+    #[test]
+    fn fold_toggles_the_selected_project_with_one_write_per_toggle() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_over(&["/a/one", "/a/two"]);
+        select_index(&mut app, 1);
+
+        app.handle_event(&char_key('f'), &mut services);
+
+        let folded: Vec<bool> = app.projects.projects.iter().map(|p| p.folded).collect();
+        assert_eq!(folded, [false, true]);
+        assert_eq!(selected_index(&app), Some(1));
+        assert_eq!(
+            sink.saved(),
+            [SavedState::from((
+                &app.projects,
+                &app.sessions,
+                &app.settings
+            ))]
+        );
+
+        app.handle_event(&char_key('f'), &mut services);
+
+        let folded: Vec<bool> = app.projects.projects.iter().map(|p| p.folded).collect();
+        assert_eq!(folded, [false, false]);
+        assert_eq!(sink.saved().len(), 2);
+    }
+
+    #[test]
+    fn a_failing_sink_leaves_the_fold_and_raises_the_save_notice() {
+        let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+        let mut services = services_with(sink.clone());
+        let mut app = app_over(&["/a/one"]);
+        let before = app.projects.clone();
+
+        app.handle_event(&char_key('f'), &mut services);
+
+        assert_eq!(app.projects, before);
+        assert_eq!(
+            app.notices,
+            [Notice::save_failed(
+                &location(),
+                &io::Error::other("No space left on device (os error 28)")
+            )]
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_fold_save_applies_the_fold_and_raises_the_notice() {
+        let sink = MemorySink::failing(true, "sync failed");
+        let mut services = services_with(sink);
+        let mut app = app_over(&["/a/one"]);
+
+        app.handle_event(&char_key('f'), &mut services);
+
+        assert!(app.projects.projects[0].folded);
+        assert_eq!(
+            app.notices,
+            [Notice::save_unconfirmed(
+                &location(),
+                &io::Error::other("sync failed")
+            )]
+        );
+    }
+
+    // ---- rename ----
+
+    fn rename_prompt(app: &App) -> &Prompt {
+        let prompt = open_prompt(app);
+        assert!(matches!(prompt.kind, PromptKind::Rename(_)), "{prompt:?}");
+        prompt
+    }
+
+    /// Opens the rename input of the selected project and replaces its text with `text`.
+    fn rename_with(app: &mut App, services: &mut Services, text: &str) {
+        app.handle_event(&char_key('r'), services);
+        for _ in 0..open_prompt(app).input.text.chars().count() {
+            app.handle_event(&key(KeyCode::Backspace, KeyModifiers::NONE), services);
+        }
+        app.handle_event(&Event::Paste(text.to_string()), services);
+    }
+
+    #[test]
+    fn r_opens_the_rename_input_holding_the_current_name() {
+        let mut app = app_over(&["/a/one", "/a/two"]);
+        select_index(&mut app, 1);
+
+        app.handle_event(&char_key('r'), &mut services());
+
+        let prompt = rename_prompt(&app);
+        assert_eq!(prompt.kind, PromptKind::Rename(ProjectId(2)));
+        assert_eq!(prompt.input.text, "two");
+        assert_eq!(prompt.input.cursor, 3);
+        assert!(prompt.errors.is_empty());
+        assert_eq!(selected_index(&app), Some(1));
+    }
+
+    #[test]
+    fn r_with_no_projects_does_nothing() {
+        let mut app = App::default();
+        app.handle_event(&char_key('r'), &mut services());
+        assert_eq!(app, App::default());
+    }
+
+    #[test]
+    fn the_name_error_texts_are_exact() {
+        assert_eq!(
+            name_error_lines(NameError::Empty, "api"),
+            [
+                "The name is empty. The name \"api\" was kept. Type a name and press Enter, or press Esc to cancel."
+            ]
+        );
+        assert_eq!(
+            name_error_lines(NameError::ControlCharacters, "api"),
+            [
+                "The name contains control characters. The name \"api\" was kept. Remove them and press Enter, or press Esc to cancel."
+            ]
+        );
+        assert_eq!(
+            name_error_lines(NameError::TooLong { length: 256 }, "api"),
+            [
+                "The name is longer than 255 characters (256). The name \"api\" was kept. Shorten it and press Enter, or press Esc to cancel."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refused_name_shows_the_inline_text_and_keeps_the_input_the_name_and_the_file() {
+        let cases = [
+            ("", NameError::Empty),
+            ("  ", NameError::Empty),
+            ("a\nb", NameError::ControlCharacters),
+            (&"x".repeat(256), NameError::TooLong { length: 256 }),
+        ];
+        for (text, error) in cases {
+            let sink = MemorySink::default();
+            let mut services = services_with(sink.clone());
+            let mut app = app_over(&["/a/one"]);
+            rename_with(&mut app, &mut services, text);
+
+            enter(&mut app, &mut services);
+
+            let prompt = rename_prompt(&app);
+            assert_eq!(
+                prompt.errors,
+                name_error_lines(error, "one"),
+                "for {text:?}"
+            );
+            assert_eq!(prompt.input.text, text);
+            assert_eq!(app.projects.projects[0].name, "one");
+            assert!(sink.saved().is_empty());
+        }
+    }
+
+    #[test]
+    fn the_longest_name_is_accepted() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_over(&["/a/one"]);
+        let name = "é".repeat(255);
+        rename_with(&mut app, &mut services, &name);
+
+        enter(&mut app, &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.projects.projects[0].name, name);
+        assert_eq!(sink.saved().len(), 1);
+    }
+
+    #[test]
+    fn a_new_name_is_trimmed_saved_once_and_leaves_the_selection_alone() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_over(&["/a/one", "/a/two"]);
+        select_index(&mut app, 1);
+        rename_with(&mut app, &mut services, "  second  ");
+
+        enter(&mut app, &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.projects.projects[1].name, "second");
+        assert_eq!(app.projects.projects[0].name, "one");
+        assert_eq!(selected_index(&app), Some(1));
+        assert_eq!(
+            sink.saved(),
+            [SavedState::from((
+                &app.projects,
+                &app.sessions,
+                &app.settings
+            ))]
+        );
+    }
+
+    #[test]
+    fn an_unchanged_name_closes_the_input_without_a_write() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_over(&["/a/one"]);
+        let before = app.projects.clone();
+        rename_with(&mut app, &mut services, " one ");
+
+        enter(&mut app, &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.projects, before);
+        assert!(sink.saved().is_empty());
+    }
+
+    #[test]
+    fn a_failing_sink_keeps_the_rename_input_with_the_save_error_and_the_old_name() {
+        let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+        let mut services = services_with(sink.clone());
+        let mut app = app_over(&["/a/one"]);
+        rename_with(&mut app, &mut services, "uno");
+
+        enter(&mut app, &mut services);
+
+        let prompt = rename_prompt(&app);
+        assert_eq!(prompt.input.text, "uno");
+        assert_eq!(
+            prompt.errors,
+            save_failed_lines(
+                &location(),
+                &io::Error::other("No space left on device (os error 28)")
+            )
+        );
+        assert_eq!(app.projects.projects[0].name, "one");
+        assert!(app.notices.is_empty());
+    }
+
+    #[test]
+    fn an_unconfirmed_rename_save_applies_the_name_and_raises_the_notice() {
+        let sink = MemorySink::failing(true, "sync failed");
+        let mut services = services_with(sink);
+        let mut app = app_over(&["/a/one"]);
+        rename_with(&mut app, &mut services, "uno");
+
+        enter(&mut app, &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.projects.projects[0].name, "uno");
+        assert_eq!(
+            app.notices,
+            [Notice::save_unconfirmed(
+                &location(),
+                &io::Error::other("sync failed")
+            )]
+        );
+    }
+
+    #[test]
+    fn escape_closes_the_rename_input_and_writes_nothing() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_over(&["/a/one"]);
+        rename_with(&mut app, &mut services, "uno");
+
+        app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE), &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.projects.projects[0].name, "one");
+        assert!(sink.saved().is_empty());
+    }
+
+    // ---- session rows: selection, fold, rename ----
+
+    use super::testing::sessions as seeded;
+    use crate::sessions::SessionStatus as Status;
+
+    fn sess(id: u64) -> Option<Selected> {
+        Some(Selected::Session(SessionId(id)))
+    }
+
+    fn proj(id: u64) -> Option<Selected> {
+        Some(Selected::Project(ProjectId(id)))
+    }
+
+    /// Projects `one` (1) and `two` (2); `one` holds sessions 1 (Working) and 2 (Exited), `two`
+    /// holds session 3 (Working). The first project is selected.
+    fn app_with_sessions() -> App {
+        let mut app = app_over(&["/a/one", "/a/two"]);
+        app.sessions = seeded(&[
+            (1, 1, "alpha", Status::Working),
+            (2, 1, "beta", Status::Exited),
+            (3, 2, "gamma", Status::Working),
+        ]);
+        app
+    }
+
+    fn press_keys(app: &mut App, services: &mut Services, keys: &str) {
+        for c in keys.chars() {
+            app.handle_event(&char_key(c), services);
+        }
+    }
+
+    /// Projects `one` (1), `two` (2), and `three` (3) with Waiting sessions at the given `ids`:
+    /// sessions 1 and 2 in `one`, 3 and 4 in `two`, 5 in `three`, all Working otherwise.
+    fn app_waiting(waiting: &[u64]) -> App {
+        let mut app = app_over(&["/a/one", "/a/two", "/a/three"]);
+        let rows: Vec<_> = [(1, 1), (2, 1), (3, 2), (4, 2), (5, 3)]
+            .into_iter()
+            .map(|(id, project)| {
+                let status = if waiting.contains(&id) {
+                    Status::Waiting
+                } else {
+                    Status::Working
+                };
+                (id, project, "s", status)
+            })
+            .collect();
+        app.sessions = seeded(&rows);
+        app
+    }
+
+    #[test]
+    fn list_order_ignores_folding() {
+        let mut app = app_waiting(&[]);
+        app.projects = app.projects.with_toggled_fold(ProjectId(2));
+        let order: Vec<_> = app.list_order().iter().map(|id| id.0).collect();
+        assert_eq!(order, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn next_waiting_selects_the_following_waiting_session_and_wraps() {
+        let mut services = services();
+        let mut app = app_waiting(&[2, 5]);
+        app.selected = sess(1);
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(2));
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(5));
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(2));
+        assert!(app.notices.is_empty());
+    }
+
+    #[test]
+    fn next_waiting_from_a_header_starts_before_its_first_session() {
+        let mut services = services();
+        let mut app = app_waiting(&[3, 5]);
+        app.selected = Some(Selected::Project(ProjectId(2)));
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(3));
+        app.selected = Some(Selected::Project(ProjectId(3)));
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(5));
+        app.selected = Some(Selected::Project(ProjectId(1)));
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(3));
+    }
+
+    #[test]
+    fn next_waiting_from_a_header_of_a_project_without_sessions_starts_after_the_earlier_ones() {
+        let mut services = services();
+        let mut app = app_over(&["/a/one", "/a/two", "/a/three"]);
+        app.sessions = seeded(&[(1, 1, "a", Status::Waiting), (2, 3, "b", Status::Waiting)]);
+        app.selected = Some(Selected::Project(ProjectId(2)));
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(2));
+    }
+
+    #[test]
+    fn next_waiting_with_nothing_selected_starts_at_the_top() {
+        let mut services = services();
+        let mut app = app_waiting(&[1, 5]);
+        app.selected = None;
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(1));
+    }
+
+    #[test]
+    fn next_waiting_unfolds_and_saves_the_project_it_selects() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_waiting(&[4]);
+        app.projects = app.projects.with_toggled_fold(ProjectId(2));
+        app.selected = sess(1);
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(4));
+        assert!(!app.projects.projects[1].folded);
+        assert_eq!(
+            sink.saved(),
+            [SavedState::from((
+                &app.projects,
+                &app.sessions,
+                &app.settings
+            ))]
+        );
+        // A project that is already unfolded is not saved again.
+        app.selected = sess(1);
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(sink.saved().len(), 1);
+    }
+
+    #[test]
+    fn next_waiting_with_a_failing_save_stays_put_and_says_so() {
+        let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+        let mut services = services_with(sink);
+        let mut app = app_waiting(&[4]);
+        app.projects = app.projects.with_toggled_fold(ProjectId(2));
+        app.selected = sess(1);
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(1));
+        assert!(app.projects.projects[1].folded);
+        assert_eq!(app.notices.len(), 1);
+    }
+
+    #[test]
+    fn next_waiting_none_raises_the_notice_until_the_next_non_quit_key() {
+        let mut services = services();
+        let mut app = app_waiting(&[]);
+        app.selected = sess(2);
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(2));
+        assert_eq!(app.notices, [Notice::none_waiting()]);
+        assert_eq!(app.notices[0].kind, NoticeKind::Session);
+        assert_eq!(app.notices[0].lines, ["No session is waiting."]);
+        assert_eq!(app.notices[0].dismiss, Dismiss::OnNextNonQuitKey);
+        press_keys(&mut app, &mut services, "j");
+        assert!(app.notices.is_empty());
+    }
+
+    #[test]
+    fn next_waiting_only_selected_is_silent() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_waiting(&[3]);
+        app.projects = app.projects.with_toggled_fold(ProjectId(2));
+        app.selected = sess(3);
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.selected, sess(3));
+        assert!(app.notices.is_empty());
+        assert!(sink.saved().is_empty());
+        assert!(app.projects.projects[1].folded);
+    }
+
+    #[test]
+    fn next_waiting_without_sessions_raises_the_notice() {
+        let mut services = services();
+        let mut app = app_over(&["/a/one"]);
+        press_keys(&mut app, &mut services, "w");
+        assert_eq!(app.notices, [Notice::none_waiting()]);
+    }
+
+    #[test]
+    fn visible_rows_are_each_header_then_its_sessions_when_unfolded() {
+        let mut app = app_with_sessions();
+        let rows = [
+            Selected::Project(ProjectId(1)),
+            Selected::Session(SessionId(1)),
+            Selected::Session(SessionId(2)),
+            Selected::Project(ProjectId(2)),
+            Selected::Session(SessionId(3)),
+        ];
+        assert_eq!(app.visible_rows(), rows);
+
+        app.projects = app.projects.with_toggled_fold(ProjectId(1));
+        assert_eq!(app.visible_rows(), [rows[0], rows[3], rows[4]]);
+    }
+
+    #[test]
+    fn down_walks_headers_and_sessions_in_order_and_stops_at_the_last_row() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        let mut seen = vec![app.selected];
+        for _ in 0..6 {
+            press_keys(&mut app, &mut services, "j");
+            seen.push(app.selected);
+        }
+        assert_eq!(
+            seen,
+            [
+                proj(1),
+                sess(1),
+                sess(2),
+                proj(2),
+                sess(3),
+                sess(3),
+                sess(3)
+            ]
+        );
+    }
+
+    #[test]
+    fn up_walks_back_and_stops_at_the_first_row() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        app.selected = sess(3);
+        let mut seen = vec![app.selected];
+        for _ in 0..6 {
+            app.handle_event(&key(KeyCode::Up, KeyModifiers::NONE), &mut services);
+            seen.push(app.selected);
+        }
+        assert_eq!(
+            seen,
+            [
+                sess(3),
+                proj(2),
+                sess(2),
+                sess(1),
+                proj(1),
+                proj(1),
+                proj(1)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_sessions_of_a_folded_project_are_skipped() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        app.projects = app.projects.with_toggled_fold(ProjectId(1));
+
+        assert_eq!(app.selected, proj(1));
+        press_keys(&mut app, &mut services, "j");
+        assert_eq!(app.selected, proj(2));
+        press_keys(&mut app, &mut services, "k");
+        assert_eq!(app.selected, proj(1));
+    }
+
+    #[test]
+    fn nothing_selected_goes_to_the_first_row_on_the_first_move() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        app.selected = None;
+        press_keys(&mut app, &mut services, "j");
+        assert_eq!(app.selected, proj(1));
+        // A selection that is no row any more behaves the same.
+        app.selected = sess(99);
+        press_keys(&mut app, &mut services, "k");
+        assert_eq!(app.selected, proj(1));
+    }
+
+    #[test]
+    fn f_on_a_session_row_folds_its_project_selects_the_header_and_writes_once() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_with_sessions();
+        app.selected = sess(2);
+
+        press_keys(&mut app, &mut services, "f");
+
+        assert_eq!(app.selected, proj(1));
+        assert!(app.projects.projects[0].folded);
+        assert!(!app.projects.projects[1].folded);
+        assert_eq!(
+            sink.saved(),
+            [SavedState::from((
+                &app.projects,
+                &app.sessions,
+                &app.settings
+            ))]
+        );
+        assert_eq!(
+            sink.saved()[0].sessions.len(),
+            3,
+            "the sessions are carried"
+        );
+        assert!(app.notices.is_empty());
+    }
+
+    #[test]
+    fn a_failed_save_on_f_from_a_session_row_keeps_the_row_selected() {
+        let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+        let mut services = services_with(sink);
+        let mut app = app_with_sessions();
+        app.selected = sess(3);
+        let before = app.projects.clone();
+
+        press_keys(&mut app, &mut services, "f");
+
+        assert_eq!(app.selected, sess(3));
+        assert_eq!(app.projects, before);
+        assert_eq!(
+            app.notices,
+            [Notice::save_failed(
+                &location(),
+                &io::Error::other("No space left on device (os error 28)")
+            )]
+        );
+    }
+
+    #[test]
+    fn f_on_a_header_keeps_the_header_selected() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        press_keys(&mut app, &mut services, "jjjf");
+        assert_eq!(app.selected, proj(2));
+        assert!(app.projects.projects[1].folded);
+        press_keys(&mut app, &mut services, "f");
+        assert_eq!(app.selected, proj(2));
+        assert!(!app.projects.projects[1].folded);
+    }
+
+    #[test]
+    fn r_on_a_session_row_does_nothing() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_with_sessions();
+        app.selected = sess(1);
+        let before = app.clone();
+
+        press_keys(&mut app, &mut services, "r");
+
+        assert_eq!(app, before);
+        assert!(sink.saved().is_empty());
+    }
+
+    #[test]
+    fn x_on_a_session_row_does_not_start_a_project_removal() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        app.selected = sess(1);
+        press_keys(&mut app, &mut services, "X");
+        assert!(!matches!(app.mode, Mode::ConfirmRemove(_)));
+        assert_eq!(
+            app.mode,
+            Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) })
+        );
+    }
+
+    #[test]
+    fn the_selection_survives_a_session_inserted_above_it() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        app.selected = sess(3);
+
+        // A session of the first project appears: every row below it moves down.
+        app.sessions =
+            app.sessions
+                .with_added(crate::ui::testing::session(4, 1, "delta", Status::Working));
+
+        assert_eq!(app.selected, sess(3));
+        assert_eq!(app.visible_rows().len(), 6);
+        press_keys(&mut app, &mut services, "k");
+        assert_eq!(app.selected, proj(2));
+    }
+
+    #[test]
+    fn the_selection_survives_the_removal_of_another_row() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        app.selected = sess(3);
+
+        app.sessions = app.sessions.without(SessionId(1));
+
+        assert_eq!(app.selected, sess(3));
+        press_keys(&mut app, &mut services, "k");
+        press_keys(&mut app, &mut services, "k");
+        assert_eq!(app.selected, sess(2));
+    }
+
+    #[test]
+    fn a_status_change_does_not_move_the_selection() {
+        let mut app = app_with_sessions();
+        app.selected = sess(1);
+        let before = app.visible_rows();
+        app.sessions = app
+            .sessions
+            .with_displayed(&[(SessionId(1), Status::Exited, 0)]);
+        assert_eq!(app.visible_rows(), before);
+        assert_eq!(app.selected, sess(1));
+    }
+
+    #[test]
+    fn the_selected_project_is_the_header_or_the_owner_of_the_session() {
+        let mut app = app_with_sessions();
+        for (selected, expected) in [
+            (proj(2), Some("two")),
+            (sess(1), Some("one")),
+            (sess(3), Some("two")),
+            (sess(99), None),
+            (None, None),
+        ] {
+            app.selected = selected;
+            assert_eq!(
+                app.selected_project().map(|project| project.name.as_str()),
+                expected,
+                "{selected:?}"
+            );
+        }
+    }
+
+    // ---- timer-driven loop ----
+
+    use super::testing::{FakeTimer, ScriptedEvents, Step, services_full};
+    use crate::process::RecordingSignals;
+    use crate::session_host::fake::ScriptedHost;
+    use crate::sessions::stop::{StopThen, Stopping};
+
+    const SECOND: Duration = Duration::from_secs(1);
+    /// The default observation interval (research L-02).
+    const POLL: Duration = Duration::from_millis(500);
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// An app with one project and one session per status in `statuses`.
+    fn app_with_statuses(statuses: &[Status]) -> App {
+        let mut app = app_over(&["/a/one"]);
+        let rows: Vec<(u64, u64, String, Status)> = statuses
+            .iter()
+            .enumerate()
+            .map(|(n, status)| (n as u64 + 1, 1, format!("s{}", n + 1), *status))
+            .collect();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(id, project, name, status)| (*id, *project, name.as_str(), *status))
+            .collect();
+        app.sessions = seeded(&rows);
+        app
+    }
+
+    fn stopping(id: u64, deadline: Duration) -> Stopping {
+        let mut stopping = Stopping::requested(
+            SessionId(id),
+            4242,
+            Duration::ZERO,
+            &SessionTiming::default(),
+            StopThen::MarkExited,
+        );
+        stopping.deadline = deadline;
+        stopping
+    }
+
+    #[test]
+    fn next_wake_is_none_with_no_sessions() {
+        assert_eq!(App::default().next_wake(Duration::ZERO), None);
+        assert_eq!(app_over(&["/a/one"]).next_wake(ms(500)), None);
+    }
+
+    #[test]
+    fn next_wake_is_none_when_every_session_has_exited_and_nothing_is_stopping() {
+        let app = app_with_statuses(&[Status::Exited, Status::Exited]);
+        assert_eq!(app.next_wake(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn next_wake_is_at_once_for_a_working_session_with_nothing_scheduled() {
+        let app = app_with_statuses(&[Status::Working]);
+        assert_eq!(app.next_wake(ms(300)), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn next_wake_is_the_time_left_until_the_next_poll() {
+        let mut app = app_with_statuses(&[Status::Exited, Status::Working]);
+        app.next_poll = Some(SECOND);
+        assert_eq!(app.next_wake(Duration::ZERO), Some(SECOND));
+        assert_eq!(app.next_wake(ms(400)), Some(ms(600)));
+        // Overdue: no wait at all.
+        assert_eq!(app.next_wake(Duration::from_secs(3)), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_stop_in_progress_keeps_the_loop_awake_even_when_every_session_has_exited() {
+        let mut app = app_with_statuses(&[Status::Exited]);
+        app.stopping
+            .insert(SessionId(1), stopping(1, Duration::from_secs(5)));
+        app.next_poll = Some(SECOND);
+        assert_eq!(app.next_wake(Duration::ZERO), Some(SECOND));
+    }
+
+    #[test]
+    fn the_wake_is_the_earliest_of_the_poll_and_the_stop_deadlines() {
+        let mut app = app_with_statuses(&[Status::Working, Status::Working]);
+        app.next_poll = Some(SECOND);
+        app.stopping
+            .insert(SessionId(1), stopping(1, Duration::from_secs(5)));
+        app.stopping.insert(SessionId(2), stopping(2, ms(1200)));
+        assert_eq!(app.next_wake(ms(1100)), Some(Duration::ZERO));
+
+        // A deadline before the next poll wakes the loop for the deadline.
+        app.next_poll = Some(Duration::from_secs(4));
+        assert_eq!(app.next_wake(ms(1000)), Some(ms(200)));
+    }
+
+    #[test]
+    fn tick_schedules_the_first_poll_one_interval_ahead() {
+        let mut services = services();
+        let mut app = app_with_statuses(&[Status::Working]);
+        assert_eq!(app.next_poll, None);
+
+        app.tick(ms(250), &mut services);
+
+        assert_eq!(app.next_poll, Some(ms(750)));
+    }
+
+    #[test]
+    fn tick_before_the_poll_is_due_changes_nothing() {
+        let mut services = services();
+        let mut app = app_with_statuses(&[Status::Working]);
+        app.next_poll = Some(SECOND);
+        let before = app.clone();
+
+        app.tick(ms(999), &mut services);
+
+        assert_eq!(app, before);
+    }
+
+    #[test]
+    fn tick_moves_a_due_poll_on_by_one_interval() {
+        let mut services = services();
+        let mut app = app_with_statuses(&[Status::Working]);
+        app.next_poll = Some(POLL);
+
+        app.tick(ms(550), &mut services);
+
+        assert_eq!(app.next_poll, Some(ms(1050)));
+    }
+
+    #[test]
+    fn tick_follows_the_injected_poll_interval() {
+        let mut services = services();
+        services.timing.poll = ms(10);
+        let mut app = app_with_statuses(&[Status::Working]);
+
+        app.tick(Duration::ZERO, &mut services);
+
+        assert_eq!(app.next_poll, Some(ms(10)));
+    }
+
+    #[test]
+    fn tick_drops_the_schedule_when_nothing_is_live() {
+        let mut services = services();
+        let mut app = app_with_statuses(&[Status::Exited]);
+        app.next_poll = Some(SECOND);
+
+        app.tick(ms(100), &mut services);
+
+        assert_eq!(app.next_poll, None);
+    }
+
+    /// Services over a fake timer the test keeps.
+    fn timed_services() -> (Services, FakeTimer) {
+        let timer = FakeTimer::default();
+        let services = services_full(
+            MemorySink::default(),
+            ScriptedProbe::ok("/canonical"),
+            ScriptedHost::new(),
+            RecordingSignals::new(),
+            timer.clone(),
+        );
+        (services, timer)
+    }
+
+    fn draw_terminal() -> Terminal<TestBackend> {
+        Terminal::new(TestBackend::new(110, 6)).unwrap()
+    }
+
+    #[test]
+    fn the_loop_blocks_for_input_when_nothing_can_change_by_itself() {
+        let (mut services, timer) = timed_services();
+        let mut app = app_over(&["/a/one"]);
+        let mut events = ScriptedEvents::new(&timer, [Step::Event(char_key('q'))]);
+
+        run(&mut app, &mut services, &mut events, &mut draw_terminal()).unwrap();
+
+        assert_eq!(events.timeouts, [None]);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn the_loop_waits_for_the_next_poll_and_ticks_after_each_timeout() {
+        let (mut services, timer) = timed_services();
+        // The agent runs for the whole test, so the host keeps it Working.
+        let host = ScriptedHost::new();
+        host.script_liveness([crate::session_host::fake::listing(&[(1, 7, false)])]);
+        services.host = Box::new(host);
+        let mut app = app_with_statuses(&[Status::Working]);
+        let mut events = ScriptedEvents::new(
+            &timer,
+            [
+                Step::Timeout(Duration::ZERO),
+                Step::Timeout(POLL),
+                Step::Timeout(POLL),
+                Step::Event(char_key('q')),
+            ],
+        );
+
+        run(&mut app, &mut services, &mut events, &mut draw_terminal()).unwrap();
+
+        // First pass: nothing scheduled, wake at once. Then one interval each time.
+        assert_eq!(
+            events.timeouts,
+            [Some(Duration::ZERO), Some(POLL), Some(POLL), Some(POLL)]
+        );
+        assert_eq!(app.next_poll, Some(ms(1500)));
+        assert_eq!(timer.now(), SECOND);
+    }
+
+    #[test]
+    fn an_event_before_the_poll_is_due_does_not_move_the_schedule() {
+        let (mut services, timer) = timed_services();
+        let mut app = app_with_statuses(&[Status::Working]);
+        app.next_poll = Some(SECOND);
+        let mut events = ScriptedEvents::new(
+            &timer,
+            [Step::Event(char_key('j')), Step::Event(char_key('q'))],
+        );
+
+        run(&mut app, &mut services, &mut events, &mut draw_terminal()).unwrap();
+
+        assert_eq!(events.timeouts, [Some(SECOND), Some(SECOND)]);
+        assert_eq!(app.next_poll, Some(SECOND));
+        assert_eq!(selected_index(&app), None);
+        assert_eq!(app.selected, sess(1));
+    }
+
+    #[test]
+    fn quit_ends_the_loop_before_any_tick() {
+        let (mut services, timer) = timed_services();
+        let mut app = app_with_statuses(&[Status::Working]);
+        let mut events = ScriptedEvents::new(&timer, [Step::Event(char_key('q'))]);
+
+        run(&mut app, &mut services, &mut events, &mut draw_terminal()).unwrap();
+
+        // `next_poll` stays unscheduled: no tick ran after the Quit event.
+        assert_eq!(app.next_poll, None);
+    }
+
+    #[test]
+    fn the_loop_draws_before_every_wait() {
+        let (mut services, timer) = timed_services();
+        let mut app = app_over(&["/a/one"]);
+        let mut events = ScriptedEvents::new(
+            &timer,
+            [
+                Step::Event(char_key('a')),
+                Step::Event(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            ],
+        );
+        let mut terminal = draw_terminal();
+
+        run(&mut app, &mut services, &mut events, &mut terminal).unwrap();
+
+        // `a` opened the input; the draw after it, before the next wait, shows it.
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..buffer.area.height)
+            .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buffer[(x, y)].symbol().to_string())
+            .collect();
+        assert!(text.contains("Add project path:"), "{text}");
+    }
+
+    #[test]
+    fn an_event_source_that_fails_ends_the_loop_with_its_error() {
+        let (mut services, timer) = timed_services();
+        let mut app = app_over(&["/a/one"]);
+        let mut events = ScriptedEvents::new(&timer, []);
+
+        let error = run(&mut app, &mut services, &mut events, &mut draw_terminal()).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_plain_event_queue_never_times_out_whatever_the_timeout() {
+        let mut events = VecDeque::from([char_key('j')]);
+        assert!(matches!(events.next(Some(Duration::ZERO)), Ok(Some(_))));
+        assert_eq!(
+            events.next(None).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    // ---- remove ----
+
+    use super::testing::sessions;
+    use crate::sessions::SessionStatus;
+
+    /// `working` working sessions of project `id`, as saved state would hold them.
+    fn with_sessions(app: &mut App, id: u64, working: u64) {
+        let rows: Vec<(u64, u64, String)> = (1..=working)
+            .map(|n| (n, id, format!("session-{n}")))
+            .collect();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(n, id, name)| (*n, *id, name.as_str(), SessionStatus::Working))
+            .collect();
+        app.sessions = sessions(&rows);
+    }
+
+    fn shift_x() -> Event {
+        key(KeyCode::Char('X'), KeyModifiers::SHIFT)
+    }
+
+    #[test]
+    fn x_with_zero_sessions_asks_for_confirmation_and_writes_nothing() {
+        for event in [char_key('X'), shift_x()] {
+            let sink = MemorySink::default();
+            let mut services = services_with(sink.clone());
+            let mut app = app_over(&["/a/one", "/a/two"]);
+            select_index(&mut app, 1);
+
+            app.handle_event(&event, &mut services);
+
+            assert_eq!(app.mode, Mode::ConfirmRemove(ProjectId(2)));
+            assert!(app.notices.is_empty());
+            assert!(sink.saved().is_empty());
+        }
+    }
+
+    #[test]
+    fn lowercase_x_does_nothing() {
+        let mut app = app_over(&["/a/one"]);
+        let before = app.clone();
+        app.handle_event(&char_key('x'), &mut services());
+        assert_eq!(app, before);
+    }
+
+    #[test]
+    fn x_with_no_projects_does_nothing() {
+        let mut app = App::default();
+        app.handle_event(&char_key('X'), &mut services());
+        assert_eq!(app, App::default());
+    }
+
+    #[test]
+    fn x_with_sessions_is_refused_in_the_plural_and_stays_in_browse() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_over(&["/a/one"]);
+        with_sessions(&mut app, 1, 3);
+
+        app.handle_event(&char_key('X'), &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(
+            app.notices,
+            [Notice {
+                kind: NoticeKind::Project,
+                lines: vec![
+                    "Cannot remove \"one\": it has 3 sessions. Nothing was changed. Delete its sessions first."
+                        .to_string()
+                ],
+                dismiss: Dismiss::OnNextNonQuitKey,
+            }]
+        );
+        assert!(sink.saved().is_empty());
+    }
+
+    #[test]
+    fn x_with_one_session_is_refused_in_the_singular() {
+        let mut services = services();
+        let mut app = app_over(&["/a/one"]);
+        with_sessions(&mut app, 1, 1);
+
+        app.handle_event(&char_key('X'), &mut services);
+
+        assert_eq!(
+            app.notices[0].lines,
+            [
+                "Cannot remove \"one\": it has 1 session. Nothing was changed. Delete its sessions first."
+            ]
+        );
+    }
+
+    #[test]
+    fn the_confirm_text_is_exact() {
+        let list = list_with_api();
+        assert_eq!(
+            confirm_remove_line(&list.projects[0]),
+            "Remove project \"api\" from oxherd? Files in /tmp/x/api are not touched."
+        );
+    }
+
+    #[test]
+    fn y_removes_the_project_saves_the_rest_and_selects_the_next() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_over(&["/a/one", "/a/two", "/a/three"]);
+        select_index(&mut app, 1);
+        app.handle_event(&char_key('X'), &mut services);
+
+        app.handle_event(&char_key('y'), &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        let names: Vec<&str> = app
+            .projects
+            .projects
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(names, ["one", "three"]);
+        assert_eq!(selected_index(&app), Some(1));
+        assert_eq!(app.projects.next_id, 4);
+        assert_eq!(
+            sink.saved(),
+            [SavedState::from((
+                &app.projects,
+                &app.sessions,
+                &app.settings
+            ))]
+        );
+    }
+
+    #[test]
+    fn removing_the_last_project_selects_the_previous_and_the_only_one_selects_nothing() {
+        let mut services = services();
+        let mut app = app_over(&["/a/one", "/a/two"]);
+        select_index(&mut app, 1);
+        app.handle_event(&char_key('X'), &mut services);
+        app.handle_event(&char_key('y'), &mut services);
+        assert_eq!(selected_index(&app), Some(0));
+
+        app.handle_event(&char_key('X'), &mut services);
+        app.handle_event(&char_key('y'), &mut services);
+        assert_eq!(app.selected, None);
+        assert!(app.projects.projects.is_empty());
+    }
+
+    #[test]
+    fn every_key_but_y_cancels_and_writes_nothing() {
+        let cancels = [
+            char_key('n'),
+            char_key('q'),
+            char_key('Y'),
+            key(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+            key(KeyCode::Char('y'), KeyModifiers::ALT),
+            key(KeyCode::Enter, KeyModifiers::NONE),
+            key(KeyCode::Esc, KeyModifiers::NONE),
+            shift_x(),
+        ];
+        for event in cancels {
+            let sink = MemorySink::default();
+            let mut services = services_with(sink.clone());
+            let mut app = app_over(&["/a/one"]);
+            let before = app.projects.clone();
+            app.handle_event(&char_key('X'), &mut services);
+
+            app.handle_event(&event, &mut services);
+
+            assert_eq!(app.mode, Mode::Browse, "after {event:?}");
+            assert_eq!(app.projects, before);
+            assert!(!app.should_quit);
+            assert!(sink.saved().is_empty());
+        }
+    }
+
+    #[test]
+    fn ctrl_c_in_the_confirmation_quits_and_removes_nothing() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_over(&["/a/one"]);
+        app.handle_event(&char_key('X'), &mut services);
+
+        app.handle_event(
+            &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut services,
+        );
+
+        assert!(app.should_quit);
+        assert_eq!(app.projects.projects.len(), 1);
+        assert!(sink.saved().is_empty());
+    }
+
+    #[test]
+    fn paste_mouse_focus_and_resize_keep_the_confirmation() {
+        use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+        let mut services = services();
+        let mut app = app_over(&["/a/one"]);
+        app.handle_event(&char_key('X'), &mut services);
+        let before = app.clone();
+
+        app.handle_event(&Event::Paste("y".to_string()), &mut services);
+        app.handle_event(&Event::Resize(50, 10), &mut services);
+        app.handle_event(&Event::FocusGained, &mut services);
+        app.handle_event(
+            &Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut services,
+        );
+
+        assert_eq!(app, before);
+        assert_eq!(app.mode, Mode::ConfirmRemove(ProjectId(1)));
+    }
+
+    #[test]
+    fn y_reads_the_counts_again_and_refuses_when_sessions_appeared() {
+        let sink = MemorySink::default();
+        let mut services = services_with(sink.clone());
+        let mut app = app_over(&["/a/one"]);
+        app.handle_event(&char_key('X'), &mut services);
+
+        with_sessions(&mut app, 1, 2);
+        app.handle_event(&char_key('y'), &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.projects.projects.len(), 1);
+        assert_eq!(
+            app.notices[0].lines,
+            [
+                "Cannot remove \"one\": it has 2 sessions. Nothing was changed. Delete its sessions first."
+            ]
+        );
+        assert!(sink.saved().is_empty());
+    }
+
+    #[test]
+    fn a_failing_sink_keeps_the_project_and_raises_the_save_notice() {
+        let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+        let mut services = services_with(sink);
+        let mut app = app_over(&["/a/one"]);
+        let before = app.projects.clone();
+        app.handle_event(&char_key('X'), &mut services);
+
+        app.handle_event(&char_key('y'), &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.projects, before);
+        assert_eq!(selected_index(&app), Some(0));
+        assert_eq!(
+            app.notices,
+            [Notice::save_failed(
+                &location(),
+                &io::Error::other("No space left on device (os error 28)")
+            )]
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_removal_save_removes_the_project_and_raises_the_notice() {
+        let sink = MemorySink::failing(true, "sync failed");
+        let mut services = services_with(sink);
+        let mut app = app_over(&["/a/one"]);
+        app.handle_event(&char_key('X'), &mut services);
+
+        app.handle_event(&char_key('y'), &mut services);
+
+        assert!(app.projects.projects.is_empty());
+        assert_eq!(app.selected, None);
+        assert_eq!(
+            app.notices,
+            [Notice::save_unconfirmed(
+                &location(),
+                &io::Error::other("sync failed")
+            )]
+        );
+    }
+
+    #[test]
+    fn the_key_that_answers_the_confirmation_dismisses_notices_first() {
+        let mut services = services();
+        let mut app = app_over(&["/a/one"]);
+        app.handle_event(&char_key('X'), &mut services);
+        app.notices.push(damaged_notice());
+
+        app.handle_event(&char_key('n'), &mut services);
+
+        assert!(app.notices.is_empty());
+    }
+
+    // ---- new session: the form, the refusals, and the confirm steps (003, US1) ----
+
+    mod new_session {
+        use super::*;
+
+        use crate::process::{GroupSignal, RecordingSignals};
+        use crate::projects::probe::fake::{Fault, ScriptedProbe};
+        use crate::session_host::HostFailure;
+        use crate::session_host::fake::{DEFAULT_PID, HostCall, ScriptedHost, listing, unknown};
+        use crate::sessions::ToolId;
+        use crate::ui::testing::{
+            FakeTimer, NOW_SECONDS, services_full, session as seeded, sessions,
+        };
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        /// An app over one project `/work/api` (unfolded, selected) with every double kept in hand and
+        /// a `claude` executable on the tool lookup's `PATH`.
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+            signals: RecordingSignals,
+            bin: tempfile::TempDir,
+        }
+
+        impl Rig {
+            fn new() -> Self {
+                Self::over(MemorySink::default(), ScriptedProbe::ok("/work/api"))
+            }
+
+            fn over(sink: MemorySink, probe: ScriptedProbe) -> Self {
+                let bin = tempfile::tempdir().unwrap();
+                let claude = bin.path().join("claude");
+                fs::write(&claude, "#!/bin/sh\n").unwrap();
+                fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+                let host = ScriptedHost::new();
+                let signals = RecordingSignals::new();
+                let mut services = services_full(
+                    sink.clone(),
+                    probe,
+                    host.clone(),
+                    signals.clone(),
+                    FakeTimer::default(),
+                );
+                services.tools = ToolLookup::for_sessions(Some(bin.path().as_os_str().to_owned()));
+                Self {
+                    app: app_over(&["/work/api"]),
+                    services,
+                    sink,
+                    host,
+                    signals,
+                    bin,
+                }
+            }
+
+            fn press(&mut self, code: KeyCode) {
+                self.app
+                    .handle_event(&key(code, KeyModifiers::NONE), &mut self.services);
+            }
+
+            fn type_text(&mut self, text: &str) {
+                for c in text.chars() {
+                    self.press(KeyCode::Char(c));
+                }
+            }
+
+            /// `n`, then the form is open.
+            fn open_form(&mut self) {
+                self.press(KeyCode::Char('n'));
+                assert!(
+                    matches!(self.app.mode, Mode::NewSession(_)),
+                    "{:?}",
+                    self.app.mode
+                );
+            }
+
+            fn form(&self) -> &SessionForm {
+                match &self.app.mode {
+                    Mode::NewSession(form) => form,
+                    other => panic!("not the form: {other:?}"),
+                }
+            }
+
+            fn claude(&self) -> std::path::PathBuf {
+                self.bin.path().join("claude")
+            }
+
+            /// Replaces the sessions with `rows` (id, project 1, name, status).
+            fn seed(&mut self, rows: &[(u64, &str, SessionStatus)]) {
+                let rows: Vec<_> = rows
+                    .iter()
+                    .map(|&(id, name, status)| (id, 1, name, status))
+                    .collect();
+                self.app.sessions = sessions(&rows);
+            }
+
+            fn notice_text(&self) -> String {
+                self.app
+                    .notices
+                    .iter()
+                    .flat_map(|notice| notice.lines.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+
+        fn working(id: u64, name: &str) -> (u64, &str, SessionStatus) {
+            (id, name, SessionStatus::Working)
+        }
+
+        const NO_TOOL_TEXT: &str = "Cannot create a session: no supported agent tool is installed (looked for: claude). Nothing was created. Install Claude Code, then press n again.";
+
+        fn limit_text(count: usize) -> String {
+            format!(
+                "Cannot create a session: {count} of 10 sessions are not Exited (limit 10). Nothing was created. Stop or delete a session first; the limit will be adjustable in Settings in a later release."
+            )
+        }
+
+        #[test]
+        fn n_on_a_header_opens_the_form_with_the_tool_the_proposal_and_the_name_focused() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            let form = rig.form();
+            assert_eq!(form.project, ProjectId(1));
+            assert_eq!(form.tools.len(), 1);
+            assert_eq!(form.tools[0].id, ToolId::ClaudeCode);
+            assert_eq!(form.tools[0].display_name, "Claude Code");
+            assert_eq!(form.name.text, "session-1");
+            assert!(!form.shared_warning);
+            assert!(form.errors.is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn n_on_a_session_row_opens_the_form_for_its_project_proposing_a_free_name_and_warning() {
+            let mut rig = Rig::new();
+            rig.seed(&[
+                working(1, "session-1"),
+                (2, "Session-2", SessionStatus::Exited),
+            ]);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            rig.open_form();
+            assert_eq!(rig.form().name.text, "session-3");
+            assert!(rig.form().shared_warning);
+        }
+
+        #[test]
+        fn an_exited_session_does_not_raise_the_shared_files_warning() {
+            let mut rig = Rig::new();
+            rig.seed(&[(1, "old", SessionStatus::Exited)]);
+            rig.open_form();
+            assert!(!rig.form().shared_warning);
+        }
+
+        #[test]
+        fn n_with_no_projects_does_nothing() {
+            let mut app = App::default();
+            let mut services = services();
+            let before = app.clone();
+            app.handle_event(&char_key('n'), &mut services);
+            assert_eq!(app, before);
+        }
+
+        #[test]
+        fn n_at_the_limit_shows_the_limit_text_and_opens_no_form() {
+            let mut rig = Rig::new();
+            let rows: Vec<_> = (1..=10).map(|id| (id, format!("s{id}"))).collect();
+            let rows: Vec<_> = rows.iter().map(|(id, name)| working(*id, name)).collect();
+            rig.seed(&rows);
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), limit_text(10));
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            assert_eq!(rig.app.notices[0].dismiss, Dismiss::OnNextNonQuitKey);
+        }
+
+        #[test]
+        fn exited_sessions_do_not_count_toward_the_limit() {
+            let mut rig = Rig::new();
+            let mut rows: Vec<_> = (1..=9).map(|id| (id, format!("s{id}"))).collect();
+            rows.push((10, "gone".to_string()));
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(id, name)| {
+                    let status = if *id == 10 {
+                        SessionStatus::Exited
+                    } else {
+                        SessionStatus::Working
+                    };
+                    (*id, name.as_str(), status)
+                })
+                .collect();
+            rig.seed(&rows);
+            rig.press(KeyCode::Char('n'));
+            assert!(matches!(rig.app.mode, Mode::NewSession(_)));
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn a_limit_reached_before_confirm_closes_the_form_and_says_so_without_a_host_call() {
+            let mut rig = Rig::new();
+            let rows: Vec<_> = (1..=9).map(|id| (id, format!("s{id}"))).collect();
+            let rows: Vec<_> = rows.iter().map(|(id, name)| working(*id, name)).collect();
+            rig.seed(&rows);
+            rig.open_form();
+            rig.app.sessions =
+                rig.app
+                    .sessions
+                    .with_added(seeded(10, 1, "late", SessionStatus::Working));
+
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), limit_text(10));
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn n_without_an_installed_tool_shows_the_no_tool_text_and_opens_no_form() {
+            let mut rig = Rig::new();
+            fs::remove_file(rig.claude()).unwrap();
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), NO_TOOL_TEXT);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+        }
+
+        #[test]
+        fn a_tool_removed_before_confirm_says_so_inline_and_makes_no_host_call() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            fs::remove_file(rig.claude()).unwrap();
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.form().errors,
+                [
+                    "Could not create session \"session-1\": the executable \"claude\" was not found on PATH. Nothing was created and no agent is left running. Install Claude Code, then press Enter again."
+                ]
+            );
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn a_missing_directory_is_the_no_dir_text_and_keeps_the_form() {
+            let mut probe = ScriptedProbe::ok("/work/api");
+            probe.metadata_is_dir = Ok(false);
+            let mut rig = Rig::over(MemorySink::default(), probe);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.form().errors,
+                [
+                    "Cannot create a session: /work/api does not exist or is not a directory. Nothing was created. Restore the directory, then try again."
+                ]
+            );
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn a_directory_error_adds_the_os_text_on_its_own_line() {
+            let mut probe = ScriptedProbe::ok("/work/api");
+            probe.metadata_is_dir = Err(Fault::new(
+                io::ErrorKind::NotFound,
+                "No such file or directory (os error 2)",
+            ));
+            let mut rig = Rig::over(MemorySink::default(), probe);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            let errors = &rig.form().errors;
+            assert_eq!(errors.len(), 2);
+            assert!(errors[0].starts_with("Cannot create a session: /work/api does not exist"));
+            assert_eq!(errors[1], "No such file or directory (os error 2)");
+        }
+
+        #[test]
+        fn a_host_that_cannot_be_asked_is_the_query_text_with_the_detail_and_nothing_is_created() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([unknown("timed out after 2s")]);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.form().errors,
+                [
+                    "Could not create session \"session-1\": the session host could not be asked which agents are running. Nothing was created and no agent is left running. Press Enter to try again; if this keeps happening, quit and restart oxherd.",
+                    "timed out after 2s",
+                ]
+            );
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn a_host_that_refuses_to_create_is_the_host_text_and_the_form_keeps_the_typed_name() {
+            let mut rig = Rig::new();
+            rig.host.push_create(Err(HostFailure {
+                what: "start the agent in the session host".to_string(),
+                detail: "create failed\nsecond line".to_string(),
+            }));
+            rig.open_form();
+            rig.type_text("-x");
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.form().errors,
+                [
+                    "Could not create session \"session-1-x\": the session host could not start the agent. Nothing was created and no agent is left running. Press Enter to try again, or press Esc to cancel.",
+                    "create failed",
+                    "second line",
+                ]
+            );
+            assert_eq!(rig.form().name.text, "session-1-x");
+            assert!(rig.app.sessions.sessions.is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.signals.calls().is_empty());
+        }
+
+        #[test]
+        fn a_failed_save_kills_the_new_agent_then_removes_its_host_entry_and_keeps_the_form() {
+            let mut rig = Rig::over(
+                MemorySink::failing(false, "disk full"),
+                ScriptedProbe::ok("/work/api"),
+            );
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.signals.calls(), [(DEFAULT_PID, GroupSignal::Kill)]);
+            let calls = rig.host.calls();
+            assert_eq!(calls.len(), 3, "{calls:?}");
+            assert_eq!(calls[0], HostCall::Liveness);
+            assert!(matches!(calls[1], HostCall::Create(_)));
+            assert_eq!(calls[2], HostCall::Remove(Handle::of(SessionId(1))));
+            assert_eq!(
+                rig.form().errors,
+                [
+                    "Could not create session \"session-1\": saved state could not be written to /s/oxherd/state.json. Nothing was created and no agent is left running. Free disk space or fix permissions on /s/oxherd, then press Enter again.",
+                    "disk full",
+                ]
+            );
+            assert!(rig.app.sessions.sessions.is_empty());
+            assert_eq!(rig.app.sessions.next_id, 1);
+        }
+
+        #[test]
+        fn a_kill_that_fails_after_a_failed_save_is_the_rollback_text_and_removes_nothing() {
+            let mut rig = Rig::over(
+                MemorySink::failing(false, "disk full"),
+                ScriptedProbe::ok("/work/api"),
+            );
+            rig.signals.push_result(Err(io::Error::other(
+                "Operation not permitted (os error 1)",
+            )));
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(
+                rig.form().errors,
+                [
+                    "Could not create session \"session-1\": saved state could not be written to /s/oxherd/state.json, and the agent that was started could not be ended. Nothing was saved; the agent may still be running in the session host. Quit oxherd and end the process yourself.",
+                    "Operation not permitted (os error 1)",
+                    "disk full",
+                ]
+            );
+            assert!(
+                !rig.host
+                    .calls()
+                    .iter()
+                    .any(|call| matches!(call, HostCall::Remove(_)))
+            );
+            assert!(rig.app.sessions.sessions.is_empty());
+        }
+
+        #[test]
+        fn a_committed_but_unconfirmed_save_applies_the_session_and_raises_the_state_write_notice()
+        {
+            let mut rig = Rig::over(
+                MemorySink::failing(true, "sync failed"),
+                ScriptedProbe::ok("/work/api"),
+            );
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.sessions.sessions.len(), 1);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::StateWrite);
+            assert!(rig.app.notices[0].lines[0].contains("could not be confirmed on disk"));
+            assert!(rig.signals.calls().is_empty());
+            assert!(
+                !rig.host
+                    .calls()
+                    .iter()
+                    .any(|call| matches!(call, HostCall::Remove(_)))
+            );
+        }
+
+        #[test]
+        fn a_confirm_starts_the_agent_in_the_project_directory_and_saves_the_record() {
+            let mut rig = Rig::new();
+            rig.services.agent_env_names = vec!["PATH".into(), "SENTINEL".into()];
+            rig.app.projects = rig.app.projects.with_toggled_fold(ProjectId(1));
+            rig.open_form();
+
+            rig.press(KeyCode::Enter);
+
+            let requests = rig.host.create_requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].handle, Handle::of(SessionId(1)));
+            assert_eq!(requests[0].program, rig.claude());
+            assert_eq!(requests[0].dir, std::path::PathBuf::from("/work/api"));
+            assert_eq!(requests[0].size, (80, 24));
+            assert_eq!(requests[0].hint, "Ctrl+] Detach  session-1 · api");
+            assert_eq!(
+                requests[0].env_names,
+                [OsString::from("PATH"), OsString::from("SENTINEL")]
+            );
+            assert_eq!(rig.host.calls()[0], HostCall::Liveness);
+
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].next_session_id, 2);
+            assert!(!saved[0].projects[0].folded);
+            let stored = &saved[0].sessions[0];
+            assert_eq!(
+                (
+                    stored.id,
+                    stored.project_id,
+                    stored.name.as_str(),
+                    stored.tool.as_str()
+                ),
+                (1, 1, "session-1", "claude")
+            );
+            assert_eq!(
+                (
+                    stored.isolated,
+                    stored.handle.as_str(),
+                    stored.status.as_str(),
+                    stored.created_at
+                ),
+                (false, "oxherd-1", "starting", NOW_SECONDS)
+            );
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert!(!rig.app.projects.projects[0].folded);
+            assert_eq!(rig.app.sessions.live_count(), 1);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn new_session_starts_starting() {
+            let mut rig = Rig::new();
+            rig.open_form();
+
+            rig.press(KeyCode::Enter);
+
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Starting);
+            assert_eq!(session.status_since, Some(NOW_SECONDS));
+            let saved = rig.sink.saved();
+            assert_eq!(saved[0].sessions[0].status.as_str(), "starting");
+            assert_eq!(saved[0].sessions[0].status_since, Some(NOW_SECONDS));
+        }
+
+        #[test]
+        fn the_typed_case_of_the_name_is_kept_and_the_hint_names_it() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            for _ in 0..9 {
+                rig.press(KeyCode::Backspace);
+            }
+            rig.type_text("  Fix-Login ");
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.sessions.sessions[0].name, "Fix-Login");
+            assert_eq!(
+                rig.host.create_requests()[0].hint,
+                "Ctrl+] Detach  Fix-Login · api"
+            );
+        }
+
+        #[test]
+        fn a_handle_already_present_in_the_host_is_skipped_and_left_alone() {
+            let mut rig = Rig::new();
+            rig.host
+                .script_liveness([listing(&[(1, 77, false), (2, 78, false)])]);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.host.create_requests()[0].handle,
+                Handle::of(SessionId(3))
+            );
+            assert_eq!(rig.app.sessions.sessions[0].id, SessionId(3));
+            assert_eq!(rig.sink.saved()[0].next_session_id, 4);
+            assert!(
+                !rig.host
+                    .calls()
+                    .iter()
+                    .any(|call| matches!(call, HostCall::Remove(_)))
+            );
+            assert!(rig.signals.calls().is_empty());
+        }
+
+        #[test]
+        fn a_second_session_gets_the_next_id_and_name() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            rig.open_form();
+            assert_eq!(rig.form().name.text, "session-2");
+            assert!(rig.form().shared_warning);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.sessions.sessions[1].id, SessionId(2));
+            assert_eq!(rig.sink.saved()[1].next_session_id, 3);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+        }
+
+        #[test]
+        fn escape_closes_the_form_without_a_host_call_or_a_save() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.type_text("zzz");
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.sessions.sessions.is_empty());
+        }
+
+        #[test]
+        fn ctrl_c_quits_from_the_form_creating_and_writing_nothing() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.app.handle_event(
+                &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut rig.services,
+            );
+            assert!(rig.app.should_quit);
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn name_errors_show_inline_with_the_typed_text_intact_and_touch_nothing() {
+            let cases = [
+                ("!", "Name may contain only letters, digits, and hyphens."),
+                ("é", "Name may contain only letters, digits, and hyphens."),
+            ];
+            for (typed, message) in cases {
+                let mut rig = Rig::new();
+                rig.open_form();
+                rig.type_text(typed);
+                rig.press(KeyCode::Enter);
+                assert_eq!(rig.form().errors, [message], "{typed}");
+                assert_eq!(rig.form().name.text, format!("session-1{typed}"));
+                assert!(rig.host.calls().is_empty());
+                assert!(rig.sink.saved().is_empty());
+            }
+        }
+
+        #[test]
+        fn an_empty_a_long_and_a_taken_name_are_refused_with_their_texts() {
+            let mut rig = Rig::new();
+            rig.seed(&[working(1, "Fix-Login")]);
+            rig.open_form();
+            for _ in 0..9 {
+                rig.press(KeyCode::Backspace);
+            }
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.form().errors, ["Name is required."]);
+            rig.type_text(&"a".repeat(41));
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.form().errors, ["Name must be at most 40 characters."]);
+            for _ in 0..41 {
+                rig.press(KeyCode::Backspace);
+            }
+            rig.type_text("fix-login");
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.form().errors,
+                ["\"Fix-Login\" already exists in this project (names ignore letter case)."]
+            );
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn a_later_confirm_replaces_the_inline_errors() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.type_text("!");
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.form().errors.len(), 1);
+            rig.press(KeyCode::Backspace);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.sessions.sessions.len(), 1);
+        }
+
+        #[test]
+        fn a_notice_of_n_stays_through_that_key_and_goes_on_the_next_one() {
+            let mut rig = Rig::new();
+            fs::remove_file(rig.claude()).unwrap();
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.notices.len(), 1);
+            rig.press(KeyCode::Down);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn a_vanished_project_closes_the_form_on_confirm() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.app.projects = rig.app.projects.without(ProjectId(1));
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn every_key_in_every_mode_and_a_huge_paste_do_not_crash() {
+            let codes = [
+                KeyCode::Char('a'),
+                KeyCode::Char('n'),
+                KeyCode::Char('X'),
+                KeyCode::Char('y'),
+                KeyCode::Char('é'),
+                KeyCode::Enter,
+                KeyCode::Esc,
+                KeyCode::Tab,
+                KeyCode::BackTab,
+                KeyCode::Backspace,
+                KeyCode::Delete,
+                KeyCode::Left,
+                KeyCode::Right,
+                KeyCode::Up,
+                KeyCode::Down,
+                KeyCode::Home,
+                KeyCode::End,
+                KeyCode::PageUp,
+                KeyCode::F(1),
+                KeyCode::Null,
+            ];
+            let modifiers = [
+                KeyModifiers::NONE,
+                KeyModifiers::SHIFT,
+                KeyModifiers::ALT,
+                KeyModifiers::CONTROL.difference(KeyModifiers::CONTROL),
+            ];
+            let modes = [
+                Mode::Browse,
+                Mode::Input(Prompt::add_path()),
+                Mode::ConfirmRemove(ProjectId(1)),
+                Mode::NewSession(SessionForm::new(
+                    ProjectId(1),
+                    vec![form::ToolChoice {
+                        id: ToolId::ClaudeCode,
+                        display_name: "Claude Code",
+                    }],
+                    "session-1".to_string(),
+                    true,
+                )),
+                Mode::QuickPrompt(QuickPrompt::new(SessionId(1), "one".to_string())),
+            ];
+            let mut prompt_form = SessionForm::new(
+                ProjectId(1),
+                vec![form::ToolChoice {
+                    id: ToolId::ClaudeCode,
+                    display_name: "Claude Code",
+                }],
+                "session-1".to_string(),
+                true,
+            );
+            prompt_form.focus = form::FormFocus::Prompt;
+            let modes = modes.into_iter().chain([Mode::NewSession(prompt_form)]);
+            let big = "é".repeat(1 << 20);
+            for mode in modes {
+                let mut rig = Rig::new();
+                rig.seed(&[working(1, "one"), (2, "two", SessionStatus::Exited)]);
+                rig.app.mode = mode.clone();
+                for code in codes {
+                    for modifier in modifiers {
+                        rig.app.mode = mode.clone();
+                        rig.app
+                            .handle_event(&key(code, modifier), &mut rig.services);
+                        rig.app.should_quit = false;
+                    }
+                }
+                rig.app.mode = mode.clone();
+                rig.app
+                    .handle_event(&Event::Paste(big.clone()), &mut rig.services);
+                let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+                terminal
+                    .draw(|frame| render::render(frame, &mut rig.app, &rig.services))
+                    .unwrap();
+            }
+        }
+    }
+
+    /// The form's initial prompt field and the `p` on a header (007, US2).
+    mod spawn_with_prompt {
+        use super::*;
+
+        use crate::process::RecordingSignals;
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::HostFailure;
+        use crate::session_host::fake::ScriptedHost;
+        use crate::ui::form::FormFocus;
+        use crate::ui::testing::{FakeTimer, services_full, session as seeded};
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        const TASK: &str = "fix the login bug\nthen add a test";
+
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+            _bin: tempfile::TempDir,
+        }
+
+        impl Rig {
+            fn new() -> Self {
+                Self::over(MemorySink::default(), ScriptedProbe::ok("/work/api"))
+            }
+
+            fn over(sink: MemorySink, probe: ScriptedProbe) -> Self {
+                let bin = tempfile::tempdir().unwrap();
+                let claude = bin.path().join("claude");
+                fs::write(&claude, "#!/bin/sh\n").unwrap();
+                fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+                let host = ScriptedHost::new();
+                let mut services = services_full(
+                    sink.clone(),
+                    probe,
+                    host.clone(),
+                    RecordingSignals::new(),
+                    FakeTimer::default(),
+                );
+                services.tools = ToolLookup::for_sessions(Some(bin.path().as_os_str().to_owned()));
+                Self {
+                    app: app_over(&["/work/api"]),
+                    services,
+                    sink,
+                    host,
+                    _bin: bin,
+                }
+            }
+
+            fn press(&mut self, code: KeyCode) {
+                self.app
+                    .handle_event(&key(code, KeyModifiers::NONE), &mut self.services);
+            }
+
+            fn type_text(&mut self, text: &str) {
+                type_chars(&mut self.app, &mut self.services, text);
+            }
+
+            /// Types `text`, with `Ctrl+J` for every line break.
+            fn type_lines(&mut self, text: &str) {
+                for (index, line) in text.split('\n').enumerate() {
+                    if index > 0 {
+                        self.app.handle_event(
+                            &key(KeyCode::Char('j'), KeyModifiers::CONTROL),
+                            &mut self.services,
+                        );
+                    }
+                    self.type_text(line);
+                }
+            }
+
+            fn form(&self) -> &SessionForm {
+                match &self.app.mode {
+                    Mode::NewSession(form) => form,
+                    other => panic!("not the form: {other:?}"),
+                }
+            }
+
+            fn held(&self, id: u64) -> Option<String> {
+                self.app
+                    .sessions
+                    .get(SessionId(id))
+                    .and_then(|session| session.pending_prompt.as_ref())
+                    .map(|prompt| prompt.as_str().to_string())
+            }
+
+            fn typed(&self) -> Option<String> {
+                self.form()
+                    .prompt
+                    .submission()
+                    .map(|prompt| prompt.as_str().to_string())
+            }
+        }
+
+        #[test]
+        fn p_on_header_opens_form_focused_on_prompt() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('p'));
+
+            let form = rig.form();
+            assert_eq!(form.project, ProjectId(1));
+            assert_eq!(form.focus, FormFocus::Prompt);
+            assert_eq!(form.name.text, "session-1");
+            assert!(form.prompt.is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+
+            // Typing goes to the prompt, not the name; Ctrl+J breaks a line there.
+            rig.type_lines("a\nb");
+            assert_eq!(rig.typed().as_deref(), Some("a\nb"));
+            assert_eq!(rig.form().name.text, "session-1");
+        }
+
+        #[test]
+        fn n_keeps_focus_on_name() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.form().focus, FormFocus::Name);
+            assert!(rig.form().prompt.is_empty());
+        }
+
+        #[test]
+        fn create_with_prompt_holds_it_in_creation_save() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('p'));
+            rig.type_lines(TASK);
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert_eq!(rig.held(1).as_deref(), Some(TASK));
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Starting);
+
+            // One save adds the session and holds the prompt; nothing is sent.
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].sessions.len(), 1);
+            assert_eq!(saved[0].sessions[0].pending_prompt.as_deref(), Some(TASK));
+            assert_eq!(saved[0].sessions[0].status, "starting");
+            assert!(rig.host.sent().is_empty());
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn create_without_prompt_sends_nothing() {
+            for open in ['n', 'p'] {
+                let mut rig = Rig::new();
+                rig.press(KeyCode::Char(open));
+                // Spaces and line breaks alone are no prompt.
+                if open == 'p' {
+                    rig.type_lines("  \n ");
+                }
+                rig.press(KeyCode::Enter);
+
+                assert_eq!(rig.held(1), None, "{open}");
+                let saved = rig.sink.saved();
+                assert_eq!(saved.len(), 1, "{open}");
+                assert_eq!(saved[0].sessions[0].pending_prompt, None, "{open}");
+                assert!(rig.host.sent().is_empty(), "{open}");
+            }
+        }
+
+        #[test]
+        fn failed_creation_keeps_prompt_and_holds_nothing() {
+            // The host cannot start the agent.
+            let mut rig = Rig::new();
+            rig.host.push_create(Err(HostFailure {
+                what: "start the agent in the session host".to_string(),
+                detail: "create failed".to_string(),
+            }));
+            rig.press(KeyCode::Char('p'));
+            rig.type_lines(TASK);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.typed().as_deref(), Some(TASK));
+            assert_eq!(rig.form().focus, FormFocus::Prompt);
+            assert!(rig.app.sessions.sessions.is_empty());
+            assert!(rig.sink.saved().is_empty());
+            for line in &rig.form().errors {
+                assert!(!line.contains("fix the login bug"), "{line}");
+            }
+
+            // The same form, confirmed again, now holds it.
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.held(1).as_deref(), Some(TASK));
+
+            // A save that fails ends the agent again, and holds nothing.
+            let mut rig = Rig::over(
+                MemorySink::failing(false, "disk full"),
+                ScriptedProbe::ok("/work/api"),
+            );
+            rig.press(KeyCode::Char('p'));
+            rig.type_lines(TASK);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.typed().as_deref(), Some(TASK));
+            assert!(rig.app.sessions.sessions.is_empty());
+
+            // A name that is refused keeps it too.
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('p'));
+            rig.type_lines(TASK);
+            rig.press(KeyCode::BackTab);
+            for _ in 0..9 {
+                rig.press(KeyCode::Backspace);
+            }
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.form().errors.len(), 1);
+            assert_eq!(rig.typed().as_deref(), Some(TASK));
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn p_on_header_refused_at_limit() {
+            let mut rig = Rig::new();
+            let rows: Vec<_> = (1..=10)
+                .map(|id| seeded(id, 1, &format!("s{id}"), SessionStatus::Working))
+                .collect();
+            rig.app.sessions = rows
+                .into_iter()
+                .fold(SessionList::default(), |list, row| list.with_added(row));
+            rig.app.selected = Some(Selected::Project(ProjectId(1)));
+            rig.press(KeyCode::Char('p'));
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.notices.len(), 1);
+            assert!(rig.app.notices[0].lines[0].starts_with("Cannot create a session: 10 of 10"));
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn p_on_header_missing_dir_opens_no_form() {
+            let mut probe = ScriptedProbe::ok("/work/api");
+            probe.metadata_is_dir = Ok(false);
+            let mut rig = Rig::over(MemorySink::default(), probe);
+            rig.press(KeyCode::Char('p'));
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            assert_eq!(rig.app.notices[0].lines, no_dir_lines("/work/api", None));
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn p_on_header_without_tool_shows_no_tool_text() {
+            let mut rig = Rig::new();
+            rig.services.tools = ToolLookup::for_sessions(Some(OsString::from("/nonexistent")));
+            rig.press(KeyCode::Char('p'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.notices.len(), 1);
+        }
+
+        #[test]
+        fn ctrl_c_in_input_and_form_quits_writing_nothing() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('p'));
+            rig.type_lines(TASK);
+            rig.app.handle_event(
+                &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut rig.services,
+            );
+            assert!(rig.app.should_quit);
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.host.calls().is_empty());
+        }
+    }
+
+    /// Isolated workspaces in the new-session form, the confirm sequence, and the automatic
+    /// removal of an untouched workspace (004, US1).
+    mod isolation {
+        use super::*;
+
+        use crate::process::{GroupSignal, RecordingSignals};
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::{DEFAULT_PID, HostCall, ScriptedHost, listing, unknown};
+        use crate::sessions::{Location, ToolId};
+        use crate::ui::testing::{FakeTimer, services_full, sessions};
+        use crate::workspace::fake::{ScriptedWorkspaces, WorkspaceCall};
+        use crate::workspace::{
+            CreateStep, Inspection, Ledger, ObjectId, Remaining, RemovalReport, RollbackReport,
+            Unavailable,
+        };
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        const SECOND: Duration = Duration::from_secs(1);
+
+        fn base() -> ObjectId {
+            ObjectId::parse(&"a".repeat(40)).unwrap()
+        }
+
+        fn moved() -> ObjectId {
+            ObjectId::parse(&"b".repeat(40)).unwrap()
+        }
+
+        fn available() -> Availability {
+            Availability::Available { base: base() }
+        }
+
+        fn plan(name: &str) -> CreatePlan {
+            CreatePlan {
+                project: PathBuf::from("/work/api"),
+                name: name.to_string(),
+            }
+        }
+
+        /// What `create` answers for `name`: the workspace and its ledger.
+        fn made(name: &str) -> (Workspace, Ledger) {
+            let mut ledger = Ledger::for_plan(&plan(name));
+            ledger.root_created = true;
+            ledger.target_existed = false;
+            ledger.branch_created = true;
+            ledger.worktree_added = true;
+            let workspace = Workspace {
+                path: PathBuf::from(format!("/work/api-oxherd/{name}")),
+                branch: format!("oxherd/{name}"),
+                base: base(),
+                removed: false,
+            };
+            (workspace, ledger)
+        }
+
+        fn create_error(what: &str, detail: Option<&str>, rollback: RollbackReport) -> CreateError {
+            CreateError {
+                step: CreateStep::Worktree,
+                what: what.to_string(),
+                detail: detail.map(str::to_string),
+                ledger: Box::new(Ledger::for_plan(&plan("session-1"))),
+                rollback,
+            }
+        }
+
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+            signals: RecordingSignals,
+            workspaces: ScriptedWorkspaces,
+            _bin: tempfile::TempDir,
+        }
+
+        impl Rig {
+            /// Project `/work/api` with isolation available and a workspace to create.
+            fn new() -> Self {
+                Self::over(MemorySink::default())
+            }
+
+            fn over(sink: MemorySink) -> Self {
+                let bin = tempfile::tempdir().unwrap();
+                let claude = bin.path().join("claude");
+                fs::write(&claude, "#!/bin/sh\n").unwrap();
+                fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+                let host = ScriptedHost::new();
+                let signals = RecordingSignals::new();
+                let workspaces = ScriptedWorkspaces::new()
+                    .with_availability(vec![available()])
+                    .with_create(vec![Ok(made("session-1"))]);
+                let mut services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    signals.clone(),
+                    FakeTimer::default(),
+                );
+                services.tools = ToolLookup::for_sessions(Some(bin.path().as_os_str().to_owned()));
+                services.workspaces = Box::new(workspaces.clone());
+                Self {
+                    app: app_over(&["/work/api"]),
+                    services,
+                    sink,
+                    host,
+                    signals,
+                    workspaces,
+                    _bin: bin,
+                }
+            }
+
+            fn press(&mut self, code: KeyCode) {
+                self.app
+                    .handle_event(&key(code, KeyModifiers::NONE), &mut self.services);
+            }
+
+            fn open_form(&mut self) {
+                self.press(KeyCode::Char('n'));
+                assert!(matches!(self.app.mode, Mode::NewSession(_)));
+            }
+
+            fn form(&self) -> &SessionForm {
+                match &self.app.mode {
+                    Mode::NewSession(form) => form,
+                    other => panic!("not the form: {other:?}"),
+                }
+            }
+
+            fn form_mut(&mut self) -> &mut SessionForm {
+                match &mut self.app.mode {
+                    Mode::NewSession(form) => form,
+                    other => panic!("not the form: {other:?}"),
+                }
+            }
+
+            fn creates(&self) -> usize {
+                self.workspaces
+                    .calls()
+                    .iter()
+                    .filter(|call| matches!(call, WorkspaceCall::Create(_)))
+                    .count()
+            }
+
+            fn rollbacks(&self) -> Vec<Ledger> {
+                self.workspaces
+                    .calls()
+                    .into_iter()
+                    .filter_map(|call| match call {
+                        WorkspaceCall::Rollback(ledger) => Some(ledger),
+                        _ => None,
+                    })
+                    .collect()
+            }
+        }
+
+        const REMOVED_AGAIN: &str = " The isolated workspace was removed again.";
+
+        // ---- the form ----
+
+        #[test]
+        fn n_runs_the_live_check_once_and_opens_the_form_with_the_switch_on() {
+            let mut rig = Rig::new();
+            rig.workspaces = rig.workspaces.clone().with_has_uncommitted(vec![Ok(true)]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.open_form();
+            let form = rig.form();
+            assert!(form.isolated);
+            assert_eq!(
+                form.isolation,
+                FormIsolation::Available {
+                    base: base(),
+                    uncommitted: Some(true)
+                }
+            );
+            assert_eq!(
+                rig.workspaces.calls(),
+                [
+                    WorkspaceCall::Availability(PathBuf::from("/work/api")),
+                    WorkspaceCall::HasUncommitted(PathBuf::from("/work/api")),
+                ]
+            );
+        }
+
+        #[test]
+        fn an_unavailable_project_opens_the_form_with_the_switch_off_and_no_change_check() {
+            let mut rig = Rig::new();
+            rig.workspaces = ScriptedWorkspaces::new()
+                .with_availability(vec![Availability::Unavailable(Unavailable::NoCommits)]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.open_form();
+            assert!(!rig.form().isolated);
+            assert_eq!(
+                rig.form().isolation,
+                FormIsolation::Unavailable(Unavailable::NoCommits)
+            );
+            assert_eq!(
+                rig.workspaces.calls(),
+                [WorkspaceCall::Availability(PathBuf::from("/work/api"))]
+            );
+        }
+
+        #[test]
+        fn a_failed_change_check_shows_no_note_and_does_not_block_the_form() {
+            let mut rig = Rig::new();
+            rig.workspaces = rig
+                .workspaces
+                .clone()
+                .with_has_uncommitted(vec![Err("fatal: index file corrupt".to_string())]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.open_form();
+            assert!(rig.form().isolated);
+            assert_eq!(
+                rig.form().isolation,
+                FormIsolation::Available {
+                    base: base(),
+                    uncommitted: None
+                }
+            );
+        }
+
+        // ---- the confirm sequence ----
+
+        #[test]
+        fn confirm_with_the_switch_on_creates_the_workspace_once_and_starts_the_agent_in_it() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.creates(), 1);
+            assert!(
+                rig.workspaces
+                    .calls()
+                    .contains(&WorkspaceCall::Create(plan("session-1")))
+            );
+            let requests = rig.host.create_requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].dir, PathBuf::from("/work/api-oxherd/session-1"));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert!(rig.app.unobserved.contains(&SessionId(1)));
+            assert!(rig.rollbacks().is_empty());
+        }
+
+        #[test]
+        fn the_record_is_saved_isolated_with_its_workspace_before_the_session_is_shown() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            let session = &saved[0].sessions[0];
+            assert!(session.isolated);
+            let stored = session.workspace.as_ref().unwrap();
+            let (workspace, _) = made("session-1");
+            assert_eq!(stored.path, workspace.path.to_string_lossy());
+            assert_eq!(stored.branch, "oxherd/session-1");
+            assert_eq!(stored.base, base().as_str());
+            assert!(!stored.removed);
+            assert_eq!(session.tool, ToolId::ClaudeCode.as_str());
+            let shown = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(shown.location(), Location::Branch("oxherd/session-1"));
+        }
+
+        #[test]
+        fn the_project_directory_is_never_touched_by_the_confirm() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            // Only the gateway sees the project: no probe-side change, no host start there.
+            assert!(
+                rig.host
+                    .create_requests()
+                    .iter()
+                    .all(|request| request.dir != Path::new("/work/api"))
+            );
+        }
+
+        #[test]
+        fn confirm_with_the_switch_off_starts_in_the_project_dir_without_a_gateway_create() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.press(KeyCode::Tab);
+            assert_eq!(rig.form().focus, crate::ui::form::FormFocus::Isolated);
+            rig.press(KeyCode::Char(' '));
+            assert!(!rig.form().isolated);
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.creates(), 0);
+            assert_eq!(
+                rig.host.create_requests()[0].dir,
+                PathBuf::from("/work/api")
+            );
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert!(!session.isolated);
+            assert!(session.workspace.is_none());
+            assert!(rig.app.unobserved.is_empty());
+        }
+
+        #[test]
+        fn a_limit_reached_before_confirm_makes_no_gateway_create() {
+            let mut rig = Rig::new();
+            let rows: Vec<_> = (1..=9)
+                .map(|id| (id, 1, format!("s{id}"), SessionStatus::Working))
+                .collect();
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(id, project, name, status)| (*id, *project, name.as_str(), *status))
+                .collect();
+            rig.app.sessions = sessions(&rows);
+            rig.open_form();
+            rig.app.sessions = rig.app.sessions.with_added(crate::ui::testing::session(
+                10,
+                1,
+                "late",
+                SessionStatus::Working,
+            ));
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.creates(), 0);
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn a_name_that_is_refused_makes_no_gateway_create() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            for _ in 0..9 {
+                rig.press(KeyCode::Backspace);
+            }
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.form().errors.len(), 1);
+            assert_eq!(rig.creates(), 0);
+        }
+
+        fn failing_create(rig: &mut Rig, error: CreateError) {
+            rig.workspaces = ScriptedWorkspaces::new()
+                .with_availability(vec![available(), available()])
+                .with_create(vec![Err(error)]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+        }
+
+        fn failure(rig: &Rig) -> &CreateFailure {
+            match &rig.app.mode {
+                Mode::CreateFailed(failure) => failure,
+                other => panic!("not the creation-failure dialog: {other:?}"),
+            }
+        }
+
+        fn disk_full() -> CreateError {
+            create_error(
+                "the worktree /work/api-oxherd/session-1 could not be created",
+                Some("fatal: could not write: No space left on device"),
+                RollbackReport::default(),
+            )
+        }
+
+        /// `p` on the header, the task typed, and Enter: the workspace creation fails.
+        fn fail_with_prompt(rig: &mut Rig) {
+            failing_create(rig, disk_full());
+            rig.press(KeyCode::Char('p'));
+            type_chars(&mut rig.app, &mut rig.services, "fix the login bug");
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                failure(rig)
+                    .form
+                    .prompt
+                    .submission()
+                    .map(|p| p.as_str().to_string())
+                    .as_deref(),
+                Some("fix the login bug")
+            );
+        }
+
+        #[test]
+        fn recovery_choices_keep_prompt() {
+            // `n Different name`: the form again, with the prompt as typed.
+            let mut rig = Rig::new();
+            fail_with_prompt(&mut rig);
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(
+                rig.form()
+                    .prompt
+                    .submission()
+                    .map(|prompt| prompt.as_str().to_string())
+                    .as_deref(),
+                Some("fix the login bug")
+            );
+            assert!(rig.sink.saved().is_empty());
+
+            // `p Run in project directory`: the session is created and holds it.
+            let mut rig = Rig::new();
+            fail_with_prompt(&mut rig);
+            rig.press(KeyCode::Char('p'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(
+                session
+                    .pending_prompt
+                    .as_ref()
+                    .map(|prompt| prompt.as_str()),
+                Some("fix the login bug")
+            );
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(
+                saved[0].sessions[0].pending_prompt.as_deref(),
+                Some("fix the login bug")
+            );
+        }
+
+        #[test]
+        fn a_workspace_that_cannot_be_created_closes_the_form_into_the_dialog() {
+            let mut rig = Rig::new();
+            failing_create(&mut rig, disk_full());
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            let failure = failure(&rig);
+            assert_eq!(failure.name, "session-1");
+            assert_eq!(
+                failure.what,
+                "the worktree /work/api-oxherd/session-1 could not be created"
+            );
+            assert_eq!(
+                failure.detail.as_deref(),
+                Some("fatal: could not write: No space left on device")
+            );
+            assert!(failure.leftovers.is_clean());
+            assert!(failure.form.isolated);
+            assert_eq!(
+                failure.lines(),
+                [
+                    "Could not create an isolated workspace for \"session-1\": the worktree /work/api-oxherd/session-1 could not be created. Nothing was created and the repository is unchanged.",
+                    "fatal: could not write: No space left on device",
+                ]
+            );
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.sessions.sessions.is_empty());
+        }
+
+        #[test]
+        fn a_collision_has_no_os_line() {
+            let mut rig = Rig::new();
+            failing_create(
+                &mut rig,
+                create_error(
+                    "branch oxherd/Session-1 already exists",
+                    None,
+                    RollbackReport::default(),
+                ),
+            );
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                failure(&rig).lines(),
+                [
+                    "Could not create an isolated workspace for \"session-1\": branch oxherd/Session-1 already exists. Nothing was created and the repository is unchanged."
+                ]
+            );
+        }
+
+        #[test]
+        fn a_creation_whose_undo_failed_selects_the_rollback_summary() {
+            let mut rig = Rig::new();
+            let rollback = RollbackReport {
+                remaining: vec![
+                    Remaining::Folder {
+                        path: PathBuf::from("/work/api-oxherd/session-1"),
+                        detail: "Permission denied (os error 13)".to_string(),
+                    },
+                    Remaining::Branch {
+                        name: "oxherd/session-1".to_string(),
+                        checked_out_at: Some(PathBuf::from("/work/api-oxherd/session-1")),
+                        detail: "error: cannot delete branch".to_string(),
+                    },
+                ],
+            };
+            failing_create(
+                &mut rig,
+                create_error(
+                    "the worktree /work/api-oxherd/session-1 could not be created",
+                    Some("fatal: boom"),
+                    rollback.clone(),
+                ),
+            );
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(failure(&rig).leftovers, rollback);
+            assert_eq!(
+                failure(&rig).lines(),
+                [
+                    "Could not create an isolated workspace for \"session-1\": the worktree /work/api-oxherd/session-1 could not be created. Undoing the attempt also failed; these remain: folder /work/api-oxherd/session-1, branch oxherd/session-1 (checked out at /work/api-oxherd/session-1). Remove them yourself, or press n or p to continue without them.",
+                    "Permission denied (os error 13)",
+                    "error: cannot delete branch",
+                ]
+            );
+        }
+
+        #[test]
+        fn n_reopens_the_form_with_the_same_choices_and_runs_the_checks_again() {
+            let mut rig = Rig::new();
+            failing_create(&mut rig, disk_full());
+            rig.workspaces = rig
+                .workspaces
+                .clone()
+                .with_has_uncommitted(vec![Ok(false), Ok(true)]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.open_form();
+            for _ in 0..2 {
+                rig.press(KeyCode::Backspace);
+            }
+            rig.press(KeyCode::Char('x'));
+            rig.press(KeyCode::Enter);
+            let tool = failure(&rig).form.tool;
+            let name = failure(&rig).form.name.text.clone();
+            assert_eq!(name, "sessionx");
+
+            rig.press(KeyCode::Char('n'));
+
+            let form = rig.form();
+            assert_eq!(form.name.text, name);
+            assert_eq!(form.tool, tool);
+            assert!(form.isolated);
+            assert_eq!(form.focus, crate::ui::form::FormFocus::Name);
+            assert!(form.errors.is_empty());
+            assert_eq!(
+                form.isolation,
+                FormIsolation::Available {
+                    base: base(),
+                    uncommitted: Some(true)
+                }
+            );
+            let calls = rig.workspaces.calls();
+            assert_eq!(
+                calls[calls.len() - 2..],
+                [
+                    WorkspaceCall::Availability(PathBuf::from("/work/api")),
+                    WorkspaceCall::HasUncommitted(PathBuf::from("/work/api")),
+                ]
+            );
+            assert_eq!(rig.creates(), 1);
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn n_keeps_the_switch_off_when_it_was_turned_off_and_forces_it_off_when_unavailable() {
+            let mut rig = Rig::new();
+            failing_create(&mut rig, disk_full());
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            // The project stopped qualifying while the dialog was open.
+            rig.workspaces = ScriptedWorkspaces::new()
+                .with_availability(vec![Availability::Unavailable(Unavailable::NoCommits)]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.press(KeyCode::Char('n'));
+
+            assert!(!rig.form().isolated);
+            assert_eq!(
+                rig.form().isolation,
+                FormIsolation::Unavailable(Unavailable::NoCommits)
+            );
+            assert_eq!(
+                rig.workspaces.calls(),
+                [WorkspaceCall::Availability(PathBuf::from("/work/api"))]
+            );
+        }
+
+        #[test]
+        fn p_creates_a_session_in_the_project_directory_with_the_same_name_and_tool() {
+            let mut rig = Rig::new();
+            failing_create(&mut rig, disk_full());
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            rig.press(KeyCode::Char('p'));
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.creates(), 1, "no second workspace create");
+            let session = &rig.app.sessions.sessions[0];
+            assert_eq!(session.name, "session-1");
+            assert_eq!(session.tool, ToolId::ClaudeCode);
+            assert!(!session.isolated);
+            assert_eq!(session.workspace, None);
+            assert_eq!(rig.app.selected, Some(Selected::Session(session.id)));
+            assert!(rig.app.unobserved.is_empty());
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn a_p_that_fails_reopens_the_form_with_the_switch_off_and_the_003_lines() {
+            let mut rig = Rig::new();
+            failing_create(&mut rig, disk_full());
+            rig.host.push_create(Err(HostFailure {
+                what: "start the agent in the session host".to_string(),
+                detail: "create failed".to_string(),
+            }));
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            rig.press(KeyCode::Char('p'));
+
+            let form = rig.form();
+            assert!(!form.isolated);
+            assert_eq!(form.name.text, "session-1");
+            assert_eq!(form.errors.len(), 2, "{:?}", form.errors);
+            assert!(form.errors[0].starts_with(
+                "Could not create session \"session-1\": the session host could not start the agent."
+            ));
+            assert!(!form.errors[0].contains("isolated workspace"));
+            assert_eq!(rig.creates(), 1);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn enter_esc_and_every_other_key_cancel_and_write_nothing() {
+            for code in [
+                KeyCode::Enter,
+                KeyCode::Esc,
+                KeyCode::Char('x'),
+                KeyCode::Char('N'),
+                KeyCode::Char('P'),
+                KeyCode::Char('y'),
+                KeyCode::Tab,
+            ] {
+                let mut rig = Rig::new();
+                failing_create(&mut rig, disk_full());
+                rig.open_form();
+                rig.press(KeyCode::Enter);
+                rig.press(code);
+
+                assert_eq!(rig.app.mode, Mode::Browse, "{code:?}");
+                assert_eq!(rig.creates(), 1, "{code:?}");
+                assert!(rig.host.calls().is_empty(), "{code:?}");
+                assert!(rig.sink.saved().is_empty(), "{code:?}");
+                assert!(rig.app.sessions.sessions.is_empty(), "{code:?}");
+            }
+        }
+
+        #[test]
+        fn a_modified_n_or_p_cancels() {
+            for code in ['n', 'p'] {
+                let mut rig = Rig::new();
+                failing_create(&mut rig, disk_full());
+                rig.open_form();
+                rig.press(KeyCode::Enter);
+                rig.app.handle_event(
+                    &key(KeyCode::Char(code), KeyModifiers::CONTROL),
+                    &mut rig.services,
+                );
+                assert_eq!(rig.app.mode, Mode::Browse, "{code}");
+                assert!(rig.sink.saved().is_empty());
+            }
+        }
+
+        #[test]
+        fn ctrl_c_quits_from_the_dialog() {
+            let mut rig = Rig::new();
+            failing_create(&mut rig, disk_full());
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            rig.app.handle_event(
+                &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut rig.services,
+            );
+            assert!(rig.app.should_quit);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn a_host_that_refuses_to_create_rolls_the_workspace_back_and_says_so() {
+            let mut rig = Rig::new();
+            rig.host.push_create(Err(HostFailure {
+                what: "start the agent in the session host".to_string(),
+                detail: "create failed".to_string(),
+            }));
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            let errors = &rig.form().errors;
+            assert_eq!(errors.len(), 2, "{errors:?}");
+            assert!(errors[0].starts_with(
+                "Could not create session \"session-1\": the session host could not start the agent."
+            ));
+            assert!(errors[0].ends_with(REMOVED_AGAIN), "{}", errors[0]);
+            assert_eq!(errors[1], "create failed");
+            assert_eq!(rig.rollbacks(), [made("session-1").1]);
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.sessions.sessions.is_empty());
+            assert!(rig.app.unobserved.is_empty());
+        }
+
+        #[test]
+        fn a_host_that_cannot_be_asked_rolls_the_workspace_back() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([unknown("timed out after 2s")]);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert!(rig.form().errors[0].ends_with(REMOVED_AGAIN));
+            assert_eq!(rig.rollbacks().len(), 1);
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+        }
+
+        #[test]
+        fn a_failed_save_ends_the_agent_then_rolls_the_workspace_back() {
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.signals.calls(), [(DEFAULT_PID, GroupSignal::Kill)]);
+            let errors = &rig.form().errors;
+            assert_eq!(errors.len(), 2, "{errors:?}");
+            assert_eq!(
+                errors[0],
+                format!(
+                    "Could not create session \"session-1\": saved state could not be written to /s/oxherd/state.json. Nothing was created and no agent is left running. Free disk space or fix permissions on /s/oxherd, then press Enter again.{REMOVED_AGAIN}"
+                )
+            );
+            assert_eq!(errors[1], "disk full");
+            assert_eq!(rig.rollbacks().len(), 1);
+            assert!(rig.app.sessions.sessions.is_empty());
+        }
+
+        #[test]
+        fn a_rollback_that_leaves_something_says_what_remains() {
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            rig.workspaces = rig.workspaces.clone().with_rollback(vec![RollbackReport {
+                remaining: vec![Remaining::Branch {
+                    name: "oxherd/session-1".to_string(),
+                    checked_out_at: None,
+                    detail: "error: cannot delete".to_string(),
+                }],
+            }]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            let errors = &rig.form().errors;
+            assert!(
+                errors[0].ends_with(
+                    " The isolated workspace could not be removed again; these remain: branch oxherd/session-1. Remove them yourself."
+                ),
+                "{}",
+                errors[0]
+            );
+            assert_eq!(errors.last().unwrap(), "error: cannot delete");
+        }
+
+        #[test]
+        fn an_agent_that_could_not_be_ended_keeps_its_workspace() {
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert!(rig.rollbacks().is_empty());
+            let errors = &rig.form().errors;
+            assert!(
+                errors[0].ends_with(
+                    " Its isolated workspace /work/api-oxherd/session-1 was left in place."
+                ),
+                "{}",
+                errors[0]
+            );
+        }
+
+        // ---- automatic removal ----
+
+        fn untouched() -> Inspection {
+            Inspection::Present {
+                changed: 0,
+                unmerged: 0,
+                branch_tip: Some(base()),
+                head: base(),
+            }
+        }
+
+        /// An app with one isolated Working session `fix` (id 1) that was created in this run and
+        /// has not been seen running; the first poll is due at one second.
+        fn auto_rig() -> Rig {
+            let mut rig = Rig::new();
+            let (workspace, _) = made("fix");
+            let mut app = app_over(&["/work/api"]);
+            app.sessions = sessions(&[(1, 1, "fix", SessionStatus::Working)]);
+            app.sessions.sessions[0].isolated = true;
+            app.sessions.sessions[0].workspace = Some(workspace);
+            app.unobserved.insert(SessionId(1));
+            app.next_poll = Some(SECOND);
+            rig.app = app;
+            rig
+        }
+
+        fn poll(rig: &mut Rig, at: Duration) {
+            rig.app.tick(at, &mut rig.services);
+        }
+
+        fn removed_calls(rig: &Rig) -> Vec<(bool, PathBuf)> {
+            rig.workspaces
+                .calls()
+                .into_iter()
+                .filter_map(|call| match call {
+                    WorkspaceCall::Remove {
+                        workspace, force, ..
+                    } => Some((force, workspace.path)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn inspected(rig: &Rig) -> usize {
+            rig.workspaces
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, WorkspaceCall::Inspect { .. }))
+                .count()
+        }
+
+        #[test]
+        fn an_untouched_workspace_is_removed_when_the_agent_ended_before_it_was_seen() {
+            let mut rig = auto_rig();
+            rig.workspaces = rig.workspaces.clone().with_inspect(vec![untouched()]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.host.script_liveness([listing(&[])]);
+
+            poll(&mut rig, SECOND);
+
+            assert_eq!(
+                removed_calls(&rig),
+                [(false, PathBuf::from("/work/api-oxherd/fix"))]
+            );
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Exited);
+            assert_eq!(session.location(), Location::Removed);
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.app.unobserved.is_empty());
+            // One write carries the status and the removed flag.
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            let stored = &saved[0].sessions[0];
+            assert_eq!(stored.status, "exited");
+            assert!(stored.workspace.as_ref().unwrap().removed);
+        }
+
+        #[test]
+        fn a_workspace_the_agent_touched_is_kept_whichever_way_it_was_touched() {
+            let touched = [
+                Inspection::Present {
+                    changed: 2,
+                    unmerged: 0,
+                    branch_tip: Some(base()),
+                    head: base(),
+                },
+                Inspection::Present {
+                    changed: 0,
+                    unmerged: 1,
+                    branch_tip: Some(moved()),
+                    head: moved(),
+                },
+                Inspection::Present {
+                    changed: 0,
+                    unmerged: 1,
+                    branch_tip: Some(base()),
+                    head: moved(),
+                },
+                Inspection::Present {
+                    changed: 0,
+                    unmerged: 0,
+                    branch_tip: None,
+                    head: base(),
+                },
+                Inspection::FolderGone {
+                    branch_tip: Some(base()),
+                    unmerged: 0,
+                    registered: false,
+                },
+                Inspection::Unverified {
+                    detail: "git blew up".to_string(),
+                },
+            ];
+            for inspection in touched {
+                let mut rig = auto_rig();
+                rig.workspaces = rig
+                    .workspaces
+                    .clone()
+                    .with_inspect(vec![inspection.clone()]);
+                rig.services.workspaces = Box::new(rig.workspaces.clone());
+                rig.host.script_liveness([listing(&[])]);
+
+                poll(&mut rig, SECOND);
+
+                assert!(removed_calls(&rig).is_empty(), "{inspection:?}");
+                let session = rig.app.sessions.get(SessionId(1)).unwrap();
+                assert_eq!(session.status, SessionStatus::Exited, "{inspection:?}");
+                assert_eq!(
+                    session.location(),
+                    Location::Branch("oxherd/fix"),
+                    "{inspection:?}"
+                );
+                assert!(rig.app.notices.is_empty(), "{inspection:?}");
+            }
+        }
+
+        #[test]
+        fn a_listing_that_could_not_be_had_postpones_the_decision() {
+            let mut rig = auto_rig();
+            rig.workspaces = rig.workspaces.clone().with_inspect(vec![untouched()]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.host
+                .script_liveness([unknown("timed out"), listing(&[])]);
+
+            poll(&mut rig, SECOND);
+            assert_eq!(inspected(&rig), 0);
+            assert!(rig.app.unobserved.contains(&SessionId(1)));
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().status,
+                SessionStatus::Working
+            );
+
+            poll(&mut rig, SECOND * 2);
+            assert_eq!(removed_calls(&rig).len(), 1);
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().location(),
+                Location::Removed
+            );
+        }
+
+        #[test]
+        fn a_session_shown_alive_first_is_never_removed_automatically() {
+            let mut rig = auto_rig();
+            rig.workspaces = rig.workspaces.clone().with_inspect(vec![untouched()]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.host
+                .script_liveness([listing(&[(1, 7, false)]), listing(&[])]);
+
+            poll(&mut rig, SECOND);
+            assert!(rig.app.unobserved.is_empty());
+            poll(&mut rig, SECOND * 2);
+
+            assert_eq!(inspected(&rig), 0);
+            assert!(removed_calls(&rig).is_empty());
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Exited);
+            assert_eq!(session.location(), Location::Branch("oxherd/fix"));
+        }
+
+        #[test]
+        fn a_session_found_ended_after_a_restart_is_never_removed_automatically() {
+            let mut rig = auto_rig();
+            rig.app.unobserved.clear();
+            rig.host.script_liveness([listing(&[])]);
+
+            poll(&mut rig, SECOND);
+
+            assert_eq!(inspected(&rig), 0);
+            assert!(removed_calls(&rig).is_empty());
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().location(),
+                Location::Branch("oxherd/fix")
+            );
+        }
+
+        #[test]
+        fn a_session_that_is_being_stopped_was_seen_and_keeps_its_workspace() {
+            let mut rig = auto_rig();
+            rig.app.stopping.insert(
+                SessionId(1),
+                Stopping::requested(
+                    SessionId(1),
+                    4242,
+                    Duration::ZERO,
+                    &rig.services.timing,
+                    StopThen::MarkExited,
+                ),
+            );
+            rig.host.script_liveness([listing(&[])]);
+
+            poll(&mut rig, SECOND);
+
+            assert_eq!(inspected(&rig), 0);
+            assert!(rig.app.unobserved.is_empty());
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().location(),
+                Location::Branch("oxherd/fix")
+            );
+        }
+
+        #[test]
+        fn a_removal_that_fails_keeps_the_branch_on_the_row_and_says_what_remains() {
+            let mut rig = auto_rig();
+            rig.workspaces = rig
+                .workspaces
+                .clone()
+                .with_inspect(vec![untouched()])
+                .with_remove(vec![RemovalReport {
+                    remaining: vec![Remaining::Folder {
+                        path: PathBuf::from("/work/api-oxherd/fix"),
+                        detail: "fatal: cannot remove".to_string(),
+                    }],
+                    ..RemovalReport::default()
+                }]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.host.script_liveness([listing(&[])]);
+
+            poll(&mut rig, SECOND);
+
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Exited);
+            assert_eq!(session.location(), Location::Branch("oxherd/fix"));
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            assert_eq!(
+                rig.app.notices[0].lines,
+                [
+                    "The agent in \"fix\" ended before it changed anything, but its workspace could not be removed. Still on disk: folder /work/api-oxherd/fix. The session is Exited; press X to delete it.",
+                    "fatal: cannot remove",
+                ]
+            );
+            let stored = &rig.sink.saved()[0].sessions[0];
+            assert!(!stored.workspace.as_ref().unwrap().removed);
+        }
+
+        #[test]
+        fn the_unobserved_set_is_never_saved() {
+            let mut rig = auto_rig();
+            rig.workspaces = rig.workspaces.clone().with_inspect(vec![untouched()]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.host.script_liveness([listing(&[])]);
+            poll(&mut rig, SECOND);
+            let json = format!("{:?}", rig.sink.saved());
+            assert!(!json.contains("unobserved"));
+        }
+
+        // ---- choosing isolation, with limits (US3) ----
+
+        const REASONS: [(Unavailable, &str); 4] = [
+            (
+                Unavailable::GitMissing,
+                "Isolation unavailable: git was not found on the search path.",
+            ),
+            (
+                Unavailable::NotTopFolder,
+                "Isolation unavailable: /work/api is not the top folder of a git repository.",
+            ),
+            (
+                Unavailable::NoCommits,
+                "Isolation unavailable: the repository has no commits yet.",
+            ),
+            (
+                Unavailable::NoParent,
+                "Isolation unavailable: /work/api has no parent folder for the workspace folder.",
+            ),
+        ];
+
+        fn unavailable_rig(reason: Unavailable) -> Rig {
+            let mut rig = Rig::new();
+            rig.workspaces = ScriptedWorkspaces::new()
+                .with_availability(vec![Availability::Unavailable(reason)]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig
+        }
+
+        /// A live session of project 1 (`/work/api`) that is isolated or shares the directory.
+        fn live_session(rig: &mut Rig, isolated: bool) {
+            let mut list = sessions(&[(1, 1, "other", SessionStatus::Working)]);
+            if isolated {
+                list.sessions[0].isolated = true;
+                list.sessions[0].workspace = Some(made("other").0);
+            }
+            rig.app.sessions = list;
+        }
+
+        #[test]
+        fn each_unavailable_reason_disables_the_switch_and_ignores_space() {
+            for (reason, line) in REASONS {
+                let mut rig = unavailable_rig(reason);
+                rig.open_form();
+                let form = rig.form();
+                assert!(!form.isolated, "{reason:?}");
+                assert!(!form.isolation_enabled(), "{reason:?}");
+                assert_eq!(form.isolation, FormIsolation::Unavailable(reason));
+                assert_eq!(reason.reason_line(Path::new("/work/api")), line);
+                for _ in 0..4 {
+                    rig.press(KeyCode::Tab);
+                    assert_ne!(rig.form().focus, form::FormFocus::Isolated);
+                }
+                rig.form_mut().focus = form::FormFocus::Isolated;
+                rig.press(KeyCode::Char(' '));
+                assert!(!rig.form().isolated);
+                assert_eq!(rig.form().name.text, "session-1");
+            }
+        }
+
+        #[test]
+        fn the_uncommitted_note_follows_the_switch_without_a_second_check() {
+            let mut rig = Rig::new();
+            rig.workspaces = rig.workspaces.clone().with_has_uncommitted(vec![Ok(true)]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.open_form();
+            let uncommitted = |rig: &Rig| {
+                matches!(
+                    rig.form().isolation,
+                    FormIsolation::Available {
+                        uncommitted: Some(true),
+                        ..
+                    }
+                )
+            };
+            assert!(rig.form().isolated && uncommitted(&rig));
+            rig.press(KeyCode::Tab);
+            rig.press(KeyCode::Char(' '));
+            assert!(!rig.form().isolated);
+            rig.press(KeyCode::Char(' '));
+            assert!(rig.form().isolated);
+            assert!(uncommitted(&rig));
+            let checks = rig
+                .workspaces
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, WorkspaceCall::HasUncommitted(_)))
+                .count();
+            assert_eq!(checks, 1);
+        }
+
+        #[test]
+        fn the_shared_files_warning_needs_a_live_session_in_the_project_directory() {
+            // An isolated live session does not share files with a new one.
+            let mut rig = Rig::new();
+            live_session(&mut rig, true);
+            rig.open_form();
+            assert!(!rig.form().shared_warning);
+
+            // A live session in the project directory does.
+            let mut rig = Rig::new();
+            live_session(&mut rig, false);
+            rig.open_form();
+            assert!(rig.form().shared_warning);
+            assert!(rig.form().isolated);
+        }
+
+        #[test]
+        fn the_warning_is_kept_when_isolation_is_unavailable() {
+            let mut rig = unavailable_rig(Unavailable::NoCommits);
+            live_session(&mut rig, false);
+            rig.open_form();
+            assert!(rig.form().shared_warning);
+        }
+
+        #[test]
+        fn confirm_with_the_switch_off_makes_no_create_call_and_starts_the_003_session() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.press(KeyCode::Tab);
+            rig.press(KeyCode::Char(' '));
+            assert!(!rig.form().isolated);
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.creates(), 0);
+            assert!(rig.rollbacks().is_empty());
+            let requests = rig.host.create_requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].dir, PathBuf::from("/work/api"));
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert!(!session.isolated);
+            assert_eq!(session.location(), Location::ProjectDir);
+            assert!(rig.sink.saved()[0].sessions[0].workspace.is_none());
+            assert!(!rig.app.unobserved.contains(&SessionId(1)));
+        }
+
+        #[test]
+        fn confirm_with_the_switch_disabled_makes_no_create_call_and_starts_the_003_session() {
+            for (reason, _) in REASONS {
+                let mut rig = unavailable_rig(reason);
+                rig.open_form();
+                rig.press(KeyCode::Enter);
+
+                assert_eq!(rig.creates(), 0, "{reason:?}");
+                let requests = rig.host.create_requests();
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].dir, PathBuf::from("/work/api"));
+                assert_eq!(rig.app.mode, Mode::Browse);
+                let session = rig.app.sessions.get(SessionId(1)).unwrap();
+                assert_eq!(session.location(), Location::ProjectDir);
+            }
+        }
+    }
+
+    mod attach {
+        use super::*;
+
+        use crate::process::RecordingSignals;
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
+        use crate::ui::testing::{
+            FakeTimer, RecordingScreen, ScriptedEvents, Step, services_full, sessions,
+        };
+        use ratatui::backend::TestBackend;
+
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+        }
+
+        impl Rig {
+            /// One project `/work/api` with `session-1` Working (selected) and `old` Exited.
+            fn new() -> Self {
+                Self::over(MemorySink::default())
+            }
+
+            fn over(sink: MemorySink) -> Self {
+                let host = ScriptedHost::new();
+                let services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    RecordingSignals::new(),
+                    FakeTimer::default(),
+                );
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions(&[
+                    (1, 1, "session-1", SessionStatus::Working),
+                    (2, 1, "old", SessionStatus::Exited),
+                ]);
+                app.selected = Some(Selected::Session(SessionId(1)));
+                Self {
+                    app,
+                    services,
+                    sink,
+                    host,
+                }
+            }
+
+            fn press(&mut self, code: KeyCode) {
+                self.app
+                    .handle_event(&key(code, KeyModifiers::NONE), &mut self.services);
+            }
+
+            fn status(&self, id: u64) -> SessionStatus {
+                self.app.sessions.get(SessionId(id)).unwrap().status
+            }
+
+            fn notice_text(&self) -> String {
+                self.app
+                    .notices
+                    .iter()
+                    .flat_map(|notice| notice.lines.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+
+        #[test]
+        fn enter_on_a_working_row_asks_for_an_attach_and_touches_nothing_else() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.effect, Some(Effect::Attach(SessionId(1))));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn enter_on_an_exited_row_says_so_and_never_calls_attach() {
+            let mut rig = Rig::new();
+            rig.app.selected = Some(Selected::Session(SessionId(2)));
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.effect, None);
+            assert_eq!(
+                rig.notice_text(),
+                "\"old\" has exited; only Delete (X) is available."
+            );
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            assert_eq!(rig.app.notices[0].dismiss, Dismiss::OnNextNonQuitKey);
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn enter_on_a_header_or_with_nothing_selected_does_nothing() {
+            let mut rig = Rig::new();
+            rig.app.selected = Some(Selected::Project(ProjectId(1)));
+            rig.press(KeyCode::Enter);
+            rig.app.selected = None;
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.effect, None);
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn enter_in_an_open_input_is_not_an_attach() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('a'));
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.effect, None);
+        }
+
+        #[test]
+        fn an_ended_agent_becomes_exited_with_one_write_and_the_ended_notice() {
+            for ended in [listing(&[]), listing(&[(1, 7, true)]), Liveness::NoServer] {
+                let mut rig = Rig::new();
+                rig.app.after_attach(SessionId(1), ended, &mut rig.services);
+                assert_eq!(rig.status(1), SessionStatus::Exited);
+                let saved = rig.sink.saved();
+                assert_eq!(saved.len(), 1);
+                assert_eq!(
+                    rig.notice_text(),
+                    "The agent in \"session-1\" ended. The session is now Exited; press X to delete it."
+                );
+                assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+                assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+                assert_eq!(rig.app.sessions, SessionList::from(&saved[0]));
+            }
+        }
+
+        #[test]
+        fn a_running_agent_changes_nothing_and_keeps_the_same_row_selected() {
+            let mut rig = Rig::new();
+            rig.app
+                .after_attach(SessionId(1), listing(&[(1, 7, false)]), &mut rig.services);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+        }
+
+        #[test]
+        fn an_unknown_answer_raises_the_host_query_notice_and_changes_no_status() {
+            let mut rig = Rig::new();
+            rig.app.after_attach(
+                SessionId(1),
+                unknown("no route\nto host"),
+                &mut rig.services,
+            );
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::HostQuery);
+            assert_eq!(rig.app.notices[0].dismiss, Dismiss::OnNextNonQuitKey);
+            assert_eq!(
+                rig.app.notices[0].lines,
+                [
+                    "Could not ask the session host which agents are running. Session statuses were left unchanged. oxherd asks again every half second; if this keeps happening, quit and restart oxherd.",
+                    "no route",
+                    "to host",
+                ]
+            );
+        }
+
+        #[test]
+        fn a_second_unknown_answer_replaces_the_host_query_notice() {
+            let mut rig = Rig::new();
+            rig.app
+                .after_attach(SessionId(1), unknown("first"), &mut rig.services);
+            rig.app
+                .after_attach(SessionId(1), unknown("second"), &mut rig.services);
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].lines.last().unwrap(), "second");
+        }
+
+        #[test]
+        fn a_failed_write_keeps_the_new_status_in_memory_and_says_so() {
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            rig.app
+                .after_attach(SessionId(1), listing(&[]), &mut rig.services);
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            let kinds: Vec<_> = rig.app.notices.iter().map(|n| n.kind).collect();
+            assert_eq!(kinds, [NoticeKind::StateWrite, NoticeKind::Session]);
+            assert_eq!(
+                rig.app.notices[0].lines,
+                [
+                    "Could not save session statuses to /s/oxherd/state.json. The new statuses are shown, but saved state was left unchanged; they are saved with the next change. Free disk space or fix permissions on /s/oxherd.",
+                    "disk full",
+                ]
+            );
+        }
+
+        #[test]
+        fn a_session_that_is_gone_or_already_exited_is_left_alone() {
+            let mut rig = Rig::new();
+            rig.app
+                .after_attach(SessionId(2), listing(&[]), &mut rig.services);
+            rig.app
+                .after_attach(SessionId(99), listing(&[]), &mut rig.services);
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.notices.is_empty());
+        }
+
+        fn enter_then_quit() -> Vec<Step> {
+            vec![
+                Step::Event(key(KeyCode::Enter, KeyModifiers::NONE)),
+                Step::Event(key(KeyCode::Char('q'), KeyModifiers::NONE)),
+            ]
+        }
+
+        #[test]
+        fn the_loop_suspends_attaches_resumes_clears_then_asks_the_host_once_more() {
+            let mut rig = Rig::new();
+            rig.app.projects = rig.app.projects.with_renamed(ProjectId(1), "api");
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            let screen = RecordingScreen::over(&rig.host);
+            let mut events = ScriptedEvents::new(&FakeTimer::default(), enter_then_quit());
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &screen,
+            )
+            .unwrap();
+
+            // Nothing happens between the suspend and the resume but the attach.
+            assert_eq!(
+                screen.calls(),
+                ["suspend after 0 host calls", "resume after 1 host calls"]
+            );
+            assert_eq!(
+                rig.host.calls(),
+                [
+                    HostCall::Attach {
+                        handle: Handle::of(SessionId(1)),
+                        hint: "Ctrl+] Detach  session-1 · api".to_string(),
+                    },
+                    HostCall::Liveness,
+                ]
+            );
+            assert_eq!(rig.app.effect, None);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            // The list is drawn again after the attach, before the next event is read.
+            assert!(events.timeouts.len() >= 2);
+        }
+
+        #[test]
+        fn the_loop_marks_an_agent_that_ended_while_attached_as_exited() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[])]);
+            let mut events = ScriptedEvents::new(&FakeTimer::default(), enter_then_quit());
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &crate::ui::terminal::NoScreen,
+            )
+            .unwrap();
+
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert!(
+                rig.notice_text()
+                    .starts_with("The agent in \"session-1\" ended.")
+            );
+        }
+
+        #[test]
+        fn the_loop_resumes_the_screen_when_the_attach_cannot_start() {
+            let mut rig = Rig::new();
+            rig.host.push_attach(Err(HostFailure {
+                what: "attach to the session".to_string(),
+                detail: "No such file or directory (os error 2)".to_string(),
+            }));
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            let screen = RecordingScreen::over(&rig.host);
+            let mut events = ScriptedEvents::new(&FakeTimer::default(), enter_then_quit());
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &screen,
+            )
+            .unwrap();
+
+            assert_eq!(screen.calls().len(), 2);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+        }
+
+        #[test]
+        fn a_session_removed_before_the_effect_runs_is_not_attached() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Enter);
+            rig.app.sessions = rig.app.sessions.without(SessionId(1));
+            let screen = RecordingScreen::over(&rig.host);
+            let mut events = ScriptedEvents::new(
+                &FakeTimer::default(),
+                [
+                    Step::Timeout(Duration::from_millis(1)),
+                    Step::Event(key(KeyCode::Char('q'), KeyModifiers::NONE)),
+                ],
+            );
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &screen,
+            )
+            .unwrap();
+            assert!(screen.calls().is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert_eq!(rig.app.effect, None);
+        }
+    }
+
+    mod poll {
+        use super::*;
+
+        use crate::process::RecordingSignals;
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
+        use crate::ui::testing::{
+            FakeTimer, NOW_SECONDS, put_screen, services_full, services_without_detection, sessions,
+        };
+
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+        }
+
+        impl Rig {
+            /// One project with `one` and `two` Working and `old` Exited; the first poll is due
+            /// at one second.
+            fn new() -> Self {
+                Self::over(MemorySink::default())
+            }
+
+            fn over(sink: MemorySink) -> Self {
+                let host = ScriptedHost::new();
+                let services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    RecordingSignals::new(),
+                    FakeTimer::default(),
+                );
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions(&[
+                    (1, 1, "one", SessionStatus::Working),
+                    (2, 1, "two", SessionStatus::Working),
+                    (3, 1, "old", SessionStatus::Exited),
+                ]);
+                app.next_poll = Some(SECOND);
+                Self {
+                    app,
+                    services,
+                    sink,
+                    host,
+                }
+            }
+
+            fn tick(&mut self, at: Duration) {
+                self.app.tick(at, &mut self.services);
+            }
+
+            fn status(&self, id: u64) -> SessionStatus {
+                self.app.sessions.get(SessionId(id)).unwrap().status
+            }
+
+            fn kinds(&self) -> Vec<NoticeKind> {
+                self.app.notices.iter().map(|notice| notice.kind).collect()
+            }
+        }
+
+        #[test]
+        fn a_tick_before_the_poll_is_due_asks_nothing() {
+            let mut rig = Rig::new();
+            rig.tick(ms(999));
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn the_tick_that_schedules_the_first_poll_asks_nothing() {
+            let mut rig = Rig::new();
+            rig.app.next_poll = None;
+            rig.tick(ms(250));
+            assert!(rig.host.calls().is_empty());
+            assert_eq!(rig.app.next_poll, Some(ms(750)));
+        }
+
+        #[test]
+        fn a_due_tick_asks_the_host_once_and_schedules_the_next_poll() {
+            let mut rig = Rig::new();
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            rig.tick(ms(1050));
+            assert_eq!(
+                rig.host.calls(),
+                [
+                    HostCall::Liveness,
+                    HostCall::Screens(vec![Handle::of(SessionId(1)), Handle::of(SessionId(2))])
+                ]
+            );
+            assert_eq!(rig.app.next_poll, Some(ms(1550)));
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.notices.is_empty());
+        }
+
+        /// Both agents run, and their screens start with `first` and `second`.
+        fn show(rig: &Rig, first: &str, second: &str) {
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            put_screen(&rig.host, 1, first);
+            put_screen(&rig.host, 2, second);
+        }
+
+        #[test]
+        fn observation_screens_decide_the_status_of_each_row() {
+            let mut rig = Rig::new();
+            show(&rig, "waiting", "idle");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+            assert_eq!(rig.status(2), SessionStatus::Idle);
+            assert_eq!(rig.status(3), SessionStatus::Exited);
+        }
+
+        #[test]
+        fn observation_time_in_status_starts_at_the_first_sighting() {
+            let mut rig = Rig::new();
+            show(&rig, "idle", "working");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status_since, Some(NOW_SECONDS));
+        }
+
+        #[test]
+        fn change_is_displayed_on_the_second_tick() {
+            let mut rig = Rig::new();
+            show(&rig, "idle", "working");
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.status(2), SessionStatus::Working);
+        }
+
+        #[test]
+        fn a_flapping_screen_is_never_displayed() {
+            let mut rig = Rig::new();
+            show(&rig, "idle", "working");
+            rig.tick(SECOND);
+            show(&rig, "working", "working");
+            rig.tick(ms(1500));
+            show(&rig, "idle", "working");
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn one_write_per_tick_only_on_status_change() {
+            let mut rig = Rig::new();
+            show(&rig, "idle", "waiting");
+            rig.tick(SECOND);
+            assert!(rig.sink.saved().is_empty());
+            rig.tick(ms(1500));
+            assert_eq!(rig.sink.saved().len(), 1);
+            rig.tick(ms(2000));
+            rig.tick(ms(2500));
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn a_failed_write_of_a_status_raises_the_save_notice_and_keeps_the_status() {
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            show(&rig, "idle", "working");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.kinds(), [NoticeKind::StateWrite]);
+        }
+
+        #[test]
+        fn observation_ended_agent_is_exited_at_once_and_forgotten() {
+            let mut rig = Rig::new();
+            show(&rig, "idle", "working");
+            rig.tick(SECOND);
+            assert!(rig.app.observations.contains_key(&SessionId(1)));
+            rig.host.script_liveness([listing(&[(2, 8, false)])]);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert!(!rig.app.observations.contains_key(&SessionId(1)));
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn observation_without_a_captured_screen_changes_nothing() {
+            let mut rig = Rig::new();
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn observation_a_failed_capture_changes_no_status() {
+            let mut rig = Rig::new();
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            rig.host.script_screens([Screens::Failed(HostFailure {
+                what: "read the agents' screens".to_string(),
+                detail: "boom".to_string(),
+            })]);
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        /// A capture that shows `rows` (session id, first row) and nothing else.
+        fn captured(rows: &[(u64, &str)]) -> Screens {
+            Screens::Captured(
+                rows.iter()
+                    .map(|(id, first)| {
+                        (
+                            Handle::of(SessionId(*id)),
+                            crate::status::screen::ScreenText::from_rows(&[*first]),
+                        )
+                    })
+                    .collect(),
+            )
+        }
+
+        fn failed(detail: &str) -> Screens {
+            Screens::Failed(HostFailure {
+                what: "read the agents' screens".to_string(),
+                detail: detail.to_string(),
+            })
+        }
+
+        #[test]
+        fn failed_capture_changes_nothing_and_raises_notice() {
+            let mut rig = Rig::new();
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            rig.host.script_screens([failed("no route\nto host")]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.status(2), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.kinds(), [NoticeKind::HostQuery]);
+            assert_eq!(rig.app.notices[0].dismiss, Dismiss::OnNextNonQuitKey);
+            assert_eq!(
+                rig.app.notices[0].lines,
+                [
+                    "Could not read the agents' screens from the session host. Session statuses were left unchanged. oxherd tries again every half second; if this keeps happening, quit and restart oxherd.",
+                    "no route",
+                    "to host",
+                ]
+            );
+        }
+
+        #[test]
+        fn a_failed_capture_during_a_stop_raises_no_notice_but_restarts_the_hold() {
+            let mut rig = Rig::new();
+            rig.app
+                .stopping
+                .insert(SessionId(2), stopping(2, ms(60_000)));
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(SECOND);
+            rig.host.script_screens([failed("no server running")]);
+            rig.tick(ms(1500));
+            assert!(rig.app.notices.is_empty());
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Working, "one sighting only");
+        }
+
+        #[test]
+        fn a_screens_notice_replaces_the_host_query_notice() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([unknown("first")]);
+            rig.tick(SECOND);
+            assert_eq!(rig.kinds(), [NoticeKind::HostQuery]);
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.host.script_screens([failed("second")]);
+            rig.tick(ms(1500));
+            assert_eq!(rig.kinds(), [NoticeKind::HostQuery]);
+            assert_eq!(rig.app.notices[0].lines.last().unwrap(), "second");
+            assert!(rig.app.notices[0].lines[0].starts_with("Could not read the agents' screens"));
+        }
+
+        #[test]
+        fn capture_failure_detail_has_no_agent_text() {
+            let mut rig = Rig::new();
+            show(&rig, "waiting question", "working");
+            rig.host.script_screens([failed("exit status 1")]);
+            rig.tick(SECOND);
+            let text = rig.app.notices[0].lines.join("\n");
+            assert!(!text.contains("waiting question"));
+            assert_eq!(rig.app.notices[0].lines.last().unwrap(), "exit status 1");
+        }
+
+        #[test]
+        fn a_failed_capture_restarts_the_hold() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(SECOND);
+            rig.host.script_screens([failed("boom")]);
+            rig.tick(ms(1500));
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Working, "one sighting only");
+            rig.tick(ms(2500));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn an_unknown_liveness_restarts_the_hold() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(SECOND);
+            rig.host.script_liveness([unknown("boom")]);
+            rig.tick(ms(1500));
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Working, "one sighting only");
+            rig.tick(ms(2500));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn a_session_missing_from_the_capture_restarts_the_hold() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(SECOND);
+            rig.host.script_screens([captured(&[])]);
+            rig.tick(ms(1500));
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            rig.tick(ms(2500));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn a_long_wall_gap_restarts_the_hold() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(SECOND);
+            // The machine slept for an hour between two ticks.
+            rig.services.clock = Box::new(crate::clock::FixedClock(
+                UNIX_EPOCH + Duration::from_secs(NOW_SECONDS + 3600),
+            ));
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Working, "one sighting only");
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().status_since,
+                Some(NOW_SECONDS + 3600)
+            );
+        }
+
+        /// A relaunched manager: one session in `status` whose saved start is `since`, and a
+        /// listing that shows it alive.
+        fn relaunched(status: SessionStatus, since: Option<u64>) -> Rig {
+            let mut rig = Rig::new();
+            rig.app.sessions = sessions(&[(1, 1, "one", status)]);
+            rig.app.sessions.sessions[0].status_since = since;
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig
+        }
+
+        #[test]
+        fn launch_shows_saved_status_until_verdict_holds() {
+            let saved = NOW_SECONDS - 500;
+            let mut rig = relaunched(SessionStatus::Waiting, Some(saved));
+            put_screen(&rig.host, 1, "idle");
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+            rig.tick(SECOND);
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Waiting, "one sighting only");
+            assert_eq!(session.status_since, Some(saved));
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn same_status_keeps_saved_since() {
+            let saved = NOW_SECONDS - 500;
+            let mut rig = relaunched(SessionStatus::Waiting, Some(saved));
+            put_screen(&rig.host, 1, "waiting");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            rig.tick(ms(2000));
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Waiting);
+            assert_eq!(session.status_since, Some(saved));
+            assert!(
+                rig.sink.saved().is_empty(),
+                "nothing changed, nothing written"
+            );
+        }
+
+        #[test]
+        fn none_since_counts_from_first_observation() {
+            let mut rig = relaunched(SessionStatus::Idle, None);
+            put_screen(&rig.host, 1, "idle");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Idle);
+            let first = rig.app.observations[&SessionId(1)].first_observed;
+            assert_eq!(first, Some(NOW_SECONDS));
+            assert_eq!(
+                crate::status::status_start(
+                    session.status,
+                    session.status_since,
+                    session.created_at - 900,
+                    first,
+                    NOW_SECONDS + 60,
+                ),
+                NOW_SECONDS
+            );
+        }
+
+        #[test]
+        fn none_since_of_a_starting_session_counts_from_creation() {
+            let mut rig = relaunched(SessionStatus::Starting, None);
+            rig.app.sessions.sessions[0].created_at = NOW_SECONDS - 40;
+            put_screen(&rig.host, 1, "undecidable");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Starting);
+            assert_eq!(
+                crate::status::status_start(
+                    session.status,
+                    session.status_since,
+                    session.created_at,
+                    rig.app.observations[&SessionId(1)].first_observed,
+                    NOW_SECONDS,
+                ),
+                NOW_SECONDS - 40
+            );
+        }
+
+        #[test]
+        fn different_status_uses_first_seen() {
+            let mut rig = relaunched(SessionStatus::Working, Some(NOW_SECONDS - 500));
+            put_screen(&rig.host, 1, "waiting");
+            rig.tick(SECOND);
+            rig.services.clock = Box::new(crate::clock::FixedClock(
+                UNIX_EPOCH + Duration::from_secs(NOW_SECONDS + 1),
+            ));
+            rig.tick(ms(1500));
+            let session = rig.app.sessions.get(SessionId(1)).unwrap();
+            assert_eq!(session.status, SessionStatus::Waiting);
+            assert_eq!(session.status_since, Some(NOW_SECONDS));
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn v4_state_shows_live_statuses_at_once() {
+            let mut rig = Rig::new();
+            rig.app.sessions = sessions(&[
+                (1, 1, "one", SessionStatus::Waiting),
+                (2, 1, "two", SessionStatus::Idle),
+                (3, 1, "old", SessionStatus::Exited),
+            ]);
+            for session in &mut rig.app.sessions.sessions {
+                session.status_since = None;
+            }
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+            assert_eq!(rig.status(2), SessionStatus::Idle);
+            assert_eq!(rig.status(3), SessionStatus::Exited);
+            // The agent of the Idle row ended while the manager was closed: Exited at once.
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            put_screen(&rig.host, 1, "waiting");
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+            assert_eq!(rig.status(2), SessionStatus::Exited);
+        }
+
+        #[test]
+        fn an_undecidable_screen_is_working_with_a_question_mark_after_two_ticks() {
+            let mut rig = Rig::new();
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Idle)]);
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.host.script_screens([captured(&[(1, "undecidable")])]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.app.observations[&SessionId(1)].low_confidence);
+            rig.host.script_screens([captured(&[(1, "idle")])]);
+            rig.tick(ms(2000));
+            rig.tick(ms(2500));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert!(!rig.app.observations[&SessionId(1)].low_confidence);
+        }
+
+        #[test]
+        fn no_detection_tool_is_working_marked_from_first_tick() {
+            let mut rig = Rig::new();
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Starting)]);
+            rig.services.adapter = services_without_detection().adapter;
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            put_screen(&rig.host, 1, "idle");
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.app.observations[&SessionId(1)].low_confidence);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            rig.host.script_liveness([listing(&[])]);
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+        }
+
+        #[test]
+        fn low_confidence_row_attach_stop_delete() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            put_screen(&rig.host, 1, "undecidable");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert!(rig.app.observations[&SessionId(1)].low_confidence);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            let press = |rig: &mut Rig, character: char| {
+                rig.app.handle_event(
+                    &key(KeyCode::Char(character), KeyModifiers::NONE),
+                    &mut rig.services,
+                );
+            };
+            rig.app
+                .handle_event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut rig.services);
+            assert_eq!(rig.app.effect.take(), Some(Effect::Attach(SessionId(1))));
+            press(&mut rig, 'S');
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+            rig.app.mode = Mode::Browse;
+            press(&mut rig, 'X');
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) })
+            );
+        }
+
+        #[test]
+        fn preview_follows_displayed_status() {
+            let mut rig = Rig::new();
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            rig.host.set_screen(
+                &Handle::of(SessionId(1)),
+                &["waiting question", "1. Yes", "2. No"],
+            );
+            rig.host
+                .set_screen(&Handle::of(SessionId(2)), &["waiting", "1. Yes"]);
+            rig.tick(SECOND);
+            // Still displayed as Working: the tail, not the question.
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(
+                rig.app.preview_lines(SessionId(1)).unwrap(),
+                ["waiting question", "1. Yes", "2. No"]
+            );
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+            assert_eq!(
+                rig.app.preview_lines(SessionId(1)).unwrap(),
+                ["waiting question", "1. Yes", "2. No"]
+            );
+            // No question row: the tail.
+            assert_eq!(
+                rig.app.preview_lines(SessionId(2)).unwrap(),
+                ["waiting", "1. Yes"]
+            );
+        }
+
+        #[test]
+        fn waiting_preview_starts_at_the_question_row() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.host.set_screen(
+                &Handle::of(SessionId(1)),
+                &["waiting question", "a", "b", "c", "d", "e", "f"],
+            );
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(
+                rig.app.preview_lines(SessionId(1)).unwrap(),
+                ["waiting question", "a", "b", "c", "d"]
+            );
+        }
+
+        #[test]
+        fn no_preview_before_an_observation_or_for_an_exited_session() {
+            let mut rig = Rig::new();
+            assert_eq!(rig.app.preview_lines(SessionId(1)), None);
+            assert_eq!(rig.app.preview_lines(SessionId(3)), None);
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            put_screen(&rig.host, 1, "working");
+            rig.tick(SECOND);
+            assert!(rig.app.preview_lines(SessionId(1)).is_some());
+            assert_eq!(rig.app.preview_lines(SessionId(3)), None);
+        }
+
+        #[test]
+        fn retained_bytes_cover_every_live_session_and_drop_with_the_session() {
+            let mut rig = Rig::new();
+            assert_eq!(rig.app.retained_bytes(), 0);
+            show(&rig, "idle", "working");
+            rig.tick(SECOND);
+            let both = rig.app.retained_bytes();
+            assert_eq!(both, "idle".len() + "working".len());
+            rig.host.script_liveness([listing(&[(2, 8, false)])]);
+            rig.tick(ms(1500));
+            assert_eq!(rig.app.retained_bytes(), "working".len());
+        }
+
+        #[test]
+        fn a_tool_without_detection_still_ends_with_its_agent() {
+            let mut rig = Rig::new();
+            rig.services.adapter = services_without_detection().adapter;
+            show(&rig, "idle", "working");
+            rig.tick(SECOND);
+            rig.host.script_liveness([listing(&[(2, 8, false)])]);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+        }
+
+        #[test]
+        fn observation_after_attach_runs_the_next_tick_at_once() {
+            let mut rig = Rig::new();
+            rig.app.next_poll = Some(Duration::from_secs(60));
+            rig.app
+                .after_attach(SessionId(1), listing(&[(1, 7, false)]), &mut rig.services);
+            assert_eq!(rig.app.next_wake(Duration::ZERO), Some(Duration::ZERO));
+        }
+
+        #[test]
+        fn tick_host_calls_do_not_grow() {
+            for count in [1_u64, 10] {
+                let host = ScriptedHost::new();
+                let mut services = services_full(
+                    MemorySink::default(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    RecordingSignals::new(),
+                    FakeTimer::default(),
+                );
+                let mut app = app_over(&["/work/api"]);
+                let rows: Vec<_> = (1..=count)
+                    .map(|id| (id, 1, "s", SessionStatus::Working))
+                    .collect();
+                app.sessions = sessions(&rows);
+                app.next_poll = Some(SECOND);
+                let panes: Vec<_> = (1..=count).map(|id| (id, 100 + id as u32, false)).collect();
+                host.script_liveness([listing(&panes)]);
+
+                app.tick(SECOND, &mut services);
+
+                let handles: Vec<_> = (1..=count).map(|id| Handle::of(SessionId(id))).collect();
+                assert_eq!(
+                    host.calls(),
+                    [HostCall::Liveness, HostCall::Screens(handles)]
+                );
+            }
+        }
+
+        #[test]
+        fn no_capture_when_no_agent_runs() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[])]);
+            rig.tick(SECOND);
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+        }
+
+        #[test]
+        fn an_ended_agent_becomes_exited_with_no_notice() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.status(2), SessionStatus::Exited);
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert!(rig.app.notices.is_empty());
+            assert_eq!(rig.app.sessions, SessionList::from(&rig.sink.saved()[0]));
+        }
+
+        #[test]
+        fn several_changes_in_one_poll_are_one_write() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(2, 8, true)])]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(rig.status(2), SessionStatus::Exited);
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn no_server_ends_every_working_session() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([Liveness::NoServer]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(rig.status(2), SessionStatus::Exited);
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn nothing_to_change_is_no_write() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([Liveness::NoServer]);
+            rig.tick(SECOND);
+            rig.tick(ms(2000));
+            // Nothing is Working any more: no second query, no second write.
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert_eq!(rig.app.next_poll, None);
+        }
+
+        #[test]
+        fn exited_never_returns_to_working() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(2, 8, false)])]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            // The agent of `one` shows up again: the row stays Exited.
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false), (3, 9, false)])]);
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(rig.status(3), SessionStatus::Exited);
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn lines_for_unrecorded_handles_are_ignored() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[
+                (1, 7, false),
+                (2, 8, false),
+                (9, 5, true),
+                (10, 6, false),
+            ])]);
+            rig.tick(SECOND);
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.sessions.sessions.len(), 3);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn an_unknown_answer_keeps_every_status_and_raises_one_notice() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([unknown("first")]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.status(2), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.kinds(), [NoticeKind::HostQuery]);
+            assert_eq!(rig.app.next_poll, Some(ms(1500)));
+        }
+
+        #[test]
+        fn a_second_failure_replaces_the_notice_and_a_later_success_keeps_it() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([unknown("first")]);
+            rig.tick(SECOND);
+            rig.host.script_liveness([unknown("second")]);
+            rig.tick(ms(2000));
+            assert_eq!(rig.kinds(), [NoticeKind::HostQuery]);
+            assert_eq!(rig.app.notices[0].lines.last().unwrap(), "second");
+
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+            rig.tick(ms(3000));
+            assert_eq!(rig.kinds(), [NoticeKind::HostQuery]);
+            // The next key that is not Quit removes it.
+            rig.app.handle_event(&char_key('j'), &mut rig.services);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn a_failed_write_keeps_the_statuses_in_memory_and_says_so() {
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(2), SessionStatus::Exited);
+            assert_eq!(rig.kinds(), [NoticeKind::StateWrite]);
+            assert_eq!(rig.app.notices[0].lines.last().unwrap(), "disk full");
+            // The statuses are written with the next change: the next poll has nothing new, but
+            // the in-memory list is what the next save carries.
+            assert_eq!(rig.status(1), SessionStatus::Working);
+        }
+
+        #[test]
+        fn notices_go_on_the_next_key_that_is_not_quit() {
+            let mut rig = Rig::new();
+            rig.app.notices.push(Notice::session_ended("one"));
+            rig.app.notices.push(Notice::host_query(&HostFailure {
+                what: "x".to_string(),
+                detail: "y".to_string(),
+            }));
+            rig.app.handle_event(&char_key('j'), &mut rig.services);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn quit_with_sessions_asks_nothing_and_sends_nothing() {
+            let mut rig = Rig::new();
+            rig.app.handle_event(&char_key('q'), &mut rig.services);
+            assert!(rig.app.should_quit);
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.mode, Mode::Browse);
+        }
+
+        #[test]
+        fn force_quit_with_sessions_sends_nothing_either() {
+            let mut rig = Rig::new();
+            rig.app.handle_event(
+                &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut rig.services,
+            );
+            assert!(rig.app.should_quit);
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+    }
+
+    /// Delivery of a held prompt (contracts/delivery.md, guarantees G1 to G7).
+    mod delivery {
+        use super::stop::Rig as StopRig;
+        use super::*;
+
+        use std::cell::RefCell;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::rc::Rc;
+
+        use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
+        use crate::session_host::{
+            AttachClient, CreateRequest, Created, HostFailure, Screens, SessionGateway,
+        };
+        use crate::sessions::prompt::PromptText;
+        use crate::sessions::stop::{StopThen, Stopping};
+        use crate::ui::testing::{
+            FakeTimer, prompt, put_screen, send_failure, services_sending, sessions_holding,
+        };
+
+        const PROMPT: &str = "run the tests\nand fix what fails";
+        const SENT: &str = "Held prompt sent to \"one\".";
+        const FAILED: &str = "Could not send the held prompt to \"one\": no server running. It stays held and will be retried; attach to check the agent.";
+
+        /// A host that tells what the saved state held when each send reached it, and that can
+        /// stop the process just before the send (a crash between the save and the send).
+        #[derive(Debug)]
+        struct CheckedHost {
+            inner: ScriptedHost,
+            sink: MemorySink,
+            /// For each `send_text`: `saved_prompt(1)` at that moment.
+            seen: Rc<RefCell<Vec<Option<Option<String>>>>>,
+            crash: bool,
+        }
+
+        impl SessionGateway for CheckedHost {
+            fn liveness(&self) -> Liveness {
+                self.inner.liveness()
+            }
+
+            fn create(&self, request: &CreateRequest) -> Result<Created, HostFailure> {
+                self.inner.create(request)
+            }
+
+            fn remove(&self, handle: &Handle) -> Result<(), HostFailure> {
+                self.inner.remove(handle)
+            }
+
+            fn attach(
+                &self,
+                handle: &Handle,
+                hint: &str,
+            ) -> Result<Box<dyn AttachClient>, HostFailure> {
+                self.inner.attach(handle, hint)
+            }
+
+            fn screens(&self, handles: &[Handle]) -> Screens {
+                self.inner.screens(handles)
+            }
+
+            fn send_text(&self, handle: &Handle, text: &PromptText) -> Result<(), HostFailure> {
+                self.seen.borrow_mut().push(self.sink.saved_prompt(1));
+                if self.crash {
+                    panic!("the process ended between the save and the send");
+                }
+                self.inner.send_text(handle, text)
+            }
+        }
+
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+        }
+
+        impl Rig {
+            /// One project `/work/api` with `one` (id 1) in `status`, holding `PROMPT`. The host
+            /// lists it alive, and the first poll is due at one second.
+            fn holding(status: SessionStatus) -> Self {
+                Self::over(MemorySink::default(), status, [])
+            }
+
+            fn over(
+                sink: MemorySink,
+                status: SessionStatus,
+                answers: impl IntoIterator<Item = Result<(), HostFailure>>,
+            ) -> Self {
+                let host = ScriptedHost::new();
+                host.script_liveness([listing(&[(1, 7, false)])]);
+                let services =
+                    services_sending(sink.clone(), host.clone(), FakeTimer::default(), answers);
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions_holding(&[(1, 1, "one", status, Some(PROMPT))]);
+                app.next_poll = Some(SECOND);
+                Self {
+                    app,
+                    services,
+                    sink,
+                    host,
+                }
+            }
+
+            /// Puts the host behind a [`CheckedHost`]; the returned record is shared with it.
+            fn checked(&mut self, crash: bool) -> Rc<RefCell<Vec<Option<Option<String>>>>> {
+                let seen = Rc::default();
+                self.services.host = Box::new(CheckedHost {
+                    inner: self.host.clone(),
+                    sink: self.sink.clone(),
+                    seen: Rc::clone(&seen),
+                    crash,
+                });
+                seen
+            }
+
+            fn show(&self, first_row: &str) {
+                put_screen(&self.host, 1, first_row);
+            }
+
+            fn tick(&mut self, at: Duration) {
+                self.app.tick(at, &mut self.services);
+            }
+
+            fn status(&self) -> SessionStatus {
+                self.app.sessions.get(SessionId(1)).unwrap().status
+            }
+
+            fn held(&self) -> Option<String> {
+                held_of(&self.app)
+            }
+
+            fn sent(&self) -> Vec<String> {
+                self.host.sent().into_iter().map(|(_, text)| text).collect()
+            }
+
+            fn send_calls(&self) -> usize {
+                self.host
+                    .calls()
+                    .iter()
+                    .filter(|call| matches!(call, HostCall::SendText { .. }))
+                    .count()
+            }
+
+            fn notice_lines(&self) -> Vec<String> {
+                self.app
+                    .notices
+                    .iter()
+                    .flat_map(|notice| notice.lines.iter().cloned())
+                    .collect()
+            }
+        }
+
+        fn held_of(app: &App) -> Option<String> {
+            app.sessions
+                .get(SessionId(1))
+                .unwrap()
+                .pending_prompt
+                .as_ref()
+                .map(|prompt| prompt.as_str().to_string())
+        }
+
+        /// G1: with a save that fails, nothing is sent and the prompt stays pending; every
+        /// observation tries again, and the send follows the first save that works.
+        #[test]
+        fn save_failure_sends_nothing_and_retries() {
+            let mut rig = Rig::over(
+                MemorySink::failing(false, "disk full"),
+                SessionStatus::Idle,
+                [],
+            );
+            rig.show("idle");
+            let seen = rig.checked(false);
+
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.send_calls(), 0);
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+            assert!(rig.sink.saved().is_empty());
+            // The failure is shown, once, not on every retry.
+            let failed: Vec<_> = rig
+                .app
+                .notices
+                .iter()
+                .filter(|notice| notice.kind == NoticeKind::StateWrite)
+                .collect();
+            assert_eq!(failed.len(), 1, "{:?}", rig.app.notices);
+
+            rig.sink.heal();
+            rig.tick(ms(2000));
+
+            assert_eq!(rig.sent(), [PROMPT]);
+            assert_eq!(rig.held(), None);
+            assert_eq!(rig.sink.saved_prompt(1), Some(None));
+            // When the text reached the host, the saved state already held no prompt.
+            assert_eq!(*seen.borrow(), [Some(None)]);
+            assert_eq!(rig.notice_lines().last().map(String::as_str), Some(SENT));
+        }
+
+        /// G2 and G4: the process ends between the save and the send. The saved state holds no
+        /// prompt, so a relaunch from it sends nothing: the prompt is lost, never doubled.
+        #[test]
+        fn crash_between_save_and_send_never_doubles() {
+            let sink = MemorySink::default();
+            let mut rig = Rig::over(sink.clone(), SessionStatus::Idle, []);
+            rig.show("idle");
+            let seen = rig.checked(true);
+
+            let result = catch_unwind(AssertUnwindSafe(|| rig.tick(SECOND)));
+
+            assert!(result.is_err(), "the crash hook did not fire");
+            assert_eq!(*seen.borrow(), [Some(None)]);
+            assert!(rig.sent().is_empty());
+            let saved = sink.saved().last().cloned().expect("a state was saved");
+            assert_eq!(saved.sessions[0].pending_prompt, None);
+
+            // Relaunch from what was saved.
+            let mut again = Rig::holding(SessionStatus::Idle);
+            again.app.sessions = SessionList::from(&saved);
+            again.show("idle");
+            assert_eq!(again.held(), None);
+            again.tick(SECOND);
+            again.tick(ms(1500));
+            assert!(again.sent().is_empty());
+            assert_eq!(again.send_calls(), 0);
+            // At most one delivery for the held prompt across the crash and the relaunch.
+            assert!(rig.sent().len() + again.sent().len() <= 1);
+        }
+
+        /// G3: a failed send keeps the prompt, retries at the next observation, and says so once.
+        #[test]
+        fn held_send_failure_retries_with_one_notice() {
+            let sink = MemorySink::default();
+            let mut rig = Rig::over(
+                sink.clone(),
+                SessionStatus::Idle,
+                [
+                    Err(send_failure("no server running")),
+                    Err(send_failure("no server running")),
+                ],
+            );
+            rig.show("idle");
+
+            rig.tick(SECOND);
+            assert_eq!(rig.send_calls(), 1);
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+            assert_eq!(rig.notice_lines(), [FAILED]);
+            // The restored prompt is saved again, so a restart still has it.
+            assert_eq!(sink.saved_prompt(1), Some(Some(PROMPT.to_string())));
+            assert!(rig.app.held_failures.contains(&SessionId(1)));
+
+            rig.tick(ms(1500));
+            assert_eq!(rig.send_calls(), 2);
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+            assert_eq!(rig.notice_lines(), [FAILED], "one notice per prompt");
+
+            rig.tick(ms(2000));
+            assert_eq!(rig.send_calls(), 3);
+            assert_eq!(rig.sent(), [PROMPT]);
+            assert_eq!(rig.held(), None);
+            assert_eq!(rig.notice_lines(), [FAILED, SENT]);
+            assert!(rig.app.held_failures.is_empty());
+            assert_eq!(sink.saved_prompt(1), Some(None));
+
+            // Delivered: nothing more is sent.
+            rig.tick(ms(2500));
+            assert_eq!(rig.send_calls(), 3);
+        }
+
+        /// A failed send is a notice once per prompt: after a delivery, a new prompt for the same
+        /// session notices again.
+        #[test]
+        fn a_new_prompt_notices_again_after_a_delivery() {
+            let mut rig = Rig::over(
+                MemorySink::default(),
+                SessionStatus::Idle,
+                [
+                    Err(send_failure("no server running")),
+                    Ok(()),
+                    Err(send_failure("no server running")),
+                ],
+            );
+            rig.show("idle");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.notice_lines(), [FAILED, SENT]);
+
+            rig.app.sessions = rig
+                .app
+                .sessions
+                .with_pending(SessionId(1), Some(prompt("again")));
+            rig.tick(ms(2000));
+
+            assert_eq!(rig.notice_lines(), [FAILED, SENT, FAILED]);
+        }
+
+        /// G5: a session that becomes Exited discards its prompt and is never sent to.
+        #[test]
+        fn exited_stop_delete_discard_held() {
+            // Exited: the host no longer lists the agent.
+            let mut rig = Rig::holding(SessionStatus::Idle);
+            rig.show("idle");
+            rig.host.script_liveness([Liveness::NoServer]);
+            rig.tick(SECOND);
+            assert_eq!(rig.status(), SessionStatus::Exited);
+            assert_eq!(rig.held(), None);
+            assert_eq!(rig.sink.saved_prompt(1), Some(None));
+            rig.tick(ms(1500));
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.send_calls(), 0);
+
+            // Stop: `S`, `y`. The agent is still listed, and its screen shows Idle.
+            let mut rig = StopRig::new();
+            rig.app.sessions = rig
+                .app
+                .sessions
+                .with_pending(SessionId(1), Some(prompt(PROMPT)));
+            put_screen(&rig.host, 1, "idle");
+            rig.press(KeyCode::Char('S'));
+            rig.press(KeyCode::Char('y'));
+            assert_eq!(held_of(&rig.app), None);
+            assert_eq!(rig.sink.saved_prompt(1), Some(None));
+            assert!(rig.app.held_failures.is_empty());
+            for at in [SECOND, ms(1500), ms(2000)] {
+                rig.tick(at);
+            }
+            assert!(rig.host.sent().is_empty());
+
+            // Delete: `X`, `y`.
+            let mut rig = StopRig::new();
+            rig.app.sessions = rig
+                .app
+                .sessions
+                .with_pending(SessionId(1), Some(prompt(PROMPT)));
+            put_screen(&rig.host, 1, "idle");
+            rig.press(KeyCode::Char('X'));
+            rig.press(KeyCode::Char('y'));
+            assert_eq!(held_of(&rig.app), None);
+            assert_eq!(rig.sink.saved_prompt(1), Some(None));
+            for at in [SECOND, ms(1500), ms(2000)] {
+                rig.tick(at);
+            }
+            assert!(rig.host.sent().is_empty());
+        }
+
+        /// G6 and SC-003: a prompt held through Waiting (a trust dialog) and Working is sent in
+        /// the one tick that first displays Idle, and in no earlier one, with that tick's single
+        /// write.
+        #[test]
+        fn held_through_waiting_and_working_delivered_at_first_idle() {
+            let mut rig = Rig::holding(SessionStatus::Starting);
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+
+            rig.show("waiting");
+            rig.tick(SECOND);
+            assert_eq!(rig.status(), SessionStatus::Starting);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(), SessionStatus::Waiting);
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+
+            rig.show("working");
+            rig.tick(ms(2000));
+            rig.tick(ms(2500));
+            assert_eq!(rig.status(), SessionStatus::Working);
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+            assert_eq!(rig.sink.saved().len(), 2);
+
+            rig.show("idle");
+            rig.tick(ms(3000));
+            assert_eq!(rig.status(), SessionStatus::Working, "first sighting only");
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.send_calls(), 0);
+
+            rig.tick(ms(3500));
+            assert_eq!(rig.status(), SessionStatus::Idle);
+            assert_eq!(rig.sent(), [PROMPT]);
+            assert_eq!(rig.held(), None);
+            // The status change and the cleared prompt share one write.
+            assert_eq!(rig.sink.saved().len(), 3);
+            let saved = rig.sink.saved().pop().unwrap();
+            assert_eq!(saved.sessions[0].status, "idle");
+            assert_eq!(saved.sessions[0].pending_prompt, None);
+            assert_eq!(rig.notice_lines(), [SENT]);
+
+            rig.tick(ms(4000));
+            assert_eq!(rig.send_calls(), 1);
+        }
+
+        /// G7: an unknown liveness delivers nothing; the next tick that sees the agent alive
+        /// does.
+        #[test]
+        fn an_unknown_liveness_blocks_delivery() {
+            let mut rig = Rig::holding(SessionStatus::Idle);
+            rig.show("idle");
+            rig.host
+                .script_liveness([unknown("no answer"), listing(&[(1, 7, false)])]);
+
+            rig.tick(SECOND);
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.send_calls(), 0);
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+            assert!(rig.sink.saved().is_empty());
+
+            rig.tick(ms(1500));
+            assert_eq!(rig.sent(), [PROMPT]);
+            assert_eq!(rig.held(), None);
+        }
+
+        /// G7: a session that is being stopped or deleted is never delivered to, even if it
+        /// still holds a prompt (the stop clears it first in practice).
+        #[test]
+        fn a_stopping_or_deleting_session_is_never_delivered_to() {
+            let mut rig = Rig::holding(SessionStatus::Idle);
+            rig.show("idle");
+            rig.app.stopping.insert(
+                SessionId(1),
+                Stopping::requested(
+                    SessionId(1),
+                    7,
+                    Duration::ZERO,
+                    &rig.services.timing,
+                    StopThen::MarkExited,
+                ),
+            );
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.send_calls(), 0);
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+
+            let mut rig = Rig::holding(SessionStatus::Idle);
+            rig.show("idle");
+            rig.app.pending_delete.insert(
+                SessionId(1),
+                DeleteIntent {
+                    choice: DeleteChoice::Keep,
+                    told_changed: 0,
+                    told_unmerged: 0,
+                },
+            );
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert!(rig.sent().is_empty());
+            assert_eq!(rig.send_calls(), 0);
+            assert_eq!(rig.held().as_deref(), Some(PROMPT));
+        }
+
+        /// A session that is not Idle is not delivered to, whatever else is true.
+        #[test]
+        fn only_an_idle_session_is_delivered_to() {
+            for (status, first_row) in [
+                (SessionStatus::Starting, "undecidable"),
+                (SessionStatus::Waiting, "waiting"),
+                (SessionStatus::Working, "working"),
+            ] {
+                let mut rig = Rig::holding(status);
+                rig.show(first_row);
+                for at in [SECOND, ms(1500), ms(2000)] {
+                    rig.tick(at);
+                }
+                assert_eq!(rig.status(), status, "{first_row}");
+                assert!(rig.sent().is_empty(), "{status:?}");
+                assert_eq!(rig.held().as_deref(), Some(PROMPT), "{status:?}");
+            }
+        }
+
+        /// FR-020: the text of a held prompt is in no notice, on any path.
+        #[test]
+        fn held_prompt_notices_never_contain_the_text() {
+            let secret = "SENTINEL-prompt-text-7f3a";
+            let mut rig = Rig::over(
+                MemorySink::default(),
+                SessionStatus::Idle,
+                [Err(send_failure("host says no")), Ok(())],
+            );
+            rig.app.sessions = rig
+                .app
+                .sessions
+                .with_pending(SessionId(1), Some(prompt(secret)));
+            rig.show("idle");
+
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+
+            assert_eq!(rig.sent(), [secret]);
+            assert_eq!(rig.app.notices.len(), 2);
+            for line in rig.notice_lines() {
+                assert!(!line.contains(secret), "{line}");
+            }
+            assert!(!format!("{:?}", rig.app).contains(secret));
+        }
+    }
+
+    /// The Quick prompt input on a session row (contracts/main-screen.md §1 to §4).
+    mod quick_prompt {
+        use super::*;
+
+        use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
+        use crate::session_host::{Liveness, Screens};
+        use crate::sessions::stop::{StopThen, Stopping};
+        use crate::ui::testing::{FakeTimer, put_screen, send_failure, services_sending, sessions};
+
+        fn prompt(text: &str) -> PromptText {
+            PromptText::parse(text).unwrap()
+        }
+
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+        }
+
+        impl Rig {
+            /// One project `/work/api` with `one` (id 1, selected) in `status` and `two` (id 2)
+            /// Working. The host lists both alive, and the first poll is due at one second.
+            fn over(status: SessionStatus) -> Self {
+                Self::over_sink(status, MemorySink::default())
+            }
+
+            /// [`Rig::over`] with saved state going to `sink`.
+            fn over_sink(status: SessionStatus, sink: MemorySink) -> Self {
+                let host = ScriptedHost::new();
+                host.script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+                let services =
+                    services_sending(sink.clone(), host.clone(), FakeTimer::default(), []);
+                let mut app = app_over(&["/work/api"]);
+                app.sessions =
+                    sessions(&[(1, 1, "one", status), (2, 1, "two", SessionStatus::Working)]);
+                app.selected = Some(Selected::Session(SessionId(1)));
+                app.next_poll = Some(SECOND);
+                Self {
+                    app,
+                    services,
+                    sink,
+                    host,
+                }
+            }
+
+            fn event(&mut self, event: &Event) {
+                self.app.handle_event(event, &mut self.services);
+            }
+
+            fn press(&mut self, code: KeyCode) {
+                self.event(&key(code, KeyModifiers::NONE));
+            }
+
+            fn press_with(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+                self.event(&key(code, modifiers));
+            }
+
+            fn type_text(&mut self, text: &str) {
+                type_chars(&mut self.app, &mut self.services, text);
+            }
+
+            fn paste(&mut self, text: &str) {
+                self.event(&Event::Paste(text.to_string()));
+            }
+
+            /// `p`, then the text `text`.
+            fn open_with(&mut self, text: &str) {
+                self.press(KeyCode::Char('p'));
+                self.type_text(text);
+            }
+
+            fn quick(&self) -> &QuickPrompt {
+                match &self.app.mode {
+                    Mode::QuickPrompt(quick) => quick,
+                    other => panic!("expected the Quick prompt input, found {other:?}"),
+                }
+            }
+
+            /// What the open input holds, as it would be sent.
+            fn typed(&self) -> Option<String> {
+                self.quick()
+                    .editor
+                    .submission()
+                    .map(|prompt| prompt.as_str().to_string())
+            }
+
+            fn sent(&self) -> Vec<(Handle, String)> {
+                self.host.sent()
+            }
+
+            fn tick(&mut self, at: Duration) {
+                self.app.tick(at, &mut self.services);
+            }
+
+            fn status(&self, id: u64) -> SessionStatus {
+                self.app.sessions.get(SessionId(id)).unwrap().status
+            }
+
+            fn notice_lines(&self) -> Vec<String> {
+                self.app
+                    .notices
+                    .iter()
+                    .flat_map(|notice| notice.lines.iter().cloned())
+                    .collect()
+            }
+
+            /// The screen at `width` x `height`, one trimmed string per row.
+            fn rows(&mut self, width: u16, height: u16) -> Vec<String> {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| crate::ui::render::render(frame, &mut self.app, &self.services))
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                (0..height)
+                    .map(|y| {
+                        (0..width)
+                            .map(|x| buffer[(x, y)].symbol())
+                            .collect::<String>()
+                            .trim_end()
+                            .to_string()
+                    })
+                    .collect()
+            }
+        }
+
+        #[test]
+        fn p_on_running_session_opens_input_named_after_it() {
+            for status in [
+                SessionStatus::Starting,
+                SessionStatus::Working,
+                SessionStatus::Waiting,
+                SessionStatus::Idle,
+            ] {
+                let mut rig = Rig::over(status);
+                rig.press(KeyCode::Char('p'));
+                let quick = rig.quick();
+                assert_eq!(quick.target, SessionId(1), "{status:?}");
+                assert_eq!(quick.name, "one", "{status:?}");
+                assert!(quick.editor.is_empty(), "{status:?}");
+                assert!(quick.errors.is_empty(), "{status:?}");
+                // Opening writes nothing and asks nothing of the host.
+                assert!(rig.sink.saved().is_empty(), "{status:?}");
+                assert!(rig.host.calls().is_empty(), "{status:?}");
+            }
+
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            rig.press(KeyCode::Char('p'));
+            let rows = rig.rows(80, 24);
+            assert!(
+                rows.iter().any(|row| row.contains("Prompt to \"one\"")),
+                "{rows:#?}"
+            );
+            assert_eq!(
+                rows.last().map(String::as_str),
+                Some("Enter Send  Ctrl+J New line  Esc Cancel")
+            );
+        }
+
+        #[test]
+        fn esc_discards_and_next_input_is_empty() {
+            let mut rig = Rig::over(SessionStatus::Working);
+            rig.open_with("half a thought");
+            assert_eq!(rig.typed().as_deref(), Some("half a thought"));
+
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+
+            rig.press(KeyCode::Char('p'));
+            assert!(rig.quick().editor.is_empty());
+            assert!(rig.sent().is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn empty_confirm_closes_and_sends_nothing() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            rig.press(KeyCode::Char('p'));
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.app.notices.is_empty());
+
+            // Spaces, tabs, and line breaks alone are no prompt either.
+            rig.open_with("  \t ");
+            rig.press_with(KeyCode::Char('j'), KeyModifiers::CONTROL);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn sent_notice_closes_input_and_keeps_selection() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            rig.open_with("yes, run the tests");
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert_eq!(rig.notice_lines(), ["Prompt sent to \"one\"."]);
+            assert_eq!(
+                rig.sent(),
+                [(Handle::of(SessionId(1)), "yes, run the tests".to_string())]
+            );
+            // The row's status is the detection's to change, never the send's.
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+            // A send is not a change of saved state.
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn working_low_confidence_waiting_idle_send_at_once() {
+            for status in [
+                SessionStatus::Working,
+                SessionStatus::Waiting,
+                SessionStatus::Idle,
+            ] {
+                let mut rig = Rig::over(status);
+                if status == SessionStatus::Working {
+                    // A screen the adapter cannot decide on: Working with low confidence.
+                    put_screen(&rig.host, 1, "undecidable");
+                }
+                rig.open_with("go on");
+                rig.press(KeyCode::Enter);
+                assert_eq!(rig.app.mode, Mode::Browse, "{status:?}");
+                assert_eq!(
+                    rig.sent(),
+                    [(Handle::of(SessionId(1)), "go on".to_string())],
+                    "{status:?}"
+                );
+                assert_eq!(rig.status(1), status, "{status:?}");
+            }
+        }
+
+        #[test]
+        fn over_limit_paste_shows_limit_message_text_unchanged() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            rig.open_with("abc");
+
+            rig.paste(&"x".repeat(50_000));
+            assert_eq!(rig.quick().errors, [prompt_limit_line()]);
+            assert_eq!(rig.typed().as_deref(), Some("abc"));
+            assert!(rig.sent().is_empty());
+
+            // The next key that edits clears the message, and the text takes what fits.
+            rig.type_text("d");
+            assert!(rig.quick().errors.is_empty());
+            assert_eq!(rig.typed().as_deref(), Some("abcd"));
+            rig.paste(&"y".repeat(49_996));
+            assert!(rig.quick().errors.is_empty());
+            assert_eq!(rig.typed().map(|text| text.chars().count()), Some(50_000));
+            rig.type_text("z");
+            assert_eq!(rig.quick().errors, [prompt_limit_line()]);
+            assert_eq!(rig.typed().map(|text| text.chars().count()), Some(50_000));
+        }
+
+        #[test]
+        fn p_with_no_projects_does_nothing() {
+            let mut app = App::new(Vec::new());
+            let mut services = services();
+            app.handle_event(&char_key('p'), &mut services);
+            assert_eq!(app.mode, Mode::Browse);
+            assert!(app.notices.is_empty());
+            assert_eq!(app.selected, None);
+        }
+
+        #[test]
+        fn two_prompts_are_two_sends_in_order() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            rig.open_with("first");
+            rig.press(KeyCode::Enter);
+            rig.open_with("second");
+            rig.press(KeyCode::Enter);
+
+            let handle = Handle::of(SessionId(1));
+            assert_eq!(
+                rig.sent(),
+                [
+                    (handle.clone(), "first".to_string()),
+                    (handle, "second".to_string())
+                ]
+            );
+            let sends = rig
+                .host
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, HostCall::SendText { .. }))
+                .count();
+            assert_eq!(sends, 2);
+            assert_eq!(rig.app.mode, Mode::Browse);
+        }
+
+        #[test]
+        fn status_changes_never_close_input_or_touch_text() {
+            let mut rig = Rig::over(SessionStatus::Working);
+            put_screen(&rig.host, 1, "idle");
+            rig.open_with("keep me");
+            let before = rig.app.mode.clone();
+
+            for at in [SECOND, ms(1500), ms(2000), ms(2500)] {
+                rig.tick(at);
+            }
+
+            // The row changed under the input; the input did not notice.
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert!(!rig.sink.saved().is_empty());
+            assert_eq!(rig.app.mode, before);
+            assert_eq!(rig.typed().as_deref(), Some("keep me"));
+
+            // It still sends, to the row as it is now.
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.sent(),
+                [(Handle::of(SessionId(1)), "keep me".to_string())]
+            );
+        }
+
+        #[test]
+        fn starting_session_holds_prompt_and_sends_nothing() {
+            let mut rig = Rig::over(SessionStatus::Starting);
+            rig.open_with("do it when ready");
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert_eq!(
+                rig.notice_lines(),
+                ["Prompt held for \"one\"; it will be sent when the agent is ready."]
+            );
+            // Held in memory and in one save, and never sent.
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().pending_prompt,
+                Some(prompt("do it when ready"))
+            );
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert_eq!(
+                rig.sink.saved_prompt(1),
+                Some(Some("do it when ready".to_string()))
+            );
+            assert_eq!(rig.sink.saved_prompt(2), Some(None));
+            assert!(rig.sent().is_empty());
+            // The row's status is the detection's, not the hold's.
+            assert_eq!(rig.status(1), SessionStatus::Starting);
+        }
+
+        #[test]
+        fn second_hold_refused_text_kept() {
+            let mut rig = Rig::over(SessionStatus::Starting);
+            rig.open_with("first");
+            rig.press(KeyCode::Enter);
+            rig.app.notices.clear();
+
+            rig.open_with("second");
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.quick().errors, [prompt_already_held_line("one")]);
+            assert_eq!(rig.typed().as_deref(), Some("second"));
+            // The first prompt is still the held one, and nothing more was saved or sent.
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().pending_prompt,
+                Some(prompt("first"))
+            );
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert_eq!(rig.sink.saved_prompt(1), Some(Some("first".to_string())));
+            assert!(rig.sent().is_empty());
+            assert!(rig.app.notices.is_empty());
+
+            // The next key that edits clears the message.
+            rig.type_text("!");
+            assert!(rig.quick().errors.is_empty());
+            assert_eq!(rig.typed().as_deref(), Some("second!"));
+        }
+
+        #[test]
+        fn left_starting_with_hold_takes_immediate_prompt() {
+            let mut rig = Rig::over(SessionStatus::Starting);
+            rig.open_with("held one");
+            rig.press(KeyCode::Enter);
+            rig.app.notices.clear();
+
+            // The agent moved on to Working: the next prompt goes out at once, and the held
+            // one stays held for the first Idle.
+            rig.app.sessions =
+                rig.app
+                    .sessions
+                    .with_displayed(&[(SessionId(1), SessionStatus::Working, 5)]);
+            rig.open_with("right now");
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_lines(), ["Prompt sent to \"one\"."]);
+            assert_eq!(
+                rig.sent(),
+                [(Handle::of(SessionId(1)), "right now".to_string())]
+            );
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().pending_prompt,
+                Some(prompt("held one"))
+            );
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn hold_whose_save_fails_keeps_input_open_and_holds_nothing() {
+            let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+            let mut rig = Rig::over_sink(SessionStatus::Starting, sink.clone());
+            rig.open_with("cannot save this");
+            rig.press(KeyCode::Enter);
+
+            let expected = save_failed_lines(
+                &rig.services.location,
+                &io::Error::other("No space left on device (os error 28)"),
+            );
+            assert_eq!(rig.quick().errors, expected);
+            assert_eq!(rig.typed().as_deref(), Some("cannot save this"));
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().pending_prompt,
+                None
+            );
+            assert!(rig.sent().is_empty());
+            assert!(rig.app.notices.is_empty());
+
+            // Once the disk has room, Enter holds it.
+            sink.heal();
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().pending_prompt,
+                Some(prompt("cannot save this"))
+            );
+        }
+
+        #[test]
+        fn hold_whose_save_is_unconfirmed_is_held_with_a_warning() {
+            let sink = MemorySink::failing(true, "sync failed");
+            let mut rig = Rig::over_sink(SessionStatus::Starting, sink.clone());
+            rig.open_with("in place");
+            rig.press(KeyCode::Enter);
+
+            // The new file is in place, so the prompt is held and the input is closed.
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().pending_prompt,
+                Some(prompt("in place"))
+            );
+            assert_eq!(rig.app.notices.len(), 2);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::StateWrite);
+            assert_eq!(
+                rig.app.notices[1].lines,
+                ["Prompt held for \"one\"; it will be sent when the agent is ready."]
+            );
+            assert!(rig.sent().is_empty());
+        }
+
+        /// The input half: the form half is with the form tests.
+        #[test]
+        fn ctrl_c_in_input_and_form_quits_writing_nothing() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            rig.open_with("unsent");
+            rig.press_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(rig.app.should_quit);
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sent().is_empty());
+        }
+
+        /// Whether any call asked the host to send text.
+        fn sent_anything(rig: &Rig) -> bool {
+            rig.host
+                .calls()
+                .iter()
+                .any(|call| matches!(call, HostCall::SendText { .. }))
+        }
+
+        /// Contract rows 3 and 7: the agent ended while the input was open. The text stays, and
+        /// nothing is written to the host or to saved state.
+        #[test]
+        fn exited_after_open_refused_no_host_write() {
+            let ended = [
+                ("no server", Liveness::NoServer),
+                ("pane gone", listing(&[(2, 8, false)])),
+                ("pane dead", listing(&[(1, 7, true), (2, 8, false)])),
+            ];
+            for status in [SessionStatus::Working, SessionStatus::Starting] {
+                for (what, liveness) in &ended {
+                    let mut rig = Rig::over(status);
+                    rig.open_with("still wanted");
+                    rig.host.script_liveness([liveness.clone()]);
+                    rig.press(KeyCode::Enter);
+
+                    let label = format!("{status:?}, {what}");
+                    assert_eq!(rig.quick().errors, [prompt_exited_line("one")], "{label}");
+                    assert_eq!(rig.typed().as_deref(), Some("still wanted"), "{label}");
+                    assert!(!sent_anything(&rig), "{label}");
+                    assert!(rig.sink.saved().is_empty(), "{label}");
+                    assert!(rig.app.notices.is_empty(), "{label}");
+                    assert_eq!(
+                        rig.app.sessions.get(SessionId(1)).unwrap().pending_prompt,
+                        None,
+                        "{label}"
+                    );
+                }
+            }
+
+            // The row shows Exited by now: the same refusal, even though the host still lists it.
+            let mut rig = Rig::over(SessionStatus::Idle);
+            rig.open_with("still wanted");
+            rig.app.sessions =
+                rig.app
+                    .sessions
+                    .with_displayed(&[(SessionId(1), SessionStatus::Exited, 9)]);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.quick().errors, [prompt_exited_line("one")]);
+            assert_eq!(rig.typed().as_deref(), Some("still wanted"));
+            assert!(!sent_anything(&rig));
+
+            // The session is gone altogether.
+            let mut rig = Rig::over(SessionStatus::Idle);
+            rig.open_with("still wanted");
+            rig.app.sessions = sessions(&[(2, 1, "two", SessionStatus::Working)]);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.quick().errors, [prompt_exited_line("one")]);
+            assert!(!sent_anything(&rig));
+
+            // Esc discards the text, as the message says.
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+        }
+
+        /// One `liveness()` call before the send, and none for an empty text.
+        #[test]
+        fn confirm_asks_the_host_once_before_sending() {
+            let mut rig = Rig::over(SessionStatus::Idle);
+            rig.open_with("hello");
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.host.calls(),
+                [
+                    HostCall::Liveness,
+                    HostCall::SendText {
+                        handle: Handle::of(SessionId(1)),
+                        text: "hello".to_string()
+                    }
+                ]
+            );
+        }
+
+        #[test]
+        fn exited_row_opens_no_input() {
+            let mut rig = Rig::over(SessionStatus::Exited);
+            rig.press(KeyCode::Char('p'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(
+                rig.notice_lines(),
+                ["\"one\" has exited; only Delete (X) is available."]
+            );
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn stopping_row_opens_no_input() {
+            for delete in [false, true] {
+                let mut rig = Rig::over(SessionStatus::Working);
+                if delete {
+                    rig.app.pending_delete.insert(
+                        SessionId(1),
+                        DeleteIntent {
+                            choice: DeleteChoice::Keep,
+                            told_changed: 0,
+                            told_unmerged: 0,
+                        },
+                    );
+                } else {
+                    rig.app.stopping.insert(
+                        SessionId(1),
+                        Stopping::requested(
+                            SessionId(1),
+                            7,
+                            Duration::ZERO,
+                            &rig.services.timing,
+                            StopThen::MarkExited,
+                        ),
+                    );
+                }
+                rig.press(KeyCode::Char('p'));
+                assert_eq!(rig.app.mode, Mode::Browse, "delete: {delete}");
+                assert_eq!(
+                    rig.notice_lines(),
+                    ["\"one\" is being stopped; wait until it shows Exited."],
+                    "delete: {delete}"
+                );
+                assert!(rig.host.calls().is_empty(), "delete: {delete}");
+            }
+        }
+
+        /// Row 2: a stop that started while the input was open refuses the send, with no host
+        /// call at all.
+        #[test]
+        fn stop_started_under_the_input_refuses_the_send() {
+            let mut rig = Rig::over(SessionStatus::Working);
+            rig.open_with("keep me");
+            rig.app.stopping.insert(
+                SessionId(1),
+                Stopping::requested(
+                    SessionId(1),
+                    7,
+                    Duration::ZERO,
+                    &rig.services.timing,
+                    StopThen::MarkExited,
+                ),
+            );
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.quick().errors, [session_stopping_line("one")]);
+            assert_eq!(rig.typed().as_deref(), Some("keep me"));
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        /// A listing that failed is a host failure with the host's own text, never "exited".
+        #[test]
+        fn unknown_liveness_at_confirm_is_host_failure() {
+            let mut rig = Rig::over(SessionStatus::Working);
+            rig.open_with("try me");
+            rig.host.script_liveness([unknown("tmux went away")]);
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(
+                rig.quick().errors,
+                [prompt_send_failed_line("one", "tmux went away")]
+            );
+            assert_eq!(rig.typed().as_deref(), Some("try me"));
+            assert!(!sent_anything(&rig));
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.notices.is_empty());
+
+            // The host answers again: the same text goes out.
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(
+                rig.sent(),
+                [(Handle::of(SessionId(1)), "try me".to_string())]
+            );
+        }
+
+        /// Row 7': the host's error text is shown as it came, the text is kept, and nothing of the
+        /// text is in the message.
+        #[test]
+        fn host_send_failure_keeps_text_and_shows_error_verbatim() {
+            let secret = "SENTINEL-text-91c2\nsecond line";
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            rig.host
+                .push_send(Err(send_failure("no such pane: =oxherd-1:")));
+            rig.open_with("SENTINEL-text-91c2");
+            rig.press_with(KeyCode::Char('j'), KeyModifiers::CONTROL);
+            rig.type_text("second line");
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(
+                rig.quick().errors,
+                [prompt_send_failed_line("one", "no such pane: =oxherd-1:")]
+            );
+            assert_eq!(
+                rig.quick().errors,
+                [
+                    "Could not send to \"one\": no such pane: =oxherd-1:. Nothing was sent; your text is still here. Try again, or Esc to discard it."
+                ]
+            );
+            assert!(
+                rig.quick()
+                    .errors
+                    .iter()
+                    .all(|line| !line.contains("SENTINEL"))
+            );
+            assert_eq!(rig.typed().as_deref(), Some(secret));
+            assert!(rig.sent().is_empty());
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+
+            // Try again: the whole text goes out, and the input closes.
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.sent(), [(Handle::of(SessionId(1)), secret.to_string())]);
+            assert_eq!(rig.notice_lines(), ["Prompt sent to \"one\"."]);
+        }
+
+        /// The panel shows the warning only while the latest screen is a selection dialog, and
+        /// the text is never touched by it.
+        #[test]
+        fn selection_warning_follows_screen_and_keeps_text() {
+            // The line is clipped at the border, so its start is what shows.
+            let shown = |rig: &mut Rig| {
+                rig.rows(80, 24)
+                    .iter()
+                    .any(|row| row.contains("\"one\" is asking for a selection"))
+            };
+
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            put_screen(&rig.host, 1, "waiting");
+            rig.open_with("typed so far");
+            assert!(!rig.app.observations.contains_key(&SessionId(1)));
+            assert!(!shown(&mut rig));
+
+            // The first observation sees the dialog.
+            rig.tick(SECOND);
+            assert!(rig.app.observations[&SessionId(1)].selection);
+            assert!(shown(&mut rig));
+            assert_eq!(rig.typed().as_deref(), Some("typed so far"));
+            assert!(rig.quick().errors.is_empty());
+
+            // It is gone with the screen, and the input is untouched.
+            put_screen(&rig.host, 1, "idle");
+            rig.tick(ms(1500));
+            assert!(!rig.app.observations[&SessionId(1)].selection);
+            assert!(!shown(&mut rig));
+            assert_eq!(rig.typed().as_deref(), Some("typed so far"));
+
+            // A dialog again, then no screen at all: no warning.
+            put_screen(&rig.host, 1, "waiting question");
+            rig.tick(ms(2000));
+            assert!(rig.app.observations[&SessionId(1)].selection);
+            rig.host
+                .script_screens([Screens::Captured(Default::default())]);
+            rig.tick(ms(2500));
+            assert!(!rig.app.observations[&SessionId(1)].selection);
+            assert!(!shown(&mut rig));
+            assert_eq!(rig.typed().as_deref(), Some("typed so far"));
+        }
+
+        /// A selection that is on screen when the host cannot be asked is not claimed any more.
+        #[test]
+        fn selection_is_cleared_when_the_session_is_not_alive_this_tick() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            put_screen(&rig.host, 1, "waiting");
+            rig.tick(SECOND);
+            assert!(rig.app.observations[&SessionId(1)].selection);
+
+            rig.host.script_liveness([unknown("no answer")]);
+            rig.tick(ms(1500));
+            assert!(!rig.app.observations[&SessionId(1)].selection);
+        }
+
+        #[test]
+        fn warning_never_blocks_send() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            put_screen(&rig.host, 1, "waiting question");
+            rig.open_with("2");
+            rig.tick(SECOND);
+            assert!(rig.app.observations[&SessionId(1)].selection);
+
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.sent(), [(Handle::of(SessionId(1)), "2".to_string())]);
+            assert_eq!(rig.notice_lines(), ["Prompt sent to \"one\"."]);
+        }
+    }
+
+    mod bell {
+        use super::*;
+
+        use crate::process::RecordingSignals;
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_counts::{SessionCounts, StatusCounts};
+        use crate::session_host::fake::{ScriptedHost, listing};
+        use crate::ui::terminal::{BellOutput, RecordingBell};
+        use crate::ui::testing::{FakeTimer, put_screen, services_full, sessions};
+
+        struct Rig {
+            app: App,
+            services: Services,
+            host: ScriptedHost,
+            bell: RecordingBell,
+        }
+
+        impl Rig {
+            /// One project `/work/api` with `one` Working and `old` Exited; the first poll is
+            /// due at 500 ms.
+            fn new() -> Self {
+                Self::starting_as(SessionStatus::Working)
+            }
+
+            /// [`Rig::new`] with `one` saved as `status`.
+            fn starting_as(status: SessionStatus) -> Self {
+                let host = ScriptedHost::new();
+                let bell = RecordingBell::default();
+                let mut services = services_full(
+                    MemorySink::default(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    RecordingSignals::new(),
+                    FakeTimer::default(),
+                );
+                services.bell = Box::new(bell.clone());
+                let mut app = app_over(&["/work/api"]);
+                app.sessions =
+                    sessions(&[(1, 1, "one", status), (2, 1, "old", SessionStatus::Exited)]);
+                app.next_poll = Some(ms(500));
+                host.script_liveness([listing(&[(1, 7, false)])]);
+                Self {
+                    app,
+                    services,
+                    host,
+                    bell,
+                }
+            }
+
+            /// The screen of `one` starts with `first_row` from now on.
+            fn show(&self, first_row: &str) {
+                put_screen(&self.host, 1, first_row);
+            }
+
+            /// One observation tick at `at`; returns the rings it made.
+            fn tick(&mut self, at: u64) -> usize {
+                let before = self.bell.rings();
+                self.app.tick(ms(at), &mut self.services);
+                self.bell.rings() - before
+            }
+
+            fn status(&self) -> SessionStatus {
+                self.app.sessions.get(SessionId(1)).unwrap().status
+            }
+
+            /// Two ticks (500 ms and 1.0 s) that agree with what `one` shows, so its baseline is
+            /// decided and a later change is a real one.
+            fn settle(&mut self, screen: &str) {
+                self.show(screen);
+                assert_eq!(self.tick(500), 0);
+                assert_eq!(self.tick(1000), 0);
+                assert!(self.app.observations[&SessionId(1)].decided);
+            }
+        }
+
+        #[test]
+        fn bell_rings_on_the_tick_that_displays_idle() {
+            for (screen, shown) in [
+                ("idle", SessionStatus::Idle),
+                ("waiting", SessionStatus::Waiting),
+            ] {
+                let mut rig = Rig::new();
+                rig.settle("working");
+                rig.show(screen);
+                assert_eq!(rig.tick(1500), 0, "{screen}: first sighting only");
+                assert_eq!(rig.status(), SessionStatus::Working);
+                assert_eq!(rig.tick(2000), 1, "{screen}: the tick that shows the row");
+                assert_eq!(rig.status(), shown);
+                assert_eq!(rig.tick(2500), 0, "{screen}: nothing new");
+                assert_eq!(rig.tick(3000), 0, "{screen}: nothing new");
+                assert_eq!(rig.bell.rings(), 1);
+            }
+        }
+
+        #[test]
+        fn working_waiting_working_idle_rings_twice() {
+            let mut rig = Rig::new();
+            rig.settle("working");
+            let mut rung_at = Vec::new();
+            for (screen, ticks) in [
+                ("waiting", [1500, 2000]),
+                ("working", [2500, 3000]),
+                ("idle", [3500, 4000]),
+            ] {
+                rig.show(screen);
+                for at in ticks {
+                    if rig.tick(at) > 0 {
+                        rung_at.push(at);
+                    }
+                }
+            }
+            assert_eq!(rung_at, [2000, 4000]);
+            assert_eq!(rig.status(), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn working_with_the_marker_to_idle_rings() {
+            let mut rig = Rig::new();
+            rig.show("undecidable");
+            assert_eq!(rig.tick(500), 0);
+            assert_eq!(rig.tick(1000), 0, "gaining the marker is not a change");
+            assert_eq!(rig.status(), SessionStatus::Working);
+            assert!(rig.app.observations[&SessionId(1)].low_confidence);
+            rig.show("idle");
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.tick(2000), 1);
+            assert_eq!(rig.status(), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn first_decision_after_launch_is_silent() {
+            // Saved Working; while no manager ran the agent finished. The first held verdict is
+            // the first look at the session in this run, so it is no news.
+            for (screen, shown) in [
+                ("idle", SessionStatus::Idle),
+                ("waiting", SessionStatus::Waiting),
+            ] {
+                let mut rig = Rig::new();
+                rig.show(screen);
+                assert_eq!(rig.tick(500), 0, "{screen}");
+                assert_eq!(rig.tick(1000), 0, "{screen}: the first held verdict");
+                assert_eq!(rig.status(), shown);
+                assert_eq!(
+                    rig.app.bell.last_rung, None,
+                    "{screen}: no interval started"
+                );
+                // The baseline is decided now: working again and finishing again is news.
+                rig.show("working");
+                assert_eq!(rig.tick(1500), 0);
+                assert_eq!(rig.tick(2000), 0);
+                rig.show(screen);
+                assert_eq!(rig.tick(2500), 0);
+                assert_eq!(rig.tick(3000), 1, "{screen}: a change after the baseline");
+            }
+        }
+
+        #[test]
+        fn confirmed_saved_working_then_idle_rings() {
+            // Saved Working and seen Working for a hold: the baseline is confirmed (B-02).
+            let mut rig = Rig::new();
+            rig.settle("working");
+            rig.show("idle");
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.tick(2000), 1);
+            assert_eq!(rig.status(), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn no_bell_while_stopping() {
+            for then in [StopThen::MarkExited, StopThen::Delete] {
+                let mut rig = Rig::new();
+                rig.settle("working");
+                let mut stop = stopping(1, ms(60_000));
+                stop.then = then;
+                rig.app.stopping.insert(SessionId(1), stop);
+                rig.show("idle");
+                assert_eq!(rig.tick(1500), 0, "{then:?}");
+                assert_eq!(rig.tick(2000), 0, "{then:?}");
+                assert_eq!(rig.status(), SessionStatus::Idle);
+                assert_eq!(
+                    rig.app.bell.last_rung, None,
+                    "{then:?}: no interval touched"
+                );
+            }
+        }
+
+        #[test]
+        fn flicker_never_rings() {
+            let mut rig = Rig::new();
+            rig.settle("working");
+            for step in 0..12 {
+                rig.show(if step % 2 == 0 { "idle" } else { "working" });
+                assert_eq!(rig.tick(1500 + 500 * step), 0);
+            }
+            assert_eq!(rig.status(), SessionStatus::Working);
+        }
+
+        #[test]
+        fn failed_capture_rings_nothing_and_restarts_baseline_count() {
+            let mut rig = Rig::new();
+            rig.show("working");
+            assert_eq!(rig.tick(500), 0);
+            assert_eq!(rig.app.observations[&SessionId(1)].agreeing, 1);
+            // A capture that fails: nothing rings, and the sighting before it no longer counts.
+            rig.host.script_screens([Screens::Failed(HostFailure {
+                what: "read the screens".to_string(),
+                detail: "no server running".to_string(),
+            })]);
+            assert_eq!(rig.tick(1000), 0);
+            assert_eq!(rig.app.observations[&SessionId(1)].agreeing, 0);
+            assert!(!rig.app.observations[&SessionId(1)].decided);
+            // One agreeing observation is not a baseline: the next held change is still silent.
+            rig.show("working");
+            assert_eq!(rig.tick(1500), 0);
+            rig.show("idle");
+            assert_eq!(rig.tick(2000), 0);
+            assert_eq!(rig.tick(2500), 0, "shown, but its baseline was not decided");
+            assert_eq!(rig.status(), SessionStatus::Idle);
+            assert_eq!(rig.bell.rings(), 0);
+        }
+
+        #[test]
+        fn every_other_change_is_silent() {
+            use SessionStatus::{Idle, Starting, Waiting, Working};
+            // (saved status, screen that settles the baseline, screen that changes the row,
+            // status shown after it). Starting stays Starting on an undecidable screen.
+            for (from, baseline, next, to) in [
+                (Starting, "undecidable", "idle", Idle),
+                (Starting, "undecidable", "working", Working),
+                (Starting, "undecidable", "waiting", Waiting),
+                (Waiting, "waiting", "idle", Idle),
+                (Idle, "idle", "waiting", Waiting),
+                (Waiting, "waiting", "working", Working),
+                (Idle, "idle", "working", Working),
+            ] {
+                let mut rig = Rig::starting_as(from);
+                rig.settle(baseline);
+                rig.show(next);
+                assert_eq!(rig.tick(1500), 0, "{from:?} to {to:?}");
+                assert_eq!(rig.tick(2000), 0, "{from:?} to {to:?}");
+                assert_eq!(rig.status(), to, "{from:?} to {to:?}");
+                assert_eq!(rig.bell.rings(), 0, "{from:?} to {to:?}");
+            }
+        }
+
+        #[test]
+        fn gaining_or_losing_the_marker_is_silent() {
+            let mut rig = Rig::new();
+            rig.settle("working");
+            rig.show("undecidable");
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.tick(2000), 0, "the marker appears");
+            assert!(rig.app.observations[&SessionId(1)].low_confidence);
+            rig.show("working");
+            assert_eq!(rig.tick(2500), 0);
+            assert_eq!(rig.tick(3000), 0, "the marker goes");
+            assert!(!rig.app.observations[&SessionId(1)].low_confidence);
+            assert_eq!(rig.status(), SessionStatus::Working);
+            assert_eq!(rig.bell.rings(), 0);
+        }
+
+        #[test]
+        fn exiting_is_silent_from_every_path() {
+            // The listing no longer shows the agent: the tick marks it Exited.
+            let mut rig = Rig::new();
+            rig.settle("working");
+            rig.host.script_liveness([listing(&[])]);
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.status(), SessionStatus::Exited);
+
+            // An explicit mark.
+            let mut rig = Rig::new();
+            rig.settle("working");
+            rig.app.mark_exited(&[SessionId(1)], &mut rig.services);
+            assert_eq!(rig.status(), SessionStatus::Exited);
+            assert_eq!(rig.bell.rings(), 0);
+
+            // Back from an attach whose agent ended.
+            let mut rig = Rig::new();
+            rig.settle("working");
+            rig.app
+                .after_attach(SessionId(1), listing(&[]), &mut rig.services);
+            assert_eq!(rig.status(), SessionStatus::Exited);
+            assert_eq!(rig.bell.rings(), 0);
+        }
+
+        /// `n` Working sessions (ids 1 to `n`) of one project, all alive, polled every `poll`.
+        /// Two ticks with every screen working settle the baseline first, so a later change is a
+        /// real one; those ticks end at `2 * poll`.
+        struct Fleet {
+            app: App,
+            services: Services,
+            host: ScriptedHost,
+            bell: RecordingBell,
+            poll: Duration,
+        }
+
+        impl Fleet {
+            fn new(n: u64, poll: Duration) -> Self {
+                let host = ScriptedHost::new();
+                let bell = RecordingBell::default();
+                let mut services = services_full(
+                    MemorySink::default(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    RecordingSignals::new(),
+                    FakeTimer::default(),
+                );
+                services.bell = Box::new(bell.clone());
+                services.timing.poll = poll;
+                let rows: Vec<_> = (1..=n)
+                    .map(|id| (id, 1, "agent", SessionStatus::Working))
+                    .collect();
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions(&rows);
+                app.next_poll = Some(poll);
+                let alive: Vec<_> = (1..=n).map(|id| (id, 6 + id as u32, false)).collect();
+                host.script_liveness([listing(&alive)]);
+                let mut fleet = Self {
+                    app,
+                    services,
+                    host,
+                    bell,
+                    poll,
+                };
+                for id in 1..=n {
+                    fleet.show(id, "working");
+                }
+                fleet.tick(1);
+                fleet.tick(2);
+                assert_eq!(fleet.bell.rings(), 0);
+                fleet
+            }
+
+            fn show(&self, id: u64, first_row: &str) {
+                put_screen(&self.host, id, first_row);
+            }
+
+            /// The observation tick number `n` (at `n * poll`); returns the rings it made.
+            fn tick(&mut self, n: u32) -> usize {
+                let before = self.bell.rings();
+                self.app.tick(self.poll * n, &mut self.services);
+                self.bell.rings() - before
+            }
+
+            fn status(&self, id: u64) -> SessionStatus {
+                self.app.sessions.get(SessionId(id)).unwrap().status
+            }
+
+            fn counts(&self) -> StatusCounts {
+                self.app.sessions.counts(ProjectId(1))
+            }
+        }
+
+        #[test]
+        fn four_sessions_ring_once() {
+            let mut fleet = Fleet::new(4, ms(500));
+            fleet.show(1, "idle");
+            fleet.show(2, "idle");
+            assert_eq!(fleet.tick(3), 0, "first sighting of A and B");
+            fleet.show(3, "idle");
+            fleet.show(4, "idle");
+            assert_eq!(fleet.tick(4), 1, "A and B shown: one bell for both");
+            assert_eq!(fleet.counts().idle, 2);
+            assert_eq!(fleet.tick(5), 0, "C and D shown 500 ms later: absorbed");
+            assert_eq!(fleet.counts().idle, 4);
+            assert_eq!(fleet.counts().working, 0);
+            assert_eq!(fleet.tick(6), 0);
+            assert_eq!(fleet.bell.rings(), 1);
+        }
+
+        #[test]
+        fn coalesced_rows_update_individually() {
+            let run = |bell_enabled: bool| {
+                let mut fleet = Fleet::new(4, ms(500));
+                fleet.app.settings.bell_enabled = bell_enabled;
+                fleet.show(1, "idle");
+                fleet.show(2, "waiting");
+                fleet.tick(3);
+                fleet.show(3, "idle");
+                fleet.show(4, "waiting");
+                fleet.tick(4);
+                fleet.tick(5);
+                fleet
+            };
+            let heard = run(true);
+            let silent = run(false);
+
+            assert_eq!(heard.bell.rings(), 1);
+            assert_eq!(silent.bell.rings(), 0);
+            let shown: Vec<_> = (1..=4).map(|id| heard.status(id)).collect();
+            assert_eq!(
+                shown,
+                [
+                    SessionStatus::Idle,
+                    SessionStatus::Waiting,
+                    SessionStatus::Idle,
+                    SessionStatus::Waiting
+                ]
+            );
+            // Rows (status and time in status), counts, and previews do not depend on the bell.
+            assert_eq!(heard.app.sessions, silent.app.sessions);
+            assert_eq!(heard.counts(), silent.counts());
+            for id in 1..=4 {
+                assert_eq!(
+                    heard.app.preview_lines(SessionId(id)),
+                    silent.app.preview_lines(SessionId(id)),
+                    "preview of {id}"
+                );
+            }
+        }
+
+        #[test]
+        fn exactly_one_second_is_absorbed_and_later_rings() {
+            // A is shown at 1.0 s after the baseline ticks; B follows 1.0 s or 1.5 s later.
+            for (later, rings) in [(2, 1), (3, 2)] {
+                let mut fleet = Fleet::new(2, ms(500));
+                fleet.show(1, "idle");
+                assert_eq!(fleet.tick(3), 0);
+                assert_eq!(fleet.tick(4), 1, "A is shown");
+                for tick in 5..=(4 + later) {
+                    if tick == 3 + later {
+                        fleet.show(2, "idle");
+                    }
+                    fleet.tick(tick);
+                }
+                assert_eq!(fleet.status(2), SessionStatus::Idle);
+                assert_eq!(
+                    fleet.bell.rings(),
+                    rings,
+                    "B shown {} ms after A",
+                    later * 500
+                );
+            }
+        }
+
+        #[test]
+        fn a_stream_of_changes_every_400ms_rings_at_most_once_a_second() {
+            const SESSIONS: u64 = 25;
+            let mut fleet = Fleet::new(SESSIONS, ms(400));
+            let mut rung_at = Vec::new();
+            // One session goes idle on each of the 25 ticks of 10 s; each is shown one tick later.
+            for tick in 3..=(3 + SESSIONS as u32) {
+                if tick - 3 < SESSIONS as u32 {
+                    fleet.show(u64::from(tick - 2), "idle");
+                }
+                let idle_before = fleet.counts().idle;
+                let rings = fleet.tick(tick);
+                assert!(rings <= 1, "at most one bell a tick");
+                if rings == 1 {
+                    assert!(
+                        fleet.counts().idle > idle_before,
+                        "tick {tick} rang without showing a change"
+                    );
+                    rung_at.push(fleet.poll * tick);
+                }
+            }
+            assert_eq!(fleet.counts().idle, SESSIONS as u32);
+            assert!(rung_at.len() >= 3, "{rung_at:?}");
+            for pair in rung_at.windows(2) {
+                assert!(pair[1] - pair[0] > ms(1000), "{rung_at:?}");
+            }
+        }
+
+        /// Everything the screen is built from, to compare two runs.
+        fn shown(
+            app: &App,
+            ids: impl Iterator<Item = u64>,
+        ) -> (SessionList, StatusCounts, Vec<Option<Vec<String>>>) {
+            (
+                app.sessions.clone(),
+                app.sessions.counts(ProjectId(1)),
+                ids.map(|id| app.preview_lines(SessionId(id)).map(<[String]>::to_vec))
+                    .collect(),
+            )
+        }
+
+        #[test]
+        fn bell_off_never_rings() {
+            // US1 and US4: Working to Idle and to Waiting, a marker, and back.
+            let single = |bell_enabled: bool| {
+                let mut rig = Rig::new();
+                rig.app.settings.bell_enabled = bell_enabled;
+                rig.settle("working");
+                for (screen, ticks) in [
+                    ("idle", [1500, 2000]),
+                    ("working", [2500, 3000]),
+                    ("waiting", [3500, 4000]),
+                    ("working", [4500, 5000]),
+                    ("undecidable", [5500, 6000]),
+                    ("idle", [6500, 7000]),
+                ] {
+                    rig.show(screen);
+                    for at in ticks {
+                        rig.tick(at);
+                    }
+                }
+                rig
+            };
+            // US3: four agents finishing together, then a later one.
+            let many = |bell_enabled: bool| {
+                let mut fleet = Fleet::new(4, ms(500));
+                fleet.app.settings.bell_enabled = bell_enabled;
+                fleet.show(1, "idle");
+                fleet.show(2, "waiting");
+                fleet.tick(3);
+                fleet.show(3, "idle");
+                fleet.show(4, "waiting");
+                for n in 4..=8 {
+                    fleet.tick(n);
+                }
+                fleet
+            };
+
+            let (heard, silent) = (single(true), single(false));
+            assert!(
+                heard.bell.rings() >= 2,
+                "the scenario rings when the bell is on"
+            );
+            assert_eq!(silent.bell.rings(), 0);
+            assert_eq!(shown(&heard.app, 1..=2), shown(&silent.app, 1..=2));
+            assert_eq!(heard.status(), SessionStatus::Idle);
+
+            let (heard, silent) = (many(true), many(false));
+            assert_eq!(heard.bell.rings(), 1);
+            assert_eq!(silent.bell.rings(), 0);
+            assert_eq!(shown(&heard.app, 1..=4), shown(&silent.app, 1..=4));
+            assert_eq!(silent.counts().idle, 2);
+            assert_eq!(silent.counts().waiting, 2);
+            // Nothing else about the interval moves either: a turned-off bell starts none.
+            assert_eq!(silent.app.bell.last_rung, None);
+        }
+
+        #[test]
+        fn discarded_bell_changes_nothing() {
+            /// What a terminal that throws the byte away looks like from here: `ring` has no
+            /// effect and no way to report one.
+            #[derive(Debug)]
+            struct Discarded;
+
+            impl BellOutput for Discarded {
+                fn ring(&self) {}
+            }
+
+            let run = |discard: bool| {
+                let mut fleet = Fleet::new(4, ms(500));
+                if discard {
+                    fleet.services.bell = Box::new(Discarded);
+                }
+                fleet.show(1, "idle");
+                fleet.show(2, "waiting");
+                fleet.tick(3);
+                fleet.show(3, "idle");
+                fleet.show(4, "idle");
+                for n in 4..=8 {
+                    fleet.tick(n);
+                }
+                fleet
+            };
+            let (heard, discarded) = (run(false), run(true));
+
+            assert_eq!(heard.bell.rings(), 1);
+            assert_eq!(shown(&heard.app, 1..=4), shown(&discarded.app, 1..=4));
+            assert_eq!(heard.app.notices, discarded.app.notices);
+            for fleet in [&heard, &discarded] {
+                for notice in &fleet.app.notices {
+                    for line in &notice.lines {
+                        assert!(!line.to_lowercase().contains("bell"), "{line}");
+                    }
+                }
+            }
+        }
+
+        /// Four agents finishing in two steps: the same ticks, with the bell on or off.
+        fn finished(bell_enabled: bool) -> Fleet {
+            let mut fleet = Fleet::new(4, ms(500));
+            fleet.app.settings.bell_enabled = bell_enabled;
+            fleet.show(1, "idle");
+            fleet.show(2, "waiting");
+            fleet.tick(3);
+            fleet.show(3, "idle");
+            fleet.show(4, "waiting");
+            for n in 4..=8 {
+                fleet.tick(n);
+            }
+            fleet
+        }
+
+        fn screenshot(fleet: &Fleet) -> ratatui::buffer::Buffer {
+            let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+            let mut app = fleet.app.clone();
+            terminal
+                .draw(|frame| crate::ui::render::render(frame, &mut app, &fleet.services))
+                .unwrap();
+            terminal.backend().buffer().clone()
+        }
+
+        #[test]
+        fn snapshot_identical_with_and_without_bell() {
+            let (heard, silent) = (finished(true), finished(false));
+            assert_eq!(heard.bell.rings(), 1);
+            assert_eq!(silent.bell.rings(), 0);
+            assert_eq!(screenshot(&heard), screenshot(&silent));
+        }
+
+        #[test]
+        fn bell_keeps_open_form_and_selection() {
+            let form = Mode::NewSession(SessionForm::new(
+                ProjectId(1),
+                vec![form::ToolChoice {
+                    id: ToolId::ClaudeCode,
+                    display_name: "Claude Code",
+                }],
+                "typed-name".to_string(),
+                false,
+            ));
+            let typing = Mode::Input(Prompt::add_path());
+            for mode in [form, typing] {
+                let mut fleet = Fleet::new(4, ms(500));
+                fleet.app.selected = Some(Selected::Session(SessionId(3)));
+                fleet.app.mode = mode.clone();
+                fleet.show(1, "idle");
+                fleet.show(2, "idle");
+                assert_eq!(fleet.tick(3), 0);
+                assert_eq!(fleet.tick(4), 1, "the bell rings over the open input");
+                assert_eq!(fleet.status(1), SessionStatus::Idle);
+                assert_eq!(fleet.app.mode, mode);
+                assert_eq!(fleet.app.selected, Some(Selected::Session(SessionId(3))));
+            }
+        }
+
+        #[test]
+        fn bell_adds_no_host_call() {
+            let (heard, silent) = (finished(true), finished(false));
+            assert_eq!(heard.bell.rings(), 1);
+            assert_eq!(silent.bell.rings(), 0);
+            assert_eq!(heard.host.calls(), silent.host.calls());
+        }
+
+        #[test]
+        fn keys_answer_after_a_ring() {
+            let mut fleet = Fleet::new(2, ms(500));
+            fleet.app.selected = Some(Selected::Project(ProjectId(1)));
+            fleet.show(1, "idle");
+            assert_eq!(fleet.tick(3), 0);
+            assert_eq!(fleet.tick(4), 1);
+
+            fleet
+                .app
+                .handle_event(&key(KeyCode::Down, KeyModifiers::NONE), &mut fleet.services);
+            assert_eq!(fleet.app.selected, Some(Selected::Session(SessionId(1))));
+            fleet.app.handle_event(&char_key('a'), &mut fleet.services);
+            assert_eq!(fleet.app.mode, Mode::Input(Prompt::add_path()));
+            fleet
+                .app
+                .handle_event(&key(KeyCode::Esc, KeyModifiers::NONE), &mut fleet.services);
+            fleet.app.handle_event(&char_key('q'), &mut fleet.services);
+            assert!(fleet.app.should_quit);
+            assert_eq!(fleet.bell.rings(), 1, "keys ring nothing");
+        }
+    }
+
+    mod attached {
+        use super::*;
+
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use ratatui::backend::{ClearType, TestBackend, WindowSize};
+        use ratatui::buffer::Cell as BufferCell;
+        use ratatui::layout::{Position, Size};
+
+        use crate::process::RecordingSignals;
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::Screens;
+        use crate::session_host::fake::{HostCall, ScriptedClient, ScriptedHost, listing};
+        use crate::status::bell::Attached;
+        use crate::status::screen::ScreenText;
+        use crate::ui::terminal::RecordingBell;
+        use crate::ui::testing::{
+            FakeTimer, RecordingScreen, ScriptedEvents, Step, services_full, sessions,
+        };
+
+        /// A backend that counts the frames drawn on it.
+        struct CountingBackend {
+            inner: TestBackend,
+            draws: Rc<Cell<usize>>,
+        }
+
+        impl Backend for CountingBackend {
+            type Error = <TestBackend as Backend>::Error;
+
+            fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+            where
+                I: Iterator<Item = (u16, u16, &'a BufferCell)>,
+            {
+                self.draws.set(self.draws.get() + 1);
+                self.inner.draw(content)
+            }
+
+            fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+                self.inner.hide_cursor()
+            }
+
+            fn show_cursor(&mut self) -> Result<(), Self::Error> {
+                self.inner.show_cursor()
+            }
+
+            fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
+                self.inner.get_cursor_position()
+            }
+
+            fn set_cursor_position<P: Into<Position>>(
+                &mut self,
+                position: P,
+            ) -> Result<(), Self::Error> {
+                self.inner.set_cursor_position(position)
+            }
+
+            fn clear(&mut self) -> Result<(), Self::Error> {
+                self.inner.clear()
+            }
+
+            fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
+                self.inner.clear_region(clear_type)
+            }
+
+            fn size(&self) -> Result<Size, Self::Error> {
+                self.inner.size()
+            }
+
+            fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
+                self.inner.window_size()
+            }
+
+            fn flush(&mut self) -> Result<(), Self::Error> {
+                self.inner.flush()
+            }
+        }
+
+        struct Rig {
+            app: App,
+            services: Services,
+            host: ScriptedHost,
+            bell: RecordingBell,
+            timer: FakeTimer,
+            sink: MemorySink,
+        }
+
+        impl Rig {
+            /// One project `/work/api` with `one` (id 1, selected) and `two` (id 2) Working and
+            /// both agents alive; the first poll is due at 500 ms.
+            fn new() -> Self {
+                let host = ScriptedHost::new();
+                let bell = RecordingBell::default();
+                let timer = FakeTimer::default();
+                let sink = MemorySink::default();
+                let mut services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    RecordingSignals::new(),
+                    timer.clone(),
+                );
+                services.bell = Box::new(bell.clone());
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions(&[
+                    (1, 1, "one", SessionStatus::Working),
+                    (2, 1, "two", SessionStatus::Working),
+                ]);
+                app.selected = Some(Selected::Session(SessionId(1)));
+                app.next_poll = Some(ms(500));
+                host.script_liveness([listing(&[(1, 7, false), (2, 8, false)])]);
+                Self {
+                    app,
+                    services,
+                    host,
+                    bell,
+                    timer,
+                    sink,
+                }
+            }
+
+            /// The screens of the next observation, one answer per tick that asks.
+            fn script(&self, answers: &[(&str, &str)]) {
+                self.host.script_screens(answers.iter().map(|(one, two)| {
+                    Screens::Captured(
+                        [
+                            (Handle::of(SessionId(1)), ScreenText::from_rows(&[one])),
+                            (Handle::of(SessionId(2)), ScreenText::from_rows(&[two])),
+                        ]
+                        .into(),
+                    )
+                }));
+            }
+
+            /// Enter on `one`, then `steps`, then quit.
+            fn run(&mut self, steps: &[Step]) -> (ScriptedEvents, RecordingScreen, usize) {
+                let screen = RecordingScreen::over(&self.host);
+                let mut script = vec![Step::Event(key(KeyCode::Enter, KeyModifiers::NONE))];
+                script.extend(steps.iter().cloned());
+                script.push(Step::Event(key(KeyCode::Char('q'), KeyModifiers::NONE)));
+                let mut events = ScriptedEvents::new(&self.timer, script);
+                let draws = Rc::new(Cell::new(0));
+                let mut terminal = Terminal::new(CountingBackend {
+                    inner: TestBackend::new(60, 8),
+                    draws: draws.clone(),
+                })
+                .unwrap();
+                run_with_screen(
+                    &mut self.app,
+                    &mut self.services,
+                    &mut events,
+                    &mut terminal,
+                    &screen,
+                )
+                .unwrap();
+                (events, screen, draws.get())
+            }
+
+            fn status(&self, id: u64) -> SessionStatus {
+                self.app.sessions.get(SessionId(id)).unwrap().status
+            }
+        }
+
+        fn wait(millis: u64) -> Step {
+            Step::Timeout(ms(millis))
+        }
+
+        #[test]
+        fn attached_session_is_silent_and_detach_adds_none() {
+            let mut rig = Rig::new();
+            // `one` is first seen idle at 500 ms, the last tick of the attach (11 checks of
+            // 50 ms: the client exits at 550 ms); the tick that shows it comes after the list is
+            // back, inside the quiet window.
+            rig.script(&[("idle", "working")]);
+            rig.host.push_attach(Ok(ScriptedClient::after(11)));
+
+            rig.run(&[wait(450)]);
+
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.bell.rings(), 0);
+        }
+
+        #[test]
+        fn other_session_rings_while_attached() {
+            let mut rig = Rig::new();
+            // `one` is shown idle at 1.0 s (silent: it is attached); `two` is shown idle at
+            // 2.0 s (heard).
+            rig.script(&[
+                ("idle", "working"),
+                ("idle", "working"),
+                ("idle", "idle"),
+                ("idle", "idle"),
+            ]);
+            rig.host.push_attach(Ok(ScriptedClient::after(50)));
+
+            rig.run(&[]);
+
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.status(2), SessionStatus::Idle);
+            // No tick ran after the attach: the ring was made inside the attached loop.
+            assert_eq!(rig.bell.rings(), 1);
+        }
+
+        #[test]
+        fn attached_loop_reads_no_event_and_draws_nothing() {
+            let mut rig = Rig::new();
+            rig.script(&[
+                ("working", "working"),
+                ("working", "working"),
+                ("working", "idle"),
+                ("working", "idle"),
+            ]);
+            rig.host.push_attach(Ok(ScriptedClient::after(45)));
+
+            let (events, screen, draws) = rig.run(&[]);
+
+            // One read for Enter and one for the quit key: none inside the attach, so no key
+            // press is consumed while the agent has the terminal.
+            assert_eq!(events.timeouts.len(), 2);
+            // The first frame, and the one after the list is back: nothing in between.
+            assert_eq!(draws, 2);
+            assert_eq!(screen.calls().len(), 2);
+            // The list after the detach shows what `two` did meanwhile.
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.status(2), SessionStatus::Idle);
+        }
+
+        #[test]
+        fn detached_session_rings_after_the_window() {
+            // The list is back at 10.0 s: a change shown at 11.0 s is quiet, one shown at 11.5 s
+            // is heard.
+            for (second_look, rings) in [(500, 0), (1000, 1)] {
+                let mut rig = Rig::new();
+                // 19 observation ticks fall inside the attach (500 ms to 9.5 s) and show
+                // `one` working; the first look after the attach sees it idle.
+                let mut answers = vec![("working", "working"); 19];
+                answers.push(("idle", "working"));
+                rig.script(&answers);
+                rig.host.push_attach(Ok(ScriptedClient::after(200)));
+
+                rig.run(&[wait(500), wait(second_look)]);
+
+                assert_eq!(rig.timer.now(), ms(10_500 + second_look));
+                assert_eq!(rig.status(1), SessionStatus::Idle, "{second_look}");
+                assert_eq!(rig.bell.rings(), rings, "shown at {}", 10_500 + second_look);
+            }
+        }
+
+        #[test]
+        fn attached_change_does_not_touch_the_interval() {
+            // Two baseline ticks (to 1.0 s) with both agents working, then `one` (attached) goes
+            // idle. `two` follows in the same tick, or one tick later.
+            for (script, last_rung) in [
+                (
+                    [
+                        ("working", "working"),
+                        ("working", "working"),
+                        ("idle", "idle"),
+                        ("idle", "idle"),
+                    ],
+                    ms(2000),
+                ),
+                (
+                    [
+                        ("working", "working"),
+                        ("working", "working"),
+                        ("idle", "working"),
+                        ("idle", "idle"),
+                    ],
+                    ms(2500),
+                ),
+            ] {
+                let mut rig = Rig::new();
+                let mut answers = script.to_vec();
+                answers.extend([("idle", "idle"); 2]);
+                rig.script(&answers);
+                rig.host.push_attach(Ok(ScriptedClient::after(60)));
+
+                rig.run(&[]);
+
+                assert_eq!(rig.status(1), SessionStatus::Idle);
+                assert_eq!(rig.status(2), SessionStatus::Idle);
+                // One bell, for `two`: the attached `one` did not start an interval.
+                assert_eq!(rig.bell.rings(), 1, "{script:?}");
+                assert_eq!(rig.app.bell.last_rung, Some(last_rung), "{script:?}");
+            }
+        }
+
+        #[test]
+        fn try_wait_error_falls_back_to_wait() {
+            let mut rig = Rig::new();
+            rig.script(&[("working", "working")]);
+            // The 22nd check fails, at 1.05 s: two observation ticks have run before it.
+            rig.host.push_attach(Ok(ScriptedClient::failing_after(21)));
+
+            let (_, screen, _) = rig.run(&[]);
+
+            // The terminal is not taken back before the call to `wait` returns.
+            assert_eq!(
+                screen.calls(),
+                ["suspend after 0 host calls", "resume after 5 host calls"]
+            );
+            // The host is asked during the attach, in order, after the attach itself.
+            let calls = rig.host.calls();
+            assert!(matches!(calls[0], HostCall::Attach { .. }), "{calls:?}");
+            let screens =
+                HostCall::Screens(vec![Handle::of(SessionId(1)), Handle::of(SessionId(2))]);
+            assert_eq!(
+                calls[1..5],
+                [
+                    HostCall::Liveness,
+                    screens.clone(),
+                    HostCall::Liveness,
+                    screens
+                ]
+            );
+        }
+
+        #[test]
+        fn a_failed_attach_start_still_opens_the_quiet_window() {
+            let mut rig = Rig::new();
+            // `one` is first seen idle at 500 ms and shown at 1.0 s, the end of the window.
+            rig.script(&[("idle", "working")]);
+            rig.host.push_attach(Err(HostFailure {
+                what: "attach to the session".to_string(),
+                detail: "No such file or directory (os error 2)".to_string(),
+            }));
+
+            rig.run(&[wait(500), wait(500)]);
+
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(rig.bell.rings(), 0);
+            assert_eq!(
+                rig.app.bell.attached,
+                Attached::Until(SessionId(1), ms(1000))
+            );
+        }
+
+        #[test]
+        fn bell_off_never_rings_in_the_attached_loop() {
+            // The `other_session_rings_while_attached` scenario, once with the bell on and once off.
+            let run = |bell_enabled: bool| {
+                let mut rig = Rig::new();
+                rig.app.settings.bell_enabled = bell_enabled;
+                rig.script(&[
+                    ("idle", "working"),
+                    ("idle", "working"),
+                    ("idle", "idle"),
+                    ("idle", "idle"),
+                ]);
+                rig.host.push_attach(Ok(ScriptedClient::after(50)));
+                rig.run(&[]);
+                rig
+            };
+            let (heard, silent) = (run(true), run(false));
+
+            assert_eq!(heard.bell.rings(), 1);
+            assert_eq!(silent.bell.rings(), 0);
+            for id in [1, 2] {
+                assert_eq!(silent.status(id), SessionStatus::Idle);
+                assert_eq!(heard.status(id), silent.status(id));
+            }
+            assert_eq!(heard.app.sessions, silent.app.sessions);
+        }
+
+        #[test]
+        fn the_loaded_bell_setting_is_written_by_session_changes() {
+            // A status change writes saved state; the write holds the setting the app loaded.
+            for bell_enabled in [true, false] {
+                let mut rig = Rig::new();
+                rig.app.settings.bell_enabled = bell_enabled;
+                let mut answers = vec![("working", "working")];
+                answers.extend([("idle", "working"); 4]);
+                rig.script(&answers);
+                rig.host.push_attach(Ok(ScriptedClient::after(60)));
+                rig.run(&[]);
+                let saved = rig.sink.saved();
+                assert!(!saved.is_empty(), "a status change was saved");
+                for state in saved {
+                    assert_eq!(state.settings.bell_enabled, bell_enabled);
+                }
+            }
+        }
+    }
+
+    mod stop {
+        use super::*;
+
+        use crate::process::{GroupSignal, RecordingSignals, SignalOutcome};
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
+        use crate::sessions::stop::StopPhase;
+        use crate::ui::testing::{FakeTimer, services_full, sessions};
+        use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+
+        const CONFIRM_ONE: &str = "Stop \"one\"? Its agent will be ended. Files are not touched.";
+        const STOPPING: &str = "\"one\" is being stopped; wait until it shows Exited.";
+        const KILL_FAILED: &str = "Could not end the agent in \"one\". The session was left running. Try Stop again, or end the process yourself.";
+
+        pub(super) struct Rig {
+            pub(super) app: App,
+            pub(super) services: Services,
+            pub(super) sink: MemorySink,
+            pub(super) host: ScriptedHost,
+            pub(super) signals: RecordingSignals,
+            pub(super) timer: FakeTimer,
+        }
+
+        impl Rig {
+            /// One project `/work/api`: `one` (id 1, pid 101, selected) and `two` (id 2, pid 102)
+            /// Working, `old` (id 3) Exited. The host lists both agents alive.
+            pub(super) fn new() -> Self {
+                Self::over(MemorySink::default())
+            }
+
+            pub(super) fn over(sink: MemorySink) -> Self {
+                let host = ScriptedHost::new();
+                host.script_liveness([listing(&[(1, 101, false), (2, 102, false)])]);
+                let signals = RecordingSignals::new();
+                let timer = FakeTimer::default();
+                let services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    signals.clone(),
+                    timer.clone(),
+                );
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions(&[
+                    (1, 1, "one", SessionStatus::Working),
+                    (2, 1, "two", SessionStatus::Working),
+                    (3, 1, "old", SessionStatus::Exited),
+                ]);
+                app.selected = Some(Selected::Session(SessionId(1)));
+                Self {
+                    app,
+                    services,
+                    sink,
+                    host,
+                    signals,
+                    timer,
+                }
+            }
+
+            pub(super) fn press(&mut self, code: KeyCode) {
+                self.press_with(code, KeyModifiers::NONE);
+            }
+
+            pub(super) fn press_with(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+                self.app
+                    .handle_event(&key(code, modifiers), &mut self.services);
+            }
+
+            pub(super) fn select(&mut self, id: u64) {
+                self.app.selected = Some(Selected::Session(SessionId(id)));
+            }
+
+            /// `S` then `y` on the selected row, then the tick the run loop makes after every
+            /// event: the first one only schedules the first poll.
+            fn stop(&mut self) {
+                self.press(KeyCode::Char('S'));
+                self.press(KeyCode::Char('y'));
+                if self.app.next_poll.is_none() {
+                    self.tick(self.timer.now());
+                }
+            }
+
+            pub(super) fn tick(&mut self, at: Duration) {
+                self.app.tick(at, &mut self.services);
+            }
+
+            pub(super) fn status(&self, id: u64) -> SessionStatus {
+                self.app.sessions.get(SessionId(id)).unwrap().status
+            }
+
+            pub(super) fn notice_text(&self) -> String {
+                self.app
+                    .notices
+                    .iter()
+                    .flat_map(|notice| notice.lines.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+
+            fn nothing_happened(&self) {
+                assert!(self.host.calls().is_empty(), "{:?}", self.host.calls());
+                assert!(self.signals.calls().is_empty());
+                assert!(self.sink.saved().is_empty());
+                assert!(self.app.stopping.is_empty());
+            }
+        }
+
+        #[test]
+        fn s_with_or_without_shift_asks_for_confirmation_and_touches_nothing() {
+            for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+                let mut rig = Rig::new();
+                rig.press_with(KeyCode::Char('S'), modifiers);
+                assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+                assert!(rig.app.notices.is_empty());
+                rig.nothing_happened();
+            }
+        }
+
+        #[test]
+        fn s_on_a_header_or_with_nothing_selected_does_nothing() {
+            let mut rig = Rig::new();
+            rig.app.selected = Some(Selected::Project(ProjectId(1)));
+            rig.press(KeyCode::Char('S'));
+            rig.app.selected = None;
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.app.notices.is_empty());
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn lower_case_s_is_not_stop() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('s'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn only_y_confirms_every_other_key_cancels_with_nothing_changed() {
+            let others = [
+                (KeyCode::Char('n'), KeyModifiers::NONE),
+                (KeyCode::Char('Y'), KeyModifiers::NONE),
+                (KeyCode::Char('Y'), KeyModifiers::SHIFT),
+                (KeyCode::Char('y'), KeyModifiers::CONTROL),
+                (KeyCode::Char('y'), KeyModifiers::ALT),
+                (KeyCode::Char('S'), KeyModifiers::NONE),
+                (KeyCode::Char('q'), KeyModifiers::NONE),
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Esc, KeyModifiers::NONE),
+                (KeyCode::Tab, KeyModifiers::NONE),
+                (KeyCode::Up, KeyModifiers::NONE),
+            ];
+            for (code, modifiers) in others {
+                let mut rig = Rig::new();
+                rig.press(KeyCode::Char('S'));
+                rig.press_with(code, modifiers);
+                assert_eq!(rig.app.mode, Mode::Browse, "{code:?} {modifiers:?}");
+                assert_eq!(rig.status(1), SessionStatus::Working);
+                assert!(!rig.app.should_quit, "{code:?} {modifiers:?}");
+                rig.nothing_happened();
+            }
+        }
+
+        #[test]
+        fn paste_mouse_focus_resize_and_releases_keep_the_confirmation() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('S'));
+            let events = [
+                Event::Paste("y".to_string()),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                Event::FocusGained,
+                Event::FocusLost,
+                Event::Resize(80, 24),
+                key_of_kind(
+                    KeyCode::Char('y'),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Release,
+                ),
+                key_of_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Repeat),
+            ];
+            for event in events {
+                rig.app.handle_event(&event, &mut rig.services);
+                assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)), "{event:?}");
+            }
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn force_quit_in_the_confirmation_quits_and_changes_nothing() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('S'));
+            rig.press_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(rig.app.should_quit);
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn stop_on_an_exited_row_says_so_and_opens_no_confirmation() {
+            let mut rig = Rig::new();
+            rig.select(3);
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(
+                rig.notice_text(),
+                "\"old\" has exited; only Delete (X) is available."
+            );
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn y_on_a_live_agent_hangs_up_its_group_and_marks_the_row_stopping() {
+            let mut rig = Rig::new();
+            rig.timer.advance(ms(300));
+            rig.stop();
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.signals.calls(), [(101, GroupSignal::Hangup)]);
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+            let stopping = rig.app.stopping[&SessionId(1)];
+            assert_eq!(stopping.pid, 101);
+            assert_eq!(stopping.phase, StopPhase::Requested);
+            assert_eq!(stopping.deadline, ms(5300));
+            assert_eq!(stopping.then, StopThen::MarkExited);
+            // Nothing is written until the agent has ended; the row stays Working.
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn y_on_an_agent_that_ended_since_s_marks_it_exited_with_one_write_and_a_notice() {
+            for ended in [listing(&[]), listing(&[(1, 101, true)]), Liveness::NoServer] {
+                let mut rig = Rig::new();
+                rig.host.script_liveness([ended]);
+                rig.stop();
+                assert_eq!(rig.status(1), SessionStatus::Exited);
+                assert_eq!(rig.sink.saved().len(), 1);
+                assert_eq!(
+                    rig.notice_text(),
+                    "\"one\" has exited; only Delete (X) is available."
+                );
+                assert!(rig.signals.calls().is_empty());
+                assert!(rig.app.stopping.is_empty());
+            }
+        }
+
+        #[test]
+        fn y_with_an_unknown_answer_raises_the_host_query_notice_and_sends_no_signal() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([unknown("timed out after 2s")]);
+            rig.stop();
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.signals.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::HostQuery);
+            assert!(rig.notice_text().ends_with("timed out after 2s"));
+        }
+
+        #[test]
+        fn a_failed_hangup_leaves_the_session_running_with_the_kill_failed_notice() {
+            let mut rig = Rig::new();
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            rig.stop();
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(
+                rig.notice_text(),
+                format!("{KILL_FAILED}\nOperation not permitted")
+            );
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+        }
+
+        #[test]
+        fn a_pid_of_one_or_less_is_never_signaled() {
+            for pid in [0, 1] {
+                let mut rig = Rig::new();
+                rig.host.script_liveness([listing(&[(1, pid, false)])]);
+                rig.stop();
+                assert!(rig.signals.calls().is_empty(), "pid {pid}");
+                assert!(rig.app.stopping.is_empty(), "pid {pid}");
+                assert_eq!(rig.status(1), SessionStatus::Working);
+                assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+                assert!(rig.notice_text().starts_with(KILL_FAILED), "pid {pid}");
+            }
+        }
+
+        #[test]
+        fn an_agent_that_ends_on_the_hangup_becomes_exited_at_the_next_poll() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(rig.status(2), SessionStatus::Working);
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            // No kill, and no notice: the user is in the list and sees the row change.
+            assert_eq!(rig.signals.calls(), [(101, GroupSignal::Hangup)]);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn the_kill_goes_out_when_the_grace_is_over_and_not_before() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.tick(ms(1000));
+            rig.tick(ms(4999));
+            assert_eq!(rig.signals.calls(), [(101, GroupSignal::Hangup)]);
+            rig.tick(ms(5000));
+            assert_eq!(
+                rig.signals.calls(),
+                [(101, GroupSignal::Hangup), (101, GroupSignal::Kill)]
+            );
+            let stopping = rig.app.stopping[&SessionId(1)];
+            assert_eq!(stopping.phase, StopPhase::Forced);
+            assert_eq!(stopping.deadline, ms(7000));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn the_kill_is_not_sent_twice() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.tick(ms(5000));
+            rig.tick(ms(6000));
+            rig.tick(ms(6999));
+            let kills = rig
+                .signals
+                .calls()
+                .into_iter()
+                .filter(|(_, signal)| *signal == GroupSignal::Kill)
+                .count();
+            assert_eq!(kills, 1);
+        }
+
+        #[test]
+        fn an_agent_that_ends_on_the_kill_becomes_exited() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.tick(ms(5000));
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(6000));
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn two_seconds_after_the_kill_the_stop_fails_and_the_session_stays_working() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.tick(ms(5000));
+            rig.tick(ms(6999));
+            assert!(rig.app.notices.is_empty());
+            rig.tick(ms(7000));
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.notice_text(), KILL_FAILED);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            assert!(rig.sink.saved().is_empty());
+            // Nothing more is sent, and Stop can be tried again.
+            let sent = rig.signals.calls().len();
+            rig.tick(ms(9000));
+            assert_eq!(rig.signals.calls().len(), sent);
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+        }
+
+        #[test]
+        fn a_failed_kill_ends_the_stop_with_the_os_text() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            rig.tick(ms(5000));
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(
+                rig.notice_text(),
+                format!("{KILL_FAILED}\nOperation not permitted")
+            );
+        }
+
+        #[test]
+        fn a_group_that_is_already_gone_counts_as_ended_at_the_next_listing() {
+            let mut rig = Rig::new();
+            rig.signals.push_result(Ok(SignalOutcome::Gone));
+            rig.stop();
+            assert!(rig.app.stopping.contains_key(&SessionId(1)));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+        }
+
+        #[test]
+        fn an_unknown_answer_counts_as_still_running_and_raises_one_host_query_notice() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.host.script_liveness([unknown("timed out after 2s")]);
+            rig.tick(ms(1000));
+            rig.tick(ms(2000));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.app.stopping.contains_key(&SessionId(1)));
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::HostQuery);
+            // The deadline still escalates: only a definitive answer ends a stop early.
+            rig.tick(ms(5000));
+            assert_eq!(
+                rig.signals.calls(),
+                [(101, GroupSignal::Hangup), (101, GroupSignal::Kill)]
+            );
+        }
+
+        #[test]
+        fn attach_stop_and_delete_on_a_stopping_row_say_so_and_change_nothing() {
+            for key_code in [KeyCode::Enter, KeyCode::Char('S'), KeyCode::Char('X')] {
+                let mut rig = Rig::new();
+                rig.stop();
+                let host_calls = rig.host.calls();
+                let signal_calls = rig.signals.calls();
+                let stopping = rig.app.stopping.clone();
+                rig.press(key_code);
+                assert_eq!(rig.app.mode, Mode::Browse, "{key_code:?}");
+                assert_eq!(rig.app.effect, None, "{key_code:?}");
+                assert_eq!(rig.notice_text(), STOPPING, "{key_code:?}");
+                assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+                assert_eq!(rig.host.calls(), host_calls);
+                assert_eq!(rig.signals.calls(), signal_calls);
+                assert_eq!(rig.app.stopping, stopping);
+                assert!(rig.sink.saved().is_empty());
+                assert_eq!(rig.app.sessions.sessions.len(), 3);
+            }
+        }
+
+        #[test]
+        fn several_sessions_stop_at_once_each_on_its_own_schedule() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.timer.advance(ms(2000));
+            rig.select(2);
+            rig.stop();
+            assert_eq!(
+                rig.signals.calls(),
+                [(101, GroupSignal::Hangup), (102, GroupSignal::Hangup)]
+            );
+            assert_eq!(rig.app.stopping[&SessionId(1)].deadline, ms(5000));
+            assert_eq!(rig.app.stopping[&SessionId(2)].deadline, ms(7000));
+
+            // `one` ends on its own; `two` ignores the hang-up and is killed at its own deadline.
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(3000));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(rig.status(2), SessionStatus::Working);
+            assert_eq!(rig.app.stopping.len(), 1);
+            rig.tick(ms(6999));
+            assert_eq!(rig.signals.calls().len(), 2);
+            rig.tick(ms(7000));
+            assert_eq!(rig.signals.calls().last(), Some(&(102, GroupSignal::Kill)));
+        }
+
+        #[test]
+        fn two_sessions_ending_in_one_poll_are_written_once() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.select(2);
+            rig.stop();
+            rig.host.script_liveness([listing(&[])]);
+            rig.tick(ms(1000));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(rig.status(2), SessionStatus::Exited);
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn a_failed_write_after_the_agent_ended_keeps_the_status_and_says_so() {
+            let mut rig = Rig::over(MemorySink::failing(false, "No space left on device"));
+            rig.stop();
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::StateWrite);
+        }
+
+        #[test]
+        fn selection_keys_work_while_a_session_is_stopping() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.press(KeyCode::Char('j'));
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+            rig.press(KeyCode::Down);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(3))));
+            rig.press(KeyCode::Char('k'));
+            rig.press(KeyCode::Up);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            // Another session can be stopped meanwhile, and a new one started.
+            rig.select(2);
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(2)));
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Char('n'));
+            assert!(matches!(rig.app.mode, Mode::Browse | Mode::NewSession(_)));
+            assert!(rig.app.stopping.contains_key(&SessionId(1)));
+        }
+
+        #[test]
+        fn next_wake_is_the_poll_while_a_stop_runs() {
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.tick(ms(0));
+            assert_eq!(rig.app.next_wake(ms(0)), Some(ms(500)));
+        }
+
+        #[test]
+        fn a_stop_does_not_hold_up_the_loop_after_it_ends() {
+            let mut rig = Rig::new();
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            rig.stop();
+            rig.host.script_liveness([listing(&[])]);
+            rig.tick(ms(1000));
+            assert_eq!(rig.app.next_wake(ms(1000)), None);
+        }
+
+        #[test]
+        fn quit_during_a_stop_drops_the_map_and_writes_nothing() {
+            let mut rig = Rig::new();
+            rig.stop();
+            let signals = rig.signals.calls();
+            rig.press(KeyCode::Char('q'));
+            assert!(rig.app.should_quit);
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.signals.calls(), signals);
+            assert!(rig.sink.saved().is_empty());
+
+            let mut rig = Rig::new();
+            rig.stop();
+            rig.press_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(rig.app.should_quit);
+            assert!(rig.app.stopping.is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn every_key_in_the_confirmation_and_a_big_paste_do_not_crash() {
+            let big = "x".repeat(1 << 20);
+            let codes = [
+                KeyCode::Char('y'),
+                KeyCode::Char('S'),
+                KeyCode::Enter,
+                KeyCode::Esc,
+                KeyCode::Tab,
+                KeyCode::BackTab,
+                KeyCode::Backspace,
+                KeyCode::Left,
+                KeyCode::F(5),
+            ];
+            let mut rig = Rig::new();
+            for code in codes {
+                rig.app.mode = Mode::ConfirmStop(SessionId(1));
+                rig.press(code);
+                rig.app.should_quit = false;
+            }
+            // A confirmation for a session that is gone cancels quietly.
+            rig.app.mode = Mode::ConfirmStop(SessionId(99));
+            rig.press(KeyCode::Char('y'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            rig.app.mode = Mode::ConfirmStop(SessionId(1));
+            rig.app.handle_event(&Event::Paste(big), &mut rig.services);
+            let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+            terminal
+                .draw(|frame| render::render(frame, &mut rig.app, &rig.services))
+                .unwrap();
+        }
+
+        #[test]
+        fn the_confirmation_names_the_session() {
+            assert_eq!(confirm_stop_line("one"), CONFIRM_ONE);
+        }
+    }
+
+    mod delete {
+        use super::stop::Rig;
+        use super::*;
+
+        use crate::process::{GroupSignal, SignalOutcome};
+        use crate::session_host::fake::{HostCall, listing, unknown};
+        use crate::sessions::stop::StopPhase;
+        use crate::ui::testing::{location, sessions};
+
+        const CONFIRM_RUNNING: &str = "Delete \"one\"? Its agent is still running and will be ended first. Files are not touched.";
+        const CONFIRM_EXITED: &str = "Delete \"old\"? Files are not touched.";
+        const KILL_FAILED: &str = "Could not end the agent in \"one\". The session was left running. Try Stop again, or end the process yourself.";
+
+        fn handle(id: u64) -> crate::session_host::Handle {
+            crate::session_host::Handle::of(SessionId(id))
+        }
+
+        impl Rig {
+            /// `X` then `y` on the selected row, then the tick the run loop makes after every
+            /// event: the first one only schedules the first poll.
+            fn delete(&mut self) {
+                self.press(KeyCode::Char('X'));
+                self.press(KeyCode::Char('y'));
+                if self.app.next_poll.is_none() {
+                    self.tick(self.timer.now());
+                }
+            }
+
+            fn has(&self, id: u64) -> bool {
+                self.app.sessions.get(SessionId(id)).is_some()
+            }
+        }
+
+        #[test]
+        fn the_confirmation_texts_name_the_session_and_say_whether_the_agent_runs() {
+            assert_eq!(confirm_delete_line("one", true), CONFIRM_RUNNING);
+            assert_eq!(confirm_delete_line("old", false), CONFIRM_EXITED);
+        }
+
+        #[test]
+        fn x_with_or_without_shift_on_a_session_asks_and_touches_nothing() {
+            for (id, expected) in [(1, CONFIRM_RUNNING), (3, CONFIRM_EXITED)] {
+                for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+                    let mut rig = Rig::new();
+                    rig.select(id);
+                    rig.press_with(KeyCode::Char('X'), modifiers);
+                    assert_eq!(
+                        rig.app.mode,
+                        Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(id) })
+                    );
+                    let running = rig.status(id) == SessionStatus::Working;
+                    let name = rig.app.sessions.get(SessionId(id)).unwrap().name.clone();
+                    assert_eq!(confirm_delete_line(&name, running), expected);
+                    assert!(rig.app.notices.is_empty());
+                    assert!(rig.host.calls().is_empty());
+                    assert!(rig.signals.calls().is_empty());
+                    assert!(rig.sink.saved().is_empty());
+                }
+            }
+        }
+
+        #[test]
+        fn the_summary_is_y_delete_any_other_key_cancel() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(
+                rig.app
+                    .bindings
+                    .summary_for(render::summary_state(&rig.app), false),
+                "y Delete  any other key Cancel"
+            );
+        }
+
+        #[test]
+        fn only_y_confirms_every_other_key_cancels_with_nothing_changed() {
+            let others = [
+                (KeyCode::Char('n'), KeyModifiers::NONE),
+                (KeyCode::Char('Y'), KeyModifiers::NONE),
+                (KeyCode::Char('y'), KeyModifiers::CONTROL),
+                (KeyCode::Char('X'), KeyModifiers::NONE),
+                (KeyCode::Char('q'), KeyModifiers::NONE),
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Esc, KeyModifiers::NONE),
+            ];
+            for (code, modifiers) in others {
+                let mut rig = Rig::new();
+                rig.press(KeyCode::Char('X'));
+                rig.press_with(code, modifiers);
+                assert_eq!(rig.app.mode, Mode::Browse, "{code:?} {modifiers:?}");
+                assert!(rig.has(1));
+                assert!(!rig.app.should_quit, "{code:?} {modifiers:?}");
+                assert!(rig.host.calls().is_empty());
+                assert!(rig.signals.calls().is_empty());
+                assert!(rig.sink.saved().is_empty());
+                assert!(rig.app.stopping.is_empty());
+            }
+        }
+
+        #[test]
+        fn x_on_a_header_keeps_its_project_remove_meaning() {
+            let mut rig = Rig::new();
+            rig.app.selected = Some(Selected::Project(ProjectId(1)));
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Project);
+            assert_eq!(
+                rig.notice_text(),
+                "Cannot remove \"api\": it has 3 sessions. Nothing was changed. Delete its sessions first."
+            );
+        }
+
+        #[test]
+        fn a_project_is_removable_only_after_its_last_session_including_exited_is_deleted() {
+            let mut rig = Rig::new();
+            rig.app.sessions = sessions(&[(3, 1, "old", SessionStatus::Exited)]);
+            rig.app.selected = Some(Selected::Project(ProjectId(1)));
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.notice_text().contains("it has 1 session."));
+
+            rig.select(3);
+            rig.delete();
+            assert!(!rig.has(3));
+            rig.app.selected = Some(Selected::Project(ProjectId(1)));
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(rig.app.mode, Mode::ConfirmRemove(ProjectId(1)));
+            rig.press(KeyCode::Char('y'));
+            assert!(rig.app.projects.projects.is_empty());
+        }
+
+        #[test]
+        fn exited_with_the_handle_absent_is_removed_without_any_signal() {
+            let mut rig = Rig::new();
+            rig.select(3);
+            rig.delete();
+            assert!(!rig.has(3));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+            assert!(rig.signals.calls().is_empty());
+            assert!(rig.app.stopping.is_empty());
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert!(saved[0].sessions.iter().all(|stored| stored.id != 3));
+            // The counter is kept, so the id is never reused.
+            assert_eq!(saved[0].next_session_id, 4);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn exited_with_a_dead_leftover_is_removed_from_the_host_then_the_list() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(3, 103, true)])]);
+            rig.select(3);
+            rig.delete();
+            assert!(!rig.has(3));
+            assert_eq!(
+                rig.host.calls(),
+                [HostCall::Liveness, HostCall::Remove(handle(3))]
+            );
+            assert!(rig.signals.calls().is_empty());
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn exited_with_a_live_leftover_takes_the_stop_path_then_is_removed() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(3, 103, false)])]);
+            rig.select(3);
+            rig.delete();
+            assert_eq!(rig.signals.calls(), [(103, GroupSignal::Hangup)]);
+            let stopping = rig.app.stopping[&SessionId(3)];
+            assert_eq!(stopping.then, StopThen::Delete);
+            assert_eq!(stopping.phase, StopPhase::Requested);
+            // Nothing is written and nothing is removed until the agent has ended.
+            assert!(rig.has(3));
+            assert!(rig.sink.saved().is_empty());
+
+            rig.host
+                .script_liveness([listing(&[(1, 101, false), (2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(!rig.has(3));
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.sink.saved().len(), 1);
+            // The tick ends with the capture of the agents that still run.
+            assert_eq!(
+                rig.host.calls().last(),
+                Some(&HostCall::Screens(vec![handle(1), handle(2)]))
+            );
+        }
+
+        #[test]
+        fn running_hangs_up_then_removes_the_record_once_the_agent_has_ended() {
+            let mut rig = Rig::new();
+            rig.delete();
+            assert_eq!(rig.signals.calls(), [(101, GroupSignal::Hangup)]);
+            let stopping = rig.app.stopping[&SessionId(1)];
+            assert_eq!(stopping.then, StopThen::Delete);
+            assert_eq!(stopping.deadline, ms(5000));
+            assert!(rig.has(1));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.sink.saved().is_empty());
+
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(!rig.has(1));
+            assert!(rig.has(2));
+            assert!(rig.app.stopping.is_empty());
+            // The agent is gone from the listing, so there is nothing to remove from the host.
+            assert!(
+                !rig.host
+                    .calls()
+                    .iter()
+                    .any(|call| matches!(call, HostCall::Remove(_)))
+            );
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert_eq!(rig.signals.calls().len(), 1);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn a_dead_pane_left_in_the_host_is_removed_before_the_record() {
+            let mut rig = Rig::new();
+            rig.delete();
+            rig.host
+                .script_liveness([listing(&[(1, 101, true), (2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(!rig.has(1));
+            let calls = rig.host.calls();
+            assert_eq!(
+                calls[calls.len() - 2..],
+                [
+                    HostCall::Remove(handle(1)),
+                    HostCall::Screens(vec![handle(2)])
+                ]
+            );
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn a_running_agent_that_ignores_the_hangup_is_killed_then_removed() {
+            let mut rig = Rig::new();
+            rig.delete();
+            rig.tick(ms(5000));
+            assert_eq!(
+                rig.signals.calls(),
+                [(101, GroupSignal::Hangup), (101, GroupSignal::Kill)]
+            );
+            assert_eq!(rig.app.stopping[&SessionId(1)].then, StopThen::Delete);
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(6000));
+            assert!(!rig.has(1));
+            assert!(rig.app.stopping.is_empty());
+        }
+
+        #[test]
+        fn selection_moves_to_the_next_visible_row_else_the_previous() {
+            let mut rig = Rig::new();
+            rig.select(1);
+            rig.delete();
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+
+            // The last row: the previous one is selected.
+            let mut rig = Rig::new();
+            rig.select(3);
+            rig.delete();
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+
+            // The only session: the project header.
+            let mut rig = Rig::new();
+            rig.app.sessions = sessions(&[(3, 1, "old", SessionStatus::Exited)]);
+            rig.select(3);
+            rig.delete();
+            assert_eq!(rig.app.selected, Some(Selected::Project(ProjectId(1))));
+        }
+
+        #[test]
+        fn a_selection_moved_away_while_the_agent_ends_is_kept() {
+            let mut rig = Rig::new();
+            rig.delete();
+            rig.select(2);
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(!rig.has(1));
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+        }
+
+        #[test]
+        fn a_kill_that_does_not_end_the_agent_keeps_the_record() {
+            let mut rig = Rig::new();
+            rig.delete();
+            rig.tick(ms(5000));
+            rig.tick(ms(7000));
+            assert!(rig.has(1));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.notice_text(), KILL_FAILED);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn a_failed_hangup_keeps_the_record_with_the_os_text() {
+            let mut rig = Rig::new();
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            rig.delete();
+            assert!(rig.has(1));
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(
+                rig.notice_text(),
+                format!("{KILL_FAILED}\nOperation not permitted")
+            );
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn a_group_that_is_already_gone_counts_as_ended_at_the_next_listing() {
+            let mut rig = Rig::new();
+            rig.signals.push_result(Ok(SignalOutcome::Gone));
+            rig.delete();
+            assert!(rig.has(1));
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(!rig.has(1));
+        }
+
+        #[test]
+        fn a_failed_write_keeps_the_record_and_says_so() {
+            let mut rig = Rig::over(MemorySink::failing(false, "No space left on device"));
+            rig.select(3);
+            rig.delete();
+            assert!(rig.has(3));
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::StateWrite);
+            let location = location();
+            assert_eq!(
+                rig.notice_text(),
+                format!(
+                    "Could not delete \"old\": saved state could not be written to {}. The session was kept and saved state was left unchanged. Free disk space or fix permissions on {}, then press X again.\nNo space left on device",
+                    location.state_file.display(),
+                    location.dir.display(),
+                )
+            );
+        }
+
+        #[test]
+        fn a_failed_write_after_the_agent_ended_shows_it_exited_with_one_notice() {
+            let mut rig = Rig::over(MemorySink::failing(false, "No space left on device"));
+            rig.delete();
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(rig.has(1));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert!(rig.app.stopping.is_empty());
+            assert_eq!(rig.app.notices.len(), 1);
+            assert!(rig.notice_text().starts_with("Could not delete \"one\""));
+            // Pressing X again takes the Exited path and tries the write again.
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) })
+            );
+        }
+
+        #[test]
+        fn an_unknown_answer_keeps_the_record_and_sends_no_signal() {
+            for id in [1, 3] {
+                let mut rig = Rig::new();
+                rig.host.script_liveness([unknown("timed out after 2s")]);
+                rig.select(id);
+                rig.delete();
+                assert!(rig.has(id));
+                assert!(rig.signals.calls().is_empty());
+                assert!(rig.sink.saved().is_empty());
+                assert!(rig.app.stopping.is_empty());
+                assert_eq!(rig.app.notices.len(), 1);
+                assert_eq!(rig.app.notices[0].kind, NoticeKind::HostQuery);
+                assert!(rig.notice_text().ends_with("timed out after 2s"));
+            }
+        }
+
+        #[test]
+        fn delete_on_a_stopping_row_says_so_and_a_stale_confirmation_changes_nothing() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('S'));
+            rig.press(KeyCode::Char('y'));
+            rig.app.mode = Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) });
+            let signals = rig.signals.calls();
+            rig.press(KeyCode::Char('y'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.stopping[&SessionId(1)].then, StopThen::MarkExited);
+            assert_eq!(rig.signals.calls(), signals);
+            assert!(rig.has(1));
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(
+                rig.notice_text(),
+                "\"one\" is being stopped; wait until it shows Exited."
+            );
+        }
+
+        #[test]
+        fn a_confirmation_for_a_session_that_is_gone_cancels_quietly() {
+            let mut rig = Rig::new();
+            rig.app.mode = Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(99) });
+            rig.press(KeyCode::Char('y'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn quit_during_a_delete_drops_the_stop_and_removes_nothing() {
+            let mut rig = Rig::new();
+            rig.delete();
+            rig.press(KeyCode::Char('q'));
+            assert!(rig.app.should_quit);
+            assert!(rig.app.stopping.is_empty());
+            assert!(rig.has(1));
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn every_key_in_the_confirmation_and_a_big_paste_do_not_crash() {
+            let mut rig = Rig::new();
+            for code in [
+                KeyCode::Char('y'),
+                KeyCode::Char('X'),
+                KeyCode::Tab,
+                KeyCode::BackTab,
+                KeyCode::Backspace,
+                KeyCode::F(5),
+            ] {
+                rig.app.mode = Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(3) });
+                rig.press(code);
+                rig.app.should_quit = false;
+            }
+            rig.app.mode = Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) });
+            rig.app
+                .handle_event(&Event::Paste("x".repeat(1 << 20)), &mut rig.services);
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) })
+            );
+            let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+            terminal
+                .draw(|frame| render::render(frame, &mut rig.app, &rig.services))
+                .unwrap();
+        }
+    }
+    mod isolated_delete {
+        use super::stop::Rig;
+        use super::*;
+
+        use crate::process::GroupSignal;
+        use crate::session_host::fake::listing;
+        use crate::workspace::fake::{ScriptedWorkspaces, WorkspaceCall};
+        use crate::workspace::{Inspection, ObjectId, RemovalReport};
+
+        const PROJECT: &str = "/work/api";
+        const KILL_FAILED: &str = "Could not end the agent in \"one\". The session was left running. Try Stop again, or end the process yourself.";
+
+        fn base() -> ObjectId {
+            ObjectId::parse(&"a".repeat(40)).unwrap()
+        }
+
+        fn workspace(name: &str, removed: bool) -> Workspace {
+            Workspace {
+                path: PathBuf::from(format!("/work/api-oxherd/{name}")),
+                branch: format!("oxherd/{name}"),
+                base: base(),
+                removed,
+            }
+        }
+
+        fn present(changed: u64, unmerged: u64) -> Inspection {
+            Inspection::Present {
+                changed,
+                unmerged,
+                branch_tip: Some(base()),
+                head: base(),
+            }
+        }
+
+        fn gone(unmerged: u64) -> Inspection {
+            Inspection::FolderGone {
+                branch_tip: Some(base()),
+                unmerged,
+                registered: false,
+            }
+        }
+
+        fn unverified(detail: &str) -> Inspection {
+            Inspection::Unverified {
+                detail: detail.to_string(),
+            }
+        }
+
+        fn clean(id: u64) -> Mode {
+            Mode::ConfirmDelete(DeleteDecision::Clean { id: SessionId(id) })
+        }
+
+        fn dirty(id: u64, changed: u64, unmerged: u64) -> Mode {
+            Mode::ConfirmDelete(DeleteDecision::Dirty {
+                id: SessionId(id),
+                changed,
+                unmerged,
+            })
+        }
+
+        /// The stop rig with sessions 1 (`one`, Working) and 3 (`old`, Exited) isolated, and a
+        /// gateway that answers `inspections` in order.
+        fn rig_over(sink: MemorySink, inspections: Vec<Inspection>) -> (Rig, ScriptedWorkspaces) {
+            let mut rig = Rig::over(sink);
+            let workspaces = ScriptedWorkspaces::new().with_inspect(inspections);
+            rig.services.workspaces = Box::new(workspaces.clone());
+            for session in &mut rig.app.sessions.sessions {
+                if session.id == SessionId(1) || session.id == SessionId(3) {
+                    session.isolated = true;
+                    session.workspace = Some(workspace(&session.name, false));
+                }
+            }
+            (rig, workspaces)
+        }
+
+        fn isolated(inspections: Vec<Inspection>) -> (Rig, ScriptedWorkspaces) {
+            rig_over(MemorySink::default(), inspections)
+        }
+
+        fn inspect_call(name: &str) -> WorkspaceCall {
+            WorkspaceCall::Inspect {
+                project: PathBuf::from(PROJECT),
+                workspace: workspace(name, false),
+            }
+        }
+
+        fn remove_call(name: &str, force: bool) -> WorkspaceCall {
+            WorkspaceCall::Remove {
+                project: PathBuf::from(PROJECT),
+                workspace: workspace(name, false),
+                force,
+            }
+        }
+
+        fn removes(workspaces: &ScriptedWorkspaces) -> Vec<WorkspaceCall> {
+            workspaces
+                .calls()
+                .into_iter()
+                .filter(|call| matches!(call, WorkspaceCall::Remove { .. }))
+                .collect()
+        }
+
+        /// The saves so far (the poll writes the Exited status of the ended agent) all still
+        /// hold session `id`.
+        fn assert_still_recorded(rig: &Rig, id: u64) {
+            assert!(
+                rig.sink
+                    .saved()
+                    .iter()
+                    .all(|state| state.sessions.iter().any(|stored| stored.id == id))
+            );
+        }
+
+        /// `X` on the selected row, then `key`, then the tick the run loop makes after every
+        /// event.
+        fn ask(rig: &mut Rig, keys: &[char]) {
+            rig.press(KeyCode::Char('X'));
+            for key in keys {
+                rig.press(KeyCode::Char(*key));
+            }
+            if rig.app.next_poll.is_none() {
+                rig.tick(rig.timer.now());
+            }
+        }
+
+        #[test]
+        fn the_decision_follows_the_inspection() {
+            let cases = [
+                (present(0, 0), clean(1)),
+                (present(3, 0), dirty(1, 3, 0)),
+                (present(0, 2), dirty(1, 0, 2)),
+                (present(1, 1), dirty(1, 1, 1)),
+                (gone(0), clean(1)),
+                (gone(4), dirty(1, 0, 4)),
+                (
+                    unverified("fatal: not a git repository"),
+                    Mode::ConfirmDelete(DeleteDecision::Unverified {
+                        id: SessionId(1),
+                        detail: "fatal: not a git repository".to_string(),
+                    }),
+                ),
+            ];
+            for (inspection, expected) in cases {
+                let (mut rig, workspaces) = isolated(vec![inspection.clone()]);
+                rig.press(KeyCode::Char('X'));
+                assert_eq!(rig.app.mode, expected, "{inspection:?}");
+                assert_eq!(workspaces.calls(), [inspect_call("one")]);
+                // Asking changes nothing.
+                assert!(rig.host.calls().is_empty());
+                assert!(rig.signals.calls().is_empty());
+                assert!(rig.sink.saved().is_empty());
+                assert!(rig.app.notices.is_empty());
+            }
+        }
+
+        #[test]
+        fn a_session_without_a_workspace_or_with_a_removed_one_asks_the_plain_question_with_no_git()
+        {
+            let (mut rig, workspaces) = isolated(Vec::new());
+            rig.select(2);
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(2) })
+            );
+
+            rig.app.mode = Mode::Browse;
+            for session in &mut rig.app.sessions.sessions {
+                if session.id == SessionId(3) {
+                    session.workspace = Some(workspace("old", true));
+                }
+            }
+            rig.select(3);
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(3) })
+            );
+            assert!(workspaces.calls().is_empty());
+        }
+
+        #[test]
+        fn the_texts_are_the_contract_texts() {
+            assert_eq!(
+                confirm_clean_line("fix-login", false),
+                "Delete \"fix-login\"? Its workspace and branch oxherd/fix-login will be removed."
+            );
+            assert_eq!(
+                confirm_clean_line("fix-login", true),
+                "Delete \"fix-login\"? Its agent is still running and will be ended first. Its workspace and branch oxherd/fix-login will be removed."
+            );
+            let cases = [
+                (
+                    3,
+                    0,
+                    "\"fix-login\" has 3 changed files that exist nowhere else.",
+                ),
+                (
+                    0,
+                    2,
+                    "\"fix-login\" has 2 unmerged commits that exist nowhere else.",
+                ),
+                (
+                    1,
+                    1,
+                    "\"fix-login\" has 1 changed file and 1 unmerged commit that exist nowhere else.",
+                ),
+                (
+                    1,
+                    0,
+                    "\"fix-login\" has 1 changed file that exist nowhere else.",
+                ),
+                (
+                    0,
+                    1,
+                    "\"fix-login\" has 1 unmerged commit that exist nowhere else.",
+                ),
+                (
+                    6,
+                    3,
+                    "\"fix-login\" has 6 changed files and 3 unmerged commits that exist nowhere else.",
+                ),
+            ];
+            for (changed, unmerged, expected) in cases {
+                assert_eq!(dirty_line("fix-login", changed, unmerged, false), expected);
+                assert_eq!(
+                    dirty_line("fix-login", changed, unmerged, true),
+                    format!("{expected} Its agent is still running and will be ended first.")
+                );
+            }
+            assert_eq!(
+                unverified_lines(
+                    "fix-login",
+                    &workspace("fix-login", false),
+                    "fatal: bad object\nsecond line"
+                ),
+                [
+                    "Could not verify the workspace of \"fix-login\", so it will not be deleted. Its folder /work/api-oxherd/fix-login and branch oxherd/fix-login are left as they are.",
+                    "fatal: bad object",
+                    "second line",
+                ]
+            );
+        }
+
+        #[test]
+        fn the_summary_matches_the_decision() {
+            for (inspection, expected) in [
+                (present(0, 0), "y Delete  any other key Cancel"),
+                (
+                    present(1, 0),
+                    "k Keep workspace and branch  d Delete everything  any other key Cancel",
+                ),
+                (
+                    unverified("x"),
+                    "k Remove session, keep workspace  any other key Cancel",
+                ),
+            ] {
+                let (mut rig, _) = isolated(vec![inspection]);
+                rig.press(KeyCode::Char('X'));
+                assert_eq!(
+                    rig.app
+                        .bindings
+                        .summary_for(render::summary_state(&rig.app), false),
+                    expected
+                );
+            }
+        }
+
+        #[test]
+        fn only_y_confirms_a_clean_workspace() {
+            let others = [
+                (KeyCode::Char('k'), KeyModifiers::NONE),
+                (KeyCode::Char('d'), KeyModifiers::NONE),
+                (KeyCode::Char('Y'), KeyModifiers::NONE),
+                (KeyCode::Char('y'), KeyModifiers::CONTROL),
+                (KeyCode::Char('x'), KeyModifiers::NONE),
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Esc, KeyModifiers::NONE),
+            ];
+            for (code, modifiers) in others {
+                let (mut rig, workspaces) = isolated(vec![present(0, 0)]);
+                rig.press(KeyCode::Char('X'));
+                rig.press_with(code, modifiers);
+                assert_eq!(rig.app.mode, Mode::Browse, "{code:?} {modifiers:?}");
+                assert!(removes(&workspaces).is_empty());
+                assert_eq!(workspaces.calls().len(), 1);
+                assert!(rig.app.sessions.get(SessionId(1)).is_some());
+                assert!(rig.sink.saved().is_empty());
+                assert!(rig.signals.calls().is_empty());
+                assert!(rig.app.pending_delete.is_empty());
+            }
+        }
+
+        #[test]
+        fn only_k_and_d_act_on_a_dirty_workspace() {
+            let others = [
+                (KeyCode::Char('y'), KeyModifiers::NONE),
+                (KeyCode::Char('K'), KeyModifiers::NONE),
+                (KeyCode::Char('D'), KeyModifiers::NONE),
+                (KeyCode::Char('d'), KeyModifiers::CONTROL),
+                (KeyCode::Char('k'), KeyModifiers::SHIFT),
+                (KeyCode::Char('x'), KeyModifiers::NONE),
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Esc, KeyModifiers::NONE),
+            ];
+            for (code, modifiers) in others {
+                let (mut rig, workspaces) = isolated(vec![present(2, 1)]);
+                rig.press(KeyCode::Char('X'));
+                rig.press_with(code, modifiers);
+                assert_eq!(rig.app.mode, Mode::Browse, "{code:?} {modifiers:?}");
+                assert!(removes(&workspaces).is_empty());
+                assert!(rig.app.sessions.get(SessionId(1)).is_some());
+                assert!(rig.sink.saved().is_empty());
+                assert!(rig.signals.calls().is_empty());
+            }
+        }
+
+        #[test]
+        fn only_k_acts_on_an_unverified_workspace() {
+            for key in ['y', 'd', 'x'] {
+                let (mut rig, workspaces) = isolated(vec![unverified("boom")]);
+                rig.press(KeyCode::Char('X'));
+                rig.press(KeyCode::Char(key));
+                assert_eq!(rig.app.mode, Mode::Browse);
+                assert!(removes(&workspaces).is_empty());
+                assert!(rig.app.sessions.get(SessionId(1)).is_some());
+            }
+            let (mut rig, workspaces) = isolated(vec![unverified("boom")]);
+            rig.select(3);
+            ask(&mut rig, &['k']);
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+            assert_eq!(rig.sink.saved().len(), 1);
+            // The unverified workspace is not looked at again and never removed.
+            assert!(removes(&workspaces).is_empty());
+            assert_eq!(workspaces.calls().len(), 1);
+        }
+
+        #[test]
+        fn y_on_a_clean_exited_session_saves_without_it_then_removes_without_force() {
+            let (mut rig, workspaces) = isolated(vec![present(0, 0), present(0, 0)]);
+            rig.select(3);
+            ask(&mut rig, &['y']);
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert!(saved[0].sessions.iter().all(|stored| stored.id != 3));
+            assert_eq!(
+                workspaces.calls(),
+                [
+                    inspect_call("old"),
+                    inspect_call("old"),
+                    remove_call("old", false)
+                ]
+            );
+            assert!(rig.signals.calls().is_empty());
+            assert!(rig.app.pending_delete.is_empty());
+        }
+
+        #[test]
+        fn d_removes_with_force_and_k_removes_nothing() {
+            let (mut rig, workspaces) = isolated(vec![present(2, 1), present(2, 1)]);
+            rig.select(3);
+            ask(&mut rig, &['d']);
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+            assert_eq!(removes(&workspaces), [remove_call("old", true)]);
+
+            let (mut rig, workspaces) = isolated(vec![present(2, 1)]);
+            rig.select(3);
+            ask(&mut rig, &['k']);
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+            assert_eq!(rig.sink.saved().len(), 1);
+            // Keep checks nothing again and calls no removal.
+            assert_eq!(workspaces.calls(), [inspect_call("old")]);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn a_failed_write_keeps_the_record_and_removes_nothing() {
+            let (mut rig, workspaces) = rig_over(
+                MemorySink::failing(false, "No space left on device"),
+                vec![present(0, 0), present(0, 0)],
+            );
+            rig.select(3);
+            ask(&mut rig, &['y']);
+            assert!(rig.app.sessions.get(SessionId(3)).is_some());
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.notices.len(), 1);
+            assert!(rig.notice_text().starts_with("Could not delete \"old\""));
+            assert!(removes(&workspaces).is_empty());
+        }
+
+        #[test]
+        fn a_running_agent_is_ended_first_then_the_check_is_repeated_and_equal_counts_proceed() {
+            let (mut rig, workspaces) = isolated(vec![present(0, 0), present(0, 0)]);
+            ask(&mut rig, &['y']);
+            assert_eq!(rig.signals.calls(), [(101, GroupSignal::Hangup)]);
+            assert_eq!(rig.app.stopping[&SessionId(1)].then, StopThen::Delete);
+            assert!(rig.app.pending_delete.contains_key(&SessionId(1)));
+            // Nothing is checked again, written, or removed until the agent has ended.
+            assert_eq!(workspaces.calls(), [inspect_call("one")]);
+            assert!(rig.sink.saved().is_empty());
+
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(rig.app.sessions.get(SessionId(1)).is_none());
+            assert!(rig.app.pending_delete.is_empty());
+            assert_eq!(
+                workspaces.calls(),
+                [
+                    inspect_call("one"),
+                    inspect_call("one"),
+                    remove_call("one", false)
+                ]
+            );
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn more_to_lose_after_the_agent_ended_reopens_the_decision_with_nothing_removed() {
+            for (second, expected) in [
+                (present(2, 0), dirty(1, 2, 0)),
+                (present(0, 1), dirty(1, 0, 1)),
+                (gone(3), dirty(1, 0, 3)),
+            ] {
+                let (mut rig, workspaces) = isolated(vec![present(0, 0), second.clone()]);
+                ask(&mut rig, &['y']);
+                rig.host.script_liveness([listing(&[(2, 102, false)])]);
+                rig.tick(ms(1000));
+                assert_eq!(rig.app.mode, expected, "{second:?}");
+                assert!(rig.app.sessions.get(SessionId(1)).is_some());
+                assert_still_recorded(&rig, 1);
+                assert!(removes(&workspaces).is_empty());
+                assert!(rig.app.pending_delete.is_empty());
+            }
+
+            // "Delete everything" with more than the counts it was told about.
+            let (mut rig, workspaces) = isolated(vec![present(2, 1), present(2, 2)]);
+            ask(&mut rig, &['d']);
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert_eq!(rig.app.mode, dirty(1, 2, 2));
+            assert!(removes(&workspaces).is_empty());
+            assert!(rig.app.sessions.get(SessionId(1)).is_some());
+
+            // The same counts, or fewer, proceed.
+            let (mut rig, workspaces) = isolated(vec![present(2, 1), present(1, 1)]);
+            ask(&mut rig, &['d']);
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert_eq!(removes(&workspaces), [remove_call("one", true)]);
+        }
+
+        #[test]
+        fn a_check_that_fails_after_the_agent_ended_reopens_as_unverified() {
+            let (mut rig, workspaces) = isolated(vec![present(0, 0), unverified("git went away")]);
+            ask(&mut rig, &['y']);
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Unverified {
+                    id: SessionId(1),
+                    detail: "git went away".to_string()
+                })
+            );
+            assert!(removes(&workspaces).is_empty());
+            assert!(rig.app.sessions.get(SessionId(1)).is_some());
+            assert_still_recorded(&rig, 1);
+        }
+
+        #[test]
+        fn k_on_a_running_agent_ends_it_then_saves_and_leaves_the_workspace() {
+            let (mut rig, workspaces) = isolated(vec![present(1, 0)]);
+            ask(&mut rig, &['k']);
+            assert_eq!(rig.signals.calls(), [(101, GroupSignal::Hangup)]);
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert!(rig.app.sessions.get(SessionId(1)).is_none());
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert_eq!(workspaces.calls(), [inspect_call("one")]);
+        }
+
+        #[test]
+        fn an_agent_that_cannot_be_ended_keeps_the_record_and_never_touches_the_workspace() {
+            let (mut rig, workspaces) = isolated(vec![present(0, 0)]);
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            ask(&mut rig, &['y']);
+            assert!(rig.app.sessions.get(SessionId(1)).is_some());
+            assert!(rig.app.pending_delete.is_empty());
+            assert!(rig.app.stopping.is_empty());
+
+            // A kill that does not end the agent.
+            let (mut rig, workspaces2) = isolated(vec![present(0, 0)]);
+            ask(&mut rig, &['y']);
+            rig.tick(ms(5000));
+            rig.tick(ms(7000));
+            assert!(rig.app.sessions.get(SessionId(1)).is_some());
+            assert!(rig.app.pending_delete.is_empty());
+            assert_eq!(rig.notice_text(), KILL_FAILED);
+            assert!(rig.sink.saved().is_empty());
+            for workspaces in [workspaces, workspaces2] {
+                assert_eq!(workspaces.calls(), [inspect_call("one")]);
+            }
+        }
+
+        #[test]
+        fn an_unknown_host_answer_keeps_everything() {
+            let (mut rig, workspaces) = isolated(vec![present(0, 0)]);
+            rig.host
+                .script_liveness([crate::session_host::fake::unknown("timed out after 2s")]);
+            ask(&mut rig, &['y']);
+            assert!(rig.app.sessions.get(SessionId(1)).is_some());
+            assert!(rig.app.pending_delete.is_empty());
+            assert_eq!(workspaces.calls(), [inspect_call("one")]);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn quit_drops_a_pending_choice() {
+            let (mut rig, _) = isolated(vec![present(0, 0)]);
+            ask(&mut rig, &['y']);
+            assert!(!rig.app.pending_delete.is_empty());
+            rig.press(KeyCode::Char('q'));
+            assert!(rig.app.should_quit);
+            assert!(rig.app.pending_delete.is_empty());
+        }
+
+        #[test]
+        fn a_reopened_decision_never_replaces_a_form_the_user_has_open() {
+            let (mut rig, workspaces) = isolated(vec![present(0, 0), present(5, 0)]);
+            ask(&mut rig, &['y']);
+            rig.app.mode = Mode::ConfirmStop(SessionId(2));
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(2)));
+            assert!(rig.app.sessions.get(SessionId(1)).is_some());
+            assert!(removes(&workspaces).is_empty());
+        }
+
+        #[test]
+        fn a_removal_report_never_stops_the_session_leaving_the_list() {
+            let (mut rig, workspaces) = isolated(vec![present(0, 0), present(0, 0)]);
+            let workspaces = workspaces.with_remove(vec![RemovalReport {
+                remaining: vec![crate::workspace::Remaining::Folder {
+                    path: PathBuf::from("/work/api-oxherd/old"),
+                    detail: "busy".to_string(),
+                }],
+                ..RemovalReport::default()
+            }]);
+            rig.services.workspaces = Box::new(workspaces);
+            rig.select(3);
+            ask(&mut rig, &['y']);
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+        }
+
+        // ---- parts of the workspace already gone (US5) ----
+
+        /// Deletes session 3 (`old`) with `y` after a first check of `inspections`, the removal
+        /// answering `report`.
+        fn delete_old(inspections: Vec<Inspection>, report: RemovalReport) -> Rig {
+            let (mut rig, workspaces) = isolated(inspections);
+            rig.services.workspaces = Box::new(workspaces.with_remove(vec![report]));
+            rig.select(3);
+            ask(&mut rig, &['y']);
+            rig
+        }
+
+        #[test]
+        fn a_clean_delete_with_everything_present_shows_no_notice() {
+            let rig = delete_old(vec![present(0, 0), present(0, 0)], RemovalReport::default());
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn a_gone_folder_with_a_leftover_branch_says_so_with_and_without_a_registration() {
+            let with = RemovalReport {
+                folder_already_gone: true,
+                stale_registration_removed: true,
+                ..RemovalReport::default()
+            };
+            let without = RemovalReport {
+                folder_already_gone: true,
+                ..RemovalReport::default()
+            };
+            for (report, expected) in [
+                (
+                    with,
+                    "Deleted \"old\". Its workspace folder /work/api-oxherd/old was already gone; removed the stale registration and the leftover branch oxherd/old.",
+                ),
+                (
+                    without,
+                    "Deleted \"old\". Its workspace folder /work/api-oxherd/old was already gone; removed the leftover branch oxherd/old.",
+                ),
+            ] {
+                let rig = delete_old(vec![gone(0), gone(0)], report);
+                assert!(rig.app.sessions.get(SessionId(3)).is_none());
+                assert_eq!(rig.notice_text(), expected);
+                assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            }
+        }
+
+        #[test]
+        fn a_gone_folder_and_branch_says_so_with_and_without_a_registration() {
+            let with = RemovalReport {
+                folder_already_gone: true,
+                branch_already_gone: true,
+                stale_registration_removed: true,
+                ..RemovalReport::default()
+            };
+            let without = RemovalReport {
+                folder_already_gone: true,
+                branch_already_gone: true,
+                ..RemovalReport::default()
+            };
+            for (report, expected) in [
+                (
+                    with,
+                    "Deleted \"old\". Its workspace folder /work/api-oxherd/old and branch oxherd/old were already gone; removed the stale registration.",
+                ),
+                (
+                    without,
+                    "Deleted \"old\". Its workspace folder /work/api-oxherd/old and branch oxherd/old were already gone.",
+                ),
+            ] {
+                let inspection = Inspection::FolderGone {
+                    branch_tip: None,
+                    unmerged: 0,
+                    registered: false,
+                };
+                let rig = delete_old(vec![inspection.clone(), inspection], report);
+                assert!(rig.app.sessions.get(SessionId(3)).is_none());
+                assert_eq!(rig.notice_text(), expected);
+            }
+        }
+
+        #[test]
+        fn leftovers_are_listed_with_where_the_branch_is_checked_out_and_the_os_text() {
+            use crate::workspace::Remaining;
+            let report = RemovalReport {
+                remaining: vec![
+                    Remaining::Folder {
+                        path: PathBuf::from("/work/api-oxherd/old"),
+                        detail: "fatal: cannot remove a locked working tree\nlocked: by hand"
+                            .to_string(),
+                    },
+                    Remaining::Branch {
+                        name: "oxherd/old".to_string(),
+                        checked_out_at: Some(PathBuf::from("/work/elsewhere")),
+                        detail: "error: cannot delete branch".to_string(),
+                    },
+                ],
+                ..RemovalReport::default()
+            };
+            let rig = delete_old(vec![present(0, 0), present(0, 0)], report);
+            // The session leaves the list in every case.
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(
+                rig.app.notices[0].lines,
+                [
+                    "Deleted \"old\", but part of its workspace could not be removed. Still on disk: folder /work/api-oxherd/old, branch oxherd/old (checked out at /work/elsewhere). Nothing else was changed. Remove them yourself when you no longer need them.",
+                    "fatal: cannot remove a locked working tree",
+                    "locked: by hand",
+                    "error: cannot delete branch",
+                ]
+            );
+
+            let report = RemovalReport {
+                folder_already_gone: true,
+                remaining: vec![Remaining::Branch {
+                    name: "oxherd/old".to_string(),
+                    checked_out_at: None,
+                    detail: "error: not fully merged".to_string(),
+                }],
+                ..RemovalReport::default()
+            };
+            let rig = delete_old(vec![gone(0), gone(0)], report);
+            assert!(rig.app.sessions.get(SessionId(3)).is_none());
+            assert_eq!(
+                rig.notice_text(),
+                "Deleted \"old\", but part of its workspace could not be removed. Still on disk: branch oxherd/old. Nothing else was changed. Remove them yourself when you no longer need them.\nerror: not fully merged"
+            );
+        }
+
+        #[test]
+        fn an_unverified_workspace_offers_only_keep_and_keep_saves_without_removing() {
+            for detail in [
+                "fatal: not a git repository",
+                "git was not found on the search path",
+            ] {
+                let (mut rig, workspaces) = isolated(vec![unverified(detail)]);
+                rig.select(3);
+                rig.press(KeyCode::Char('X'));
+                assert_eq!(
+                    rig.app
+                        .bindings
+                        .summary_for(render::summary_state(&rig.app), false),
+                    "k Remove session, keep workspace  any other key Cancel"
+                );
+                rig.press(KeyCode::Char('k'));
+                rig.tick(rig.timer.now());
+                assert!(rig.app.sessions.get(SessionId(3)).is_none());
+                assert_eq!(rig.sink.saved().len(), 1);
+                assert!(removes(&workspaces).is_empty());
+                assert!(rig.app.notices.is_empty());
+            }
+        }
+
+        #[test]
+        fn a_gone_folder_with_commits_asks_with_only_the_commit_count() {
+            let (mut rig, workspaces) = isolated(vec![gone(2)]);
+            rig.select(3);
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(rig.app.mode, dirty(3, 0, 2));
+            assert_eq!(
+                dirty_line("old", 0, 2, false),
+                "\"old\" has 2 unmerged commits that exist nowhere else."
+            );
+            assert!(removes(&workspaces).is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+    }
+}

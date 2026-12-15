@@ -1,0 +1,13 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: undecidable
+confidence: low
+---
+> Run the sample tests
+
+● Bash(cargo test)
+
+✻ Running… (8s · esc to interrupt)
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No, and tell Claude what to do differently (esc)

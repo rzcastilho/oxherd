@@ -1,0 +1,15 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: working
+confidence: confident
+---
+> Run the sample tests
+
+● Bash(cargo test)
+  ⎿  Running…
+
+✶ Compiling…
+
+────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────
+  ? for shortcuts

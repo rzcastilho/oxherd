@@ -1,0 +1,1137 @@
+//! tmux session host probe and socket namespace.
+
+pub mod config;
+#[cfg(test)]
+pub mod fake;
+pub mod listing;
+pub mod screens;
+mod send;
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::fmt::Debug;
+use std::io;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::error::{HostUnavailableReason, probe_detail};
+use crate::process::{
+    ChildEnv, ForegroundChild, ForegroundRunner, ProcessOutput, ProcessRunner, RunError,
+};
+use crate::search_path::find_executable;
+use crate::sessions::SessionId;
+use crate::sessions::prompt::PromptText;
+
+pub use self::screens::Screens;
+
+/// The private tmux namespace: every server command oxherd runs passes `-L oxherd`.
+pub const SOCKET_NAME: &str = "oxherd";
+
+/// How long `tmux -V` may take before the host counts as not working.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The executable looked up on `PATH`.
+pub const PROGRAM: &str = "tmux";
+
+/// The name of a session inside the private host: `oxherd-<id>`, derived from the id and never
+/// from the session name (research S-02). Looked up by exact match only.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Handle(String);
+
+impl Handle {
+    /// The only constructor.
+    pub fn of(id: SessionId) -> Self {
+        Self(format!("oxherd-{}", id.0))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One pane of the host, as `list-panes -a` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneInfo {
+    pub pid: u32,
+    /// The pane's process ended but the pane is still shown.
+    pub dead: bool,
+}
+
+/// A host command that did not work: which step, and the verbatim output or OS error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostFailure {
+    /// Names the step, as in "start the agent in the session host".
+    pub what: String,
+    /// Verbatim stderr, else stdout, else the OS error or `timed out after <n>s`.
+    pub detail: String,
+}
+
+/// What asking the host which agents run found (research S-09).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Liveness {
+    /// Every pane of the namespace by session name. Names that are not handles of a record are
+    /// ignored by the callers (FR-029).
+    Listing(BTreeMap<String, PaneInfo>),
+    /// No tmux server answers: every handle is absent.
+    NoServer,
+    /// The host could not be asked; no status may change.
+    Unknown(HostFailure),
+}
+
+/// What a [`Liveness`] says about one handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentState {
+    /// The pane process runs; `pid` is also its process group.
+    Alive(u32),
+    Ended,
+    Unknown,
+}
+
+impl Liveness {
+    /// The only interpretation the UI and the stop machine use: a listing with the handle and a
+    /// live pane is `Alive`; a listing without it, a dead pane, or no server is `Ended`; a failed
+    /// query is `Unknown`.
+    pub fn state_of(&self, handle: &Handle) -> AgentState {
+        match self {
+            Self::Listing(panes) => match panes.get(handle.as_str()) {
+                Some(PaneInfo { pid, dead: false }) => AgentState::Alive(*pid),
+                Some(PaneInfo { dead: true, .. }) | None => AgentState::Ended,
+            },
+            Self::NoServer => AgentState::Ended,
+            Self::Unknown(_) => AgentState::Unknown,
+        }
+    }
+}
+
+/// Everything the host needs to start an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateRequest {
+    pub handle: Handle,
+    /// The tool executable found on `PATH` at confirm time.
+    pub program: PathBuf,
+    /// The project directory the agent starts in.
+    pub dir: PathBuf,
+    /// Columns and rows of the manager's terminal.
+    pub size: (u16, u16),
+    /// The text of the status line: `Ctrl+] Detach  <session> · <project>`.
+    pub hint: String,
+    /// Names of the environment variables the agent receives from the host's client.
+    pub env_names: Vec<OsString>,
+}
+
+/// A started agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Created {
+    /// The pane pid, greater than 1; also the process group of the agent.
+    pub pid: u32,
+}
+
+/// Whether the session host can be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionHostStatus {
+    /// `program` ran `-V` and exited 0.
+    Available { program: PathBuf },
+    /// Anything else; `detail` is the verbatim probe output or OS error, empty when there is none.
+    Unavailable {
+        reason: HostUnavailableReason,
+        detail: String,
+    },
+}
+
+/// The only way oxherd reaches tmux.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionHost<'a> {
+    runner: &'a dyn ProcessRunner,
+    timeout: Duration,
+}
+
+impl<'a> SessionHost<'a> {
+    pub fn new(runner: &'a dyn ProcessRunner, timeout: Duration) -> Self {
+        Self { runner, timeout }
+    }
+
+    /// Looks tmux up on `path` and runs `tmux -V`. No server is started.
+    pub fn probe(&self, path: Option<&OsStr>) -> SessionHostStatus {
+        let unavailable =
+            |reason, detail: String| SessionHostStatus::Unavailable { reason, detail };
+        let Some(program) = find_executable(PROGRAM, path) else {
+            return unavailable(HostUnavailableReason::NotFound, String::new());
+        };
+        let version: [&OsStr; 1] = [OsStr::new("-V")];
+        match self
+            .runner
+            .run(&program, &version, &ChildEnv::Inherit, self.timeout)
+        {
+            Ok(output) if output.status.success() => SessionHostStatus::Available { program },
+            Ok(output) => unavailable(
+                HostUnavailableReason::NonZeroExit(output.status.code()),
+                probe_detail(&output.stderr, &output.stdout),
+            ),
+            Err(RunError::Spawn(error)) => {
+                unavailable(HostUnavailableReason::SpawnFailed, error.to_string())
+            }
+            Err(RunError::TimedOut) => unavailable(HostUnavailableReason::TimedOut, String::new()),
+        }
+    }
+}
+
+/// What the manager asks of the session host (contracts/session-host.md).
+/// The tmux client of an attach, running with the terminal of this process.
+pub trait AttachClient: Debug {
+    /// `Ok(true)` once the client has exited, whatever its status; never blocks.
+    fn try_wait(&mut self) -> io::Result<bool>;
+    /// Blocks until the client exits.
+    fn wait(&mut self) -> io::Result<()>;
+}
+
+impl AttachClient for Box<dyn ForegroundChild> {
+    fn try_wait(&mut self) -> io::Result<bool> {
+        self.as_mut().try_wait()
+    }
+
+    fn wait(&mut self) -> io::Result<()> {
+        self.as_mut().wait()
+    }
+}
+
+pub trait SessionGateway: Debug {
+    /// `list-panes -a` (S-09). Never fails: failures are [`Liveness::Unknown`].
+    fn liveness(&self) -> Liveness;
+    /// The creation chain (S-04 to S-06, S-14). `Ok` carries the pane pid, greater than 1.
+    fn create(&self, request: &CreateRequest) -> Result<Created, HostFailure>;
+    /// `kill-session` of exactly this handle. A handle that is already gone counts as `Ok`.
+    fn remove(&self, handle: &Handle) -> Result<(), HostFailure>;
+    /// The configuration chain, the hint, and `attach-session`, started with inherited stdio.
+    /// Returns as soon as the client runs; the caller waits for it through the handle.
+    fn attach(&self, handle: &Handle, hint: &str) -> Result<Box<dyn AttachClient>, HostFailure>;
+    /// The visible screen of each handle, in one host call. Never fails: failures are
+    /// [`Screens::Failed`]. An empty `handles` returns `Captured(empty)` without running tmux.
+    fn screens(&self, handles: &[Handle]) -> Screens;
+    /// Types `text` into the agent of `handle` as one paste, then one Enter (contracts/
+    /// session-host.md §1). The caller has already decided that the session is live. `Ok` means
+    /// the host accepted the input, not that the agent read it.
+    fn send_text(&self, handle: &Handle, text: &PromptText) -> Result<(), HostFailure>;
+}
+
+/// What failed to start an agent.
+const CREATE_WHAT: &str = "start the agent in the session host";
+const REMOVE_WHAT: &str = "remove the session from the session host";
+const ATTACH_WHAT: &str = "attach to the session";
+
+/// Variables the host sets for its own terminals; they never travel to the agent by name.
+const HOST_OWNED_VARS: [&str; 3] = ["TERM", "TMUX", "TMUX_PANE"];
+
+/// Variables removed from the environment of every tmux child, so that the manager also works
+/// inside the user's own tmux (FR-015).
+const NESTING_VARS: [&str; 2] = ["TMUX", "TMUX_PANE"];
+
+/// The production gateway: every command is `tmux -L <socket> …` through the injected runners,
+/// with exactly the injected environment (minus [`NESTING_VARS`]). No environment value is ever
+/// placed in argv.
+#[derive(Debug)]
+pub struct TmuxGateway {
+    runner: Box<dyn ProcessRunner>,
+    foreground: Box<dyn ForegroundRunner>,
+    program: PathBuf,
+    socket: String,
+    env: Vec<(OsString, OsString)>,
+    /// How long every call but `attach` may take.
+    timeout: Duration,
+}
+
+impl TmuxGateway {
+    pub fn new(
+        runner: Box<dyn ProcessRunner>,
+        foreground: Box<dyn ForegroundRunner>,
+        program: PathBuf,
+        socket: String,
+        env: Vec<(OsString, OsString)>,
+        timeout: Duration,
+    ) -> Self {
+        let env = env
+            .into_iter()
+            .filter(|(name, _)| !NESTING_VARS.iter().any(|var| name == OsStr::new(var)))
+            .collect();
+        Self {
+            runner,
+            foreground,
+            program,
+            socket,
+            env,
+            timeout,
+        }
+    }
+
+    fn child_env(&self) -> ChildEnv {
+        ChildEnv::Exactly(self.env.clone())
+    }
+
+    /// `-L <socket>` and then `args`.
+    fn argv(&self, args: &[OsString]) -> Vec<OsString> {
+        let mut argv = vec![OsString::from("-L"), OsString::from(&self.socket)];
+        argv.extend(args.iter().cloned());
+        argv
+    }
+
+    fn run(&self, argv: &[OsString]) -> Result<ProcessOutput, RunError> {
+        let args: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
+        self.runner
+            .run(&self.program, &args, &self.child_env(), self.timeout)
+    }
+
+    /// The names in the global environment of the server, for unsetting (S-05). The values are
+    /// dropped on the spot.
+    fn global_environment_names(&self) -> Result<Vec<String>, HostFailure> {
+        let argv = self.argv(&words(&["show-environment", "-g"]));
+        match self.run(&argv) {
+            Ok(output) if output.status.success() => Ok(env_names(&output.stdout)),
+            Ok(output) if no_server(&output.stderr) => Ok(Vec::new()),
+            other => Err(failure_from(CREATE_WHAT, other, self.timeout)),
+        }
+    }
+
+    /// The arguments of the creation chain (after `-L <socket>`).
+    fn create_args(&self, request: &CreateRequest, stale: &[String]) -> Vec<OsString> {
+        let mut args = words(&["-f", "/dev/null"]);
+        for name in stale {
+            args.extend(words(&[
+                "set-environment",
+                "-g",
+                "-u",
+                name,
+                config::SEPARATOR,
+            ]));
+        }
+        args.extend(config::HOST_CONFIG.iter().map(OsString::from));
+        args.extend(words(&[
+            config::SEPARATOR,
+            "set-option",
+            "-g",
+            "update-environment",
+        ]));
+        args.push(update_environment(&request.env_names));
+        args.extend(words(&[
+            config::SEPARATOR,
+            "new-session",
+            "-d",
+            "-s",
+            request.handle.as_str(),
+            "-c",
+        ]));
+        args.push(escape_os(request.dir.as_os_str()));
+        args.extend(words(&[
+            "-x",
+            &request.size.0.to_string(),
+            "-y",
+            &request.size.1.to_string(),
+        ]));
+        args.extend(words(&[
+            "-P",
+            "-F",
+            "#{pane_pid}",
+            "--",
+            "/bin/sh",
+            "-c",
+            "exec \"$0\"",
+        ]));
+        args.push(escape_os(request.program.as_os_str()));
+        args.push(OsString::from(config::SEPARATOR));
+        args.extend(hint_command(&request.handle, &request.hint));
+        args
+    }
+}
+
+impl SessionGateway for TmuxGateway {
+    fn liveness(&self) -> Liveness {
+        let mut args = words(&["list-panes", "-a", "-F"]);
+        args.push(OsString::from(listing::LIST_FORMAT));
+        listing::interpret(self.run(&self.argv(&args)), self.timeout)
+    }
+
+    fn screens(&self, handles: &[Handle]) -> Screens {
+        self.capture_screens(handles)
+    }
+
+    fn send_text(&self, handle: &Handle, text: &PromptText) -> Result<(), HostFailure> {
+        self.send_prompt(handle, text)
+    }
+
+    fn create(&self, request: &CreateRequest) -> Result<Created, HostFailure> {
+        let stale = self.global_environment_names()?;
+        let argv = self.argv(&self.create_args(request, &stale));
+        let output = match self.run(&argv) {
+            Ok(output) if output.status.success() => output,
+            other => return Err(failure_from(CREATE_WHAT, other, self.timeout)),
+        };
+        let pid = output
+            .stdout
+            .lines()
+            .next()
+            .and_then(|line| line.trim().parse::<u32>().ok())
+            .filter(|pid| *pid > 1);
+        match pid {
+            Some(pid) => Ok(Created { pid }),
+            None => {
+                // The host accepted the command but there is no agent to signal: do not leave
+                // its session behind. A failure of this clean-up is not worth a second message.
+                let _ = self.remove(&request.handle);
+                Err(HostFailure {
+                    what: CREATE_WHAT.to_string(),
+                    detail: if output.stdout.is_empty() {
+                        "the session host did not report the agent's process id".to_string()
+                    } else {
+                        output.stdout
+                    },
+                })
+            }
+        }
+    }
+
+    fn remove(&self, handle: &Handle) -> Result<(), HostFailure> {
+        let args = vec![
+            OsString::from("kill-session"),
+            OsString::from("-t"),
+            OsString::from(format!("={}", handle.as_str())),
+        ];
+        match self.run(&self.argv(&args)) {
+            Ok(output)
+                if output.status.success()
+                    || output.stderr.contains("can't find session")
+                    || no_server(&output.stderr) =>
+            {
+                Ok(())
+            }
+            other => Err(failure_from(REMOVE_WHAT, other, self.timeout)),
+        }
+    }
+
+    fn attach(&self, handle: &Handle, hint: &str) -> Result<Box<dyn AttachClient>, HostFailure> {
+        let mut args = words(&["-f", "/dev/null"]);
+        args.extend(config::HOST_CONFIG.iter().map(OsString::from));
+        args.push(OsString::from(config::SEPARATOR));
+        args.extend(hint_command(handle, hint));
+        args.extend(words(&[
+            config::SEPARATOR,
+            "attach-session",
+            "-t",
+            &format!("={}", handle.as_str()),
+        ]));
+        let argv = self.argv(&args);
+        let args: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
+        self.foreground
+            .spawn_foreground(&self.program, &args, &self.child_env())
+            .map(|child| Box::new(child) as Box<dyn AttachClient>)
+            .map_err(|error| HostFailure {
+                what: ATTACH_WHAT.to_string(),
+                detail: error.to_string(),
+            })
+    }
+}
+
+fn words(words: &[&str]) -> Vec<OsString> {
+    words.iter().map(OsString::from).collect()
+}
+
+/// `set-option -t =<handle>: @oxherd_hint <hint>`: the hint is the status-line text of one
+/// session; `=<handle>:` is the exact-match form for option commands (S-07).
+fn hint_command(handle: &Handle, hint: &str) -> Vec<OsString> {
+    vec![
+        OsString::from("set-option"),
+        OsString::from("-t"),
+        OsString::from(format!("={}:", handle.as_str())),
+        OsString::from("@oxherd_hint"),
+        OsString::from(config::escape_hint(hint)),
+    ]
+}
+
+/// The value of `update-environment`: the names the agent receives, sorted, space-joined. The
+/// names the host owns are left out, and so is anything that cannot be a name in a list.
+fn update_environment(names: &[OsString]) -> OsString {
+    let mut kept: Vec<&[u8]> = names
+        .iter()
+        .map(|name| name.as_bytes())
+        .filter(|name| {
+            !name.is_empty()
+                && !name
+                    .iter()
+                    .any(|byte| byte.is_ascii_whitespace() || *byte == b'=')
+                && !HOST_OWNED_VARS.iter().any(|var| var.as_bytes() == *name)
+        })
+        .collect();
+    kept.sort_unstable();
+    kept.dedup();
+    OsString::from_vec(kept.join(&b' '))
+}
+
+/// [`config::escape_arg`] for a path.
+fn escape_os(value: &OsStr) -> OsString {
+    match value.as_bytes().strip_suffix(b";") {
+        Some(head) => {
+            let mut bytes = head.to_vec();
+            bytes.extend_from_slice(b"\\;");
+            OsString::from_vec(bytes)
+        }
+        None => value.to_os_string(),
+    }
+}
+
+/// The names `show-environment -g` lists: `NAME=value`, or `-NAME` for a removed variable. Only
+/// names that are plain identifiers are kept, so each can be passed on as one argument.
+fn env_names(stdout: &str) -> Vec<String> {
+    let mut names: Vec<String> = stdout
+        .lines()
+        .filter_map(|line| {
+            let name = line.strip_prefix('-').unwrap_or(line);
+            let name = name.split_once('=').map_or(name, |(name, _)| name);
+            is_identifier(name).then(|| name.to_string())
+        })
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// tmux 3.3a says one of these when no server runs (S-09).
+fn no_server(stderr: &str) -> bool {
+    stderr.starts_with("no server running on ") || stderr.starts_with("error connecting to ")
+}
+
+/// The failure of a host command that did not succeed: stderr verbatim, else stdout, else the
+/// exit status, the OS error, or `timed out after <n>s`.
+fn failure_from(
+    what: &str,
+    result: Result<ProcessOutput, RunError>,
+    timeout: Duration,
+) -> HostFailure {
+    let detail = match result {
+        Ok(output) => {
+            let detail = probe_detail(&output.stderr, &output.stdout);
+            if detail.is_empty() {
+                output.status.to_string()
+            } else {
+                detail
+            }
+        }
+        Err(RunError::Spawn(error)) => error.to_string(),
+        Err(RunError::TimedOut) => format!("timed out after {}s", timeout.as_secs()),
+    };
+    HostFailure {
+        what: what.to_string(),
+        detail,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::{ScriptedRunner, signal_status};
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A directory holding an executable `tmux`, and its `PATH` value.
+    fn with_tmux() -> (tempfile::TempDir, OsString) {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmux = tmp.path().join(PROGRAM);
+        fs::write(&tmux, "").unwrap();
+        fs::set_permissions(&tmux, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = tmp.path().as_os_str().to_owned();
+        (tmp, path)
+    }
+
+    fn probe(runner: &ScriptedRunner, path: &OsStr) -> SessionHostStatus {
+        SessionHost::new(runner, PROBE_TIMEOUT).probe(Some(path))
+    }
+
+    fn unavailable(reason: HostUnavailableReason, detail: &str) -> SessionHostStatus {
+        SessionHostStatus::Unavailable {
+            reason,
+            detail: detail.to_string(),
+        }
+    }
+
+    #[test]
+    fn tmux_not_on_path_is_not_found_and_never_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = ScriptedRunner::exits(0, "tmux 3.4\n", "");
+        let status = probe(&runner, tmp.path().as_os_str());
+        assert_eq!(status, unavailable(HostUnavailableReason::NotFound, ""));
+        assert!(runner.calls().is_empty());
+    }
+
+    #[test]
+    fn a_spawn_error_carries_the_os_error() {
+        let (_tmp, path) = with_tmux();
+        let runner = ScriptedRunner::new(|| Err(RunError::Spawn(io::Error::from_raw_os_error(2))));
+        let status = probe(&runner, &path);
+        let os_error = io::Error::from_raw_os_error(2).to_string();
+        assert_eq!(
+            status,
+            unavailable(HostUnavailableReason::SpawnFailed, &os_error)
+        );
+    }
+
+    #[test]
+    fn exit_zero_is_available_and_runs_only_the_version_flag() {
+        let (tmp, path) = with_tmux();
+        let runner = ScriptedRunner::exits(0, "tmux 3.4\n", "");
+        let status = probe(&runner, &path);
+        let program = tmp.path().join(PROGRAM);
+        assert_eq!(
+            status,
+            SessionHostStatus::Available {
+                program: program.clone()
+            }
+        );
+        assert_eq!(runner.calls(), [(program, vec![OsString::from("-V")])]);
+    }
+
+    #[test]
+    fn a_failed_probe_shows_stderr_verbatim() {
+        let (_tmp, path) = with_tmux();
+        let runner = ScriptedRunner::exits(1, "ignored\n", "broken install\nsecond line\n");
+        assert_eq!(
+            probe(&runner, &path),
+            unavailable(
+                HostUnavailableReason::NonZeroExit(Some(1)),
+                "broken install\nsecond line\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_failed_probe_without_stderr_falls_back_to_stdout() {
+        let (_tmp, path) = with_tmux();
+        let runner = ScriptedRunner::exits(2, "only stdout\n", "");
+        assert_eq!(
+            probe(&runner, &path),
+            unavailable(HostUnavailableReason::NonZeroExit(Some(2)), "only stdout\n")
+        );
+    }
+
+    #[test]
+    fn a_failed_probe_without_output_has_no_detail() {
+        let (_tmp, path) = with_tmux();
+        let runner = ScriptedRunner::exits(1, "", "");
+        assert_eq!(
+            probe(&runner, &path),
+            unavailable(HostUnavailableReason::NonZeroExit(Some(1)), "")
+        );
+    }
+
+    #[test]
+    fn a_signal_exit_has_no_code() {
+        let (_tmp, path) = with_tmux();
+        let runner = ScriptedRunner::new(|| {
+            Ok(crate::process::ProcessOutput {
+                status: signal_status(9),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+        assert_eq!(
+            probe(&runner, &path),
+            unavailable(HostUnavailableReason::NonZeroExit(None), "")
+        );
+    }
+
+    #[test]
+    fn a_timeout_has_no_detail() {
+        let (_tmp, path) = with_tmux();
+        let runner = ScriptedRunner::new(|| Err(RunError::TimedOut));
+        assert_eq!(
+            probe(&runner, &path),
+            unavailable(HostUnavailableReason::TimedOut, "")
+        );
+    }
+
+    // ---- gateway ----
+
+    use crate::process::ScriptedForeground;
+    use std::rc::Rc;
+
+    const SOCKET: &str = "oxherd-t-1";
+
+    fn os(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    fn pair(name: &str, value: &str) -> (OsString, OsString) {
+        (OsString::from(name), OsString::from(value))
+    }
+
+    fn agent_env() -> Vec<(OsString, OsString)> {
+        vec![
+            pair("PATH", "/bin:/usr/bin"),
+            pair("TERM", "xterm-256color"),
+            pair("TMUX", "/tmp/tmux-1000/default,1,0"),
+            pair("TMUX_PANE", "%3"),
+            pair("SENTINEL", "s3cr3t-value"),
+        ]
+    }
+
+    /// The environment every tmux child gets: the injected one without the nesting variables.
+    fn child_env() -> ChildEnv {
+        ChildEnv::Exactly(vec![
+            pair("PATH", "/bin:/usr/bin"),
+            pair("TERM", "xterm-256color"),
+            pair("SENTINEL", "s3cr3t-value"),
+        ])
+    }
+
+    struct Rig {
+        gateway: TmuxGateway,
+        runner: Rc<ScriptedRunner>,
+        foreground: ScriptedForeground,
+    }
+
+    fn rig_from(runner: ScriptedRunner, foreground: ScriptedForeground) -> Rig {
+        let runner = Rc::new(runner);
+        let gateway = TmuxGateway::new(
+            Box::new(Rc::clone(&runner)),
+            Box::new(foreground.clone()),
+            PathBuf::from("/usr/bin/tmux"),
+            SOCKET.to_string(),
+            agent_env(),
+            Duration::from_secs(2),
+        );
+        Rig {
+            gateway,
+            runner,
+            foreground,
+        }
+    }
+
+    fn rig_with(answers: &[(i32, &str, &str)]) -> Rig {
+        rig_from(
+            ScriptedRunner::sequence(answers),
+            ScriptedForeground::exits(0),
+        )
+    }
+
+    fn request(id: u64) -> CreateRequest {
+        CreateRequest {
+            handle: Handle::of(SessionId(id)),
+            program: PathBuf::from("/opt/bin/claude"),
+            dir: PathBuf::from("/home/dev/code/api"),
+            size: (120, 40),
+            hint: "Ctrl+] Detach  fix-login · api".to_string(),
+            env_names: ["TMUX_PANE", "SENTINEL", "TERM", "PATH", "TMUX", "HOME"]
+                .iter()
+                .map(OsString::from)
+                .collect(),
+        }
+    }
+
+    /// The program and arguments of the `n`-th call.
+    fn call(rig: &Rig, n: usize) -> (PathBuf, Vec<OsString>) {
+        rig.runner.calls()[n].clone()
+    }
+
+    fn chain_with(prefix: &[&str], suffix: &[&str]) -> Vec<OsString> {
+        let mut args = os(prefix);
+        args.extend(config::HOST_CONFIG.iter().map(OsString::from));
+        args.extend(os(suffix));
+        args
+    }
+
+    #[test]
+    fn the_list_command_is_exact_and_runs_with_the_injected_environment() {
+        let rig = rig_with(&[(0, "oxherd-1\t4242\t0\n", "")]);
+
+        let liveness = rig.gateway.liveness();
+
+        assert_eq!(
+            call(&rig, 0),
+            (
+                PathBuf::from("/usr/bin/tmux"),
+                os(&[
+                    "-L",
+                    SOCKET,
+                    "list-panes",
+                    "-a",
+                    "-F",
+                    "#{session_name}\t#{pane_pid}\t#{pane_dead}"
+                ])
+            )
+        );
+        assert_eq!(rig.runner.envs(), [child_env()]);
+        assert_eq!(
+            liveness.state_of(&Handle::of(SessionId(1))),
+            AgentState::Alive(4242)
+        );
+    }
+
+    #[test]
+    fn the_nesting_variables_never_reach_a_tmux_child() {
+        let rig = rig_with(&[(0, "", "")]);
+        rig.gateway.liveness();
+        let ChildEnv::Exactly(vars) = &rig.runner.envs()[0] else {
+            panic!("expected an exact environment");
+        };
+        assert!(
+            vars.iter()
+                .all(|(name, _)| name != "TMUX" && name != "TMUX_PANE")
+        );
+        assert_eq!(vars.len(), 3);
+    }
+
+    #[test]
+    fn create_first_reads_the_global_environment_names() {
+        let rig = rig_from(
+            ScriptedRunner::sequence(&[
+                (1, "", "no server running on /tmp/x\n"),
+                (0, "4242\n", ""),
+            ]),
+            ScriptedForeground::exits(0),
+        );
+
+        rig.gateway.create(&request(1)).unwrap();
+
+        assert_eq!(
+            call(&rig, 0),
+            (
+                PathBuf::from("/usr/bin/tmux"),
+                os(&["-L", SOCKET, "show-environment", "-g"])
+            )
+        );
+        assert_eq!(rig.runner.envs(), [child_env(), child_env()]);
+    }
+
+    #[test]
+    fn the_creation_chain_is_exact() {
+        let global = "PATH=/bin\nOLDVAR=stale\n-REMOVED\nBASH_FUNC_x%%=() { :; }\nTERM=xterm\n";
+        let rig = rig_with(&[(0, global, ""), (0, "4242\n", "")]);
+
+        let created = rig.gateway.create(&request(7)).unwrap();
+
+        assert_eq!(created, Created { pid: 4242 });
+        let mut expected = os(&["-L", SOCKET, "-f", "/dev/null"]);
+        for name in ["OLDVAR", "PATH", "REMOVED", "TERM"] {
+            expected.extend(os(&["set-environment", "-g", "-u", name, ";"]));
+        }
+        expected.extend(chain_with(
+            &[],
+            &[
+                ";",
+                "set-option",
+                "-g",
+                "update-environment",
+                "HOME PATH SENTINEL",
+                ";",
+                "new-session",
+                "-d",
+                "-s",
+                "oxherd-7",
+                "-c",
+                "/home/dev/code/api",
+                "-x",
+                "120",
+                "-y",
+                "40",
+                "-P",
+                "-F",
+                "#{pane_pid}",
+                "--",
+                "/bin/sh",
+                "-c",
+                "exec \"$0\"",
+                "/opt/bin/claude",
+                ";",
+                "set-option",
+                "-t",
+                "=oxherd-7:",
+                "@oxherd_hint",
+                "Ctrl+] Detach  fix-login · api",
+            ],
+        ));
+        assert_eq!(call(&rig, 1), (PathBuf::from("/usr/bin/tmux"), expected));
+    }
+
+    #[test]
+    fn an_empty_global_environment_unsets_nothing() {
+        let rig = rig_with(&[(0, "", ""), (0, "4242\n", "")]);
+        rig.gateway.create(&request(1)).unwrap();
+        let args = call(&rig, 1).1;
+        assert_eq!(args[..4], os(&["-L", SOCKET, "-f", "/dev/null"]));
+        assert_eq!(args[4], OsString::from("set-option"));
+    }
+
+    #[test]
+    fn no_environment_value_appears_in_any_argument() {
+        let rig = rig_with(&[
+            (0, "SENTINEL=s3cr3t-value\nPATH=/bin\n", ""),
+            (0, "4242\n", ""),
+        ]);
+        rig.gateway.create(&request(1)).unwrap();
+        rig.gateway.remove(&Handle::of(SessionId(1))).unwrap();
+        rig.gateway.liveness();
+        rig.gateway
+            .attach(&Handle::of(SessionId(1)), "hint")
+            .unwrap();
+        let everything: Vec<OsString> = rig
+            .runner
+            .calls()
+            .into_iter()
+            .chain(
+                rig.foreground
+                    .calls()
+                    .into_iter()
+                    .map(|(program, args, _)| (program, args)),
+            )
+            .flat_map(|(_, args)| args)
+            .collect();
+        for arg in &everything {
+            let text = arg.to_string_lossy();
+            assert!(!text.contains("s3cr3t-value"), "{text}");
+            assert!(!text.contains("/bin:/usr/bin"), "{text}");
+            assert!(!text.contains("xterm-256color"), "{text}");
+        }
+        // The names, on the other hand, are there.
+        assert!(everything.contains(&OsString::from("HOME PATH SENTINEL")));
+    }
+
+    #[test]
+    fn a_trailing_semicolon_in_the_directory_the_tool_or_the_hint_is_escaped() {
+        let rig = rig_with(&[(0, "", ""), (0, "4242\n", "")]);
+        let mut request = request(1);
+        request.dir = PathBuf::from("/home/dev/odd;");
+        request.program = PathBuf::from("/opt/bin/claude;");
+        request.hint = "Ctrl+] Detach  s · pro#j;".to_string();
+        rig.gateway.create(&request).unwrap();
+        let args = call(&rig, 1).1;
+        assert!(args.contains(&OsString::from("/home/dev/odd\\;")));
+        assert!(args.contains(&OsString::from("/opt/bin/claude\\;")));
+        assert_eq!(
+            args.last(),
+            Some(&OsString::from("Ctrl+] Detach  s · pro##j\\;"))
+        );
+    }
+
+    #[test]
+    fn session_1_and_session_10_are_addressed_exactly() {
+        let rig = rig_with(&[(0, "", ""), (0, "4242\n", "")]);
+        rig.gateway.create(&request(1)).unwrap();
+        rig.gateway.remove(&Handle::of(SessionId(1))).unwrap();
+        rig.gateway.attach(&Handle::of(SessionId(1)), "h").unwrap();
+
+        let create = call(&rig, 1).1;
+        assert!(create.contains(&OsString::from("oxherd-1")));
+        assert!(create.contains(&OsString::from("=oxherd-1:")));
+        assert!(
+            !create
+                .iter()
+                .any(|arg| arg == "oxherd-10" || arg == "=oxherd-10")
+        );
+        assert_eq!(
+            call(&rig, 2).1,
+            os(&["-L", SOCKET, "kill-session", "-t", "=oxherd-1"])
+        );
+        let attach = &rig.foreground.calls()[0].1;
+        assert_eq!(attach.last(), Some(&OsString::from("=oxherd-1")));
+        assert!(attach.contains(&OsString::from("=oxherd-1:")));
+
+        rig.gateway.remove(&Handle::of(SessionId(10))).unwrap();
+        assert_eq!(
+            call(&rig, 3).1,
+            os(&["-L", SOCKET, "kill-session", "-t", "=oxherd-10"])
+        );
+    }
+
+    fn create_failure(answers: &[(i32, &str, &str)]) -> (HostFailure, Rig) {
+        let rig = rig_with(answers);
+        let failure = rig.gateway.create(&request(5)).unwrap_err();
+        (failure, rig)
+    }
+
+    #[test]
+    fn a_created_session_answers_with_the_first_line_pid() {
+        let rig = rig_with(&[(0, "", ""), (0, "4242\nextra\n", "")]);
+        assert_eq!(
+            rig.gateway.create(&request(1)).unwrap(),
+            Created { pid: 4242 }
+        );
+        assert_eq!(rig.runner.calls().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_create_shows_stderr_verbatim_and_removes_nothing() {
+        let (failure, rig) =
+            create_failure(&[(0, "", ""), (1, "out\n", "duplicate session: oxherd-5\n")]);
+        assert_eq!(failure.what, "start the agent in the session host");
+        assert_eq!(failure.detail, "duplicate session: oxherd-5\n");
+        assert_eq!(rig.runner.calls().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_create_without_stderr_falls_back_to_stdout() {
+        let (failure, _) = create_failure(&[(0, "", ""), (1, "only stdout\n", "")]);
+        assert_eq!(failure.detail, "only stdout\n");
+    }
+
+    #[test]
+    fn a_missing_or_unusable_pid_removes_the_handle_and_fails() {
+        for stdout in ["", "\n", "abc\n", "0\n", "1\n", "-4\n"] {
+            let (failure, rig) = create_failure(&[(0, "", ""), (0, stdout, ""), (0, "", "")]);
+            assert_eq!(
+                failure.what, "start the agent in the session host",
+                "{stdout:?}"
+            );
+            assert!(!failure.detail.is_empty(), "{stdout:?}");
+            assert_eq!(rig.runner.calls().len(), 3, "{stdout:?}");
+            assert_eq!(
+                call(&rig, 2).1,
+                os(&["-L", SOCKET, "kill-session", "-t", "=oxherd-5"]),
+                "{stdout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_timeout_or_spawn_error_while_creating_is_a_host_failure() {
+        let rig = rig_from(
+            ScriptedRunner::new(|| Err(RunError::TimedOut)),
+            ScriptedForeground::exits(0),
+        );
+        let failure = rig.gateway.create(&request(1)).unwrap_err();
+        assert_eq!(failure.what, "start the agent in the session host");
+        assert_eq!(failure.detail, "timed out after 2s");
+        // The environment query failed, so no chain ran.
+        assert_eq!(rig.runner.calls().len(), 1);
+
+        let rig = rig_from(
+            ScriptedRunner::new(|| Err(RunError::Spawn(io::Error::from_raw_os_error(2)))),
+            ScriptedForeground::exits(0),
+        );
+        let failure = rig.gateway.create(&request(1)).unwrap_err();
+        assert_eq!(failure.detail, io::Error::from_raw_os_error(2).to_string());
+    }
+
+    #[test]
+    fn a_failed_environment_query_stops_before_the_chain() {
+        let (failure, rig) = create_failure(&[(1, "", "protocol version mismatch\n")]);
+        assert_eq!(failure.detail, "protocol version mismatch\n");
+        assert_eq!(rig.runner.calls().len(), 1);
+    }
+
+    #[test]
+    fn remove_answers() {
+        let handle = Handle::of(SessionId(3));
+        for (code, stderr, ok) in [
+            (0, "", true),
+            (1, "can't find session: =oxherd-3\n", true),
+            (1, "no server running on /tmp/x\n", true),
+            (
+                1,
+                "error connecting to /tmp/x (No such file or directory)\n",
+                true,
+            ),
+            (1, "server exited unexpectedly\n", false),
+        ] {
+            let rig = rig_with(&[(code, "", stderr)]);
+            let result = rig.gateway.remove(&handle);
+            assert_eq!(result.is_ok(), ok, "{stderr:?}");
+            if let Err(failure) = result {
+                assert_eq!(failure.what, "remove the session from the session host");
+                assert_eq!(failure.detail, stderr);
+            }
+        }
+        let rig = rig_from(
+            ScriptedRunner::new(|| Err(RunError::TimedOut)),
+            ScriptedForeground::exits(0),
+        );
+        assert_eq!(
+            rig.gateway.remove(&handle).unwrap_err().detail,
+            "timed out after 2s"
+        );
+    }
+
+    #[test]
+    fn attach_spawns_the_same_argv() {
+        let rig = rig_with(&[(0, "", "")]);
+
+        let mut client = rig
+            .gateway
+            .attach(&Handle::of(SessionId(7)), "Ctrl+] Detach  fix-login · api")
+            .unwrap();
+        // The client is returned as it runs; the scripted one has already exited.
+        assert!(client.try_wait().unwrap());
+        client.wait().unwrap();
+
+        let expected = chain_with(
+            &["-L", SOCKET, "-f", "/dev/null"],
+            &[
+                ";",
+                "set-option",
+                "-t",
+                "=oxherd-7:",
+                "@oxherd_hint",
+                "Ctrl+] Detach  fix-login · api",
+                ";",
+                "attach-session",
+                "-t",
+                "=oxherd-7",
+            ],
+        );
+        assert_eq!(
+            rig.foreground.calls(),
+            [(PathBuf::from("/usr/bin/tmux"), expected, child_env())]
+        );
+        // The foreground runner is the only one used.
+        assert!(rig.runner.calls().is_empty());
+    }
+
+    #[test]
+    fn a_client_that_exits_with_any_status_is_ok() {
+        for code in [0, 1, 255] {
+            let rig = rig_from(
+                ScriptedRunner::exits(0, "", ""),
+                ScriptedForeground::exits(code),
+            );
+            assert!(rig.gateway.attach(&Handle::of(SessionId(1)), "h").is_ok());
+        }
+    }
+
+    #[test]
+    fn an_attach_that_cannot_start_is_a_host_failure() {
+        let rig = rig_from(
+            ScriptedRunner::exits(0, "", ""),
+            ScriptedForeground::new(|| Err(io::Error::from_raw_os_error(2))),
+        );
+        let failure = rig
+            .gateway
+            .attach(&Handle::of(SessionId(1)), "h")
+            .unwrap_err();
+        assert_eq!(failure.what, "attach to the session");
+        assert_eq!(failure.detail, io::Error::from_raw_os_error(2).to_string());
+    }
+
+    #[test]
+    fn environment_names_come_from_names_only() {
+        assert_eq!(
+            env_names("A=1\n-B\nC=x=y\n=bad\n9X=1\nD E=1\nA=2\n"),
+            ["A", "B", "C"]
+        );
+        assert!(env_names("").is_empty());
+    }
+
+    #[test]
+    fn update_environment_is_sorted_without_the_host_owned_names() {
+        let names: Vec<OsString> = ["Z", "TERM", "A", "TMUX", "TMUX_PANE", "A", "B C", "D=E", ""]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(update_environment(&names), OsString::from("A Z"));
+        assert_eq!(update_environment(&[]), OsString::new());
+    }
+}
