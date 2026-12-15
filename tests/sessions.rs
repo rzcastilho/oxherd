@@ -261,7 +261,8 @@ fn form_opens_with_tool_proposed_name_and_disabled_switch() {
 
     rig.press_char('n');
 
-    let rows = rig.screen(110, 10);
+    // Wide enough for the reason row with the long temp path of macOS (`/private/var/folders/…`).
+    let rows = rig.screen(200, 10);
     let form: Vec<&str> = rows.iter().map(|row| row.trim_end()).collect();
     assert!(form.contains(&"New session in \"api\""), "{form:?}");
     assert!(form.contains(&"  Tool: Claude Code"), "{form:?}");
@@ -578,7 +579,11 @@ fn private_host_has_only_the_detach_binding() {
     rig.create_default();
 
     let keys = rig.guard.tmux(&["list-keys"]);
-    let bindings: Vec<&str> = keys.lines().map(str::trim).collect();
+    // Whitespace is normalized: tmux 3.8 pads the columns of `list-keys` where 3.4 does not.
+    let bindings: Vec<String> = keys
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
     assert_eq!(bindings, ["bind-key -T root C-] detach-client"], "{keys}");
     assert_eq!(
         rig.guard.tmux(&["show-options", "-gv", "prefix"]).trim(),
