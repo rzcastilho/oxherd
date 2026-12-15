@@ -1888,7 +1888,11 @@ impl IsolatedRig {
         // needs another fake agent overwrites this one.
         agents.fake_agent_sleep();
         let guard = HostGuard::new();
-        let parent = tempfile::tempdir().unwrap();
+        // In the canonical `/tmp`: oxherd shows canonical paths, and on macOS the default temp
+        // folder is both a symlink (`/var` to `/private/var`) and long enough to cut screen rows.
+        let parent = tempfile::Builder::new()
+            .tempdir_in(canonical(Path::new("/tmp")))
+            .unwrap();
         let project = match kind {
             ProjectKind::Repository => canonical(&git_repo(&parent, "api", 1)),
             ProjectKind::NoCommits => canonical(&git_repo(&parent, "api", 0)),
