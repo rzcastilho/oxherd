@@ -16,10 +16,11 @@ use ratatui::crossterm::event::Event;
 use crate::projects::ProjectId;
 use crate::projects::path::PathContext;
 use crate::projects::probe::fake::ScriptedProbe;
-use crate::session_host::fake::ScriptedHost;
+use crate::session_host::fake::{ScriptedHost, listing_named};
 use crate::session_host::{Handle, HostFailure};
 use crate::sessions::prompt::PromptText;
 use crate::sessions::stop::SessionTiming;
+use crate::sessions::unassigned::UnassignedList;
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::store::{SaveError, SavedState, StateLocation, StateSink};
 
@@ -249,6 +250,29 @@ pub(crate) fn put_screen(host: &ScriptedHost, id: u64, first_row: &str) {
     host.set_screen(&Handle::of(SessionId(id)), &[first_row]);
 }
 
+/// Makes every later `liveness` call of `host` answer a listing of `(host name, pid, dead,
+/// activity)` panes, whatever the names are.
+pub(crate) fn script_named_listing(host: &ScriptedHost, panes: &[(&str, u32, bool, Option<u64>)]) {
+    host.script_liveness([listing_named(panes)]);
+}
+
+/// The Unassigned list of `(host name, pid, exited)` rows, found at [`NOW_SECONDS`]: an exited row
+/// became Exited at that time too. Assign it to `app.unassigned`.
+pub(crate) fn unassigned_rows(rows: &[(&str, u32, bool)]) -> UnassignedList {
+    let running: Vec<_> = rows
+        .iter()
+        .map(|&(name, pid, _)| (name, pid, false, None))
+        .collect();
+    rows.iter().filter(|(_, _, exited)| *exited).fold(
+        UnassignedList::default().observed(
+            &listing_named(&running),
+            &SessionList::default(),
+            NOW_SECONDS,
+        ),
+        |list, &(name, _, _)| list.with_exited(&Handle::listed(name), NOW_SECONDS),
+    )
+}
+
 /// The prompt of a test: `text` held as a [`PromptText`].
 pub(crate) fn prompt(text: &str) -> PromptText {
     PromptText::parse(text).unwrap_or_else(|error| panic!("test prompt {text:?}: {error}"))
@@ -289,9 +313,9 @@ pub(crate) fn sessions(rows: &[(u64, u64, &str, SessionStatus)]) -> SessionList 
 /// The index in `app.projects` of the selected header; `None` when nothing or a session is
 /// selected.
 pub(crate) fn selected_index(app: &App) -> Option<usize> {
-    match app.selected? {
+    match app.selected.clone()? {
         Selected::Project(id) => app.projects.index_of(id),
-        Selected::Session(_) => None,
+        Selected::Session(_) | Selected::Unassigned(_) => None,
     }
 }
 
@@ -410,6 +434,7 @@ pub(crate) fn services_with_bell() -> (Services, RecordingBell) {
 mod tests {
     use super::*;
     use crate::session_counts::{SessionCounts, StatusCounts};
+    use crate::session_host::SessionGateway;
 
     #[test]
     fn services_with_bell_hands_back_a_clone_that_counts_the_rings() {
@@ -417,6 +442,34 @@ mod tests {
         assert_eq!(bell.rings(), 0);
         services.bell.ring();
         assert_eq!(bell.rings(), 1);
+    }
+
+    #[test]
+    fn unassigned_rows_are_sorted_and_exited_ones_are_marked() {
+        let list = unassigned_rows(&[("b-10", 3, false), ("b-2", 4, true), ("a", 5, false)]);
+        let rows: Vec<_> = list
+            .rows()
+            .iter()
+            .map(|row| (row.handle.as_str(), row.pid, row.status, row.since))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("a", 5, SessionStatus::Working, NOW_SECONDS),
+                ("b-2", 4, SessionStatus::Exited, NOW_SECONDS),
+                ("b-10", 3, SessionStatus::Working, NOW_SECONDS),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_named_listing_is_what_the_host_answers() {
+        let host = ScriptedHost::new();
+        script_named_listing(&host, &[("scratch", 7, false, Some(9))]);
+        assert_eq!(
+            host.liveness(),
+            listing_named(&[("scratch", 7, false, Some(9))])
+        );
     }
 
     #[test]

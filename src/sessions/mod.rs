@@ -3,6 +3,7 @@
 pub mod name;
 pub mod prompt;
 pub mod stop;
+pub mod unassigned;
 
 use crate::adapters::AgentTool;
 use crate::adapters::claude_code::ClaudeCode;
@@ -544,7 +545,11 @@ mod tests {
     fn pane(id: u64, dead: bool) -> (String, PaneInfo) {
         (
             Handle::of(SessionId(id)).as_str().to_string(),
-            PaneInfo { pid: 7, dead },
+            PaneInfo {
+                pid: 7,
+                dead,
+                activity: None,
+            },
         )
     }
 

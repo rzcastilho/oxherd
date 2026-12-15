@@ -40,9 +40,15 @@ pub const PROGRAM: &str = "tmux";
 pub struct Handle(String);
 
 impl Handle {
-    /// The only constructor.
+    /// The constructor for a session the manager creates.
     pub fn of(id: SessionId) -> Self {
         Self(format!("oxherd-{}", id.0))
+    }
+
+    /// Wraps a name exactly as the host listed it. Used only for Unassigned sessions, which the
+    /// manager did not create; never written to saved state.
+    pub fn listed(name: &str) -> Self {
+        Self(name.to_string())
     }
 
     pub fn as_str(&self) -> &str {
@@ -56,6 +62,8 @@ pub struct PaneInfo {
     pub pid: u32,
     /// The pane's process ended but the pane is still shown.
     pub dead: bool,
+    /// Epoch second of the window's last output; `None` when the host gave no usable value.
+    pub activity: Option<u64>,
 }
 
 /// A host command that did not work: which step, and the verbatim output or OS error.
@@ -95,7 +103,9 @@ impl Liveness {
     pub fn state_of(&self, handle: &Handle) -> AgentState {
         match self {
             Self::Listing(panes) => match panes.get(handle.as_str()) {
-                Some(PaneInfo { pid, dead: false }) => AgentState::Alive(*pid),
+                Some(PaneInfo {
+                    pid, dead: false, ..
+                }) => AgentState::Alive(*pid),
                 Some(PaneInfo { dead: true, .. }) | None => AgentState::Ended,
             },
             Self::NoServer => AgentState::Ended,
@@ -747,7 +757,7 @@ mod tests {
 
     #[test]
     fn the_list_command_is_exact_and_runs_with_the_injected_environment() {
-        let rig = rig_with(&[(0, "oxherd-1\t4242\t0\n", "")]);
+        let rig = rig_with(&[(0, "oxherd-1\t4242\t0\t1700000000\n", "")]);
 
         let liveness = rig.gateway.liveness();
 
@@ -761,7 +771,7 @@ mod tests {
                     "list-panes",
                     "-a",
                     "-F",
-                    "#{session_name}\t#{pane_pid}\t#{pane_dead}"
+                    "#{session_name}\t#{pane_pid}\t#{pane_dead}\t#{window_activity}"
                 ])
             )
         );

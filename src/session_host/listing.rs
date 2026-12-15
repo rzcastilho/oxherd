@@ -10,11 +10,16 @@ use crate::process::{ProcessOutput, RunError};
 /// What the host is asked about: one tmux server command per question.
 pub(super) const LIST_WHAT: &str = "list the running agents";
 
-/// The format of `list-panes -a`: session name, pane pid, pane dead flag, tab separated.
-pub(super) const LIST_FORMAT: &str = "#{session_name}\t#{pane_pid}\t#{pane_dead}";
+/// The format of `list-panes -a`: session name, pane pid, pane dead flag, window activity time, tab
+/// separated.
+pub(super) const LIST_FORMAT: &str =
+    "#{session_name}\t#{pane_pid}\t#{pane_dead}\t#{window_activity}";
 
 /// The two answers of tmux 3.3a when no server is running.
 const NO_SERVER_PREFIXES: [&str; 2] = ["no server running on ", "error connecting to "];
+
+/// What tmux says when the server runs and has no session: `list-panes -a` has no target to use.
+const NO_SESSION_PREFIX: &str = "no current target";
 
 /// Turns the outcome of the listing command into a [`Liveness`]. Never fails: every problem is
 /// [`Liveness::Unknown`], which changes no session status.
@@ -39,6 +44,9 @@ pub(super) fn interpret(result: Result<ProcessOutput, RunError>, timeout: Durati
         {
             return Liveness::NoServer;
         }
+        if output.stderr.starts_with(NO_SESSION_PREFIX) {
+            return Liveness::Listing(BTreeMap::new());
+        }
         let detail = probe_detail(&output.stderr, &output.stdout);
         return unknown(if detail.is_empty() {
             output.status.to_string()
@@ -52,13 +60,20 @@ pub(super) fn interpret(result: Result<ProcessOutput, RunError>, timeout: Durati
     }
 }
 
-/// `<name>\t<pid>\t<0|1>` per line, or `None` when any line does not have that shape.
+/// `<name>\t<pid>\t<0|1>\t<activity>` per line, or `None` when any line does not have that shape.
+/// The line is read from the right, so a name may hold a tab. The activity is advisory: a value
+/// that is not a number only leaves it out.
 fn parse_panes(stdout: &str) -> Option<BTreeMap<String, PaneInfo>> {
     let mut panes = BTreeMap::new();
     for line in stdout.lines().filter(|line| !line.is_empty()) {
-        let mut fields = line.split('\t');
-        let (name, pid, dead) = (fields.next()?, fields.next()?, fields.next()?);
-        if fields.next().is_some() || name.is_empty() {
+        let mut fields = line.rsplitn(4, '\t');
+        let (activity, dead, pid, name) = (
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+        );
+        if name.is_empty() {
             return None;
         }
         let pid = pid.parse::<u32>().ok()?;
@@ -67,7 +82,15 @@ fn parse_panes(stdout: &str) -> Option<BTreeMap<String, PaneInfo>> {
             "1" => true,
             _ => return None,
         };
-        panes.insert(name.to_string(), PaneInfo { pid, dead });
+        let activity = activity.parse::<u64>().ok();
+        panes.insert(
+            name.to_string(),
+            PaneInfo {
+                pid,
+                dead,
+                activity,
+            },
+        );
     }
     Some(panes)
 }
@@ -108,7 +131,7 @@ mod tests {
     fn a_listing_maps_handles_to_pid_and_dead_flag() {
         let liveness = answer(
             0,
-            "oxherd-1\t4242\t0\noxherd-2\t4243\t1\nuser-thing\t9\t0\n",
+            "oxherd-1\t4242\t0\t\noxherd-2\t4243\t1\t\nuser-thing\t9\t0\t\n",
             "",
         );
         let Liveness::Listing(panes) = &liveness else {
@@ -118,57 +141,113 @@ mod tests {
             panes["oxherd-1"],
             PaneInfo {
                 pid: 4242,
-                dead: false
+                dead: false,
+                activity: None
             }
         );
         assert_eq!(
             panes["oxherd-2"],
             PaneInfo {
                 pid: 4243,
-                dead: true
+                dead: true,
+                activity: None
             }
         );
         assert_eq!(panes.len(), 3);
     }
 
     #[test]
+    fn activity_is_parsed() {
+        let liveness = answer(0, "oxherd-1\t4242\t0\t1700000000\n", "");
+        let Liveness::Listing(panes) = &liveness else {
+            panic!("expected Listing, got {liveness:?}");
+        };
+        assert_eq!(panes["oxherd-1"].activity, Some(1_700_000_000));
+    }
+
+    #[test]
+    fn bad_activity_is_none() {
+        for activity in ["", "abc", "-5", "1.5", "99999999999999999999999"] {
+            let stdout = format!("oxherd-1\t4242\t0\t{activity}\n");
+            let liveness = answer(0, &stdout, "");
+            let Liveness::Listing(panes) = &liveness else {
+                panic!("expected Listing for {activity:?}, got {liveness:?}");
+            };
+            assert_eq!(panes["oxherd-1"].activity, None, "{activity:?}");
+            assert_eq!(state(&liveness, 1), AgentState::Alive(4242), "{activity:?}");
+        }
+    }
+
+    #[test]
+    fn name_with_tab_is_read_whole() {
+        let liveness = answer(0, "a\tb\tc\t4242\t0\t1700000000\n", "");
+        let Liveness::Listing(panes) = &liveness else {
+            panic!("expected Listing, got {liveness:?}");
+        };
+        assert_eq!(
+            panes["a\tb\tc"],
+            PaneInfo {
+                pid: 4242,
+                dead: false,
+                activity: Some(1_700_000_000)
+            }
+        );
+    }
+
+    #[test]
+    fn no_current_target_is_an_empty_listing() {
+        let liveness = answer(1, "", "no current target\n");
+        assert_eq!(liveness, Liveness::Listing(BTreeMap::new()));
+        assert_eq!(state(&liveness, 1), AgentState::Ended);
+        // The no-server texts still win, and an exit of zero is never read as this answer.
+        assert_eq!(
+            answer(1, "", "no server running on /x\n"),
+            Liveness::NoServer
+        );
+        assert!(matches!(
+            answer(1, "", "other no current target\n"),
+            Liveness::Unknown(_)
+        ));
+    }
+
+    #[test]
     fn a_live_pane_is_alive_with_its_pid() {
-        let liveness = answer(0, "oxherd-1\t4242\t0\n", "");
+        let liveness = answer(0, "oxherd-1\t4242\t0\t\n", "");
         assert_eq!(state(&liveness, 1), AgentState::Alive(4242));
     }
 
     #[test]
     fn a_dead_pane_has_ended() {
-        let liveness = answer(0, "oxherd-1\t4242\t1\n", "");
+        let liveness = answer(0, "oxherd-1\t4242\t1\t\n", "");
         assert_eq!(state(&liveness, 1), AgentState::Ended);
     }
 
     #[test]
     fn an_absent_handle_has_ended() {
-        let liveness = answer(0, "oxherd-2\t4243\t0\n", "");
+        let liveness = answer(0, "oxherd-2\t4243\t0\t\n", "");
         assert_eq!(state(&liveness, 1), AgentState::Ended);
         assert_eq!(state(&answer(0, "", ""), 1), AgentState::Ended);
     }
 
     #[test]
     fn a_handle_never_matches_by_prefix() {
-        let liveness = answer(0, "oxherd-10\t4242\t0\n", "");
+        let liveness = answer(0, "oxherd-10\t4242\t0\t\n", "");
         assert_eq!(state(&liveness, 1), AgentState::Ended);
         assert_eq!(state(&liveness, 10), AgentState::Alive(4242));
-        let liveness = answer(0, "oxherd-1\t4242\t0\n", "");
+        let liveness = answer(0, "oxherd-1\t4242\t0\t\n", "");
         assert_eq!(state(&liveness, 10), AgentState::Ended);
     }
 
     #[test]
     fn an_unparsable_line_is_unknown_with_the_output_verbatim() {
         for stdout in [
-            "oxherd-1\tabc\t0\n",
+            "oxherd-1\tabc\t0\t1\n",
             "oxherd-1\t4242\n",
-            "oxherd-1\t4242\t2\n",
-            "oxherd-1\t4242\t0\textra\n",
-            "\t4242\t0\n",
+            "oxherd-1\t4242\t0\n",
+            "oxherd-1\t4242\t2\t1\n",
+            "\t4242\t0\t1\n",
             "garbage\n",
-            "oxherd-1\t-5\t0\n",
+            "oxherd-1\t-5\t0\t1\n",
         ] {
             let liveness = answer(0, stdout, "");
             assert_eq!(failure(liveness.clone()).detail, stdout, "{stdout:?}");
@@ -178,7 +257,7 @@ mod tests {
 
     #[test]
     fn one_bad_line_spoils_the_whole_listing() {
-        let liveness = answer(0, "oxherd-1\t4242\t0\nnot a line\n", "");
+        let liveness = answer(0, "oxherd-1\t4242\t0\t\nnot a line\n", "");
         assert!(matches!(liveness, Liveness::Unknown(_)));
     }
 

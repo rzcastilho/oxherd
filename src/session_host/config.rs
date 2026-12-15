@@ -30,6 +30,7 @@ pub const HOST_CONFIG: &[&str] = &[
     "bind-key", "-T", "root", "C-]", "detach-client", ";",
     "set-option", "-g", "mouse", "off", ";",
     "set-option", "-g", "remain-on-exit", "off", ";",
+    "set-option", "-s", "exit-empty", "off", ";",
     "set-option", "-g", "status", "on", ";",
     "set-option", "-g", "status-position", "bottom", ";",
     "set-option", "-g", "status-style", "default", ";",
@@ -135,6 +136,19 @@ mod tests {
         assert!(commands.contains(&vec!["set-option", "-g", "escape-time", "10"]));
         assert!(commands.contains(&vec!["set-option", "-g", "mouse", "off"]));
         assert!(commands.contains(&vec!["set-option", "-g", "remain-on-exit", "off"]));
+    }
+
+    #[test]
+    fn host_config_keeps_empty_server() {
+        let commands = commands();
+        let remain = commands
+            .iter()
+            .position(|command| *command == ["set-option", "-g", "remain-on-exit", "off"])
+            .unwrap();
+        assert_eq!(
+            commands[remain + 1],
+            ["set-option", "-s", "exit-empty", "off"]
+        );
     }
 
     #[test]

@@ -117,7 +117,31 @@ pub fn listing(panes: &[(u64, u32, bool)]) -> Liveness {
             .map(|&(id, pid, dead)| {
                 (
                     Handle::of(SessionId(id)).as_str().to_string(),
-                    PaneInfo { pid, dead },
+                    PaneInfo {
+                        pid,
+                        dead,
+                        activity: None,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>(),
+    )
+}
+
+/// A `Listing` with one pane per `(host name, pid, dead, activity)`, for names that are not
+/// handles of the manager and for scripted activity times.
+pub fn listing_named(panes: &[(&str, u32, bool, Option<u64>)]) -> Liveness {
+    Liveness::Listing(
+        panes
+            .iter()
+            .map(|&(name, pid, dead, activity)| {
+                (
+                    name.to_string(),
+                    PaneInfo {
+                        pid,
+                        dead,
+                        activity,
+                    },
                 )
             })
             .collect::<BTreeMap<_, _>>(),
@@ -497,6 +521,28 @@ mod tests {
                 HostCall::Screens(vec![handle(1), handle(3)]),
                 HostCall::Screens(Vec::new()),
             ]
+        );
+    }
+
+    #[test]
+    fn a_named_listing_keeps_names_and_activity() {
+        let liveness = listing_named(&[("scratch", 7, false, Some(99)), ("a\tb", 8, true, None)]);
+        let Liveness::Listing(panes) = &liveness else {
+            panic!("expected Listing, got {liveness:?}");
+        };
+        assert_eq!(panes["scratch"].activity, Some(99));
+        assert_eq!(panes["a\tb"].activity, None);
+        assert_eq!(
+            liveness.state_of(&Handle::listed("scratch")),
+            AgentState::Alive(7)
+        );
+        assert_eq!(
+            liveness.state_of(&Handle::listed("a\tb")),
+            AgentState::Ended
+        );
+        assert_eq!(
+            listing(&[(1, 10, false)]),
+            listing_named(&[("oxherd-1", 10, false, None)])
         );
     }
 

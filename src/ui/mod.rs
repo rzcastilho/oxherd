@@ -34,7 +34,10 @@ use crate::session_host::{
 };
 use crate::sessions::name::{propose_name, validate_session_name};
 use crate::sessions::prompt::PromptText;
-use crate::sessions::stop::{SessionTiming, StopStep, StopThen, Stopping, step};
+use crate::sessions::stop::{
+    SessionTiming, StopStep, StopThen, Stopping, UnassignedStop, decide, step,
+};
+use crate::sessions::unassigned::{UnassignedList, display_host_name};
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::settings::Settings;
 use crate::status::bell::{BellState, Candidate, qualifies};
@@ -56,6 +59,8 @@ use self::terminal::{BellOutput, CrosstermControl, NoScreen, Screen, TerminalSes
 pub enum NoticeKind {
     MissingTools,
     DamagedState,
+    /// The session host disappeared while sessions were live (FR-018).
+    HostLost,
     /// A save of the project list failed or could not be confirmed.
     StateWrite,
     /// The session host could not be asked which agents run; at most one exists.
@@ -120,11 +125,12 @@ impl Notice {
         })
     }
 
-    /// The notice for a saved state that could not be read: where the damaged copy was kept,
-    /// then the reason, verbatim, one line per line of the error.
+    /// The notice for a saved state that could not be read: what happened, that the damaged file
+    /// was kept unchanged and where, and what to do next (FR-012, FR-026). The reason follows,
+    /// verbatim, one line per line of the error.
     pub fn damaged_state(copy: &DamagedCopy) -> Self {
         let summary = format!(
-            "Saved state could not be read; defaults were loaded. Damaged copy kept at {}",
+            "Saved state could not be read, so defaults were loaded and no projects are listed. The damaged file was kept unchanged at {}. Running agents with no record are listed under Unassigned; add your projects again with a.",
             copy.path.display()
         );
         let mut lines = vec![summary];
@@ -132,6 +138,16 @@ impl Notice {
         Self {
             kind: NoticeKind::DamagedState,
             lines,
+            dismiss: Dismiss::OnNextNonQuitKey,
+        }
+    }
+
+    /// The session host disappeared while something was live: what happened to the sessions, what
+    /// was left on disk, and what to do next (FR-019, FR-021).
+    pub fn host_lost() -> Self {
+        Self {
+            kind: NoticeKind::HostLost,
+            lines: vec!["The session host (tmux) is gone, and the agents it held have ended: their sessions are lost and now show Exited. oxherd does not recover them automatically. Saved sessions, and the workspaces and branches of isolated sessions, were left on disk. Delete the Exited sessions with X, then create new ones with n.".to_string()],
             dismiss: Dismiss::OnNextNonQuitKey,
         }
     }
@@ -649,6 +665,19 @@ pub fn confirm_stop_line(name: &str) -> String {
     format!("Stop \"{name}\"? Its agent will be ended. Files are not touched.")
 }
 
+/// The question shown while the delete of an Unassigned session waits for `y`
+/// (contracts/main-screen.md §5): a running one is ended and removed from the session host, an
+/// Exited one only leaves the list.
+pub fn confirm_delete_unassigned_line(name: &str, running: bool) -> String {
+    if running {
+        format!(
+            "Delete \"{name}\"? It has no record in oxherd: its running session will be ended and removed from the session host. Files are not touched."
+        )
+    } else {
+        format!("Delete \"{name}\"? It is removed from the list. Files are not touched.")
+    }
+}
+
 /// M-S-CONFIRM-DELETE, or M-S-CONFIRM-DELETE-RUNNING while the agent still runs: the question
 /// shown while a delete waits for `y`.
 pub fn confirm_delete_line(name: &str, running: bool) -> String {
@@ -823,6 +852,11 @@ pub enum Mode {
     /// Waiting for the answer to the delete question of this decision; any key that is not one of
     /// its answers cancels.
     ConfirmDelete(DeleteDecision),
+    /// Waiting for `y` to stop the session the host listed under this name, which has no record;
+    /// any other key cancels.
+    ConfirmStopUnassigned(Handle),
+    /// Waiting for `y` to delete the Unassigned session of this name; any other key cancels.
+    ConfirmDeleteUnassigned(Handle),
     /// A workspace could not be created: `n` asks for another name, `p` runs in the project
     /// directory, any other key cancels.
     CreateFailed(CreateFailure),
@@ -945,18 +979,52 @@ pub struct DeleteIntent {
 }
 
 /// Work the run loop does for the screen, because only it owns the terminal (research S-13).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     /// Give the whole terminal to the agent of this session until the user detaches.
     Attach(SessionId),
+    /// The same for the running host session of this name, which has no record.
+    AttachUnassigned(Handle),
 }
 
-/// A row of the list: a project header or one of its sessions. Selection is by id, so it survives
-/// insertions and removals (research S-16).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A selectable row of the list: a project header, one of its sessions, or an Unassigned session.
+/// Selection is by id (an Unassigned session by its host name), so it survives insertions and
+/// removals (research S-16).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selected {
     Project(ProjectId),
     Session(SessionId),
+    Unassigned(Handle),
+}
+
+/// A row of the drawn list: every selectable row, plus the header of the Unassigned group, which
+/// is never selected (research R-14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListRow {
+    Project(ProjectId),
+    Session(SessionId),
+    UnassignedHeader,
+    Unassigned(Handle),
+}
+
+impl ListRow {
+    /// The selection this row stands for; `None` for the Unassigned header.
+    pub(crate) fn selection(&self) -> Option<Selected> {
+        match self {
+            Self::Project(id) => Some(Selected::Project(*id)),
+            Self::Session(id) => Some(Selected::Session(*id)),
+            Self::UnassignedHeader => None,
+            Self::Unassigned(handle) => Some(Selected::Unassigned(handle.clone())),
+        }
+    }
+}
+
+/// What the manager knows of the session host between checks: whether anything was live at the
+/// last one. Only then does a vanished server count as a loss; the last agent ending on its own
+/// leaves the host up with an empty listing (FR-018a).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HostWatch {
+    pub live_at_last_check: bool,
 }
 
 /// Main screen state: plain values only, so it stays comparable. Collaborators are in [`Services`].
@@ -968,13 +1036,24 @@ pub struct App {
     pub projects: ProjectList,
     /// The recorded sessions; loaded from saved state and written with every change.
     pub sessions: SessionList,
+    /// The running host sessions no record claims, found at launch and on every poll; never
+    /// saved (FR-001, FR-008).
+    pub unassigned: UnassignedList,
     /// The selected row; `None` with no projects. Not persisted.
     pub selected: Option<Selected>,
-    /// Index into [`App::visible_rows`] of the first row shown (research P-13, S-16).
+    /// Index into [`App::display_rows`] of the first row shown (research P-13, S-16).
     pub offset: usize,
     pub mode: Mode,
     /// The stops in progress, by session (research S-11). Dropped, never finished, on quit.
     pub stopping: BTreeMap<SessionId, Stopping>,
+    /// The stops in progress on Unassigned sessions, by host name. Dropped on quit like
+    /// `stopping`.
+    pub unassigned_stops: BTreeMap<Handle, UnassignedStop>,
+    /// Host-lost detection: whether anything was live at the last check.
+    pub host_watch: HostWatch,
+    /// One more host check is due at once, because a manager action may have left a running
+    /// session without a record (research R-06). Cleared by the next check.
+    pub recheck: bool,
     /// When the next liveness query is due, on the timer's clock; `None` until one is scheduled.
     pub next_poll: Option<Duration>,
     /// What the run loop must do next; taken by the loop.
@@ -997,6 +1076,12 @@ pub struct App {
     /// The sessions whose held prompt already got its one failure notice (FR-013). A session
     /// leaves when its prompt is delivered or discarded; never saved.
     pub held_failures: BTreeSet<SessionId>,
+    /// The wall second of launch: the start shown for a status found different at launch and
+    /// the upper bound of the host's activity time (FR-023).
+    pub launched_at: u64,
+    /// The records that were alive in the launch listing and have not had their first status
+    /// decision of this run yet. That decision uses the launch rule (research R-10); never saved.
+    pub found_at_launch: BTreeSet<SessionId>,
 }
 
 /// The collaborators the main screen acts through, injected so tests can fake each of them
@@ -1140,9 +1225,13 @@ impl App {
         }
     }
 
-    /// Whether anything can change by itself: a session that is not Exited, or a stop in progress.
+    /// Whether anything can change by itself: a session or an Unassigned session that is not
+    /// Exited, a stop in progress, or a check that is due at once.
     fn has_live_work(&self) -> bool {
         !self.stopping.is_empty()
+            || !self.unassigned_stops.is_empty()
+            || self.recheck
+            || self.unassigned.any_live()
             || self
                 .sessions
                 .sessions
@@ -1163,6 +1252,7 @@ impl App {
             .stopping
             .values()
             .map(|stopping| stopping.deadline)
+            .chain(self.unassigned_stops.values().map(|stop| stop.deadline))
             .fold(poll, Duration::min);
         Some(due.saturating_sub(now))
     }
@@ -1182,7 +1272,11 @@ impl App {
         let stop_due = self
             .stopping
             .values()
-            .any(|stopping| now >= stopping.deadline);
+            .any(|stopping| now >= stopping.deadline)
+            || self
+                .unassigned_stops
+                .values()
+                .any(|stop| now >= stop.deadline);
         if self.next_poll.is_none() || poll_due || stop_due {
             self.next_poll = Some(now + services.timing.poll);
         }
@@ -1211,8 +1305,11 @@ impl App {
         if slept || matches!(liveness, Liveness::Unknown(_)) {
             self.forget_pending();
         }
+        self.recheck = false;
         let candidates = self.first_observations(&liveness);
         self.advance_stops(now, &liveness, services);
+        self.advance_unassigned_stops(now, &liveness, services);
+        self.unassigned = self.unassigned.observed(&liveness, &self.sessions, wall);
         let ended = self.sessions.ended_by(&liveness);
         let removed = self.remove_untouched_workspaces(&candidates, &ended, services);
         let mut changes: Vec<_> = ended
@@ -1223,6 +1320,31 @@ impl App {
         changes.extend(seen.displayed);
         self.ring_bell(&seen.transitions, now, services);
         self.apply_tick(&changes, &removed, &liveness, services);
+        self.watch_host(&liveness);
+    }
+
+    /// The host-lost rule of this tick's answer, after its changes are applied: a listing records
+    /// whether anything is live; `NoServer` right after something was live is the one loss, and
+    /// the rows it ended were already marked Exited at this check's time; a failed query leaves
+    /// the watch as it was (FR-018 to FR-022).
+    fn watch_host(&mut self, liveness: &Liveness) {
+        match liveness {
+            Liveness::Listing(_) => {
+                self.host_watch.live_at_last_check = self.unassigned.any_live()
+                    || self
+                        .sessions
+                        .sessions
+                        .iter()
+                        .any(|session| session.status.is_live());
+            }
+            Liveness::NoServer => {
+                if self.host_watch.live_at_last_check {
+                    self.notices.push(Notice::host_lost());
+                }
+                self.host_watch.live_at_last_check = false;
+            }
+            Liveness::Unknown(_) => {}
+        }
     }
 
     /// The preview lines of session `id` for its displayed status: the question of a Waiting
@@ -1334,6 +1456,7 @@ impl App {
             let Some(session) = self.sessions.get(id) else {
                 continue;
             };
+            let saved_start = session.status_since.unwrap_or(session.created_at);
             let observation = self.observations.entry(id).or_default();
             observation.first_observed.get_or_insert(wall);
             if observation.hash != Some(screen.hash) {
@@ -1365,9 +1488,31 @@ impl App {
             // baseline as it was.
             let decided = observation.decided;
             observation.advance(next);
+            // A record found alive at launch leaves the launch rule at its first status change, or
+            // when its baseline is decided with none (FR-024).
+            let at_launch = self.found_at_launch.contains(&id);
+            if at_launch && (next.change.is_some() || observation.decided) {
+                self.found_at_launch.remove(&id);
+            }
             if let Some(change) = next.change {
                 observation.low_confidence = change.shown.low_confidence;
                 if let Some(since) = change.since {
+                    let since = if at_launch {
+                        let activity = match liveness {
+                            Liveness::Listing(panes) => {
+                                panes.get(handle.as_str()).and_then(|pane| pane.activity)
+                            }
+                            _ => None,
+                        };
+                        launch_status_start(
+                            change.shown.status,
+                            activity,
+                            saved_start,
+                            self.launched_at,
+                        )
+                    } else {
+                        since
+                    };
                     seen.displayed.push((id, change.shown.status, since));
                     seen.transitions.push(Transition {
                         id,
@@ -1486,6 +1631,99 @@ impl App {
         }
     }
 
+    /// Takes the next step of every stop in progress on an Unassigned session, as
+    /// [`App::advance_stops`] does for recorded ones (research R-08). An ended agent finishes its
+    /// stop; the kill goes out when the grace is over; a kill that failed or did not end the agent
+    /// in time drops the stop and says so.
+    fn advance_unassigned_stops(
+        &mut self,
+        now: Duration,
+        liveness: &Liveness,
+        services: &mut Services,
+    ) {
+        let stops: Vec<UnassignedStop> = self.unassigned_stops.values().cloned().collect();
+        for stop in stops {
+            let name = display_host_name(stop.handle.as_str());
+            let state = liveness.state_of(&stop.handle);
+            match decide(now, state, stop.phase, stop.deadline) {
+                StopStep::Wait => {}
+                StopStep::Ended => {
+                    self.unassigned_stops.remove(&stop.handle);
+                    self.finish_unassigned(&stop.handle, stop.then, liveness, services);
+                }
+                StopStep::SendKill => {
+                    match send_signal(services.signals.as_ref(), stop.pid, true) {
+                        // `Gone` is the group having ended already: the next listing confirms it.
+                        Ok(_) => {
+                            self.unassigned_stops
+                                .insert(stop.handle.clone(), stop.forced(now, &services.timing));
+                        }
+                        Err(error) => {
+                            self.unassigned_stops.remove(&stop.handle);
+                            self.notices
+                                .push(Notice::kill_failed(&name, Some(&error.to_string())));
+                        }
+                    }
+                }
+                StopStep::Failed => {
+                    self.unassigned_stops.remove(&stop.handle);
+                    self.notices.push(Notice::kill_failed(&name, None));
+                }
+            }
+        }
+    }
+
+    /// The agent of the Unassigned session `handle` is gone: Stop shows its row as Exited; Delete
+    /// removes the host entry if the listing still shows one, then the row. Nothing is saved and
+    /// no file is touched (FR-007, FR-008). An entry that cannot be removed leaves a check due at
+    /// once, so a session that still runs reappears within the poll (C-12).
+    fn finish_unassigned(
+        &mut self,
+        handle: &Handle,
+        then: StopThen,
+        liveness: &Liveness,
+        services: &mut Services,
+    ) {
+        match then {
+            StopThen::MarkExited => {
+                self.unassigned = self.unassigned.with_exited(handle, wall_seconds(services));
+            }
+            StopThen::Delete => {
+                let shown = matches!(
+                    liveness,
+                    Liveness::Listing(panes) if panes.contains_key(handle.as_str())
+                );
+                if shown && services.host.remove(handle).is_err() {
+                    self.schedule_recheck(services);
+                }
+                let rows = self.visible_rows();
+                self.unassigned = self.unassigned.without(handle);
+                self.reselect_after_removal(&rows, &Selected::Unassigned(handle.clone()));
+            }
+        }
+    }
+
+    /// Asks for one more host check at once (research R-06).
+    fn schedule_recheck(&mut self, services: &Services) {
+        self.recheck = true;
+        self.next_poll = Some(services.timer.now());
+    }
+
+    /// When `gone` was the selected row of `rows` (the rows before its removal), selects the row
+    /// now at its place, else the one before it.
+    fn reselect_after_removal(&mut self, rows: &[Selected], gone: &Selected) {
+        if self.selected.as_ref() != Some(gone) {
+            return;
+        }
+        let position = rows.iter().position(|row| row == gone);
+        let rows = self.visible_rows();
+        self.selected = position.and_then(|index| {
+            rows.get(index)
+                .or_else(|| index.checked_sub(1).and_then(|before| rows.get(before)))
+                .cloned()
+        });
+    }
+
     /// Applies one terminal event. The caller redraws after every event, so a resize needs no
     /// work here. Only key presses act, and a paste goes into an open input; mouse and focus
     /// events are ignored.
@@ -1574,6 +1812,22 @@ impl App {
                     None => self.mode = Mode::Browse,
                 }
             }
+            Mode::ConfirmStopUnassigned(handle) => {
+                let handle = handle.clone();
+                self.dismiss_notices();
+                self.mode = Mode::Browse;
+                if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
+                    self.end_unassigned(&handle, StopThen::MarkExited, services);
+                }
+            }
+            Mode::ConfirmDeleteUnassigned(handle) => {
+                let handle = handle.clone();
+                self.dismiss_notices();
+                self.mode = Mode::Browse;
+                if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
+                    self.end_unassigned(&handle, StopThen::Delete, services);
+                }
+            }
             Mode::CreateFailed(failure) => {
                 let failure = failure.clone();
                 self.dismiss_notices();
@@ -1594,12 +1848,13 @@ impl App {
     /// is not undone, and nothing more is sent or written (research S-11).
     fn quit(&mut self) {
         self.stopping.clear();
+        self.unassigned_stops.clear();
         self.pending_delete.clear();
         self.should_quit = true;
     }
 
-    /// The rows of the list, top to bottom: each project header, then, when the project is
-    /// unfolded, its sessions in creation order.
+    /// The selectable rows of the list, top to bottom: each project header, then, when the project
+    /// is unfolded, its sessions in creation order; after all projects, the Unassigned sessions.
     pub fn visible_rows(&self) -> Vec<Selected> {
         let mut rows = Vec::new();
         for project in &self.projects.projects {
@@ -1612,14 +1867,40 @@ impl App {
                 );
             }
         }
+        rows.extend(
+            self.unassigned
+                .rows()
+                .iter()
+                .map(|row| Selected::Unassigned(row.handle.clone())),
+        );
         rows
     }
 
-    /// The project of the selected row: the project itself, or the one a session belongs to.
+    /// The rows the list draws: [`App::visible_rows`] with the header of the Unassigned group
+    /// before its rows. The header is not selectable, so movement uses `visible_rows`.
+    pub fn display_rows(&self) -> Vec<ListRow> {
+        let mut rows = Vec::new();
+        for row in self.visible_rows() {
+            if matches!(row, Selected::Unassigned(_)) && !rows.contains(&ListRow::UnassignedHeader)
+            {
+                rows.push(ListRow::UnassignedHeader);
+            }
+            rows.push(match row {
+                Selected::Project(id) => ListRow::Project(id),
+                Selected::Session(id) => ListRow::Session(id),
+                Selected::Unassigned(handle) => ListRow::Unassigned(handle),
+            });
+        }
+        rows
+    }
+
+    /// The project of the selected row: the project itself, or the one a session belongs to. An
+    /// Unassigned session belongs to no project.
     pub fn selected_project(&self) -> Option<&Project> {
-        let id = match self.selected? {
+        let id = match self.selected.clone()? {
             Selected::Project(id) => id,
             Selected::Session(id) => self.sessions.get(id)?.project,
+            Selected::Unassigned(_) => return None,
         };
         self.projects
             .index_of(id)
@@ -1628,12 +1909,12 @@ impl App {
 
     /// The selected project, only when the selected row is its header.
     fn selected_header(&self) -> Option<&Project> {
-        match self.selected? {
+        match self.selected.clone()? {
             Selected::Project(id) => self
                 .projects
                 .index_of(id)
                 .map(|index| &self.projects.projects[index]),
-            Selected::Session(_) => None,
+            Selected::Session(_) | Selected::Unassigned(_) => None,
         }
     }
 
@@ -1655,8 +1936,9 @@ impl App {
         };
         let current = self
             .selected
-            .and_then(|selected| rows.iter().position(|row| *row == selected));
-        self.selected = Some(rows[current.map_or(0, |index| target(index, last))]);
+            .as_ref()
+            .and_then(|selected| rows.iter().position(|row| row == selected));
+        self.selected = Some(rows[current.map_or(0, |index| target(index, last))].clone());
     }
 
     /// Every session in list order whatever the folding: the sessions of each project, projects
@@ -1676,8 +1958,10 @@ impl App {
     /// selected session is the only one waiting nothing changes; when none is, a notice says so.
     fn select_next_waiting(&mut self, services: &mut Services) {
         let order = self.list_order();
-        let start = match self.selected {
+        let start = match self.selected.clone() {
             None => 0,
+            // The Unassigned rows come after every session: the search starts again at the top.
+            Some(Selected::Unassigned(_)) => order.len(),
             Some(Selected::Session(id)) => order
                 .iter()
                 .position(|candidate| *candidate == id)
@@ -2325,14 +2609,17 @@ impl App {
             .chosen_tool()
             .ok_or_else(|| StartFailure::ended(start_tool_lines(name)))?;
         let pending_prompt = form.prompt.submission();
+        // A name an Unassigned row still shows is never given to a new record, whether or not the
+        // listing has it (R-09).
+        let shown = |id| self.unassigned.holds(Handle::of(id).as_str());
         let id = match services.host.liveness() {
             Liveness::Unknown(failure) => {
                 return Err(StartFailure::ended(start_query_lines(name, &failure)));
             }
-            Liveness::NoServer => self.sessions.first_free_id(|_| false),
+            Liveness::NoServer => self.sessions.first_free_id(shown),
             Liveness::Listing(panes) => self
                 .sessions
-                .first_free_id(|id| panes.contains_key(Handle::of(id).as_str())),
+                .first_free_id(|id| panes.contains_key(Handle::of(id).as_str()) || shown(id)),
         };
         let handle = Handle::of(id);
         let request = CreateRequest {
@@ -2347,6 +2634,9 @@ impl App {
             .host
             .create(&request)
             .map_err(|failure| StartFailure::ended(start_host_lines(name, &failure)))?;
+        // The host just answered with a running session, so a loss before the next poll is still
+        // reported (FR-018).
+        self.host_watch.live_at_last_check = true;
         let created_at = wall_seconds(services);
         let session = Session {
             id,
@@ -2382,18 +2672,24 @@ impl App {
                 return Err(match services.signals.kill(created.pid) {
                     Ok(_) => {
                         // A host entry that cannot be removed is dead and unrecorded: the next
-                        // creation skips its handle (S-02).
-                        let _ = services.host.remove(&handle);
+                        // creation skips its handle (S-02). It is checked again at once, in case
+                        // it still runs: then it is an Unassigned session (C-12).
+                        if services.host.remove(&handle).is_err() {
+                            self.schedule_recheck(services);
+                        }
                         StartFailure::ended(start_save_lines(
                             name,
                             &services.location,
                             &error.source,
                         ))
                     }
-                    Err(kill) => StartFailure {
-                        lines: rollback_lines(name, &services.location, &kill, &error.source),
-                        agent_may_run: true,
-                    },
+                    Err(kill) => {
+                        self.schedule_recheck(services);
+                        StartFailure {
+                            lines: rollback_lines(name, &services.location, &kill, &error.source),
+                            agent_may_run: true,
+                        }
+                    }
                 });
             }
         }
@@ -2410,6 +2706,12 @@ impl App {
     /// `Enter` on a session row: a Working session is attached by the run loop; an Exited one says
     /// that only Delete is left. A header does nothing.
     fn request_attach(&mut self) {
+        if let Some(Selected::Unassigned(handle)) = self.selected.clone() {
+            self.request_unassigned(&handle, |app, handle| {
+                app.effect = Some(Effect::AttachUnassigned(handle));
+            });
+            return;
+        }
         let Some(Selected::Session(id)) = self.selected else {
             return;
         };
@@ -2443,6 +2745,12 @@ impl App {
     /// `S` on a session row: a Working session asks for confirmation; an Exited one says that only
     /// Delete is left; one that is being stopped says so. A header does nothing.
     fn request_stop(&mut self) {
+        if let Some(Selected::Unassigned(handle)) = self.selected.clone() {
+            self.request_unassigned(&handle, |app, handle| {
+                app.mode = Mode::ConfirmStopUnassigned(handle);
+            });
+            return;
+        }
         let Some(Selected::Session(id)) = self.selected else {
             return;
         };
@@ -2460,9 +2768,82 @@ impl App {
 
     /// `X`: on a session row asks to delete it; on a header it is the project removal of 002.
     fn request_delete_or_remove(&mut self, services: &mut Services) {
-        match self.selected {
+        match self.selected.clone() {
             Some(Selected::Session(id)) => self.request_delete(id, services),
+            Some(Selected::Unassigned(handle)) => self.request_delete_unassigned(&handle),
             _ => self.request_remove(),
+        }
+    }
+
+    /// `Enter` or `S` on an Unassigned row: a row whose stop is running says so; an Exited one
+    /// says that only Delete is left (C-11); a Working one is handed to `act`.
+    fn request_unassigned(&mut self, handle: &Handle, act: impl FnOnce(&mut Self, Handle)) {
+        let Some(row) = self.unassigned.get(handle) else {
+            return;
+        };
+        let name = display_host_name(handle.as_str());
+        if self.unassigned_stops.contains_key(handle) {
+            self.notices.push(Notice::session_stopping(&name));
+        } else if row.status == SessionStatus::Working {
+            act(self, handle.clone());
+        } else {
+            self.notices.push(Notice::session_exited(&name));
+        }
+    }
+
+    /// `X` on an Unassigned row: asks for confirmation, Working or Exited; a row whose stop is
+    /// running says so instead.
+    fn request_delete_unassigned(&mut self, handle: &Handle) {
+        if self.unassigned.get(handle).is_none() {
+            return;
+        }
+        if self.unassigned_stops.contains_key(handle) {
+            self.notices
+                .push(Notice::session_stopping(&display_host_name(
+                    handle.as_str(),
+                )));
+        } else {
+            self.mode = Mode::ConfirmDeleteUnassigned(handle.clone());
+        }
+    }
+
+    /// `y` in the stop or delete question of an Unassigned session: the host is asked first,
+    /// because the agent may have ended since the key. A live agent gets the hang-up and a stop
+    /// that ends as `then` says; an ended one is finished at once; a failed query changes nothing
+    /// (contracts/main-screen.md §5). The workspace service is never called and nothing is saved.
+    fn end_unassigned(&mut self, handle: &Handle, then: StopThen, services: &mut Services) {
+        if self.unassigned.get(handle).is_none() {
+            return;
+        }
+        let name = display_host_name(handle.as_str());
+        if self.unassigned_stops.contains_key(handle) {
+            self.notices.push(Notice::session_stopping(&name));
+            return;
+        }
+        let liveness = services.host.liveness();
+        match liveness.state_of(handle) {
+            AgentState::Ended => self.finish_unassigned(handle, then, &liveness, services),
+            AgentState::Unknown => {
+                if let Liveness::Unknown(failure) = &liveness {
+                    self.raise_host_query(failure);
+                }
+            }
+            AgentState::Alive(pid) => match send_signal(services.signals.as_ref(), pid, false) {
+                // `Gone` is the group having ended already: the next listing confirms it.
+                Ok(_) => {
+                    let stop = UnassignedStop::requested(
+                        handle.clone(),
+                        pid,
+                        services.timer.now(),
+                        &services.timing,
+                        then,
+                    );
+                    self.unassigned_stops.insert(handle.clone(), stop);
+                }
+                Err(error) => self
+                    .notices
+                    .push(Notice::kill_failed(&name, Some(&error.to_string()))),
+            },
         }
     }
 
@@ -2583,8 +2964,11 @@ impl App {
             matches!(liveness, Liveness::Listing(panes) if panes.contains_key(handle.as_str()));
         if shown {
             // A host entry that cannot be removed is dead and unrecorded: the next creation skips
-            // its handle (S-02).
-            let _ = services.host.remove(&handle);
+            // its handle (S-02). It is checked again at once, in case it still runs: then it is
+            // an Unassigned session (C-12).
+            if services.host.remove(&handle).is_err() {
+                self.schedule_recheck(services);
+            }
         }
         let rows = self.visible_rows();
         let next = self.sessions.without(id);
@@ -2611,7 +2995,7 @@ impl App {
             self.selected = position.and_then(|index| {
                 rows.get(index)
                     .or_else(|| index.checked_sub(1).and_then(|before| rows.get(before)))
-                    .copied()
+                    .cloned()
             });
         }
         if let Some((workspace, project)) = tracked
@@ -2703,6 +3087,34 @@ impl App {
                 let ended = Notice::session_ended(&session.name);
                 self.mark_exited(&[id], services);
                 self.notices.push(ended);
+            }
+        }
+    }
+
+    /// What the host says after the user came back from attaching to the Unassigned session
+    /// `handle`. An agent that ended makes its row Exited, with a notice; one that still runs
+    /// changes nothing; a failed query raises the host-query notice. The same row stays selected,
+    /// and nothing is saved.
+    pub fn after_attach_unassigned(
+        &mut self,
+        handle: &Handle,
+        liveness: &Liveness,
+        services: &Services,
+    ) {
+        if self.unassigned.get(handle).is_none() {
+            return;
+        }
+        match liveness.state_of(handle) {
+            AgentState::Alive(_) => {}
+            AgentState::Unknown => {
+                if let Liveness::Unknown(failure) = liveness {
+                    self.raise_host_query(failure);
+                }
+            }
+            AgentState::Ended => {
+                self.unassigned = self.unassigned.with_exited(handle, wall_seconds(services));
+                self.notices
+                    .push(Notice::session_ended(&display_host_name(handle.as_str())));
             }
         }
     }
@@ -2887,6 +3299,23 @@ fn wall_seconds(services: &Services) -> u64 {
         .now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
+}
+
+/// The start of a status found different at launch (FR-023, research R-10): the host's last
+/// output time for a new Waiting or Idle status, kept inside `saved_start..=launched_at`, the only
+/// span in which the change can have happened; otherwise the time of launch.
+fn launch_status_start(
+    status: SessionStatus,
+    activity: Option<u64>,
+    saved_start: u64,
+    launched_at: u64,
+) -> u64 {
+    match activity {
+        Some(activity) if matches!(status, SessionStatus::Waiting | SessionStatus::Idle) => {
+            activity.max(saved_start).min(launched_at)
+        }
+        _ => launched_at,
+    }
 }
 
 fn send_signal(signals: &dyn GroupSignals, pid: u32, kill: bool) -> io::Result<SignalOutcome> {
@@ -3091,7 +3520,12 @@ where
     B: Backend,
     B::Error: Send + Sync + 'static,
 {
-    let Effect::Attach(id) = effect;
+    let id = match effect {
+        Effect::Attach(id) => id,
+        Effect::AttachUnassigned(handle) => {
+            return perform_unassigned(&handle, app, services, terminal, screen);
+        }
+    };
     let Some(session) = app.sessions.get(id) else {
         return Ok(());
     };
@@ -3115,6 +3549,31 @@ where
         .detached(id, services.timer.now() + services.timing.detach_quiet);
     let liveness = services.host.liveness();
     app.after_attach(id, liveness, services);
+    Ok(())
+}
+
+/// An attach to a host session with no record: the same steps as [`perform`], with the hint
+/// `Unassigned` as its group, and no bell bookkeeping, since Unassigned rows never ring.
+fn perform_unassigned<B>(
+    handle: &Handle,
+    app: &mut App,
+    services: &mut Services,
+    terminal: &mut Terminal<B>,
+    screen: &dyn Screen,
+) -> io::Result<()>
+where
+    B: Backend,
+    B::Error: Send + Sync + 'static,
+{
+    let hint = hint_text(&display_host_name(handle.as_str()), "Unassigned");
+    screen.suspend()?;
+    if let Ok(mut client) = services.host.attach(handle, &hint) {
+        wait_for_client(client.as_mut(), app, services);
+    }
+    screen.resume()?;
+    terminal.clear().map_err(io::Error::other)?;
+    let liveness = services.host.liveness();
+    app.after_attach_unassigned(handle, &liveness, services);
     Ok(())
 }
 
@@ -3225,7 +3684,7 @@ mod tests {
         assert_eq!(
             notice.lines,
             [
-                "Saved state could not be read; defaults were loaded. Damaged copy kept at /s/oxherd/state.json.damaged-20261214T090807Z",
+                "Saved state could not be read, so defaults were loaded and no projects are listed. The damaged file was kept unchanged at /s/oxherd/state.json.damaged-20261214T090807Z. Running agents with no record are listed under Unassigned; add your projects again with a.",
                 "expected value at line 1 column 1",
             ]
         );
@@ -4649,17 +5108,20 @@ mod tests {
         assert_eq!(app.visible_rows(), rows);
 
         app.projects = app.projects.with_toggled_fold(ProjectId(1));
-        assert_eq!(app.visible_rows(), [rows[0], rows[3], rows[4]]);
+        assert_eq!(
+            app.visible_rows(),
+            [rows[0].clone(), rows[3].clone(), rows[4].clone()]
+        );
     }
 
     #[test]
     fn down_walks_headers_and_sessions_in_order_and_stops_at_the_last_row() {
         let mut services = services();
         let mut app = app_with_sessions();
-        let mut seen = vec![app.selected];
+        let mut seen = vec![app.selected.clone()];
         for _ in 0..6 {
             press_keys(&mut app, &mut services, "j");
-            seen.push(app.selected);
+            seen.push(app.selected.clone());
         }
         assert_eq!(
             seen,
@@ -4675,15 +5137,58 @@ mod tests {
         );
     }
 
+    fn unassigned(name: &str) -> Option<Selected> {
+        Some(Selected::Unassigned(Handle::listed(name)))
+    }
+
+    #[test]
+    fn selection_moves_from_last_project_row_to_first_unassigned_row() {
+        let mut services = services();
+        let mut app = app_with_sessions();
+        app.unassigned =
+            super::testing::unassigned_rows(&[("oxherd-10", 4, true), ("oxherd-2", 3, false)]);
+        app.selected = sess(3);
+
+        // The header is drawn between the last session and the first row, but never selected.
+        assert_eq!(
+            app.display_rows()[4..],
+            [
+                ListRow::Session(SessionId(3)),
+                ListRow::UnassignedHeader,
+                ListRow::Unassigned(Handle::listed("oxherd-2")),
+                ListRow::Unassigned(Handle::listed("oxherd-10")),
+            ]
+        );
+        assert_eq!(app.visible_rows().len(), 7);
+
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            press_keys(&mut app, &mut services, "j");
+            seen.push(app.selected.clone());
+        }
+        assert_eq!(
+            seen,
+            [
+                unassigned("oxherd-2"),
+                unassigned("oxherd-10"),
+                unassigned("oxherd-10")
+            ]
+        );
+        for expected in [unassigned("oxherd-2"), sess(3)] {
+            app.handle_event(&key(KeyCode::Up, KeyModifiers::NONE), &mut services);
+            assert_eq!(app.selected, expected);
+        }
+    }
+
     #[test]
     fn up_walks_back_and_stops_at_the_first_row() {
         let mut services = services();
         let mut app = app_with_sessions();
         app.selected = sess(3);
-        let mut seen = vec![app.selected];
+        let mut seen = vec![app.selected.clone()];
         for _ in 0..6 {
             app.handle_event(&key(KeyCode::Up, KeyModifiers::NONE), &mut services);
-            seen.push(app.selected);
+            seen.push(app.selected.clone());
         }
         assert_eq!(
             seen,
@@ -4866,7 +5371,7 @@ mod tests {
             (sess(99), None),
             (None, None),
         ] {
-            app.selected = selected;
+            app.selected = selected.clone();
             assert_eq!(
                 app.selected_project().map(|project| project.name.as_str()),
                 expected,
@@ -5460,7 +5965,7 @@ mod tests {
         use crate::session_host::fake::{DEFAULT_PID, HostCall, ScriptedHost, listing, unknown};
         use crate::sessions::ToolId;
         use crate::ui::testing::{
-            FakeTimer, NOW_SECONDS, services_full, session as seeded, sessions,
+            FakeTimer, NOW_SECONDS, services_full, session as seeded, sessions, unassigned_rows,
         };
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
@@ -5822,6 +6327,175 @@ mod tests {
                     .any(|call| matches!(call, HostCall::Remove(_)))
             );
             assert!(rig.app.sessions.sessions.is_empty());
+        }
+
+        #[test]
+        fn failed_rollback_removal_rechecks_at_once() {
+            let mut rig = Rig::over(
+                MemorySink::failing(false, "disk full"),
+                ScriptedProbe::ok("/work/api"),
+            );
+            rig.host.push_remove(Err(HostFailure {
+                what: "remove the session".to_string(),
+                detail: "server exited".to_string(),
+            }));
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert!(rig.app.sessions.sessions.is_empty());
+            assert!(rig.app.recheck);
+            assert_eq!(rig.app.next_poll, Some(rig.services.timer.now()));
+            assert_eq!(
+                rig.app.next_wake(rig.services.timer.now()),
+                Some(Duration::ZERO)
+            );
+            // The check lists the agent that could not be removed as an Unassigned session.
+            rig.host
+                .script_liveness([crate::session_host::fake::listing_named(&[(
+                    "oxherd-1", 4242, false, None,
+                )])]);
+            rig.app.tick(rig.services.timer.now(), &mut rig.services);
+            assert!(!rig.app.recheck);
+            assert!(rig.app.unassigned.holds("oxherd-1"));
+        }
+
+        #[test]
+        fn host_lost_after_create_before_poll() {
+            let mut rig = Rig::new();
+            assert!(!rig.app.host_watch.live_at_last_check);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.sessions.sessions.len(), 1);
+            // The host just answered with a running session.
+            assert!(rig.app.host_watch.live_at_last_check);
+
+            // It is gone before the first poll: the loss is still reported, once.
+            rig.host.script_liveness([Liveness::NoServer]);
+            rig.app.next_poll = Some(Duration::ZERO);
+            rig.app.tick(Duration::ZERO, &mut rig.services);
+            let lost = |rig: &Rig| {
+                rig.app
+                    .notices
+                    .iter()
+                    .filter(|notice| notice.kind == NoticeKind::HostLost)
+                    .count()
+            };
+            assert_eq!(lost(&rig), 1);
+            assert_eq!(rig.app.sessions.sessions[0].status, SessionStatus::Exited);
+        }
+
+        #[test]
+        fn create_after_host_lost_starts_fresh_host() {
+            let mut rig = Rig::new();
+            rig.seed(&[working(1, "session-1")]);
+            rig.app.host_watch = HostWatch {
+                live_at_last_check: true,
+            };
+            rig.host.script_liveness([Liveness::NoServer]);
+            rig.app.next_poll = Some(Duration::ZERO);
+            rig.app.tick(Duration::ZERO, &mut rig.services);
+            assert!(!rig.app.host_watch.live_at_last_check);
+            assert!(
+                rig.app
+                    .notices
+                    .iter()
+                    .any(|notice| notice.kind == NoticeKind::HostLost)
+            );
+
+            // `n` works as always: the creation chain starts the new host and arms the watch.
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            let created = rig.host.create_requests();
+            assert_eq!(created.len(), 1);
+            assert_eq!(created[0].handle, Handle::of(SessionId(2)));
+            assert_eq!(rig.app.sessions.sessions.len(), 2);
+            assert!(rig.app.host_watch.live_at_last_check);
+        }
+
+        #[test]
+        fn a_rollback_that_removed_cleanly_schedules_no_check() {
+            let mut rig = Rig::over(
+                MemorySink::failing(false, "disk full"),
+                ScriptedProbe::ok("/work/api"),
+            );
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert!(!rig.app.recheck);
+            assert_eq!(rig.app.next_poll, None);
+        }
+
+        #[test]
+        fn new_session_skips_names_of_unassigned_rows() {
+            let mut rig = Rig::new();
+            // `oxherd-1` is shown as Exited, so the listing no longer has it; `oxherd-2` runs.
+            rig.app.unassigned = unassigned_rows(&[("oxherd-1", 3, true), ("oxherd-2", 4, false)]);
+            rig.host
+                .script_liveness([crate::session_host::fake::listing_named(&[(
+                    "oxherd-2", 4, false, None,
+                )])]);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            let created = rig.host.create_requests();
+            assert_eq!(created.len(), 1);
+            assert_eq!(created[0].handle, Handle::of(SessionId(3)));
+            assert_eq!(rig.app.sessions.sessions[0].id, SessionId(3));
+            // Nothing is ever shown twice: the new record's name is in no Unassigned row.
+            assert!(!rig.app.unassigned.holds("oxherd-3"));
+        }
+
+        #[test]
+        fn new_session_skips_the_names_of_exited_unassigned_rows_with_no_server() {
+            let mut rig = Rig::new();
+            rig.app.unassigned = unassigned_rows(&[("oxherd-1", 3, true)]);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.host.create_requests()[0].handle,
+                Handle::of(SessionId(2))
+            );
+        }
+
+        #[test]
+        fn limit_counts_records_only() {
+            let mut rig = Rig::new();
+            rig.services.limit = 1;
+            rig.app.unassigned = unassigned_rows(&[
+                ("scratch", 3, false),
+                ("other", 4, false),
+                ("third", 5, false),
+            ]);
+            // Three running Unassigned sessions do not count against a limit of one.
+            rig.open_form();
+            assert!(rig.app.notices.is_empty());
+            rig.press(KeyCode::Esc);
+            // One record does.
+            rig.seed(&[working(1, "one")]);
+            rig.press(KeyCode::Char('n'));
+            assert!(matches!(rig.app.mode, Mode::Browse));
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.sessions.live_count(), 1);
+        }
+
+        #[test]
+        fn unassigned_rows_never_reach_saved_state() {
+            let mut rig = Rig::new();
+            rig.app.unassigned = unassigned_rows(&[("scratch", 3, false), ("gone", 4, true)]);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            let handles: Vec<_> = saved[0]
+                .sessions
+                .iter()
+                .map(|session| session.handle.as_str())
+                .collect();
+            assert_eq!(handles, ["oxherd-1"]);
+            assert_eq!(saved[0].version, crate::store::CURRENT_VERSION);
+            // The rows themselves are still shown.
+            assert!(rig.app.unassigned.holds("scratch"));
+            assert!(rig.app.unassigned.holds("gone"));
         }
 
         #[test]
@@ -7941,7 +8615,7 @@ mod tests {
 
         use crate::process::RecordingSignals;
         use crate::projects::probe::fake::ScriptedProbe;
-        use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
+        use crate::session_host::fake::{HostCall, ScriptedHost, listing, listing_named, unknown};
         use crate::ui::testing::{
             FakeTimer, NOW_SECONDS, put_screen, services_full, services_without_detection, sessions,
         };
@@ -8394,6 +9068,131 @@ mod tests {
             assert_eq!(session.status, SessionStatus::Waiting);
             assert_eq!(session.status_since, Some(NOW_SECONDS));
             assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        /// The launch of [`relaunched`], this many seconds before the ticks of the test.
+        const LAUNCHED_AGO: u64 = 10;
+
+        /// [`relaunched`] as a launch leaves it: session 1 is one of the records found alive, the
+        /// launch happened [`LAUNCHED_AGO`] seconds before the ticks, and the listing gives its
+        /// pane `activity` as the time of its last output.
+        fn relaunched_with_activity(
+            status: SessionStatus,
+            since: Option<u64>,
+            activity: Option<u64>,
+        ) -> Rig {
+            let mut rig = relaunched(status, since);
+            rig.app.launched_at = NOW_SECONDS - LAUNCHED_AGO;
+            rig.app.found_at_launch = BTreeSet::from([SessionId(1)]);
+            rig.host.script_liveness([listing_named(&[(
+                Handle::of(SessionId(1)).as_str(),
+                7,
+                false,
+                activity,
+            )])]);
+            rig
+        }
+
+        /// The wall second session 1 shows its status from.
+        fn since_of(rig: &Rig) -> Option<u64> {
+            rig.app.sessions.get(SessionId(1)).unwrap().status_since
+        }
+
+        #[test]
+        fn launch_idle_uses_clamped_activity() {
+            let saved = NOW_SECONDS - 500;
+            let activity = NOW_SECONDS - 100;
+            let mut rig =
+                relaunched_with_activity(SessionStatus::Working, Some(saved), Some(activity));
+            put_screen(&rig.host, 1, "idle");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(since_of(&rig), Some(activity));
+            assert_eq!(
+                rig.sink.saved().last().unwrap().sessions[0].status_since,
+                Some(activity)
+            );
+            assert!(rig.app.found_at_launch.is_empty());
+        }
+
+        #[test]
+        fn launch_waiting_without_activity_uses_launch_time() {
+            let mut rig =
+                relaunched_with_activity(SessionStatus::Working, Some(NOW_SECONDS - 500), None);
+            put_screen(&rig.host, 1, "waiting");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Waiting);
+            assert_eq!(since_of(&rig), Some(NOW_SECONDS - LAUNCHED_AGO));
+        }
+
+        #[test]
+        fn launch_working_change_uses_launch_time() {
+            // A working agent keeps redrawing, so its last output says nothing about when it
+            // started working.
+            let mut rig = relaunched_with_activity(
+                SessionStatus::Idle,
+                Some(NOW_SECONDS - 500),
+                Some(NOW_SECONDS - 100),
+            );
+            put_screen(&rig.host, 1, "working");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(since_of(&rig), Some(NOW_SECONDS - LAUNCHED_AGO));
+        }
+
+        #[test]
+        fn activity_clamped_to_saved_start_and_launch() {
+            let saved = NOW_SECONDS - 500;
+            // Before the saved start: the change cannot be older than the status it replaces.
+            let mut early = relaunched_with_activity(
+                SessionStatus::Working,
+                Some(saved),
+                Some(NOW_SECONDS - 5_000),
+            );
+            put_screen(&early.host, 1, "idle");
+            early.tick(SECOND);
+            early.tick(ms(1500));
+            assert_eq!(since_of(&early), Some(saved));
+            // After the launch: the manager was not running, so nothing later than launch counts.
+            let mut late =
+                relaunched_with_activity(SessionStatus::Working, Some(saved), Some(NOW_SECONDS));
+            put_screen(&late.host, 1, "idle");
+            late.tick(SECOND);
+            late.tick(ms(1500));
+            assert_eq!(since_of(&late), Some(NOW_SECONDS - LAUNCHED_AGO));
+            // With no saved start, the creation time is the lower bound.
+            let mut unsaved =
+                relaunched_with_activity(SessionStatus::Working, None, Some(NOW_SECONDS - 5_000));
+            unsaved.app.sessions.sessions[0].created_at = NOW_SECONDS - 800;
+            put_screen(&unsaved.host, 1, "idle");
+            unsaved.tick(SECOND);
+            unsaved.tick(ms(1500));
+            assert_eq!(since_of(&unsaved), Some(NOW_SECONDS - 800));
+        }
+
+        #[test]
+        fn launch_equal_status_keeps_saved_start() {
+            let saved = NOW_SECONDS - 500;
+            let mut rig = relaunched_with_activity(
+                SessionStatus::Waiting,
+                Some(saved),
+                Some(NOW_SECONDS - 100),
+            );
+            put_screen(&rig.host, 1, "waiting");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            rig.tick(ms(2000));
+            assert_eq!(since_of(&rig), Some(saved));
+            assert!(rig.app.found_at_launch.is_empty(), "decided with no change");
+            // A later change in the run follows the unchanged rule: first seen of the verdict.
+            put_screen(&rig.host, 1, "idle");
+            rig.tick(ms(2500));
+            rig.tick(ms(3000));
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            assert_eq!(since_of(&rig), Some(NOW_SECONDS));
         }
 
         #[test]
@@ -10028,7 +10827,7 @@ mod tests {
         use crate::process::RecordingSignals;
         use crate::projects::probe::fake::ScriptedProbe;
         use crate::session_counts::{SessionCounts, StatusCounts};
-        use crate::session_host::fake::{ScriptedHost, listing};
+        use crate::session_host::fake::{ScriptedHost, listing, listing_named};
         use crate::ui::terminal::{BellOutput, RecordingBell};
         use crate::ui::testing::{FakeTimer, put_screen, services_full, sessions};
 
@@ -10114,6 +10913,75 @@ mod tests {
                 assert_eq!(rig.tick(3000), 0, "{screen}: nothing new");
                 assert_eq!(rig.bell.rings(), 1);
             }
+        }
+
+        #[test]
+        fn five_launch_differences_ring_no_bell() {
+            let mut rig = Rig::new();
+            rig.app.sessions = sessions(&[
+                (1, 1, "one", SessionStatus::Working),
+                (2, 1, "two", SessionStatus::Working),
+                (3, 1, "three", SessionStatus::Waiting),
+                (4, 1, "four", SessionStatus::Idle),
+                (5, 1, "five", SessionStatus::Working),
+            ]);
+            rig.app.found_at_launch = (1..=5).map(SessionId).collect();
+            rig.host.script_liveness([listing(&[
+                (1, 11, false),
+                (2, 12, false),
+                (3, 13, false),
+                (4, 14, false),
+                (5, 15, false),
+            ])]);
+            for (id, screen) in [
+                (1, "idle"),
+                (2, "waiting"),
+                (3, "idle"),
+                (4, "waiting"),
+                (5, "idle"),
+            ] {
+                put_screen(&rig.host, id, screen);
+            }
+            assert_eq!(rig.tick(500), 0);
+            assert_eq!(rig.tick(1000), 0, "the ticks that show every difference");
+            let shown: Vec<_> = rig.app.sessions.sessions.iter().map(|s| s.status).collect();
+            assert_eq!(
+                shown,
+                [
+                    SessionStatus::Idle,
+                    SessionStatus::Waiting,
+                    SessionStatus::Idle,
+                    SessionStatus::Waiting,
+                    SessionStatus::Idle,
+                ]
+            );
+            assert_eq!(rig.bell.rings(), 0);
+            // The baselines are decided now, so the next change is news again.
+            rig.show("working");
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.tick(2000), 0, "working is never a bell");
+            rig.show("idle");
+            assert_eq!(rig.tick(2500), 0);
+            assert_eq!(rig.tick(3000), 1);
+        }
+
+        #[test]
+        fn unassigned_discovery_rings_no_bell() {
+            let mut rig = Rig::new();
+            rig.settle("working");
+            let one = Handle::of(SessionId(1));
+            rig.host.script_liveness([listing_named(&[
+                (one.as_str(), 7, false, None),
+                ("scratch", 501, false, None),
+            ])]);
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.tick(2000), 0);
+            assert!(rig.app.unassigned.get(&Handle::listed("scratch")).is_some());
+            // It ending is no bell either.
+            rig.host
+                .script_liveness([listing_named(&[(one.as_str(), 7, false, None)])]);
+            assert_eq!(rig.tick(2500), 0);
+            assert_eq!(rig.bell.rings(), 0);
         }
 
         #[test]
@@ -11697,6 +12565,38 @@ mod tests {
         }
 
         #[test]
+        fn failed_delete_removal_rechecks_at_once() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing(&[(3, 103, true)])]);
+            rig.host.push_remove(Err(HostFailure {
+                what: "remove the session".to_string(),
+                detail: "server exited".to_string(),
+            }));
+            rig.select(3);
+            rig.delete();
+
+            assert!(!rig.has(3));
+            assert_eq!(
+                rig.host.calls(),
+                [HostCall::Liveness, HostCall::Remove(handle(3))]
+            );
+            // A check is due at once, whatever the poll schedule said.
+            assert!(rig.app.recheck);
+            assert_eq!(rig.app.next_poll, Some(rig.timer.now()));
+            assert_eq!(rig.app.next_wake(rig.timer.now()), Some(Duration::ZERO));
+            rig.tick(rig.timer.now());
+            assert!(!rig.app.recheck);
+            assert_eq!(
+                rig.host
+                    .calls()
+                    .iter()
+                    .filter(|call| **call == HostCall::Liveness)
+                    .count(),
+                2
+            );
+        }
+
+        #[test]
         fn the_confirmation_texts_name_the_session_and_say_whether_the_agent_runs() {
             assert_eq!(confirm_delete_line("one", true), CONFIRM_RUNNING);
             assert_eq!(confirm_delete_line("old", false), CONFIRM_EXITED);
@@ -12838,6 +13738,819 @@ mod tests {
             );
             assert!(removes(&workspaces).is_empty());
             assert!(rig.sink.saved().is_empty());
+        }
+    }
+
+    mod unassigned {
+        use super::*;
+
+        use crate::process::{GroupSignal, RecordingSignals};
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::{HostCall, ScriptedHost, listing_named, unknown};
+        use crate::sessions::stop::StopPhase;
+        use crate::ui::testing::{
+            FakeTimer, NOW_SECONDS, RecordingScreen, ScriptedEvents, Step, services_full, sessions,
+            unassigned_rows,
+        };
+        use crate::workspace::fake::ScriptedWorkspaces;
+        use ratatui::backend::TestBackend;
+
+        const CONFIRM_STOP: &str =
+            "Stop \"scratch\"? Its agent will be ended. Files are not touched.";
+        const CONFIRM_DELETE_RUNNING: &str = "Delete \"scratch\"? It has no record in oxherd: its running session will be ended and removed from the session host. Files are not touched.";
+        const CONFIRM_DELETE_EXITED: &str =
+            "Delete \"old-run\"? It is removed from the list. Files are not touched.";
+        const SCRATCH: &str = "scratch";
+
+        fn scratch() -> Handle {
+            Handle::listed(SCRATCH)
+        }
+
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+            signals: RecordingSignals,
+            workspaces: ScriptedWorkspaces,
+            timer: FakeTimer,
+        }
+
+        impl Rig {
+            /// One project `/work/api` with `session-1` (id 1, pid 101) Working, and the
+            /// Unassigned rows `old-run` (Exited) and `scratch` (pid 501, Working, selected).
+            /// The host lists both running sessions.
+            fn new() -> Self {
+                let host = ScriptedHost::new();
+                host.script_liveness([Self::listing(&[("oxherd-1", 101), (SCRATCH, 501)])]);
+                let sink = MemorySink::default();
+                let signals = RecordingSignals::new();
+                let timer = FakeTimer::default();
+                let workspaces = ScriptedWorkspaces::new();
+                let mut services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    signals.clone(),
+                    timer.clone(),
+                );
+                services.workspaces = Box::new(workspaces.clone());
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions(&[(1, 1, "session-1", SessionStatus::Working)]);
+                app.unassigned = unassigned_rows(&[("old-run", 502, true), (SCRATCH, 501, false)]);
+                app.selected = Some(Selected::Unassigned(scratch()));
+                Self {
+                    app,
+                    services,
+                    sink,
+                    host,
+                    signals,
+                    workspaces,
+                    timer,
+                }
+            }
+
+            fn listing(panes: &[(&str, u32)]) -> Liveness {
+                let panes: Vec<_> = panes
+                    .iter()
+                    .map(|&(name, pid)| (name, pid, false, None))
+                    .collect();
+                listing_named(&panes)
+            }
+
+            fn press(&mut self, code: KeyCode) {
+                self.press_with(code, KeyModifiers::NONE);
+            }
+
+            fn press_with(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+                self.app
+                    .handle_event(&key(code, modifiers), &mut self.services);
+            }
+
+            fn tick(&mut self, at: Duration) {
+                self.app.tick(at, &mut self.services);
+            }
+
+            fn select(&mut self, name: &str) {
+                self.app.selected = Some(Selected::Unassigned(Handle::listed(name)));
+            }
+
+            fn status(&self, name: &str) -> Option<SessionStatus> {
+                self.app
+                    .unassigned
+                    .get(&Handle::listed(name))
+                    .map(|row| row.status)
+            }
+
+            fn notice_text(&self) -> String {
+                self.app
+                    .notices
+                    .iter()
+                    .flat_map(|notice| notice.lines.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+
+            /// Nothing was asked of the host, signaled, saved, or done to a workspace.
+            fn nothing_happened(&self) {
+                assert!(self.host.calls().is_empty(), "{:?}", self.host.calls());
+                assert!(self.signals.calls().is_empty());
+                assert!(self.sink.saved().is_empty());
+                assert!(self.workspaces.calls().is_empty());
+                assert!(self.app.unassigned_stops.is_empty());
+            }
+
+            /// Presses `keys` on the selected row, then makes the tick that schedules the first
+            /// poll when none is scheduled yet.
+            fn act(&mut self, keys: &[char]) {
+                for key in keys {
+                    self.press(KeyCode::Char(*key));
+                }
+                if self.app.next_poll.is_none() {
+                    self.tick(self.timer.now());
+                }
+            }
+        }
+
+        #[test]
+        fn poll_discovers_new_unassigned_session() {
+            let mut rig = Rig::new();
+            rig.app.unassigned = UnassignedList::default();
+            rig.host
+                .script_liveness([Rig::listing(&[("oxherd-1", 101), ("fresh", 9)])]);
+            rig.app.next_poll = Some(SECOND);
+
+            rig.tick(SECOND);
+
+            let row = rig.app.unassigned.get(&Handle::listed("fresh")).unwrap();
+            assert_eq!(
+                (row.status, row.pid, row.since),
+                (SessionStatus::Working, 9, NOW_SECONDS)
+            );
+            // The record claims `oxherd-1`: it is no row.
+            assert!(!rig.app.unassigned.holds("oxherd-1"));
+            // Discovery changes no screen and writes nothing.
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn live_unassigned_keeps_polling() {
+            let mut rig = Rig::new();
+            rig.app.sessions = SessionList::default();
+            assert!(rig.app.next_wake(Duration::ZERO).is_some());
+            rig.tick(Duration::ZERO);
+            assert_eq!(rig.app.next_poll, Some(POLL));
+            rig.tick(POLL);
+            assert_eq!(rig.app.next_poll, Some(POLL * 2));
+            assert!(rig.host.calls().contains(&HostCall::Liveness));
+
+            // Only an Exited row left: nothing can change by itself.
+            rig.app.unassigned = unassigned_rows(&[("old-run", 502, true)]);
+            assert_eq!(rig.app.next_wake(POLL * 2), None);
+            rig.tick(POLL * 2);
+            assert_eq!(rig.app.next_poll, None);
+        }
+
+        #[test]
+        fn discovery_tick_records_only_liveness() {
+            let mut rig = Rig::new();
+            rig.app.sessions = SessionList::default();
+            rig.host
+                .script_liveness([Rig::listing(&[(SCRATCH, 501), ("another", 502)])]);
+            rig.app.next_poll = Some(SECOND);
+
+            rig.tick(SECOND);
+
+            // No screen capture, no input, no resize, no attach.
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+            assert!(rig.app.unassigned.holds("another"));
+        }
+
+        #[test]
+        fn dropping_the_manager_touches_no_session() {
+            let mut rig = Rig::new();
+            rig.app.next_poll = Some(SECOND);
+            rig.tick(SECOND);
+            rig.tick(SECOND * 2);
+
+            // The manager goes away mid-run, with no `Quit` and no clean shutdown.
+            let Rig {
+                app,
+                services,
+                host,
+                sink,
+                signals,
+                ..
+            } = rig;
+            let calls = host.calls();
+            let saved = sink.saved().len();
+            drop(app);
+            drop(services);
+
+            // Dropping asks the host for nothing more, and it never ended, wrote to, or attached
+            // to a session (FR-016).
+            assert_eq!(host.calls(), calls);
+            assert!(
+                host.calls().iter().all(|call| !matches!(
+                    call,
+                    HostCall::Remove(_) | HostCall::SendText { .. } | HostCall::Attach { .. }
+                )),
+                "{:?}",
+                host.calls()
+            );
+            assert!(signals.calls().is_empty());
+            assert_eq!(sink.saved().len(), saved);
+        }
+
+        #[test]
+        fn a_poll_marks_a_vanished_row_exited_and_keeps_it() {
+            let mut rig = Rig::new();
+            rig.app.next_poll = Some(SECOND);
+            rig.host
+                .script_liveness([Rig::listing(&[("oxherd-1", 101)])]);
+
+            rig.tick(SECOND);
+
+            assert_eq!(rig.status(SCRATCH), Some(SessionStatus::Exited));
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn new_prompt_fold_rename_do_nothing_on_unassigned() {
+            for name in [SCRATCH, "old-run"] {
+                let mut rig = Rig::new();
+                rig.select(name);
+                for code in ['n', 'p', 'f', 'r'] {
+                    rig.press(KeyCode::Char(code));
+                    assert_eq!(rig.app.mode, Mode::Browse, "{name} {code}");
+                    assert!(rig.app.notices.is_empty(), "{name} {code}");
+                    assert_eq!(rig.app.effect, None);
+                }
+                assert_eq!(
+                    rig.app.selected,
+                    Some(Selected::Unassigned(Handle::listed(name)))
+                );
+                rig.nothing_happened();
+            }
+        }
+
+        #[test]
+        fn enter_on_a_working_row_asks_for_an_attach_with_the_listed_handle() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.effect, Some(Effect::AttachUnassigned(scratch())));
+            assert!(rig.app.notices.is_empty());
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn attach_unassigned_uses_listed_handle_and_hint() {
+            let mut rig = Rig::new();
+            let screen = RecordingScreen::over(&rig.host);
+            let mut events = ScriptedEvents::new(
+                &FakeTimer::default(),
+                vec![
+                    Step::Event(key(KeyCode::Enter, KeyModifiers::NONE)),
+                    Step::Event(key(KeyCode::Char('q'), KeyModifiers::NONE)),
+                ],
+            );
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &screen,
+            )
+            .unwrap();
+
+            assert_eq!(
+                screen.calls(),
+                ["suspend after 0 host calls", "resume after 1 host calls"]
+            );
+            assert_eq!(
+                rig.host.calls(),
+                [
+                    HostCall::Attach {
+                        handle: scratch(),
+                        hint: "Ctrl+] Detach  scratch · Unassigned".to_string(),
+                    },
+                    HostCall::Liveness,
+                ]
+            );
+            assert_eq!(rig.status(SCRATCH), Some(SessionStatus::Working));
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn detach_keeps_unassigned_row_selected() {
+            let mut rig = Rig::new();
+            rig.host
+                .script_liveness([Rig::listing(&[("oxherd-1", 101)])]);
+            let mut events = ScriptedEvents::new(
+                &FakeTimer::default(),
+                vec![
+                    Step::Event(key(KeyCode::Enter, KeyModifiers::NONE)),
+                    Step::Event(key(KeyCode::Char('q'), KeyModifiers::NONE)),
+                ],
+            );
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &crate::ui::terminal::NoScreen,
+            )
+            .unwrap();
+
+            assert_eq!(rig.status(SCRATCH), Some(SessionStatus::Exited));
+            assert_eq!(rig.app.selected, Some(Selected::Unassigned(scratch())));
+            assert!(
+                rig.notice_text()
+                    .starts_with("The agent in \"scratch\" ended.")
+            );
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn a_failed_query_after_a_detach_changes_nothing() {
+            let mut rig = Rig::new();
+            rig.app.after_attach_unassigned(
+                &scratch(),
+                &unknown("no server socket"),
+                &rig.services,
+            );
+            assert_eq!(rig.status(SCRATCH), Some(SessionStatus::Working));
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::HostQuery);
+        }
+
+        #[test]
+        fn enter_and_stop_on_an_exited_row_say_only_delete_is_left() {
+            for key in [KeyCode::Enter, KeyCode::Char('S')] {
+                let mut rig = Rig::new();
+                rig.select("old-run");
+                rig.press(key);
+                assert_eq!(rig.app.mode, Mode::Browse);
+                assert_eq!(rig.app.effect, None);
+                assert_eq!(
+                    rig.notice_text(),
+                    "\"old-run\" has exited; only Delete (X) is available."
+                );
+                rig.nothing_happened();
+            }
+        }
+
+        #[test]
+        fn the_confirmation_texts_are_exact() {
+            assert_eq!(confirm_stop_line("scratch"), CONFIRM_STOP);
+            assert_eq!(
+                confirm_delete_unassigned_line("scratch", true),
+                CONFIRM_DELETE_RUNNING
+            );
+            assert_eq!(
+                confirm_delete_unassigned_line("old-run", false),
+                CONFIRM_DELETE_EXITED
+            );
+        }
+
+        #[test]
+        fn stop_unassigned_defaults_to_cancel() {
+            let others = [
+                (KeyCode::Char('n'), KeyModifiers::NONE),
+                (KeyCode::Char('Y'), KeyModifiers::SHIFT),
+                (KeyCode::Char('y'), KeyModifiers::CONTROL),
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Esc, KeyModifiers::NONE),
+                (KeyCode::Char('S'), KeyModifiers::NONE),
+            ];
+            for opener in ['S', 'X'] {
+                for (code, modifiers) in others {
+                    let mut rig = Rig::new();
+                    rig.press(KeyCode::Char(opener));
+                    assert!(
+                        matches!(
+                            rig.app.mode,
+                            Mode::ConfirmStopUnassigned(_) | Mode::ConfirmDeleteUnassigned(_)
+                        ),
+                        "{opener}"
+                    );
+                    rig.press_with(code, modifiers);
+                    assert_eq!(rig.app.mode, Mode::Browse, "{opener} {code:?}");
+                    assert_eq!(rig.status(SCRATCH), Some(SessionStatus::Working));
+                    rig.nothing_happened();
+                }
+            }
+        }
+
+        #[test]
+        fn stop_unassigned_hangs_up_then_kills_after_grace() {
+            let mut rig = Rig::new();
+            rig.timer.advance(ms(300));
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStopUnassigned(scratch()));
+            rig.act(&['y']);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.signals.calls(), [(501, GroupSignal::Hangup)]);
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+            let stop = rig.app.unassigned_stops[&scratch()].clone();
+            assert_eq!(
+                (stop.pid, stop.phase, stop.deadline, stop.then),
+                (501, StopPhase::Requested, ms(5300), StopThen::MarkExited)
+            );
+            // The row stays Working until the agent has ended.
+            assert_eq!(rig.status(SCRATCH), Some(SessionStatus::Working));
+
+            // Still running when the grace is over: the kill goes out.
+            rig.tick(ms(5300));
+            assert_eq!(
+                rig.signals.calls(),
+                [(501, GroupSignal::Hangup), (501, GroupSignal::Kill)]
+            );
+            let stop = rig.app.unassigned_stops[&scratch()].clone();
+            assert_eq!((stop.phase, stop.deadline), (StopPhase::Forced, ms(7300)));
+
+            // The next listing no longer has it: the row is Exited and the stop is done.
+            rig.host
+                .script_liveness([Rig::listing(&[("oxherd-1", 101)])]);
+            rig.tick(ms(5800));
+            assert_eq!(rig.status(SCRATCH), Some(SessionStatus::Exited));
+            assert!(rig.app.unassigned_stops.is_empty());
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.workspaces.calls().is_empty());
+        }
+
+        #[test]
+        fn a_stop_that_the_kill_does_not_end_says_so_and_leaves_the_row_working() {
+            let mut rig = Rig::new();
+            rig.act(&['S', 'y']);
+            rig.tick(ms(5000));
+            rig.tick(ms(7000));
+            assert!(rig.app.unassigned_stops.is_empty());
+            assert_eq!(rig.status(SCRATCH), Some(SessionStatus::Working));
+            assert_eq!(
+                rig.notice_text(),
+                "Could not end the agent in \"scratch\". The session was left running. Try Stop again, or end the process yourself."
+            );
+        }
+
+        #[test]
+        fn stop_unassigned_on_an_agent_that_ended_since_s_marks_the_row_exited() {
+            let mut rig = Rig::new();
+            rig.host
+                .script_liveness([Rig::listing(&[("oxherd-1", 101)])]);
+            rig.act(&['S', 'y']);
+            assert_eq!(rig.status(SCRATCH), Some(SessionStatus::Exited));
+            assert!(rig.signals.calls().is_empty());
+            assert!(rig.app.unassigned_stops.is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn a_failed_query_on_confirm_changes_nothing_and_says_so() {
+            for opener in ['S', 'X'] {
+                let mut rig = Rig::new();
+                rig.host.script_liveness([unknown("tmux is gone")]);
+                rig.act(&[opener, 'y']);
+                assert_eq!(rig.status(SCRATCH), Some(SessionStatus::Working));
+                assert!(rig.signals.calls().is_empty());
+                assert!(rig.app.unassigned_stops.is_empty());
+                assert_eq!(rig.app.notices[0].kind, NoticeKind::HostQuery);
+            }
+        }
+
+        #[test]
+        fn a_failed_hangup_leaves_the_row_working_with_the_kill_failed_notice() {
+            let mut rig = Rig::new();
+            rig.signals.push_result(Err(io::Error::other(
+                "Operation not permitted (os error 1)",
+            )));
+            rig.act(&['S', 'y']);
+            assert!(rig.app.unassigned_stops.is_empty());
+            assert_eq!(rig.status(SCRATCH), Some(SessionStatus::Working));
+            assert!(
+                rig.notice_text()
+                    .starts_with("Could not end the agent in \"scratch\".")
+            );
+        }
+
+        #[test]
+        fn a_row_being_stopped_refuses_attach_stop_and_delete() {
+            let mut rig = Rig::new();
+            rig.act(&['S', 'y']);
+            let saved = rig.host.calls().len();
+            for code in [KeyCode::Enter, KeyCode::Char('S'), KeyCode::Char('X')] {
+                rig.press(code);
+                assert_eq!(rig.app.mode, Mode::Browse);
+                assert_eq!(rig.app.effect, None);
+                assert_eq!(
+                    rig.notice_text(),
+                    "\"scratch\" is being stopped; wait until it shows Exited."
+                );
+            }
+            assert_eq!(rig.host.calls().len(), saved);
+            assert_eq!(rig.signals.calls().len(), 1);
+        }
+
+        #[test]
+        fn delete_unassigned_running_ends_then_removes() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(rig.app.mode, Mode::ConfirmDeleteUnassigned(scratch()));
+            rig.act(&['y']);
+
+            assert_eq!(rig.signals.calls(), [(501, GroupSignal::Hangup)]);
+            assert_eq!(rig.app.unassigned_stops[&scratch()].then, StopThen::Delete);
+            assert!(rig.app.unassigned.holds(SCRATCH));
+
+            // The agent ended, and its dead pane is still listed: it is removed, then the row.
+            rig.host.script_liveness([listing_named(&[
+                ("oxherd-1", 101, false, None),
+                (SCRATCH, 501, true, None),
+            ])]);
+            rig.tick(POLL);
+            assert_eq!(
+                rig.host.calls(),
+                [
+                    HostCall::Liveness,
+                    HostCall::Liveness,
+                    HostCall::Remove(scratch()),
+                    // Only the recorded session's screen is read, never the Unassigned one.
+                    HostCall::Screens(vec![Handle::of(SessionId(1))]),
+                ]
+            );
+            assert!(!rig.app.unassigned.holds(SCRATCH));
+            assert!(rig.app.unassigned_stops.is_empty());
+            // The selection moved to the row before it.
+            assert_eq!(
+                rig.app.selected,
+                Some(Selected::Unassigned(Handle::listed("old-run")))
+            );
+            assert!(!rig.app.recheck);
+        }
+
+        #[test]
+        fn delete_unassigned_exited_removes_row() {
+            let mut rig = Rig::new();
+            rig.select("old-run");
+            rig.press(KeyCode::Char('X'));
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDeleteUnassigned(Handle::listed("old-run"))
+            );
+            rig.act(&['y']);
+
+            assert!(!rig.app.unassigned.holds("old-run"));
+            // Not listed any more, so no host entry is removed.
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+            assert!(rig.signals.calls().is_empty());
+            // The selection moves to the next row.
+            assert_eq!(rig.app.selected, Some(Selected::Unassigned(scratch())));
+        }
+
+        #[test]
+        fn a_failed_removal_of_an_unassigned_entry_rechecks_at_once() {
+            let mut rig = Rig::new();
+            rig.host.script_liveness([listing_named(&[
+                ("oxherd-1", 101, false, None),
+                (SCRATCH, 501, true, None),
+            ])]);
+            rig.host.push_remove(Err(HostFailure {
+                what: "remove the session".to_string(),
+                detail: "server exited".to_string(),
+            }));
+            rig.act(&['X', 'y']);
+
+            assert!(!rig.app.unassigned.holds(SCRATCH));
+            assert!(rig.app.recheck);
+            assert_eq!(rig.app.next_poll, Some(rig.timer.now()));
+        }
+
+        #[test]
+        fn delete_unassigned_never_calls_workspaces_or_saves() {
+            for opener in ['S', 'X'] {
+                let mut rig = Rig::new();
+                rig.act(&[opener, 'y']);
+                rig.tick(ms(5000));
+                rig.host
+                    .script_liveness([Rig::listing(&[("oxherd-1", 101)])]);
+                rig.tick(ms(5500));
+                assert!(rig.workspaces.calls().is_empty(), "{opener}");
+                assert!(rig.sink.saved().is_empty(), "{opener}");
+            }
+        }
+
+        #[test]
+        fn quit_drops_a_stop_in_progress_and_sends_nothing_more() {
+            let mut rig = Rig::new();
+            rig.act(&['S', 'y']);
+            rig.press(KeyCode::Char('q'));
+            assert!(rig.app.should_quit);
+            assert!(rig.app.unassigned_stops.is_empty());
+            assert_eq!(rig.signals.calls().len(), 1);
+        }
+
+        #[test]
+        fn attach_stop_delete_unassigned_in_three_keys() {
+            // From the project header, one key selects the row; the action and its confirmation
+            // are at most two more (SC-003).
+            let from_header = |keys: &[KeyCode]| {
+                let mut rig = Rig::new();
+                rig.app.sessions = SessionList::default();
+                rig.app.unassigned = unassigned_rows(&[(SCRATCH, 501, false)]);
+                rig.app.selected = Some(Selected::Project(ProjectId(1)));
+                for code in keys {
+                    rig.press(*code);
+                }
+                rig
+            };
+
+            let attach = from_header(&[KeyCode::Down, KeyCode::Enter]);
+            assert_eq!(attach.app.effect, Some(Effect::AttachUnassigned(scratch())));
+
+            let stop = from_header(&[KeyCode::Down, KeyCode::Char('S'), KeyCode::Char('y')]);
+            assert_eq!(stop.signals.calls(), [(501, GroupSignal::Hangup)]);
+            assert_eq!(
+                stop.app.unassigned_stops[&scratch()].then,
+                StopThen::MarkExited
+            );
+
+            let delete = from_header(&[KeyCode::Down, KeyCode::Char('X'), KeyCode::Char('y')]);
+            assert_eq!(delete.signals.calls(), [(501, GroupSignal::Hangup)]);
+            assert_eq!(
+                delete.app.unassigned_stops[&scratch()].then,
+                StopThen::Delete
+            );
+        }
+
+        const HOST_LOST_TEXT: &str = "The session host (tmux) is gone, and the agents it held have ended: their sessions are lost and now show Exited. oxherd does not recover them automatically. Saved sessions, and the workspaces and branches of isolated sessions, were left on disk. Delete the Exited sessions with X, then create new ones with n.";
+
+        impl Rig {
+            /// The host was seen with something live at the last check.
+            fn watching(mut self) -> Self {
+                self.app.host_watch = HostWatch {
+                    live_at_last_check: true,
+                };
+                self
+            }
+
+            fn host_lost_count(&self) -> usize {
+                self.app
+                    .notices
+                    .iter()
+                    .filter(|notice| notice.kind == NoticeKind::HostLost)
+                    .count()
+            }
+
+            /// One observation tick at `at` that gets `liveness`. It runs even when every row is
+            /// Exited, where the loop itself would have stopped polling.
+            fn poll(&mut self, at: Duration, liveness: Liveness) {
+                self.host.script_liveness([liveness]);
+                self.app.poll_host(at, &mut self.services);
+            }
+        }
+
+        #[test]
+        fn host_lost_marks_every_row_exited_at_check_time() {
+            let mut rig = Rig::new().watching();
+            rig.poll(SECOND, Liveness::NoServer);
+
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).map(|s| s.status),
+                Some(SessionStatus::Exited)
+            );
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).map(|s| s.status_since),
+                Some(Some(NOW_SECONDS))
+            );
+            assert_eq!(rig.status(SCRATCH), Some(SessionStatus::Exited));
+            assert_eq!(
+                rig.app.unassigned.get(&scratch()).map(|row| row.since),
+                Some(NOW_SECONDS)
+            );
+            assert_eq!(rig.status("old-run"), Some(SessionStatus::Exited));
+            assert_eq!(rig.host_lost_count(), 1);
+            // One save of the record changes.
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].sessions.len(), 1);
+            assert!(!rig.app.unassigned.any_live());
+        }
+
+        #[test]
+        fn host_lost_notice_text() {
+            let notice = Notice::host_lost();
+            assert_eq!(notice.kind, NoticeKind::HostLost);
+            assert_eq!(notice.dismiss, Dismiss::OnNextNonQuitKey);
+            assert_eq!(notice.lines, [HOST_LOST_TEXT]);
+
+            let mut rig = Rig::new().watching();
+            rig.poll(SECOND, Liveness::NoServer);
+            assert_eq!(rig.notice_text(), HOST_LOST_TEXT);
+
+            // The next key that is not Quit dismisses it.
+            rig.press(KeyCode::Down);
+            assert_eq!(rig.host_lost_count(), 0);
+        }
+
+        #[test]
+        fn last_agent_exit_is_not_host_loss() {
+            let mut rig = Rig::new().watching();
+            // The host stays up with no session: an empty listing, not `NoServer`.
+            rig.poll(SECOND, listing_named(&[]));
+
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).map(|s| s.status),
+                Some(SessionStatus::Exited)
+            );
+            assert_eq!(rig.status(SCRATCH), Some(SessionStatus::Exited));
+            assert_eq!(rig.host_lost_count(), 0);
+            assert!(rig.app.notices.is_empty());
+            assert!(!rig.app.host_watch.live_at_last_check);
+
+            // Nothing was live at the last check, so a later `NoServer` is no news either.
+            rig.app.unassigned = unassigned_rows(&[(SCRATCH, 501, false)]);
+            rig.poll(SECOND * 2, Liveness::NoServer);
+            assert_eq!(rig.host_lost_count(), 0);
+        }
+
+        #[test]
+        fn host_lost_not_repeated() {
+            let mut rig = Rig::new().watching();
+            rig.poll(SECOND, Liveness::NoServer);
+            assert_eq!(rig.host_lost_count(), 1);
+            assert!(!rig.app.host_watch.live_at_last_check);
+
+            // Later checks that still find no host add nothing.
+            for at in [SECOND * 2, SECOND * 3, SECOND * 4] {
+                rig.poll(at, Liveness::NoServer);
+            }
+            assert_eq!(rig.host_lost_count(), 1);
+        }
+
+        #[test]
+        fn host_lost_rearms_after_running_listing() {
+            let mut rig = Rig::new().watching();
+            rig.poll(SECOND, Liveness::NoServer);
+            assert_eq!(rig.host_lost_count(), 1);
+            rig.app.notices.clear();
+
+            // Every row is Exited, so polling stopped. A new session brings live work back, and
+            // a listing that shows it re-arms the watch.
+            assert_eq!(rig.app.next_wake(SECOND), None);
+            rig.app.sessions = sessions(&[
+                (1, 1, "session-1", SessionStatus::Exited),
+                (2, 1, "session-2", SessionStatus::Working),
+            ]);
+            rig.poll(SECOND * 2, Rig::listing(&[("oxherd-2", 9)]));
+            assert!(rig.app.host_watch.live_at_last_check);
+            assert_eq!(rig.host_lost_count(), 0);
+
+            rig.poll(SECOND * 3, Liveness::NoServer);
+            assert_eq!(rig.host_lost_count(), 1);
+            assert_eq!(
+                rig.app.sessions.get(SessionId(2)).map(|s| s.status),
+                Some(SessionStatus::Exited)
+            );
+        }
+
+        #[test]
+        fn host_lost_keeps_records_and_workspaces() {
+            let mut rig = Rig::new().watching();
+            rig.poll(SECOND, Liveness::NoServer);
+
+            // The record stays, Exited, and nothing was removed, ended, or written to a session.
+            assert_eq!(rig.app.sessions.sessions.len(), 1);
+            assert!(rig.workspaces.calls().is_empty());
+            assert!(rig.signals.calls().is_empty());
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+            assert!(rig.app.unassigned.holds(SCRATCH));
+            assert!(rig.app.unassigned.holds("old-run"));
+        }
+
+        #[test]
+        fn unknown_answer_keeps_statuses_and_host_watch() {
+            let mut rig = Rig::new().watching();
+            rig.poll(SECOND, unknown("timed out after 2s"));
+
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).map(|s| s.status),
+                Some(SessionStatus::Working)
+            );
+            assert_eq!(rig.status(SCRATCH), Some(SessionStatus::Working));
+            assert!(rig.app.host_watch.live_at_last_check);
+            assert_eq!(rig.host_lost_count(), 0);
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::HostQuery);
+
+            // The watch survived the failed query, so the loss is still reported.
+            rig.poll(SECOND * 2, Liveness::NoServer);
+            assert_eq!(rig.host_lost_count(), 1);
         }
     }
 }

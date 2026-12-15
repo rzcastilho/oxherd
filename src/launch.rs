@@ -1,5 +1,6 @@
 //! Ordered launch steps (FR-006).
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Debug;
 use std::io::{self, IsTerminal};
@@ -19,14 +20,15 @@ use crate::projects::ProjectList;
 use crate::projects::path::PathContext;
 use crate::projects::probe::{DirProbe, StdDirProbe};
 use crate::session_host::{
-    self, Liveness, SessionGateway, SessionHost, SessionHostStatus, TmuxGateway,
+    self, AgentState, Liveness, SessionGateway, SessionHost, SessionHostStatus, TmuxGateway,
 };
 use crate::sessions::stop::SessionTiming;
-use crate::sessions::{SessionList, SessionStatus};
+use crate::sessions::unassigned::UnassignedList;
+use crate::sessions::{SessionId, SessionList, SessionStatus};
 use crate::settings::Settings;
 use crate::store::{self, FileSink, InstanceGuard, SavedState, StateLocation, StateSink};
 use crate::ui::terminal::TerminalBell;
-use crate::ui::{App, Notice, Services};
+use crate::ui::{App, HostWatch, Notice, Services};
 use crate::workspace::GitWorkspaces;
 
 /// Snapshot of the process environment, captured once in `main` and passed down.
@@ -229,8 +231,9 @@ pub struct Launched {
 /// 4. require an interactive terminal
 /// 5. load or create saved state
 ///    5a. re-check each project's repository flag, and save once if any changed
-///    5b. ask the session host once which agents run; Working sessions whose agent ended
-///    become Exited, with at most one save
+///    5b. ask the session host once which agents run; live sessions whose agent ended become
+///    Exited, with at most one save, and running sessions with no record are listed as
+///    Unassigned, never saved
 /// 6. detect agent tools
 /// 7. open the main screen
 ///
@@ -304,7 +307,7 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         .now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
-    let (sessions, reconcile_notices) = reconcile_sessions(
+    let reconciled = reconcile_sessions(
         &projects,
         sessions,
         &settings,
@@ -323,11 +326,15 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         .iter()
         .map(Notice::damaged_state)
         .chain(recheck_notice)
-        .chain(reconcile_notices)
+        .chain(reconciled.notices)
         .chain(Notice::missing_tools(&tools))
         .collect();
     let mut app = App::with_projects(notices, projects);
-    app.sessions = sessions;
+    app.sessions = reconciled.sessions;
+    app.unassigned = reconciled.unassigned;
+    app.host_watch = reconciled.host_watch;
+    app.launched_at = launched_at;
+    app.found_at_launch = reconciled.found_at_launch;
     app.settings = settings;
     let services = Services {
         sink,
@@ -360,10 +367,25 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
     })
 }
 
-/// Step 5b (S-18): the sessions with every Working record whose handle is absent or whose pane is
-/// dead marked Exited, and the notices of what went wrong. Nothing is queried while no record is
-/// Working. At most one write, and only when a status changed; a failed write keeps the new
-/// statuses for this run (M-S-SAVE-STATUS), a failed query keeps every status (M-S-HOST-QUERY).
+/// What step 5b found.
+struct Reconciled {
+    sessions: SessionList,
+    unassigned: UnassignedList,
+    host_watch: HostWatch,
+    /// The live records the launch listing shows alive: their first status decision of the run
+    /// uses the launch rule for its time in status (FR-023).
+    found_at_launch: BTreeSet<SessionId>,
+    notices: Vec<Notice>,
+}
+
+/// Step 5b (S-18): the sessions with every live record whose handle is absent or whose pane is
+/// dead marked Exited, the running host sessions no record claims (the Unassigned group), and the
+/// notices of what went wrong. The host is asked once, always, even with no live record, so a
+/// session that lost its record is found (R-06). At most one write, and only when a status
+/// changed; Unassigned sessions are never saved. A failed write keeps the new statuses for this
+/// run (M-S-SAVE-STATUS); a failed query keeps every status and lists nothing (M-S-HOST-QUERY).
+/// The host watch starts armed only when the host answered with a listing and something is live
+/// after reconciling (FR-018).
 fn reconcile_sessions(
     projects: &ProjectList,
     sessions: SessionList,
@@ -372,28 +394,59 @@ fn reconcile_sessions(
     sink: &mut dyn StateSink,
     location: &StateLocation,
     launched_at: u64,
-) -> (SessionList, Vec<Notice>) {
-    if sessions.live_count() == 0 {
-        return (sessions, Vec::new());
-    }
+) -> Reconciled {
     let liveness = host.liveness();
     if let Liveness::Unknown(failure) = &liveness {
-        return (sessions, vec![Notice::host_query(failure)]);
+        return Reconciled {
+            sessions,
+            unassigned: UnassignedList::default(),
+            host_watch: HostWatch::default(),
+            found_at_launch: BTreeSet::new(),
+            notices: vec![Notice::host_query(failure)],
+        };
     }
+    let found_at_launch = sessions
+        .sessions
+        .iter()
+        .filter(|session| session.status.is_live())
+        .filter(|session| matches!(liveness.state_of(&session.handle), AgentState::Alive(_)))
+        .map(|session| session.id)
+        .collect();
+    let unassigned = UnassignedList::default().observed(&liveness, &sessions, launched_at);
     let changes: Vec<_> = sessions
         .ended_by(&liveness)
         .into_iter()
         .map(|id| (id, SessionStatus::Exited, launched_at))
         .collect();
-    if changes.is_empty() {
-        return (sessions, Vec::new());
+    let sessions = if changes.is_empty() {
+        sessions
+    } else {
+        sessions.with_displayed(&changes)
+    };
+    let host_watch = HostWatch {
+        live_at_last_check: matches!(liveness, Liveness::Listing(_))
+            && (unassigned.any_live()
+                || sessions
+                    .sessions
+                    .iter()
+                    .any(|session| session.status.is_live())),
+    };
+    let notices = if changes.is_empty() {
+        Vec::new()
+    } else {
+        sink.save(&SavedState::from((projects, &sessions, settings)))
+            .err()
+            .map(|error| Notice::save_status_failed(location, &error.source))
+            .into_iter()
+            .collect()
+    };
+    Reconciled {
+        sessions,
+        unassigned,
+        host_watch,
+        found_at_launch,
+        notices,
     }
-    let sessions = sessions.with_displayed(&changes);
-    let notice = sink
-        .save(&SavedState::from((projects, &sessions, settings)))
-        .err()
-        .map(|error| Notice::save_status_failed(location, &error.source));
-    (sessions, notice.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -492,7 +545,9 @@ mod tests {
     #[test]
     fn interactive_launch_with_both_tools_builds_an_empty_main_screen() {
         let machine = both_tools();
-        let launched = run_launch(&machine.env, &interactive()).unwrap();
+        let mut launched = run_launch(&machine.env, &interactive()).unwrap();
+        // The time of launch is the one thing a launch sets on an otherwise empty screen.
+        launched.app.launched_at = 0;
         assert_eq!(launched.app, App::default());
         assert!(launched.app.notices.is_empty());
     }
@@ -699,6 +754,15 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(fs::read_dir(machine.home()).unwrap().count(), 0);
+
+        // A damaged file is left byte for byte as it was: no copy, no default, no temp file.
+        write_state(&machine, b"not json");
+        let err = run_launch(&machine.env, &interactive()).unwrap_err();
+        assert!(
+            matches!(err, LaunchError::SessionHostUnavailable { .. }),
+            "{err:?}"
+        );
+        assert_untouched(&machine, b"not json");
     }
 
     #[test]
@@ -1054,7 +1118,7 @@ mod tests {
         assert_eq!(
             damaged.lines[0],
             format!(
-                "Saved state could not be read; defaults were loaded. Damaged copy kept at {}",
+                "Saved state could not be read, so defaults were loaded and no projects are listed. The damaged file was kept unchanged at {}. Running agents with no record are listed under Unassigned; add your projects again with a.",
                 machine.state_dir().join(DAMAGED_COPY).display()
             )
         );
@@ -1178,7 +1242,7 @@ mod tests {
 
     // ---- step 5b: reconciling recorded sessions with the host ----
 
-    use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
+    use crate::session_host::fake::{HostCall, ScriptedHost, listing, listing_named, unknown};
     use crate::sessions::{SessionId, SessionStatus};
 
     thread_local! {
@@ -1283,6 +1347,8 @@ mod tests {
         assert_eq!(shown(4), (SessionStatus::Exited, Some(1_797_239_999)));
         // Already Exited: untouched.
         assert_eq!(shown(5), (SessionStatus::Exited, None));
+        // Every listed session belongs to a record: no Unassigned group.
+        assert!(launched.app.unassigned.rows().is_empty());
         // One reconciliation write holds every change.
         let saved = saves();
         assert_eq!(saved.len(), 1);
@@ -1359,20 +1425,20 @@ mod tests {
     }
 
     #[test]
-    fn the_host_is_asked_only_while_a_session_is_working() {
+    fn the_host_is_asked_once_even_when_no_session_is_live() {
         let machine = both_tools();
         state_with_sessions(&machine, &[(1, "exited")]);
         let (deps, host) = reconcile_deps([listing(&[])], None);
 
         let launched = run_launch(&machine.env, &deps).unwrap();
 
-        assert!(host.calls().is_empty());
+        assert_eq!(host.calls(), [HostCall::Liveness]);
         assert!(saves().is_empty());
         assert_eq!(status_of(&launched, 1), SessionStatus::Exited);
     }
 
     #[test]
-    fn a_listed_handle_without_a_record_is_ignored() {
+    fn an_unmatched_listed_handle_is_shown_but_never_saved() {
         let machine = both_tools();
         state_with_sessions(&machine, &[(1, "working")]);
         let (deps, host) = reconcile_deps([listing(&[(1, 7, false), (9, 8, false)])], None);
@@ -1381,7 +1447,143 @@ mod tests {
 
         assert!(saves().is_empty());
         assert_eq!(launched.app.sessions.sessions.len(), 1);
+        assert_eq!(unassigned_names(&launched), ["oxherd-9"]);
         assert_eq!(host.calls(), [HostCall::Liveness]);
+    }
+
+    #[test]
+    fn the_host_watch_starts_armed_only_with_a_live_listing() {
+        let armed = |answer: Liveness, states: &[(u64, &str)]| {
+            let machine = both_tools();
+            state_with_sessions(&machine, states);
+            let (deps, _host) = reconcile_deps([answer], None);
+            run_launch(&machine.env, &deps)
+                .unwrap()
+                .app
+                .host_watch
+                .live_at_last_check
+        };
+        // A live record still listed, or only an Unassigned session.
+        assert!(armed(listing(&[(1, 7, false)]), &[(1, "working")]));
+        assert!(armed(
+            listing_named(&[("scratch", 8, false, None)]),
+            &[(1, "exited")]
+        ));
+        // An empty listing, a record that ended, no server, and a failed query arm nothing.
+        assert!(!armed(listing(&[]), &[(1, "working")]));
+        assert!(!armed(Liveness::NoServer, &[(1, "working")]));
+        assert!(!armed(unknown("timed out"), &[(1, "working")]));
+    }
+
+    #[test]
+    fn launch_records_its_time_and_the_records_found_alive() {
+        let machine = both_tools();
+        state_with_sessions(&machine, &[(1, "working"), (2, "idle"), (3, "waiting")]);
+        // 1 is listed alive, 2 has a dead pane, 3 is not listed.
+        let (deps, _host) = reconcile_deps([listing(&[(1, 7, false), (2, 8, true)])], None);
+        let launched = run_launch(&machine.env, &deps).unwrap();
+        assert_eq!(launched.app.found_at_launch, BTreeSet::from([SessionId(1)]));
+        assert_ne!(launched.app.launched_at, 0);
+    }
+
+    // ---- step 5b: discovery of sessions no record claims ----
+
+    /// The host names of the Unassigned rows, in display order.
+    fn unassigned_names(launched: &Launched) -> Vec<String> {
+        launched
+            .app
+            .unassigned
+            .rows()
+            .iter()
+            .map(|row| row.handle.as_str().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn launch_lists_running_unmatched_sessions() {
+        let machine = both_tools();
+        state_with_sessions(&machine, &[(1, "working")]);
+        let (deps, host) = reconcile_deps(
+            [listing_named(&[
+                ("oxherd-1", 7, false, None),
+                ("scratch", 8, false, None),
+                ("oxherd-10", 9, false, None),
+                ("oxherd-2", 10, false, None),
+                ("gone", 11, true, None),
+            ])],
+            None,
+        );
+        let deps = LaunchDeps {
+            clock: Box::new(FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_999))),
+            ..deps
+        };
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        // Natural order; a dead pane is not running, so it is not listed.
+        assert_eq!(
+            unassigned_names(&launched),
+            ["oxherd-2", "oxherd-10", "scratch"]
+        );
+        for row in launched.app.unassigned.rows() {
+            assert_eq!(row.status, SessionStatus::Working);
+            assert_eq!(row.since, 1_797_239_999);
+        }
+        // Discovery asks once, sends nothing, and saves nothing.
+        assert_eq!(host.calls(), [HostCall::Liveness]);
+        assert!(saves().is_empty());
+        assert!(launched.app.notices.is_empty());
+    }
+
+    #[test]
+    fn newer_state_lists_no_unassigned() {
+        let machine = both_tools();
+        write_state(&machine, b"{\"version\":8}");
+        let (deps, host) = reconcile_deps([listing_named(&[("scratch", 8, false, None)])], None);
+
+        let err = run_launch(&machine.env, &deps).unwrap_err();
+
+        assert!(
+            matches!(err, LaunchError::StateFromNewerVersion { found: 8, .. }),
+            "{err:?}"
+        );
+        // The launch stopped before it asked the host, and the file is as it was.
+        assert!(host.calls().is_empty());
+        assert_untouched(&machine, b"{\"version\":8}");
+    }
+
+    #[test]
+    fn recorded_and_unmatched_shown_once_each() {
+        let machine = both_tools();
+        // A record of any status claims its handle: `oxherd-2` is Exited but still listed running.
+        state_with_sessions(&machine, &[(1, "working"), (2, "exited")]);
+        let (deps, _) = reconcile_deps(
+            [listing_named(&[
+                ("oxherd-1", 7, false, None),
+                ("oxherd-2", 8, false, None),
+                ("scratch", 9, false, None),
+            ])],
+            None,
+        );
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert_eq!(unassigned_names(&launched), ["scratch"]);
+        assert_eq!(status_of(&launched, 1), SessionStatus::Working);
+        assert_eq!(status_of(&launched, 2), SessionStatus::Exited);
+        let rows = launched.app.visible_rows();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+    }
+
+    #[test]
+    fn a_failed_query_lists_nothing_and_raises_one_notice_with_no_record_live() {
+        let machine = both_tools();
+        let (deps, _) = reconcile_deps([unknown("timed out after 2s")], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert!(launched.app.unassigned.rows().is_empty());
+        assert_eq!(notice_kinds(&launched), [NoticeKind::HostQuery]);
     }
 
     #[test]

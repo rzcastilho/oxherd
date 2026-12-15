@@ -126,13 +126,30 @@ impl TempEnv {
         path
     }
 
-    /// tmux that logs `"$*"` to `$OXHERD_FAKE_TMUX_LOG` and prints `tmux 3.4`.
+    /// tmux that logs `"$*"` to `$OXHERD_FAKE_TMUX_LOG`. It prints `tmux 3.4`
+    /// for `-V` only. Every other command prints nothing and exits 0, which
+    /// reads as an empty listing.
     pub fn fake_tmux_ok(&self) -> PathBuf {
         self.write_script(
             "tmux",
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$OXHERD_FAKE_TMUX_LOG\"\necho \"tmux 3.4\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$OXHERD_FAKE_TMUX_LOG\"\n\
+             if [ \"$1\" = \"-V\" ]; then echo \"tmux 3.4\"; fi\n",
             0o755,
         )
+    }
+
+    /// Like [`Self::fake_tmux_ok`], but `list-panes` lists one live pane per host name in `hosts`.
+    pub fn fake_tmux_listing(&self, hosts: &[&str]) -> PathBuf {
+        let panes: String = hosts
+            .iter()
+            .map(|host| format!("printf '%s\\t1\\t0\\t\\n' '{host}'\n"))
+            .collect();
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$OXHERD_FAKE_TMUX_LOG\"\n\
+             if [ \"$1\" = \"-V\" ]; then echo \"tmux 3.4\"; fi\n\
+             case \"$*\" in *list-panes*)\n{panes};;\nesac\n"
+        );
+        self.write_script("tmux", &body, 0o755)
     }
 
     /// tmux that prints `stderr_text` on stderr and exits 1.
@@ -706,9 +723,9 @@ pub fn working_sessions(project: u64, working: u64) -> SessionList {
 /// The index in `app.projects` of the selected header; `None` when nothing or a session is
 /// selected.
 pub fn selected_index(app: &App) -> Option<usize> {
-    match app.selected? {
+    match app.selected.clone()? {
         Selected::Project(id) => app.projects.index_of(id),
-        Selected::Session(_) => None,
+        Selected::Session(_) | Selected::Unassigned(_) => None,
     }
 }
 

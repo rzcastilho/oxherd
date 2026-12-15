@@ -12,12 +12,15 @@ use super::editor::{FORM_PROMPT_LINES, INPUT_LINES};
 use super::form::{FormFocus, FormIsolation, SessionForm};
 use super::keys::{Action, KeyBindings, SummaryState};
 use super::{
-    App, DeleteDecision, Mode, Notice, NoticeKind, Prompt, QuickPrompt, Selected, Services,
-    confirm_clean_line, confirm_delete_line, confirm_remove_line, confirm_stop_line, dirty_line,
-    prompt_selection_line, unverified_lines, wall_seconds,
+    App, DeleteDecision, ListRow, Mode, Notice, NoticeKind, Prompt, QuickPrompt, Selected,
+    Services, confirm_clean_line, confirm_delete_line, confirm_delete_unassigned_line,
+    confirm_remove_line, confirm_stop_line, dirty_line, prompt_selection_line, unverified_lines,
+    wall_seconds,
 };
 use crate::projects::{Project, ProjectId};
 use crate::session_counts::{SessionCounts, StatusCounts};
+use crate::session_host::Handle;
+use crate::sessions::unassigned::{UnassignedSession, display_host_name};
 use crate::sessions::{Location, Session, SessionId, SessionStatus};
 use crate::status::elapsed::{format_elapsed, slow_start};
 use crate::status::sanitize::sanitize;
@@ -59,6 +62,12 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
         Mode::ConfirmRemove(id) => wrapped_confirm_lines(app, *id, area.width),
         Mode::ConfirmStop(id) => wrapped_stop_lines(app, *id, area.width),
         Mode::ConfirmDelete(decision) => wrapped_delete_lines(app, decision, area.width),
+        Mode::ConfirmStopUnassigned(handle) => {
+            wrapped_unassigned_lines(app, handle, Question::Stop, area.width)
+        }
+        Mode::ConfirmDeleteUnassigned(handle) => {
+            wrapped_unassigned_lines(app, handle, Question::Delete, area.width)
+        }
         Mode::CreateFailed(failure) => failure
             .lines()
             .iter()
@@ -76,6 +85,8 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
         Mode::ConfirmRemove(_)
         | Mode::ConfirmStop(_)
         | Mode::ConfirmDelete(_)
+        | Mode::ConfirmStopUnassigned(_)
+        | Mode::ConfirmDeleteUnassigned(_)
         | Mode::CreateFailed(_)
         | Mode::NewSession(_) => u16::try_from(input_lines.len()).unwrap_or(u16::MAX),
         Mode::QuickPrompt(_) => panel.as_ref().map_or(0, |panel| panel.height),
@@ -90,7 +101,7 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
     ])
     .areas(area);
 
-    if app.projects.projects.is_empty() {
+    if app.projects.projects.is_empty() && app.unassigned.rows().is_empty() {
         render_hint(frame, list);
     } else {
         scroll_to_selection(app, usize::from(list.height));
@@ -105,6 +116,8 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
         Mode::ConfirmRemove(_)
         | Mode::ConfirmStop(_)
         | Mode::ConfirmDelete(_)
+        | Mode::ConfirmStopUnassigned(_)
+        | Mode::ConfirmDeleteUnassigned(_)
         | Mode::CreateFailed(_) => frame.render_widget(
             Paragraph::new(input_lines.into_iter().map(Line::from).collect::<Vec<_>>()),
             input,
@@ -244,6 +257,34 @@ fn wrapped_stop_lines(app: &App, id: SessionId, width: u16) -> Vec<String> {
         .get(id)
         .map(|session| wrap(&confirm_stop_line(&session.name), usize::from(width)))
         .unwrap_or_default()
+}
+
+/// Which question of an Unassigned session is open.
+enum Question {
+    Stop,
+    Delete,
+}
+
+/// The question of an Unassigned session, wrapped to `width` (contracts/main-screen.md §5), with
+/// the name as shown; nothing when the row is gone. Delete asks differently for a running row
+/// and an Exited one.
+fn wrapped_unassigned_lines(
+    app: &App,
+    handle: &Handle,
+    question: Question,
+    width: u16,
+) -> Vec<String> {
+    let Some(row) = app.unassigned.get(handle) else {
+        return Vec::new();
+    };
+    let name = display_host_name(handle.as_str());
+    let line = match question {
+        Question::Stop => confirm_stop_line(&name),
+        Question::Delete => {
+            confirm_delete_unassigned_line(&name, row.status == SessionStatus::Working)
+        }
+    };
+    wrap(&line, usize::from(width))
 }
 
 /// The delete question of `decision`, wrapped to `width`: M-S-CONFIRM-DELETE or -RUNNING,
@@ -393,6 +434,11 @@ pub(super) fn summary_state(app: &App) -> SummaryState {
                 Some(_) => SummaryState::BrowseExited,
                 None => SummaryState::Browse,
             },
+            Some(Selected::Unassigned(ref handle)) => match app.unassigned.get(handle) {
+                Some(row) if row.status == SessionStatus::Working => SummaryState::BrowseUnassigned,
+                Some(_) => SummaryState::BrowseUnassignedExited,
+                None => SummaryState::Browse,
+            },
             _ => SummaryState::Browse,
         },
         Mode::Input(_) => SummaryState::Input,
@@ -401,24 +447,26 @@ pub(super) fn summary_state(app: &App) -> SummaryState {
         Mode::NewSession(form) if form.isolation_enabled() => SummaryState::NewSessionIsolated,
         Mode::NewSession(_) => SummaryState::NewSession,
         Mode::ConfirmRemove(_) => SummaryState::ConfirmRemove,
-        Mode::ConfirmStop(_) => SummaryState::ConfirmStop,
+        Mode::ConfirmStop(_) | Mode::ConfirmStopUnassigned(_) => SummaryState::ConfirmStop,
         Mode::ConfirmDelete(DeleteDecision::Dirty { .. }) => SummaryState::ConfirmDeleteDirty,
         Mode::ConfirmDelete(DeleteDecision::Unverified { .. }) => {
             SummaryState::ConfirmDeleteUnverified
         }
-        Mode::ConfirmDelete(_) => SummaryState::ConfirmDelete,
+        Mode::ConfirmDelete(_) | Mode::ConfirmDeleteUnassigned(_) => SummaryState::ConfirmDelete,
         Mode::CreateFailed(_) => SummaryState::CreateFailed,
     }
 }
 
 /// Moves `app.offset` the least that shows the selected row in a window of `height` rows
-/// (research P-13), then keeps the window from starting past `rows - height`. Both count visible
-/// rows: headers and the sessions of unfolded projects (S-16).
+/// (research P-13), then keeps the window from starting past `rows - height`. Both count drawn
+/// rows: headers, the sessions of unfolded projects (S-16), and the Unassigned group with its
+/// header (R-14).
 fn scroll_to_selection(app: &mut App, height: usize) {
-    let rows = app.visible_rows();
-    let selected = app
-        .selected
-        .and_then(|selected| rows.iter().position(|row| *row == selected));
+    let rows = app.display_rows();
+    let selected = app.selected.as_ref().and_then(|selected| {
+        rows.iter()
+            .position(|row| row.selection().as_ref() == Some(selected))
+    });
     if let Some(selected) = selected {
         if selected < app.offset {
             app.offset = selected;
@@ -429,22 +477,24 @@ fn scroll_to_selection(app: &mut App, height: usize) {
     app.offset = app.offset.min(rows.len().saturating_sub(height));
 }
 
-/// One row per visible row from `app.offset`, as many as the list area has rows. `now` is the wall
+/// One row per drawn row from `app.offset`, as many as the list area has rows. `now` is the wall
 /// second the time in status counts up to. The preview of the selected session goes right under
 /// its row and pushes the rows after it down.
 fn render_rows(frame: &mut Frame, list: Rect, app: &App, now: u64) {
-    let visible = app.visible_rows();
-    let free = usize::from(list.height).saturating_sub(visible.len());
-    let rows = visible.into_iter().skip(app.offset);
+    let display = app.display_rows();
+    let free = usize::from(list.height).saturating_sub(display.len());
+    let rows = display.into_iter().skip(app.offset);
     let width = usize::from(list.width);
     let mut y = 0_u16;
     for row in rows {
         if y >= list.height {
             break;
         }
-        let selected = app.selected == Some(row);
-        let line = match row {
-            Selected::Project(id) => app.projects.index_of(id).map(|index| {
+        let selected = row
+            .selection()
+            .is_some_and(|row| app.selected.as_ref() == Some(&row));
+        let line = match &row {
+            ListRow::Project(id) => app.projects.index_of(*id).map(|index| {
                 let project = &app.projects.projects[index];
                 header_line(
                     project,
@@ -454,7 +504,7 @@ fn render_rows(frame: &mut Frame, list: Rect, app: &App, now: u64) {
                     width,
                 )
             }),
-            Selected::Session(id) => app.sessions.get(id).map(|session| {
+            ListRow::Session(id) => app.sessions.get(*id).map(|session| {
                 let stopping = app.stopping.contains_key(&session.id);
                 // Before a session has a saved start of its status, its time counts from the
                 // first observation of this run (from its creation while Starting).
@@ -485,6 +535,14 @@ fn render_rows(frame: &mut Frame, list: Rect, app: &App, now: u64) {
                     width,
                 )
             }),
+            ListRow::UnassignedHeader => {
+                Some(unassigned_header_line(app.unassigned.rows().len(), width))
+            }
+            ListRow::Unassigned(handle) => app.unassigned.get(handle).map(|row| {
+                let time = format_elapsed(now.saturating_sub(row.since));
+                let stopping = app.unassigned_stops.contains_key(handle);
+                unassigned_line(row, selected, stopping, &time, width)
+            }),
         };
         let Some(line) = line else {
             continue;
@@ -495,8 +553,8 @@ fn render_rows(frame: &mut Frame, list: Rect, app: &App, now: u64) {
             Rect::new(list.x, list.y + y, list.width, 1),
         );
         y += 1;
-        if let (true, Selected::Session(id)) = (selected, row) {
-            for line in preview_lines(app, id, free, width) {
+        if let (true, ListRow::Session(id)) = (selected, &row) {
+            for line in preview_lines(app, *id, free, width) {
                 frame.render_widget(
                     Paragraph::new(line),
                     Rect::new(list.x, list.y + y, list.width, 1),
@@ -601,6 +659,46 @@ fn session_line(
     format!("{head}{}{stop}", truncate_name(name, available))
 }
 
+/// The header of the Unassigned group (contracts/main-screen.md §1): never selected, so it has no
+/// marker. A header that is too wide is cut with `…`.
+fn unassigned_header_line(count: usize, width: usize) -> String {
+    truncate_name(&format!("    Unassigned  {count}"), width)
+}
+
+/// The row of an Unassigned session (contracts/main-screen.md §1) for a list area `width` columns
+/// wide: marker, indent, status symbol and label, the host name as shown, and the time in status.
+/// There is no tool, location, or flag, because the tool is unknown. A row that is too wide drops
+/// the time first, then cuts the name with `…`; it never wraps. A row whose stop is running adds
+/// `  stopping…` after the name, and that stays when the name is cut.
+fn unassigned_line(
+    row: &UnassignedSession,
+    selected: bool,
+    stopping: bool,
+    time: &str,
+    width: usize,
+) -> String {
+    let marker = if selected { "> " } else { "  " };
+    let (symbol, label) = match row.status {
+        SessionStatus::Exited => ('○', "Exited"),
+        _ => ('●', "Working"),
+    };
+    let head = format!("{marker}    {symbol} {label}  ");
+    let name = display_host_name(row.handle.as_str());
+    let stop = if stopping { "  stopping…" } else { "" };
+    let fits = |text: &str| Span::raw(text).width() <= width;
+    let full = format!("{head}{name}{stop}  {time}");
+    if fits(&full) {
+        return full;
+    }
+    let without_time = format!("{head}{name}{stop}");
+    if fits(&without_time) {
+        return without_time;
+    }
+    let available =
+        width.saturating_sub(Span::raw(head.as_str()).width() + Span::raw(stop).width());
+    format!("{head}{}{stop}", truncate_name(&name, available))
+}
+
 /// The header row of a project (contracts/main-screen.md "Group header row") for a list area
 /// `width` columns wide: the name is cut first so the counts stay readable; what is still too
 /// wide is clipped by the paragraph.
@@ -677,11 +775,12 @@ fn render_hint(frame: &mut Frame, list: Rect) {
     frame.render_widget(Paragraph::new(HINT), area);
 }
 
-/// Every notice line wrapped to `width`, ordered by kind: `DamagedState`, `StateWrite`,
-/// `HostQuery`, `Session`, `Project`, `MissingTools`.
+/// Every notice line wrapped to `width`, ordered by kind: `DamagedState`, `HostLost`,
+/// `StateWrite`, `HostQuery`, `Session`, `Project`, `MissingTools`.
 fn wrapped_notice_lines(app: &App, width: u16) -> Vec<String> {
-    const ORDER: [NoticeKind; 6] = [
+    const ORDER: [NoticeKind; 7] = [
         NoticeKind::DamagedState,
+        NoticeKind::HostLost,
         NoticeKind::StateWrite,
         NoticeKind::HostQuery,
         NoticeKind::Session,
@@ -751,10 +850,13 @@ mod tests {
     use crate::adapters::ToolPresence;
     use crate::projects::name::NameError;
     use crate::projects::{ProjectId, ProjectList};
-    use crate::sessions::stop::{SessionTiming, StopThen, Stopping};
+    use crate::session_host::Handle;
+    use crate::sessions::stop::{SessionTiming, StopThen, Stopping, UnassignedStop};
     use crate::sessions::{SessionId, SessionStatus};
     use crate::store::DamagedCopy;
-    use crate::ui::testing::{NOW_SECONDS, select_index, selected_index, services, sessions};
+    use crate::ui::testing::{
+        NOW_SECONDS, select_index, selected_index, services, sessions, unassigned_rows,
+    };
     use crate::ui::{CreateFailure, DeleteDecision, Selected};
     use crate::ui::{Dismiss, name_error_lines};
     use ratatui::Terminal;
@@ -975,7 +1077,7 @@ mod tests {
         let mut app = app_with_tools(true, false);
         app.notices.push(Notice::damaged_state(&copy));
 
-        let terminal = draw(&app, 60, 9);
+        let terminal = draw(&app, 60, 12);
 
         // List height 3 → hint row 1; width 60 → hint column 19.
         terminal.backend().assert_buffer_lines(screen(
@@ -984,8 +1086,11 @@ mod tests {
                 "",
                 "                   Add a project to begin",
                 "",
-                "Saved state could not be read; defaults were loaded. Damaged",
-                "copy kept at /s/oxherd/state.json.damaged-20261214T090807Z",
+                "Saved state could not be read, so defaults were loaded and",
+                "no projects are listed. The damaged file was kept unchanged",
+                "at /s/oxherd/state.json.damaged-20261214T090807Z. Running",
+                "agents with no record are listed under Unassigned; add your",
+                "projects again with a.",
                 "expected value at line 1 column 1",
                 "Antigravity (antigravity) not found: sessions using",
                 "Antigravity cannot be created; install it and restart oxherd",
@@ -1665,6 +1770,239 @@ mod tests {
             .collect()
     }
 
+    /// The text of each of the first `count` rows of `terminal`, without trailing blanks.
+    fn top_rows(terminal: &Terminal<TestBackend>, count: u16) -> Vec<String> {
+        let buffer = terminal.backend().buffer();
+        (0..count)
+            .map(|y| {
+                let row: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                row.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unassigned_group_renders_after_projects_80x24() {
+        let mut app = app_with_session_rows(1, false);
+        app.unassigned = unassigned_rows(&[("oxherd-10", 4, true), ("oxherd-2", 3, false)]);
+
+        let terminal = draw(&app, 80, 24);
+
+        assert_eq!(
+            top_rows(&terminal, 6),
+            [
+                "> ▾ p1  Starting 0  Working 1  Waiting 0  Idle 0  Exited 0",
+                "      ● Working  s1  Claude Code  project dir  0s",
+                "    Unassigned  2",
+                "      ● Working  oxherd-2  0s",
+                "      ○ Exited  oxherd-10  0s",
+                "",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_selected_unassigned_row_is_marked() {
+        let mut app = app_with_session_rows(1, false);
+        app.unassigned = unassigned_rows(&[("scratch", 3, false)]);
+        app.selected = Some(Selected::Unassigned(Handle::listed("scratch")));
+
+        let terminal = draw(&app, 80, 24);
+
+        assert_eq!(
+            top_rows(&terminal, 4),
+            [
+                "  ▾ p1  Starting 0  Working 1  Waiting 0  Idle 0  Exited 0",
+                "      ● Working  s1  Claude Code  project dir  0s",
+                "    Unassigned  1",
+                ">     ● Working  scratch  0s",
+            ]
+        );
+    }
+
+    #[test]
+    fn no_group_without_rows() {
+        let app = app_with_session_rows(1, false);
+
+        let terminal = draw(&app, 80, 24);
+
+        let rows = top_rows(&terminal, 24);
+        assert!(
+            rows.iter().all(|row| !row.contains("Unassigned")),
+            "{rows:?}"
+        );
+        assert_eq!(rows[2], "");
+    }
+
+    #[test]
+    fn unassigned_rows_without_any_project_replace_the_hint() {
+        let app = App {
+            unassigned: unassigned_rows(&[("scratch", 3, false)]),
+            ..App::default()
+        };
+
+        let terminal = draw(&app, 80, 24);
+
+        let rows = top_rows(&terminal, 24);
+        assert_eq!(rows[0], "    Unassigned  1");
+        assert_eq!(rows[1], "      ● Working  scratch  0s");
+        assert!(
+            rows.iter()
+                .all(|row| !row.contains("Add a project to begin"))
+        );
+    }
+
+    #[test]
+    fn unassigned_row_with_control_chars_renders_question_marks() {
+        let mut app = app_with_session_rows(0, false);
+        app.unassigned = unassigned_rows(&[("a\x1b[31mb\tc\u{200b}d", 3, false)]);
+
+        let terminal = draw(&app, 80, 24);
+
+        let rows = top_rows(&terminal, 3);
+        assert_eq!(rows[2], "      ● Working  a?[31mb?c?d  0s");
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .all(|cell| !cell.symbol().chars().any(char::is_control))
+        );
+    }
+
+    #[test]
+    fn unassigned_rows_truncate_without_wrapping_40x10() {
+        let mut app = app_with_session_rows(0, false);
+        app.unassigned = unassigned_rows(&[
+            ("fits", 3, false),
+            // 37 columns with the head: the time would make 41, so it is dropped.
+            ("no-room-for-the-time", 4, false),
+            // Too long: the name is cut with `…`.
+            ("a-very-long-name-that-cannot-fit-at-all", 5, true),
+        ]);
+
+        let terminal = draw(&app, 40, 10);
+
+        assert_eq!(
+            top_rows(&terminal, 5)[1..],
+            [
+                "    Unassigned  3",
+                "      ○ Exited  a-very-long-name-that-c…",
+                "      ● Working  fits  0s",
+                "      ● Working  no-room-for-the-time",
+            ]
+        );
+    }
+
+    fn app_with_unassigned_selected(name: &str) -> App {
+        let mut app = app_with_session_rows(0, false);
+        app.unassigned = unassigned_rows(&[("old-run", 4, true), ("scratch", 3, false)]);
+        app.selected = Some(Selected::Unassigned(Handle::listed(name)));
+        app
+    }
+
+    #[test]
+    fn confirm_delete_unassigned_texts() {
+        let cases = [
+            (
+                Mode::ConfirmStopUnassigned(Handle::listed("scratch")),
+                "scratch",
+                "Stop \"scratch\"? Its agent will be ended. Files are not touched.",
+                "y Stop  any other key Cancel",
+            ),
+            (
+                Mode::ConfirmDeleteUnassigned(Handle::listed("scratch")),
+                "scratch",
+                "Delete \"scratch\"? It has no record in oxherd: its running session will be ended and removed from the session host. Files are not touched.",
+                "y Delete  any other key Cancel",
+            ),
+            (
+                Mode::ConfirmDeleteUnassigned(Handle::listed("old-run")),
+                "old-run",
+                "Delete \"old-run\"? It is removed from the list. Files are not touched.",
+                "y Delete  any other key Cancel",
+            ),
+        ];
+        for (mode, name, question, summary) in cases {
+            let mut app = app_with_unassigned_selected(name);
+            app.mode = mode;
+
+            let terminal = draw(&app, 200, 8);
+
+            let rows = top_rows(&terminal, 8);
+            assert_eq!(rows[6], question);
+            assert_eq!(rows[7], summary);
+            assert!(!terminal.backend().cursor_visible());
+        }
+    }
+
+    #[test]
+    fn a_confirmation_uses_the_displayed_name_and_draws_nothing_for_a_gone_row() {
+        let mut app = app_with_session_rows(0, false);
+        app.unassigned = unassigned_rows(&[("a\x1b[31mb", 3, false)]);
+        app.mode = Mode::ConfirmStopUnassigned(Handle::listed("a\x1b[31mb"));
+        let rows = top_rows(&draw(&app, 200, 8), 8);
+        assert_eq!(
+            rows[6],
+            "Stop \"a?[31mb\"? Its agent will be ended. Files are not touched."
+        );
+
+        app.mode = Mode::ConfirmDeleteUnassigned(Handle::listed("vanished"));
+        let rows = top_rows(&draw(&app, 200, 8), 8);
+        assert_eq!(rows[6], "");
+        assert_eq!(rows[7], "y Delete  any other key Cancel");
+    }
+
+    #[test]
+    fn unassigned_row_shows_the_stopping_suffix() {
+        let mut app = app_with_unassigned_selected("scratch");
+        let timing = SessionTiming::default();
+        app.unassigned_stops.insert(
+            Handle::listed("scratch"),
+            UnassignedStop::requested(
+                Handle::listed("scratch"),
+                3,
+                Duration::ZERO,
+                &timing,
+                StopThen::MarkExited,
+            ),
+        );
+
+        let rows = top_rows(&draw(&app, 80, 8), 4);
+        assert_eq!(rows[2], "      ○ Exited  old-run  0s");
+        assert_eq!(rows[3], ">     ● Working  scratch  stopping…  0s");
+
+        // The time goes first, then the name is cut; `  stopping…` stays.
+        let rows = top_rows(&draw(&app, 30, 8), 4);
+        assert_eq!(rows[3], ">     ● Working  s…  stopping…");
+        let rows = top_rows(&draw(&app, 38, 8), 4);
+        assert_eq!(rows[3], ">     ● Working  scratch  stopping…");
+    }
+
+    #[test]
+    fn the_summary_of_an_unassigned_row_follows_its_status() {
+        for (name, summary) in [
+            (
+                "scratch",
+                "Enter Attach  S Stop  X Delete  ↑↓ Select  q Quit",
+            ),
+            ("old-run", "X Delete  ↑↓ Select  q Quit"),
+        ] {
+            let app = app_with_unassigned_selected(name);
+            assert_eq!(top_rows(&draw(&app, 80, 8), 8)[7], summary, "{name}");
+        }
+        // The jump key leads while a recorded session waits.
+        let mut app = app_with_unassigned_selected("old-run");
+        app.sessions = sessions(&[(1, 1, "w", SessionStatus::Waiting)]);
+        assert_eq!(
+            top_rows(&draw(&app, 80, 8), 8)[7],
+            "w Next waiting  X Delete  ↑↓ Select  q Quit"
+        );
+    }
+
     #[test]
     fn scrolling_counts_session_rows_and_moves_one_row_per_step() {
         // 3 list rows over p1 + 5 sessions + p2 = 7 rows.
@@ -1684,7 +2022,7 @@ mod tests {
             (0, 0, ["p1", "s1", "s2"]),
         ];
         for (selected, offset, names) in steps {
-            app.selected = Some(rows[selected]);
+            app.selected = Some(rows[selected].clone());
             assert_eq!(
                 redraw_rows(&mut terminal, &mut app),
                 names,

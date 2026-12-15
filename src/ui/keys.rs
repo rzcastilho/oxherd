@@ -49,6 +49,10 @@ pub enum SummaryState {
     BrowseRunning,
     /// Browsing with an Exited session selected.
     BrowseExited,
+    /// Browsing with a running Unassigned session selected.
+    BrowseUnassigned,
+    /// Browsing with an Exited Unassigned session selected.
+    BrowseUnassignedExited,
     /// A text input is open (add or rename).
     Input,
     /// The Quick prompt input is open.
@@ -145,7 +149,11 @@ impl KeyBindings {
     /// is Waiting (`any_waiting`), the three browse summaries start with the pair of the jump key.
     pub fn summary_for(&self, state: SummaryState, any_waiting: bool) -> String {
         let jump = match state {
-            SummaryState::Browse | SummaryState::BrowseRunning | SummaryState::BrowseExited
+            SummaryState::Browse
+            | SummaryState::BrowseRunning
+            | SummaryState::BrowseExited
+            | SummaryState::BrowseUnassigned
+            | SummaryState::BrowseUnassignedExited
                 if any_waiting =>
             {
                 format!("{}  ", self.pair(Action::NextWaiting))
@@ -186,6 +194,18 @@ impl KeyBindings {
                 self.pair(Action::NewSession),
                 Action::SelectUp.label(),
                 self.pair(Action::Fold),
+                self.pair(Action::Quit),
+            ),
+            SummaryState::BrowseUnassigned => format!(
+                "{}  {}  X Delete  ↑↓ {}  {}",
+                self.pair(Action::Attach),
+                self.pair(Action::Stop),
+                Action::SelectUp.label(),
+                self.pair(Action::Quit),
+            ),
+            SummaryState::BrowseUnassignedExited => format!(
+                "X Delete  ↑↓ {}  {}",
+                Action::SelectUp.label(),
                 self.pair(Action::Quit),
             ),
             SummaryState::Input => "Enter Confirm  Esc Cancel".to_string(),
@@ -385,6 +405,30 @@ mod tests {
     }
 
     #[test]
+    fn unassigned_summaries() {
+        let bindings = KeyBindings::default();
+        assert_eq!(
+            bindings.summary_for(SummaryState::BrowseUnassigned, false),
+            "Enter Attach  S Stop  X Delete  ↑↓ Select  q Quit"
+        );
+        assert_eq!(
+            bindings.summary_for(SummaryState::BrowseUnassignedExited, false),
+            "X Delete  ↑↓ Select  q Quit"
+        );
+        for state in [
+            SummaryState::BrowseUnassigned,
+            SummaryState::BrowseUnassignedExited,
+        ] {
+            let plain = bindings.summary_for(state, false);
+            assert_eq!(
+                bindings.summary_for(state, true),
+                format!("w Next waiting  {plain}"),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
     fn w_is_free_and_bound() {
         let bindings = KeyBindings::default();
         assert_eq!(
@@ -519,6 +563,8 @@ mod tests {
             SummaryState::Browse,
             SummaryState::BrowseRunning,
             SummaryState::BrowseExited,
+            SummaryState::BrowseUnassigned,
+            SummaryState::BrowseUnassignedExited,
             SummaryState::Input,
             SummaryState::QuickPrompt,
             SummaryState::NewSession,

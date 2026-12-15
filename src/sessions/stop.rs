@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use super::SessionId;
-use crate::session_host::AgentState;
+use crate::session_host::{AgentState, Handle};
 
 /// How long each part of a stop takes (data-model.md `SessionTiming`). Tests inject others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,19 +106,65 @@ impl Stopping {
     }
 }
 
+/// A stop in progress on a session the manager has no record of (data-model.md §5). It is
+/// identified by the name the host listed, not by a session id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnassignedStop {
+    pub handle: Handle,
+    /// The process group signaled; greater than 1.
+    pub pid: u32,
+    pub phase: StopPhase,
+    /// On the `PollTimer` clock: start plus grace, or kill time plus kill wait.
+    pub deadline: Duration,
+    pub then: StopThen,
+}
+
+impl UnassignedStop {
+    /// A stop whose hang-up was just sent at `now`.
+    pub fn requested(
+        handle: Handle,
+        pid: u32,
+        now: Duration,
+        timing: &SessionTiming,
+        then: StopThen,
+    ) -> Self {
+        Self {
+            handle,
+            pid,
+            phase: StopPhase::Requested,
+            deadline: now + timing.grace,
+            then,
+        }
+    }
+
+    /// The same stop after the kill was sent at `now`.
+    pub fn forced(&self, now: Duration, timing: &SessionTiming) -> Self {
+        Self {
+            phase: StopPhase::Forced,
+            deadline: now + timing.kill_wait,
+            ..self.clone()
+        }
+    }
+}
+
 /// What to do at `now` given what the host says about the agent. An `Unknown` answer counts as
 /// still running: only a definitive answer ends a stop.
-pub fn step(now: Duration, state: AgentState, stopping: &Stopping) -> StopStep {
+pub fn decide(now: Duration, state: AgentState, phase: StopPhase, deadline: Duration) -> StopStep {
     if state == AgentState::Ended {
         return StopStep::Ended;
     }
-    if now < stopping.deadline {
+    if now < deadline {
         return StopStep::Wait;
     }
-    match stopping.phase {
+    match phase {
         StopPhase::Requested => StopStep::SendKill,
         StopPhase::Forced => StopStep::Failed,
     }
+}
+
+/// [`decide`] for a stop on a recorded session.
+pub fn step(now: Duration, state: AgentState, stopping: &Stopping) -> StopStep {
+    decide(now, state, stopping.phase, stopping.deadline)
 }
 
 #[cfg(test)]
@@ -266,5 +312,70 @@ mod tests {
             step(Duration::from_secs(3605), AgentState::Alive(7), &late),
             StopStep::SendKill
         );
+    }
+
+    fn unassigned(then: StopThen) -> UnassignedStop {
+        UnassignedStop::requested(Handle::listed("scratch"), 4242, ms(1000), &TIMING, then)
+    }
+
+    #[test]
+    fn decide_is_the_step_table_without_a_target() {
+        let running = [AgentState::Alive(4242), AgentState::Unknown];
+        for (phase, deadline, late) in [
+            (StopPhase::Requested, ms(1050), StopStep::SendKill),
+            (StopPhase::Forced, ms(1070), StopStep::Failed),
+        ] {
+            for now in [ms(0), deadline - ms(1), deadline, deadline + ms(500)] {
+                assert_eq!(
+                    decide(now, AgentState::Ended, phase, deadline),
+                    StopStep::Ended
+                );
+                for state in running {
+                    let expected = if now < deadline { StopStep::Wait } else { late };
+                    assert_eq!(
+                        decide(now, state, phase, deadline),
+                        expected,
+                        "{phase:?} {state:?} at {now:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_step_wrapper_matches_decide() {
+        for stopping in [requested(), forced()] {
+            for state in [AgentState::Alive(1), AgentState::Unknown, AgentState::Ended] {
+                for now in [
+                    ms(0),
+                    stopping.deadline - ms(1),
+                    stopping.deadline,
+                    ms(9000),
+                ] {
+                    assert_eq!(
+                        step(now, state, &stopping),
+                        decide(now, state, stopping.phase, stopping.deadline)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unassigned_requested_stop_has_its_deadline_at_start_plus_grace() {
+        let stop = unassigned(StopThen::Delete);
+        assert_eq!(stop.phase, StopPhase::Requested);
+        assert_eq!(stop.deadline, ms(1050));
+        assert_eq!((stop.handle.as_str(), stop.pid), ("scratch", 4242));
+        assert_eq!(stop.then, StopThen::Delete);
+    }
+
+    #[test]
+    fn an_unassigned_forced_stop_moves_the_deadline_and_keeps_the_rest() {
+        let stop = unassigned(StopThen::MarkExited).forced(ms(1055), &TIMING);
+        assert_eq!(stop.phase, StopPhase::Forced);
+        assert_eq!(stop.deadline, ms(1075));
+        assert_eq!((stop.handle.as_str(), stop.pid), ("scratch", 4242));
+        assert_eq!(stop.then, StopThen::MarkExited);
     }
 }

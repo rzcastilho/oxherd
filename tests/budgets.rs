@@ -363,7 +363,17 @@ impl SessionRig {
         Self::build(count, true)
     }
 
+    /// `total` `sleep` panes on the host, of which only the first `recorded` have a saved record:
+    /// the rest are Unassigned.
+    fn mixed(recorded: u64, total: u64) -> Self {
+        Self::build_with(recorded, total, false)
+    }
+
     fn build(count: u64, screens: bool) -> Self {
+        Self::build_with(count, count, screens)
+    }
+
+    fn build_with(count: u64, hosted: u64, screens: bool) -> Self {
         let env = TempEnv::new();
         let agents = FakeAgentDir::new();
         agents.fake_agent_sleep();
@@ -385,7 +395,7 @@ impl SessionRig {
             &sessions,
         );
         let fake_claude = env.bin().join("claude");
-        for id in 1..=count {
+        for id in 1..=hosted {
             let name = format!("oxherd-{id}");
             if screens.is_some() {
                 guard.tmux(&[
@@ -494,6 +504,31 @@ fn ten_sessions_launch_is_interactive_within_one_second() {
         elapsed <= Duration::from_secs(1),
         elapsed,
         "the first draw with ten sessions",
+    );
+}
+
+/// SC-007: with ten sessions on the host, half of them with no record, the launch up to and
+/// including the first draw takes under 1 s and lists the five unmatched ones.
+#[test]
+fn launch_with_ten_mixed_sessions_within_1s() {
+    let rig = SessionRig::mixed(5, TEN);
+
+    let (mut launched, started) = rig.launch();
+    // Tall enough for the eleven list rows below the tools notice's two lines and the summary.
+    let rows = render_lines(&mut launched.app, &launched.services, 110, 18);
+    let elapsed = started.elapsed();
+
+    assert_eq!(launched.app.unassigned.rows().len(), 5);
+    assert!(rows.iter().any(|row| row.contains("session-5")), "{rows:?}");
+    assert!(
+        rows.iter().any(|row| row.starts_with("    Unassigned  5")),
+        "{rows:?}"
+    );
+    assert!(rows.iter().any(|row| row.contains("oxherd-10")), "{rows:?}");
+    assert_budget(
+        elapsed <= Duration::from_secs(1),
+        elapsed,
+        "the first draw with ten mixed sessions",
     );
 }
 
