@@ -230,11 +230,12 @@ impl Notice {
     }
 
     /// M-S-NO-TOOL: none of the tools a session can use is installed. `commands` are the names
-    /// that were looked for.
-    pub fn no_tool(commands: &[&str]) -> Self {
+    /// that were looked for and `names` the display names, in the same order.
+    pub fn no_tool(commands: &[&str], names: &[&str]) -> Self {
         Self::session(vec![format!(
-            "Cannot create a session: no supported agent tool is installed (looked for: {}). Nothing was created. Install Claude Code, then press n again.",
-            commands.join(", ")
+            "Cannot create a session: no supported agent tool is installed (looked for: {}). Nothing was created. Install {}, then press n again.",
+            commands.join(", "),
+            names.join(" or ")
         )])
     }
 
@@ -504,11 +505,21 @@ fn no_dir_lines(path: &str, source: Option<&io::Error>) -> Vec<String> {
     }
 }
 
-/// M-S-START-TOOL.
-fn start_tool_lines(name: &str) -> Vec<String> {
+/// M-S-START-TOOL: the executable `command` of the chosen tool, shown as `display_name`, is gone.
+fn start_tool_lines(name: &str, command: &str, display_name: &str) -> Vec<String> {
     vec![format!(
-        "Could not create session \"{name}\": the executable \"claude\" was not found on PATH. Nothing was created and no agent is left running. Install Claude Code, then press Enter again."
+        "Could not create session \"{name}\": the executable \"{command}\" was not found on PATH. Nothing was created and no agent is left running. Install {display_name}, then press Enter again."
     )]
+}
+
+/// M-S-START-TOOL for the tool `chosen` (the first session tool when the form has none).
+fn missing_tool_lines(name: &str, chosen: Option<ToolId>, tools: &ToolLookup) -> Vec<String> {
+    let commands = tools.commands();
+    let names = tools.display_names();
+    let at = chosen
+        .and_then(|id| commands.iter().position(|command| *command == id.as_str()))
+        .unwrap_or(0);
+    start_tool_lines(name, commands[at], names[at])
 }
 
 /// M-S-START-QUERY.
@@ -1684,10 +1695,14 @@ impl App {
                 let adapter = (services.adapter)(tool);
                 observation.last = adapter.classify(&screen);
                 observation.selection = adapter.is_selection_dialog(&screen);
+                observation.ready = adapter.is_ready(&screen);
                 observation.preview =
                     Preview::from_screen(&screen, observation.last.and_then(|last| last.question));
             }
+            let readiness = (services.adapter)(tool).capabilities().readiness;
             let observed = match observation.last {
+                None if readiness && observation.ready => Observed::Ready,
+                None if readiness => Observed::NotReady,
                 None => Observed::NoDetection,
                 Some(Classification {
                     verdict: Verdict::Detected(status),
@@ -2512,8 +2527,10 @@ impl App {
         }
         let tools = tool_choices(services);
         if tools.is_empty() {
-            self.notices
-                .push(Notice::no_tool(&services.tools.commands()));
+            self.notices.push(Notice::no_tool(
+                &services.tools.commands(),
+                &services.tools.display_names(),
+            ));
             return;
         }
         let live = self.sessions.live_count();
@@ -2807,14 +2824,16 @@ impl App {
         name: &str,
         services: &mut Services,
     ) -> Result<(), StartError> {
-        let tool = form.chosen_tool().ok_or_else(|| start_tool_lines(name))?;
+        let tool = form
+            .chosen_tool()
+            .ok_or_else(|| missing_tool_lines(name, None, &services.tools))?;
         let program = services
             .tools
             .installed()
             .into_iter()
             .find(|presence| ToolId::parse(presence.command) == Some(tool.id))
             .and_then(|presence| presence.found)
-            .ok_or_else(|| start_tool_lines(name))?;
+            .ok_or_else(|| missing_tool_lines(name, Some(tool.id), &services.tools))?;
         match dir_state(services.dirs.as_ref(), Path::new(&project.path)) {
             DirState::Present => {}
             DirState::Missing => {
@@ -2879,7 +2898,7 @@ impl App {
     ) -> Result<(), StartFailure> {
         let tool = form
             .chosen_tool()
-            .ok_or_else(|| StartFailure::ended(start_tool_lines(name)))?;
+            .ok_or_else(|| StartFailure::ended(missing_tool_lines(name, None, &services.tools)))?;
         let pending_prompt = form.prompt.submission();
         // A name an Unassigned row still shows is never given to a new record, whether or not the
         // listing has it (R-09).
@@ -3540,7 +3559,8 @@ impl App {
     /// change.
     ///
     /// Delivery is at most once (contracts/delivery.md, research Q-09). A session is due when it
-    /// holds a prompt, now displays Idle, `liveness` shows its agent alive, and no stop or delete
+    /// holds a prompt, now displays `status::delivery_status` of its tool (Idle with idle
+    /// recognition, otherwise Working), `liveness` shows its agent alive, and no stop or delete
     /// of it is under way. The due prompts are cleared in the state that is saved, in the same
     /// write as the changes, and only after that write succeeded is each sent. A write that fails
     /// sends nothing; the prompts stay held and are tried again at the next observation. A send
@@ -3563,7 +3583,7 @@ impl App {
                 .get(*id)
                 .is_some_and(|session| session.pending_prompt.is_some())
         });
-        let due = self.due_prompts(&shown, liveness);
+        let due = self.due_prompts(&shown, liveness, services);
         if changes.is_empty() && due.is_empty() {
             return;
         }
@@ -3604,11 +3624,21 @@ impl App {
     }
 
     /// The held prompts of `sessions` that [`App::apply_tick`] may deliver now, in session order.
-    fn due_prompts(&self, sessions: &SessionList, liveness: &Liveness) -> Vec<DuePrompt> {
+    fn due_prompts(
+        &self,
+        sessions: &SessionList,
+        liveness: &Liveness,
+        services: &Services,
+    ) -> Vec<DuePrompt> {
         sessions
             .sessions
             .iter()
-            .filter(|session| session.status == SessionStatus::Idle)
+            .filter(|session| {
+                session.status
+                    == crate::status::delivery_status(
+                        (services.adapter)(session.tool).capabilities(),
+                    )
+            })
             .filter(|session| matches!(liveness.state_of(&session.handle), AgentState::Alive(_)))
             .filter(|session| {
                 !self.stopping.contains_key(&session.id)
@@ -6395,17 +6425,17 @@ mod tests {
 
         /// An app over one project `/work/api` (unfolded, selected) with every double kept in hand and
         /// a `claude` executable on the tool lookup's `PATH`.
-        struct Rig {
-            app: App,
-            services: Services,
-            sink: MemorySink,
-            host: ScriptedHost,
+        pub(super) struct Rig {
+            pub(super) app: App,
+            pub(super) services: Services,
+            pub(super) sink: MemorySink,
+            pub(super) host: ScriptedHost,
             signals: RecordingSignals,
             bin: tempfile::TempDir,
         }
 
         impl Rig {
-            fn new() -> Self {
+            pub(super) fn new() -> Self {
                 Self::over(MemorySink::default(), ScriptedProbe::ok("/work/api"))
             }
 
@@ -6434,19 +6464,19 @@ mod tests {
                 }
             }
 
-            fn press(&mut self, code: KeyCode) {
+            pub(super) fn press(&mut self, code: KeyCode) {
                 self.app
                     .handle_event(&key(code, KeyModifiers::NONE), &mut self.services);
             }
 
-            fn type_text(&mut self, text: &str) {
+            pub(super) fn type_text(&mut self, text: &str) {
                 for c in text.chars() {
                     self.press(KeyCode::Char(c));
                 }
             }
 
             /// `n`, then the form is open.
-            fn open_form(&mut self) {
+            pub(super) fn open_form(&mut self) {
                 self.press(KeyCode::Char('n'));
                 assert!(
                     matches!(self.app.mode, Mode::NewSession(_)),
@@ -6455,19 +6485,26 @@ mod tests {
                 );
             }
 
-            fn form(&self) -> &SessionForm {
+            pub(super) fn form(&self) -> &SessionForm {
                 match &self.app.mode {
                     Mode::NewSession(form) => form,
                     other => panic!("not the form: {other:?}"),
                 }
             }
 
-            fn claude(&self) -> std::path::PathBuf {
+            pub(super) fn claude(&self) -> std::path::PathBuf {
                 self.bin.path().join("claude")
             }
 
+            /// An executable named `command` next to `claude`, so the form offers that tool too.
+            pub(super) fn install(&self, command: &str) {
+                let path = self.bin.path().join(command);
+                fs::write(&path, "#!/bin/sh\n").unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+
             /// Replaces the sessions with `rows` (id, project 1, name, status).
-            fn seed(&mut self, rows: &[(u64, &str, SessionStatus)]) {
+            pub(super) fn seed(&mut self, rows: &[(u64, &str, SessionStatus)]) {
                 let rows: Vec<_> = rows
                     .iter()
                     .map(|&(id, name, status)| (id, 1, name, status))
@@ -6475,7 +6512,7 @@ mod tests {
                 self.app.sessions = sessions(&rows);
             }
 
-            fn notice_text(&self) -> String {
+            pub(super) fn notice_text(&self) -> String {
                 self.app
                     .notices
                     .iter()
@@ -6485,13 +6522,13 @@ mod tests {
             }
         }
 
-        fn working(id: u64, name: &str) -> (u64, &str, SessionStatus) {
+        pub(super) fn working(id: u64, name: &str) -> (u64, &str, SessionStatus) {
             (id, name, SessionStatus::Working)
         }
 
-        const NO_TOOL_TEXT: &str = "Cannot create a session: no supported agent tool is installed (looked for: claude). Nothing was created. Install Claude Code, then press n again.";
+        const NO_TOOL_TEXT: &str = "Cannot create a session: no supported agent tool is installed (looked for: claude, antigravity). Nothing was created. Install Claude Code or Antigravity, then press n again.";
 
-        fn limit_text(count: usize) -> String {
+        pub(super) fn limit_text(count: usize) -> String {
             format!(
                 "Cannot create a session: {count} of 10 sessions are not Exited (limit 10). Nothing was created. Stop or delete a session first; the limit will be adjustable in Settings in a later release."
             )
@@ -6606,6 +6643,120 @@ mod tests {
             assert_eq!(rig.app.mode, Mode::Browse);
             assert_eq!(rig.notice_text(), NO_TOOL_TEXT);
             assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+        }
+
+        /// The tools the form offers for the install combination, in order.
+        fn offered(claude: bool, antigravity: bool) -> Vec<(ToolId, &'static str)> {
+            let mut rig = Rig::new();
+            if !claude {
+                fs::remove_file(rig.claude()).unwrap();
+            }
+            if antigravity {
+                rig.install("antigravity");
+            }
+            rig.press(KeyCode::Char('n'));
+            match &rig.app.mode {
+                Mode::NewSession(form) => form
+                    .tools
+                    .iter()
+                    .map(|tool| (tool.id, tool.display_name))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+
+        #[test]
+        fn tool_field_offers_exactly_the_installed_tools() {
+            assert_eq!(offered(false, false), []);
+            assert_eq!(offered(true, false), [(ToolId::ClaudeCode, "Claude Code")]);
+            assert_eq!(offered(false, true), [(ToolId::Antigravity, "Antigravity")]);
+            assert_eq!(
+                offered(true, true),
+                [
+                    (ToolId::ClaudeCode, "Claude Code"),
+                    (ToolId::Antigravity, "Antigravity")
+                ]
+            );
+        }
+
+        #[test]
+        fn antigravity_only_is_selected_at_open() {
+            let mut rig = Rig::new();
+            fs::remove_file(rig.claude()).unwrap();
+            rig.install("antigravity");
+            rig.open_form();
+            let form = rig.form();
+            assert_eq!(form.tool, 0);
+            assert_eq!(
+                form.chosen_tool().map(|tool| tool.id),
+                Some(ToolId::Antigravity)
+            );
+        }
+
+        #[test]
+        fn the_form_opens_on_the_name_and_the_arrows_wrap_only_with_both_tools() {
+            let mut rig = Rig::new();
+            rig.open_form();
+            assert_eq!(rig.form().focus, FormFocus::Name);
+            rig.press(KeyCode::BackTab);
+            assert_eq!(rig.form().focus, FormFocus::Tool);
+            rig.press(KeyCode::Right);
+            rig.press(KeyCode::Left);
+            assert_eq!(rig.form().tool, 0);
+
+            rig.press(KeyCode::Esc);
+            rig.install("antigravity");
+            rig.open_form();
+            assert_eq!(
+                rig.form().chosen_tool().map(|tool| tool.id),
+                Some(ToolId::ClaudeCode)
+            );
+            rig.press(KeyCode::BackTab);
+            rig.press(KeyCode::Right);
+            assert_eq!(
+                rig.form().chosen_tool().map(|tool| tool.id),
+                Some(ToolId::Antigravity)
+            );
+            rig.press(KeyCode::Right);
+            assert_eq!(
+                rig.form().chosen_tool().map(|tool| tool.id),
+                Some(ToolId::ClaudeCode)
+            );
+            rig.press(KeyCode::Left);
+            assert_eq!(
+                rig.form().chosen_tool().map(|tool| tool.id),
+                Some(ToolId::Antigravity)
+            );
+        }
+
+        #[test]
+        fn no_tool_refusal_names_both_tools() {
+            let mut rig = Rig::new();
+            fs::remove_file(rig.claude()).unwrap();
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(
+                rig.notice_text(),
+                "Cannot create a session: no supported agent tool is installed (looked for: claude, antigravity). Nothing was created. Install Claude Code or Antigravity, then press n again."
+            );
+        }
+
+        #[test]
+        fn antigravity_removed_before_confirm_names_it() {
+            let mut rig = Rig::new();
+            fs::remove_file(rig.claude()).unwrap();
+            rig.install("antigravity");
+            rig.open_form();
+            fs::remove_file(rig.bin.path().join("antigravity")).unwrap();
+            rig.press(KeyCode::Enter);
+            assert_eq!(
+                rig.form().errors,
+                [
+                    "Could not create session \"session-1\": the executable \"antigravity\" was not found on PATH. Nothing was created and no agent is left running. Install Antigravity, then press Enter again."
+                ]
+            );
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
         }
 
         #[test]
@@ -10496,6 +10647,196 @@ mod tests {
             }
             assert!(!format!("{:?}", rig.app).contains(secret));
         }
+
+        /// D1 to D8 of contracts/delivery.md §3: delivery follows the capabilities of the
+        /// session's adapter (US3).
+        mod by_capability {
+            use super::*;
+
+            use crate::ui::testing::{
+                adapter_with_readiness, adapter_without_detection, scripted_adapter,
+            };
+
+            /// A rig over `adapter` with `one` in `status`, holding [`PROMPT`].
+            fn rig_with(
+                adapter: fn(ToolId) -> &'static dyn AgentTool,
+                status: SessionStatus,
+            ) -> Rig {
+                let mut rig = Rig::holding(status);
+                rig.services.adapter = adapter;
+                rig
+            }
+
+            /// Ticks the screens one per tick from 1 s on, 500 ms apart. Returns the sends made
+            /// after each tick, in total so far.
+            fn play(rig: &mut Rig, screens: &[&str]) -> Vec<usize> {
+                screens
+                    .iter()
+                    .enumerate()
+                    .map(|(index, first_row)| {
+                        rig.show(first_row);
+                        rig.tick(SECOND + ms(500 * index as u64));
+                        rig.send_calls()
+                    })
+                    .collect()
+            }
+
+            #[test]
+            fn d1_nothing_is_sent_while_starting() {
+                let mut rig = rig_with(adapter_with_readiness, SessionStatus::Starting);
+                let sends = play(&mut rig, &["startup"; 5]);
+                assert_eq!(sends, [0; 5]);
+                assert_eq!(rig.status(), SessionStatus::Starting);
+                assert!(rig.sent().is_empty());
+                assert_eq!(rig.held().as_deref(), Some(PROMPT));
+            }
+
+            #[test]
+            fn d2_one_send_at_the_first_working() {
+                let mut rig = rig_with(adapter_with_readiness, SessionStatus::Starting);
+                let sends = play(&mut rig, &["startup", "ready", "ready", "ready", "other"]);
+                assert_eq!(sends, [0, 0, 1, 1, 1]);
+                assert_eq!(rig.status(), SessionStatus::Working);
+                assert!(rig.app.observations[&SessionId(1)].low_confidence);
+                assert_eq!(rig.sent(), [PROMPT]);
+                assert_eq!(rig.held(), None);
+                assert_eq!(rig.sink.saved_prompt(1), Some(None));
+                assert_eq!(rig.notice_lines(), [SENT]);
+            }
+
+            #[test]
+            fn d3_an_idle_capable_tool_is_delivered_to_only_at_idle() {
+                let mut rig = rig_with(scripted_adapter, SessionStatus::Starting);
+                let sends = play(
+                    &mut rig,
+                    &["startup", "working", "working", "idle", "idle", "idle"],
+                );
+                assert_eq!(sends, [0, 0, 0, 0, 1, 1]);
+                assert_eq!(rig.status(), SessionStatus::Idle);
+                assert_eq!(rig.sent(), [PROMPT]);
+            }
+
+            #[test]
+            fn d4_readiness_interrupted_restarts_the_hold() {
+                let mut rig = rig_with(adapter_with_readiness, SessionStatus::Starting);
+                let sends = play(&mut rig, &["ready", "startup", "ready"]);
+                assert_eq!(sends, [0, 0, 0]);
+                assert_eq!(rig.status(), SessionStatus::Starting);
+                assert!(rig.sent().is_empty());
+
+                let sends = play(&mut rig, &["ready"]);
+                assert_eq!(sends, [0]);
+                rig.tick(ms(3000));
+                assert_eq!(rig.status(), SessionStatus::Working);
+                assert_eq!(rig.sent(), [PROMPT]);
+            }
+
+            #[test]
+            fn d5_a_failed_send_is_restored_and_retried_while_working() {
+                let mut rig = Rig::over(
+                    MemorySink::default(),
+                    SessionStatus::Starting,
+                    [Err(send_failure("no server running"))],
+                );
+                rig.services.adapter = adapter_with_readiness;
+                let sends = play(&mut rig, &["ready", "ready", "ready", "ready"]);
+                assert_eq!(sends, [0, 1, 2, 2]);
+                assert_eq!(rig.sent(), [PROMPT]);
+                assert_eq!(rig.held(), None);
+                assert_eq!(rig.notice_lines(), [FAILED, SENT]);
+                assert!(rig.app.held_failures.is_empty());
+            }
+
+            #[test]
+            fn d6_a_relaunch_with_saved_working_delivers_at_the_first_tick() {
+                let mut rig = rig_with(adapter_with_readiness, SessionStatus::Working);
+                let sends = play(&mut rig, &["ready", "ready"]);
+                assert_eq!(sends, [1, 1]);
+                assert_eq!(rig.sent(), [PROMPT]);
+                assert_eq!(rig.held(), None);
+            }
+
+            /// SC-003: a crash between the save and the send, and a save that fails, never
+            /// make a second copy.
+            #[test]
+            fn d7_never_twice_across_a_restart_and_a_save_failure() {
+                let sink = MemorySink::default();
+                let mut rig = Rig::over(sink.clone(), SessionStatus::Working, []);
+                rig.services.adapter = adapter_with_readiness;
+                rig.show("ready");
+                let seen = rig.checked(true);
+
+                let result = catch_unwind(AssertUnwindSafe(|| rig.tick(SECOND)));
+
+                assert!(result.is_err(), "the crash hook did not fire");
+                assert_eq!(*seen.borrow(), [Some(None)]);
+                let saved = sink.saved().last().cloned().expect("a state was saved");
+                assert_eq!(saved.sessions[0].pending_prompt, None);
+
+                let mut again = rig_with(adapter_with_readiness, SessionStatus::Working);
+                again.app.sessions = SessionList::from(&saved);
+                play(&mut again, &["ready", "ready", "ready"]);
+                assert!(rig.sent().len() + again.sent().len() <= 1);
+
+                // A save that fails sends nothing; the send follows the first save that works.
+                let mut rig = Rig::over(
+                    MemorySink::failing(false, "disk full"),
+                    SessionStatus::Working,
+                    [],
+                );
+                rig.services.adapter = adapter_with_readiness;
+                let sends = play(&mut rig, &["ready", "ready"]);
+                assert_eq!(sends, [0, 0]);
+                assert_eq!(rig.held().as_deref(), Some(PROMPT));
+                rig.sink.heal();
+                let sends = play(&mut rig, &["ready", "ready", "ready"]);
+                assert_eq!(sends.last(), Some(&1));
+                assert!(rig.sent().len() <= 1);
+            }
+
+            #[test]
+            fn d8_exited_stop_and_delete_discard_the_held_prompt() {
+                let mut rig = rig_with(adapter_with_readiness, SessionStatus::Working);
+                rig.show("ready");
+                rig.host.script_liveness([Liveness::NoServer]);
+                rig.tick(SECOND);
+                assert_eq!(rig.status(), SessionStatus::Exited);
+                assert_eq!(rig.held(), None);
+                assert_eq!(rig.sink.saved_prompt(1), Some(None));
+                rig.tick(ms(1500));
+                assert!(rig.sent().is_empty());
+                assert_eq!(rig.send_calls(), 0);
+
+                for key in ['S', 'X'] {
+                    let mut rig = StopRig::new();
+                    rig.services.adapter = adapter_with_readiness;
+                    rig.app.sessions = rig
+                        .app
+                        .sessions
+                        .with_pending(SessionId(1), Some(prompt(PROMPT)));
+                    put_screen(&rig.host, 1, "ready");
+                    rig.press(KeyCode::Char(key));
+                    rig.press(KeyCode::Char('y'));
+                    assert_eq!(held_of(&rig.app), None);
+                    assert_eq!(rig.sink.saved_prompt(1), Some(None));
+                    for at in [SECOND, ms(1500), ms(2000)] {
+                        rig.tick(at);
+                    }
+                    assert!(rig.host.sent().is_empty(), "{key}");
+                }
+            }
+
+            /// A-AG5: a tool with neither capability is Working at once, and is delivered to
+            /// there.
+            #[test]
+            fn a_tool_with_neither_capability_is_delivered_to_at_working() {
+                let mut rig = rig_with(adapter_without_detection, SessionStatus::Starting);
+                let sends = play(&mut rig, &["anything", "anything"]);
+                assert_eq!(sends, [1, 1]);
+                assert_eq!(rig.status(), SessionStatus::Working);
+                assert_eq!(rig.sent(), [PROMPT]);
+            }
+        }
     }
 
     /// The Quick prompt input on a session row (contracts/main-screen.md §1 to §4).
@@ -11190,6 +11531,39 @@ mod tests {
             assert_eq!(rig.notice_lines(), ["Prompt sent to \"one\"."]);
         }
 
+        /// D9: a session that was Starting and is ready (Working `?`) takes a Quick prompt at once,
+        /// with no selection warning, and nothing is held.
+        #[test]
+        fn quick_prompt_to_working_antigravity_is_sent_at_once_without_warning() {
+            let mut rig = Rig::over(SessionStatus::Starting);
+            rig.services.adapter = crate::ui::testing::adapter_with_readiness;
+            put_screen(&rig.host, 1, "ready");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert!(rig.app.observations[&SessionId(1)].low_confidence);
+            assert!(!rig.app.observations[&SessionId(1)].selection);
+
+            rig.open_with("add a test");
+            let warned = rig
+                .rows(80, 24)
+                .iter()
+                .any(|row| row.contains("is asking for a selection"));
+            assert!(!warned);
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(
+                rig.sent(),
+                [(Handle::of(SessionId(1)), "add a test".to_string())]
+            );
+            assert_eq!(rig.notice_lines(), ["Prompt sent to \"one\"."]);
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().pending_prompt,
+                None
+            );
+        }
+
         /// The panel shows the warning only while the latest screen is a selection dialog, and
         /// the text is never touched by it.
         #[test]
@@ -11334,6 +11708,76 @@ mod tests {
                 assert_eq!(self.tick(1000), 0);
                 assert!(self.app.observations[&SessionId(1)].decided);
             }
+        }
+
+        fn antigravity_adapter(_: ToolId) -> &'static dyn AgentTool {
+            ToolId::Antigravity.adapter()
+        }
+
+        /// The rows of the authored sample `name` in `tests/samples/antigravity/`, after the header.
+        fn antigravity_sample(name: &str) -> Vec<String> {
+            let path = format!(
+                "{}/tests/samples/antigravity/{name}.screen",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let text =
+                std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let (_, rows) = text
+                .split_once("\n---\n")
+                .unwrap_or_else(|| panic!("{path}: no header"));
+            rows.lines().map(str::to_string).collect()
+        }
+
+        #[test]
+        fn antigravity_never_waits_idles_or_rings() {
+            let mut rig = Rig::starting_as(SessionStatus::Starting);
+            rig.services.adapter = antigravity_adapter;
+            let mut at = 500;
+            let mut statuses = Vec::new();
+            for name in [
+                "starting-blank",
+                "starting-login",
+                "starting-first-run",
+                "starting-trust",
+                "starting-loading",
+                "unknown-shape",
+                "permission-like",
+                "ready-empty",
+                "ready-extra-lines",
+                "ready-typed",
+                "permission-like",
+                "unknown-shape",
+                "starting-blank",
+            ] {
+                let rows = antigravity_sample(name);
+                let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+                rig.host.set_screen(&Handle::of(SessionId(1)), &rows);
+                for _ in 0..4 {
+                    let rings = rig.tick(at);
+                    assert_eq!(rings, 0, "{name} at {at} ms rang the bell");
+                    at += 500;
+                    statuses.push((name, rig.status()));
+                }
+            }
+            for (name, status) in &statuses {
+                assert!(
+                    !matches!(status, SessionStatus::Waiting | SessionStatus::Idle),
+                    "{name} showed {status:?}"
+                );
+            }
+            let start = statuses
+                .iter()
+                .position(|(name, _)| *name == "ready-empty")
+                .unwrap();
+            assert!(
+                statuses[..start]
+                    .iter()
+                    .all(|(_, status)| *status == SessionStatus::Starting),
+                "a screen that is not ready leaves Starting: {statuses:?}"
+            );
+            assert_eq!(rig.status(), SessionStatus::Working);
+            assert!(rig.app.observations[&SessionId(1)].low_confidence);
+            assert_eq!(rig.bell.rings(), 0);
         }
 
         #[test]
@@ -17870,6 +18314,346 @@ mod tests {
                 rig.app.mode,
                 Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) })
             );
+        }
+    }
+
+    // ---- the same results for both session tools (012, US2, SC-004) ----
+
+    mod both_tools {
+        use super::new_session::{Rig as FormRig, limit_text};
+        use super::stop::Rig as StopRig;
+        use super::*;
+
+        use crate::adapters::AgentTool;
+        use crate::process::GroupSignal;
+        use crate::session_host::fake::{HostCall, listing};
+        use crate::ui::testing::{
+            adapter_with_readiness, put_screen, scripted_adapter, session_of,
+        };
+
+        /// A session tool as the unit rigs see it: its id, the adapter fake that stands for it, the
+        /// screen its fake reads as the end state of a live session, and the status that shows.
+        struct UnderTest {
+            id: ToolId,
+            display: &'static str,
+            adapter: fn(ToolId) -> &'static dyn AgentTool,
+            screen: &'static str,
+            settled: SessionStatus,
+        }
+
+        /// Claude Code is scripted to Idle; Antigravity has readiness and no detection, so a live
+        /// session shows Working.
+        const TOOLS: [UnderTest; 2] = [
+            UnderTest {
+                id: ToolId::ClaudeCode,
+                display: "Claude Code",
+                adapter: scripted_adapter,
+                screen: "idle",
+                settled: SessionStatus::Idle,
+            },
+            UnderTest {
+                id: ToolId::Antigravity,
+                display: "Antigravity",
+                adapter: adapter_with_readiness,
+                screen: "ready",
+                settled: SessionStatus::Working,
+            },
+        ];
+
+        fn sessions_of(tool: &UnderTest, rows: &[(u64, u64, &str, SessionStatus)]) -> SessionList {
+            rows.iter().fold(
+                SessionList::default(),
+                |list, &(id, project, name, status)| {
+                    list.with_added(session_of(tool.id, id, project, name, status))
+                },
+            )
+        }
+
+        /// The stop rig of the stop and delete tests (`one` and `two` Working, `old` Exited), with
+        /// every session run by `tool`.
+        fn stop_rig(tool: &UnderTest) -> StopRig {
+            let mut rig = StopRig::new();
+            rig.app.sessions = sessions_of(
+                tool,
+                &[
+                    (1, 1, "one", SessionStatus::Working),
+                    (2, 1, "two", SessionStatus::Working),
+                    (3, 1, "old", SessionStatus::Exited),
+                ],
+            );
+            rig.services.adapter = tool.adapter;
+            rig
+        }
+
+        /// `S` then `y` on the selected row, then the tick that schedules the first poll.
+        fn stop_selected(rig: &mut StopRig) {
+            rig.press(KeyCode::Char('S'));
+            rig.press(KeyCode::Char('y'));
+            if rig.app.next_poll.is_none() {
+                rig.tick(rig.timer.now());
+            }
+        }
+
+        fn handle(id: u64) -> Handle {
+            Handle::of(SessionId(id))
+        }
+
+        #[test]
+        fn stop_hangs_up_the_agent_and_marks_exited_once_it_ends() {
+            for tool in &TOOLS {
+                let mut rig = stop_rig(tool);
+                stop_selected(&mut rig);
+                assert_eq!(
+                    rig.signals.calls(),
+                    [(101, GroupSignal::Hangup)],
+                    "{}",
+                    tool.display
+                );
+                assert_eq!(rig.status(1), SessionStatus::Working, "{}", tool.display);
+
+                rig.host.script_liveness([listing(&[(2, 102, false)])]);
+                rig.tick(ms(1000));
+
+                assert!(rig.app.stopping.is_empty(), "{}", tool.display);
+                assert_eq!(rig.status(1), SessionStatus::Exited, "{}", tool.display);
+                assert_eq!(rig.status(2), SessionStatus::Working, "{}", tool.display);
+                assert_eq!(rig.sink.saved().len(), 1, "{}", tool.display);
+                assert!(rig.app.notices.is_empty(), "{}", tool.display);
+            }
+        }
+
+        #[test]
+        fn delete_removes_an_exited_session_and_a_running_one_after_its_agent_ends() {
+            for tool in &TOOLS {
+                let mut rig = stop_rig(tool);
+                rig.host.script_liveness([listing(&[(3, 103, true)])]);
+                rig.select(3);
+                rig.press(KeyCode::Char('X'));
+                rig.press(KeyCode::Char('y'));
+                if rig.app.next_poll.is_none() {
+                    rig.tick(rig.timer.now());
+                }
+                assert!(
+                    rig.app.sessions.get(SessionId(3)).is_none(),
+                    "{}",
+                    tool.display
+                );
+                assert_eq!(
+                    rig.host.calls(),
+                    [HostCall::Liveness, HostCall::Remove(handle(3))],
+                    "{}",
+                    tool.display
+                );
+
+                let mut rig = stop_rig(tool);
+                rig.press(KeyCode::Char('X'));
+                rig.press(KeyCode::Char('y'));
+                if rig.app.next_poll.is_none() {
+                    rig.tick(rig.timer.now());
+                }
+                assert_eq!(
+                    rig.signals.calls(),
+                    [(101, GroupSignal::Hangup)],
+                    "{}",
+                    tool.display
+                );
+                rig.host.script_liveness([listing(&[(2, 102, false)])]);
+                rig.tick(ms(1000));
+                assert!(
+                    rig.app.sessions.get(SessionId(1)).is_none(),
+                    "{}",
+                    tool.display
+                );
+                assert!(
+                    rig.app.sessions.get(SessionId(2)).is_some(),
+                    "{}",
+                    tool.display
+                );
+            }
+        }
+
+        #[test]
+        fn enter_attaches_a_live_row_and_detaching_changes_nothing() {
+            for tool in &TOOLS {
+                let mut rig = stop_rig(tool);
+                rig.press(KeyCode::Enter);
+                assert_eq!(
+                    rig.app.effect,
+                    Some(Effect::Attach(SessionId(1))),
+                    "{}",
+                    tool.display
+                );
+                rig.app.effect = None;
+
+                rig.app.after_attach(
+                    SessionId(1),
+                    listing(&[(1, 101, false)]),
+                    true,
+                    &mut rig.services,
+                );
+
+                assert_eq!(rig.status(1), SessionStatus::Working, "{}", tool.display);
+                assert!(rig.app.notices.is_empty(), "{}", tool.display);
+                assert!(rig.sink.saved().is_empty(), "{}", tool.display);
+                assert_eq!(
+                    rig.app.selected,
+                    Some(Selected::Session(SessionId(1))),
+                    "{}",
+                    tool.display
+                );
+            }
+        }
+
+        #[test]
+        fn an_agent_that_ended_while_attached_is_exited_with_one_write_and_one_notice() {
+            for tool in &TOOLS {
+                let mut rig = stop_rig(tool);
+                rig.app
+                    .after_attach(SessionId(1), listing(&[]), true, &mut rig.services);
+                assert_eq!(rig.status(1), SessionStatus::Exited, "{}", tool.display);
+                assert_eq!(rig.sink.saved().len(), 1, "{}", tool.display);
+                assert_eq!(rig.app.notices.len(), 1, "{}", tool.display);
+            }
+        }
+
+        #[test]
+        fn enter_on_an_exited_row_opens_its_output_once() {
+            for tool in &TOOLS {
+                let mut rig = stop_rig(tool);
+                rig.select(3);
+                rig.press(KeyCode::Enter);
+                assert!(
+                    matches!(rig.app.mode, Mode::FinalOutput(_)),
+                    "{}: {:?}",
+                    tool.display,
+                    rig.app.mode
+                );
+                assert_eq!(rig.app.effect, None, "{}", tool.display);
+                assert_eq!(
+                    rig.host.calls(),
+                    [HostCall::FinalOutput(handle(3))],
+                    "{}",
+                    tool.display
+                );
+            }
+        }
+
+        #[test]
+        fn a_live_session_settles_where_its_tool_says() {
+            for tool in &TOOLS {
+                let mut rig = stop_rig(tool);
+                put_screen(&rig.host, 1, tool.screen);
+                for step in 1..=6 {
+                    rig.host
+                        .script_liveness([listing(&[(1, 101, false), (2, 102, false)])]);
+                    rig.tick(ms(500 * step));
+                }
+                assert_eq!(rig.status(1), tool.settled, "{}", tool.display);
+                // Nothing Antigravity shows is ever Waiting or Idle.
+                if tool.id == ToolId::Antigravity {
+                    assert!(rig.app.observations[&SessionId(1)].low_confidence);
+                }
+            }
+        }
+
+        /// A form rig with both tools installed and `rows` seeded.
+        fn form_rig(rows: &[UnderTestRow]) -> FormRig {
+            let mut rig = FormRig::new();
+            rig.install("antigravity");
+            rig.app.sessions =
+                rows.iter()
+                    .fold(SessionList::default(), |list, &(tool, id, name, status)| {
+                        list.with_added(session_of(TOOLS[tool].id, id, 1, name, status))
+                    });
+            rig
+        }
+
+        /// `(index in TOOLS, id, name, status)`.
+        type UnderTestRow<'a> = (usize, u64, &'a str, SessionStatus);
+
+        #[test]
+        fn the_limit_counts_live_sessions_of_both_tools_together() {
+            let mut live: Vec<UnderTestRow> = (1..=10)
+                .map(|id| (usize::from(id % 2 == 0), id, "s", SessionStatus::Working))
+                .collect();
+            let mut rig = form_rig(&live);
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), limit_text(10));
+
+            // The tenth is Exited: it does not count, whichever tool ran it.
+            for tool in 0..2 {
+                live[9] = (tool, 10, "s", SessionStatus::Exited);
+                let mut rig = form_rig(&live);
+                rig.press(KeyCode::Char('n'));
+                assert!(matches!(rig.app.mode, Mode::NewSession(_)), "{tool}");
+            }
+        }
+
+        #[test]
+        fn names_are_unique_across_tools_ignoring_case() {
+            for (existing, first) in TOOLS.iter().enumerate() {
+                for chosen in &TOOLS {
+                    let mut rig = form_rig(&[(existing, 1, "Fix-Login", SessionStatus::Working)]);
+                    rig.open_form();
+                    for _ in 0..4 {
+                        if rig.form().chosen_tool().map(|c| c.id) == Some(chosen.id) {
+                            break;
+                        }
+                        rig.press(KeyCode::BackTab);
+                        rig.press(KeyCode::Right);
+                        rig.press(KeyCode::Tab);
+                    }
+                    assert_eq!(rig.form().chosen_tool().map(|c| c.id), Some(chosen.id));
+                    for _ in 0..9 {
+                        rig.press(KeyCode::Backspace);
+                    }
+                    rig.type_text("fix-login");
+                    rig.press(KeyCode::Enter);
+                    assert_eq!(
+                        rig.form().errors,
+                        [
+                            "\"Fix-Login\" already exists in this project (names ignore letter case)."
+                        ],
+                        "{} after {}",
+                        chosen.display,
+                        first.display
+                    );
+                    assert!(rig.host.calls().is_empty());
+                }
+            }
+        }
+
+        #[test]
+        fn a_session_of_each_tool_in_one_project_is_independent() {
+            let mut rig = StopRig::new();
+            rig.app.sessions = SessionList::default()
+                .with_added(session_of(
+                    ToolId::ClaudeCode,
+                    1,
+                    1,
+                    "one",
+                    SessionStatus::Working,
+                ))
+                .with_added(session_of(
+                    ToolId::Antigravity,
+                    2,
+                    1,
+                    "two",
+                    SessionStatus::Working,
+                ));
+            rig.services.adapter = |tool| match tool {
+                ToolId::ClaudeCode => scripted_adapter(tool),
+                ToolId::Antigravity => adapter_with_readiness(tool),
+            };
+            rig.select(2);
+            stop_selected(&mut rig);
+            rig.host.script_liveness([listing(&[(1, 101, false)])]);
+            rig.tick(ms(1000));
+
+            assert_eq!(rig.status(2), SessionStatus::Exited);
+            assert_eq!(rig.status(1), SessionStatus::Working);
+            assert_eq!(rig.signals.calls(), [(102, GroupSignal::Hangup)]);
         }
     }
 }

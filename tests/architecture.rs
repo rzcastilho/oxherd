@@ -307,3 +307,24 @@ fn scanner_helpers_behave() {
     assert!(!is_under("ui/session_host/x.rs", "session_host"));
     assert!(!is_under("launch.rs", "session_host"));
 }
+
+/// Readiness and capabilities are read in three places (contracts/tool-adapter.md §5): the
+/// adapters that answer them, `App::observe` and the status mapping in `src/status/mod.rs`, and
+/// the prompt delivery in `src/ui/mod.rs`. No other production code asks what a tool can do.
+#[test]
+fn capabilities_read_only_by_observe_and_delivery() {
+    for needle in ["capabilities(", "is_ready("] {
+        let found: Vec<String> = production_sources()
+            .into_iter()
+            .filter(|(_, code)| code.contains(needle))
+            .map(|(rel, _)| rel)
+            .filter(|rel| {
+                !is_under(rel, "adapters") && rel != "status/mod.rs" && rel != "ui/mod.rs"
+            })
+            .collect();
+        assert!(
+            found.is_empty(),
+            "`{needle}` may appear in production code only under src/adapters/, in src/status/mod.rs, and in src/ui/mod.rs, found in: {found:?}"
+        );
+    }
+}

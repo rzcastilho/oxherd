@@ -29,10 +29,11 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use common::{
-    FakeAgentDir, HostGuard, IsolatedRig, SCREEN_40X7, SESSION, TempEnv, TmuxTestServer, canonical,
-    env_with_both_tools, fake_agent_with_screens, key, launch_env, launch_in_process, press,
-    real_tmux, render_lines, seed_sessions, seed_state, serialized, set_screen, set_screen_of,
-    start_oxherd, state_json, wait_for_exit_file, wait_for_screen, wait_until_observed,
+    AntigravityRig, FakeAgentDir, HostGuard, IsolatedRig, SCREEN_40X7, SESSION, TempEnv,
+    TmuxTestServer, canonical, env_with_both_tools, fake_agent_with_screens, key, launch_env,
+    launch_in_process, press, real_tmux, render_lines, seed_sessions, seed_state, serialized,
+    set_screen, set_screen_of, start_oxherd, state_json, wait_for_exit_file, wait_for_screen,
+    wait_until_observed,
 };
 
 /// SC-001: the interactive screen shows the hint within 1 s of the pane being spawned.
@@ -1031,5 +1032,74 @@ fn final_output_view_opens_within_500_ms() {
         detached <= BUDGET,
         detached,
         "leaving the final output view",
+    );
+}
+
+// ---- 012: Antigravity sessions ----
+
+/// SC-002 of 012: the new Antigravity row is on the screen within 1 s of the confirm.
+#[test]
+fn antigravity_row_within_1_s_of_confirm() {
+    let mut rig = AntigravityRig::new(
+        |env| {
+            env.fake_antigravity_waiting_for_ready();
+        },
+        "unused",
+    );
+    rig.press_char('n');
+
+    let started = Instant::now();
+    rig.confirm();
+    let row = rig.row_with("Antigravity");
+    let elapsed = started.elapsed();
+
+    assert!(row.is_some_and(|row| row.contains("Starting")));
+    assert_budget(
+        elapsed <= Duration::from_secs(1),
+        elapsed,
+        "the Antigravity row",
+    );
+}
+
+/// FR-016, SC-006: from the ready screen to Working `?`, and from the end of the agent to Exited,
+/// each within 2 s. The fake prints its box when the test says so and ends when the test says so.
+#[test]
+fn antigravity_status_change_within_2_s() {
+    let mut rig = AntigravityRig::new(
+        |env| {
+            let body = format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' 'Loading workspace…'\n\
+                 while [ ! -e '{ready}' ]; do /bin/sleep 0.05; done\n\
+                 printf '%s\\n' '╭──────────╮' '│ >        │' '╰──────────╯'\n\
+                 while [ ! -e '{end}' ]; do /bin/sleep 0.05; done\n",
+                ready = env.antigravity_ready_trigger().display(),
+                end = env.root().join("end").display(),
+            );
+            env.write_script("antigravity", &body, 0o755);
+        },
+        "unused",
+    );
+    rig.create_default();
+    for _ in 0..4 {
+        rig.tick();
+    }
+    let row = rig.row_with("Antigravity").unwrap();
+    assert!(row.contains("Starting"), "{row:?}");
+
+    let started = Instant::now();
+    fs::write(rig.env.antigravity_ready_trigger(), "").unwrap();
+    rig.tick_until_row("Working ?", "Working ?");
+    let ready = started.elapsed();
+    assert_budget(ready <= Duration::from_secs(2), ready, "ready to Working ?");
+
+    let started = Instant::now();
+    fs::write(rig.env.root().join("end"), "").unwrap();
+    rig.tick_until_row("Exited", "Exited");
+    let ended = started.elapsed();
+    assert_budget(
+        ended <= Duration::from_secs(2),
+        ended,
+        "the agent end to Exited",
     );
 }

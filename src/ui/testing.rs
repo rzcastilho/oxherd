@@ -237,11 +237,22 @@ pub(crate) const NOW_SECONDS: u64 = 1_797_239_287;
 
 /// A session of `project` with the handle of its id and the fixed creation time.
 pub(crate) fn session(id: u64, project: u64, name: &str, status: SessionStatus) -> Session {
+    session_of(ToolId::ClaudeCode, id, project, name, status)
+}
+
+/// [`session`] of the given `tool`.
+pub(crate) fn session_of(
+    tool: ToolId,
+    id: u64,
+    project: u64,
+    name: &str,
+    status: SessionStatus,
+) -> Session {
     Session {
         id: SessionId(id),
         project: ProjectId(project),
         name: name.to_string(),
-        tool: ToolId::ClaudeCode,
+        tool,
         isolated: false,
         workspace: None,
         handle: Handle::of(SessionId(id)),
@@ -266,12 +277,22 @@ static SCRIPTED_TOOL: ScriptedTool = ScriptedTool::new(&[
 
 static TOOL_WITHOUT_DETECTION: ScriptedTool = ScriptedTool::WITHOUT_DETECTION;
 
-fn scripted_adapter(_: ToolId) -> &'static dyn AgentTool {
+/// A tool with readiness and no detection, like Antigravity: its screens classify as `None`, and
+/// the screen whose first row is `ready` is ready for input (see [`put_screen`]).
+static TOOL_WITH_READINESS: ScriptedTool = ScriptedTool::ready_on(&["ready"]);
+
+/// The adapter of every tool is the scripted tool (detection, no readiness).
+pub(crate) fn scripted_adapter(_: ToolId) -> &'static dyn AgentTool {
     &SCRIPTED_TOOL
 }
 
-fn adapter_without_detection(_: ToolId) -> &'static dyn AgentTool {
+pub(crate) fn adapter_without_detection(_: ToolId) -> &'static dyn AgentTool {
     &TOOL_WITHOUT_DETECTION
+}
+
+/// The adapter of every tool is the readiness fake: pass it to [`services_with_adapter`].
+pub(crate) fn adapter_with_readiness(_: ToolId) -> &'static dyn AgentTool {
+    &TOOL_WITH_READINESS
 }
 
 /// Makes the screen of session `id` in `host` show `first_row` (a key of the scripted tool) alone.
@@ -436,6 +457,20 @@ pub(crate) fn services_without_detection() -> Services {
     }
 }
 
+/// [`services`] with `adapter` mapping each session's tool to its adapter fake.
+pub(crate) fn services_with_adapter(adapter: fn(ToolId) -> &'static dyn AgentTool) -> Services {
+    Services {
+        adapter,
+        ..services()
+    }
+}
+
+/// [`services`] whose tool has readiness and no detection: a screen whose first row is `ready` is
+/// ready for input, every other screen is not, and no screen classifies.
+pub(crate) fn services_with_readiness() -> Services {
+    services_with_adapter(adapter_with_readiness)
+}
+
 /// Services over `sink`, no sessions, and a probe that accepts everything.
 pub(crate) fn services_with(sink: MemorySink) -> Services {
     Services {
@@ -471,6 +506,38 @@ mod tests {
         assert_eq!(bell.rings(), 0);
         services.bell.ring();
         assert_eq!(bell.rings(), 1);
+    }
+
+    #[test]
+    fn the_readiness_services_read_ready_screens_and_classify_none() {
+        use crate::status::screen::ScreenText;
+
+        let services = services_with_readiness();
+        for tool in [ToolId::ClaudeCode, ToolId::Antigravity] {
+            let adapter = (services.adapter)(tool);
+            assert!(adapter.capabilities().readiness && !adapter.capabilities().idle);
+            assert!(adapter.is_ready(&ScreenText::from_rows(["ready"])));
+            assert!(!adapter.is_ready(&ScreenText::from_rows(["loading"])));
+            assert_eq!(adapter.classify(&ScreenText::from_rows(["ready"])), None);
+        }
+        let services = services_with_adapter(adapter_without_detection);
+        assert!(
+            !(services.adapter)(ToolId::Antigravity)
+                .capabilities()
+                .readiness
+        );
+    }
+
+    #[test]
+    fn a_seeded_session_takes_its_tool() {
+        assert_eq!(
+            session_of(ToolId::Antigravity, 1, 1, "a", SessionStatus::Working).tool,
+            ToolId::Antigravity
+        );
+        assert_eq!(
+            session(1, 1, "a", SessionStatus::Working).tool,
+            ToolId::ClaudeCode
+        );
     }
 
     #[test]

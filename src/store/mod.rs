@@ -29,7 +29,7 @@ pub use guard::InstanceGuard;
 pub use sink::{FileSink, SaveError, StateSink};
 
 /// The saved-state format this build reads and writes.
-pub const CURRENT_VERSION: u32 = 7;
+pub const CURRENT_VERSION: u32 = 8;
 
 /// The contents of `state.json`. Fields this build does not know are ignored when loading.
 ///
@@ -348,7 +348,12 @@ impl SavedState {
         Ok(())
     }
 
-    /// The first broken rule of the session fields (versions 3 to 7).
+    /// Whether a file of this version may hold `tool` (contracts/state-store.md §2).
+    fn accepts_tool(&self, tool: &str) -> bool {
+        ToolId::parse(tool).is_some_and(|tool| self.version >= tool.first_format_version())
+    }
+
+    /// The first broken rule of the session fields (versions 3 to 8).
     fn validate_sessions(&self) -> Result<(), String> {
         let next = self.next_session_id;
         if next == 0 {
@@ -396,7 +401,7 @@ impl SavedState {
                     session.name
                 ));
             }
-            if ToolId::parse(&session.tool).is_none() {
+            if !self.accepts_tool(&session.tool) {
                 return Err(format!(
                     "sessions[{i}]: \"tool\" \"{}\" is not a supported tool",
                     session.tool
@@ -891,8 +896,8 @@ mod tests {
     #[test]
     fn a_newer_version_is_newer_whatever_else_the_file_holds() {
         assert_eq!(
-            load_bytes(b"{\"version\":8}"),
-            LoadOutcome::Newer { found: 8 }
+            load_bytes(b"{\"version\":9}"),
+            LoadOutcome::Newer { found: 9 }
         );
         assert_eq!(
             load_bytes(b"{\"version\":99,\"x\":1}"),
@@ -959,7 +964,7 @@ mod tests {
     const FIXED_TIMESTAMP: &str = "20261214T090807Z";
 
     /// contracts/state-store.md "Default".
-    const DEFAULT_TEXT: &str = "{\n  \"version\": 7,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"bell_enabled\": true\n  }\n}\n";
+    const DEFAULT_TEXT: &str = "{\n  \"version\": 8,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"bell_enabled\": true\n  }\n}\n";
 
     fn clock() -> FixedClock {
         FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_287))
@@ -1075,21 +1080,21 @@ mod tests {
     fn a_newer_file_fails_launch_and_stays_exactly_as_it_was() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
-        fs::write(&location.state_file, b"{\"version\":8,\"x\":1}").unwrap();
+        fs::write(&location.state_file, b"{\"version\":9,\"x\":1}").unwrap();
 
         let err = load_or_create(&location, &clock()).unwrap_err();
 
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found: 8, supported: 7 }
+                LaunchError::StateFromNewerVersion { path, found: 9, supported: 8 }
                     if *path == location.state_file
             ),
             "{err:?}"
         );
         assert_eq!(
             fs::read(&location.state_file).unwrap(),
-            b"{\"version\":8,\"x\":1}"
+            b"{\"version\":9,\"x\":1}"
         );
         let names: Vec<_> = fs::read_dir(&location.dir).unwrap().collect();
         assert_eq!(names.len(), 1, "{names:?}");
@@ -1392,7 +1397,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&list, &sessions, &Settings::default())),
             SavedState {
-                version: 7,
+                version: 8,
                 ..state
             }
         );
@@ -1421,7 +1426,7 @@ mod tests {
             &SessionList::from(&loaded),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 7);
+        assert_eq!(written.version, 8);
     }
 
     // ---- version 3 ----
@@ -1827,7 +1832,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&ProjectList::from(&state), &list, &Settings::default())),
             SavedState {
-                version: 7,
+                version: 8,
                 ..state
             }
         );
@@ -1892,7 +1897,7 @@ mod tests {
         assert_eq!(
             written,
             SavedState {
-                version: 7,
+                version: 8,
                 ..state_v5(3, state.sessions.clone())
             }
         );
@@ -2096,10 +2101,10 @@ mod tests {
     }
 
     #[test]
-    fn a_version_8_file_is_newer() {
+    fn a_version_9_file_is_newer() {
         assert_eq!(
-            load_bytes(b"{\"version\":8,\"x\":1}"),
-            LoadOutcome::Newer { found: 8 }
+            load_bytes(b"{\"version\":9,\"x\":1}"),
+            LoadOutcome::Newer { found: 9 }
         );
     }
 
@@ -2188,7 +2193,7 @@ mod tests {
     #[test]
     fn the_default_state_carries_the_bell_on() {
         let state = SavedState::default();
-        assert_eq!(state.version, 7);
+        assert_eq!(state.version, 8);
         assert!(state.settings.bell_enabled);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
     }
@@ -2199,7 +2204,7 @@ mod tests {
             let settings = Settings { bell_enabled };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 7);
+            assert_eq!(state.version, 8);
             assert_eq!(state.settings.bell_enabled, bell_enabled);
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -2280,6 +2285,106 @@ mod tests {
         serde_json::to_value(state_v7(sessions)).unwrap()
     }
 
+    // ---- version 8: the Antigravity tool ----
+
+    fn state_v8(sessions: Vec<StoredSession>) -> SavedState {
+        SavedState {
+            version: 8,
+            ..state_v7(sessions)
+        }
+    }
+
+    fn with_tool(id: u64, name: &str, tool: &str) -> StoredSession {
+        StoredSession {
+            tool: tool.to_string(),
+            ..stored_session(id, 1, name)
+        }
+    }
+
+    #[test]
+    fn v8_accepts_both_tools_and_round_trips_byte_stable() {
+        let state = state_v8(vec![
+            with_tool(1, "a", "claude"),
+            with_tool(2, "b", "antigravity"),
+            StoredSession {
+                pending_prompt: Some("fix it".to_string()),
+                ..with_tool(3, "c", "antigravity")
+            },
+        ]);
+        let text = serde_json::to_string_pretty(&state).unwrap();
+        let LoadOutcome::Valid(loaded) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+        assert_eq!(loaded, state);
+        assert_eq!(serde_json::to_string_pretty(&loaded).unwrap(), text);
+        let list = SessionList::from(&loaded);
+        assert_eq!(list.sessions[1].tool, ToolId::Antigravity);
+        assert_eq!(
+            SavedState::from((&ProjectList::from(&loaded), &list, &Settings::default())),
+            loaded
+        );
+    }
+
+    #[test]
+    fn v8_rejects_any_other_tool() {
+        for tool in ["codex", "", "Antigravity", "claude-code"] {
+            let text = serde_json::to_string(&state_v8(vec![with_tool(1, "a", tool)])).unwrap();
+            assert_eq!(
+                damaged_error(text.as_bytes()),
+                format!("sessions[0]: \"tool\" \"{tool}\" is not a supported tool")
+            );
+        }
+    }
+
+    #[test]
+    fn versions_1_to_7_accept_only_claude() {
+        for version in 3..=7 {
+            let mut state = state_v7(vec![with_tool(1, "a", "antigravity")]);
+            state.version = version;
+            let mut value = serde_json::to_value(&state).unwrap();
+            // Older files lack the later fields; the loader adds them.
+            let session = value["sessions"][0].as_object_mut().unwrap();
+            if version == 3 {
+                session.remove("workspace");
+            }
+            if version <= 4 {
+                session.remove("status_since");
+            }
+            if version <= 6 {
+                session.remove("pending_prompt");
+            }
+            if version <= 5 {
+                value.as_object_mut().unwrap().remove("settings");
+            }
+            assert_eq!(
+                damaged_error(value.to_string().as_bytes()),
+                "sessions[0]: \"tool\" \"antigravity\" is not a supported tool",
+                "version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_version_7_file_loads_and_is_not_rewritten_until_the_first_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let location = location(&tmp);
+        let text = serde_json::to_string_pretty(&state_v7(vec![held(1, "a", "go")])).unwrap();
+        fs::write(&location.state_file, &text).unwrap();
+
+        let loaded = load_or_create(&location, &clock()).unwrap();
+
+        assert_eq!(loaded.damaged, None);
+        assert_eq!(loaded.state.version, 7);
+        assert_eq!(SessionList::from(&loaded.state).sessions.len(), 1);
+        assert_eq!(fs::read_to_string(&location.state_file).unwrap(), text);
+        let written = SavedState::from((
+            &ProjectList::from(&loaded.state),
+            &SessionList::from(&loaded.state),
+            &Settings::default(),
+        ));
+        assert_eq!(written.version, 8);
+    }
+
     #[test]
     fn v7_round_trips_a_pending_prompt() {
         let state = state_v7(vec![
@@ -2313,7 +2418,7 @@ mod tests {
             &sessions,
             &Settings::default(),
         ));
-        assert_eq!(state.version, 7);
+        assert_eq!(state.version, 8);
         assert_eq!(state.sessions[0].pending_prompt.as_deref(), Some("hello"));
         let text = serde_json::to_string(&state.sessions[0]).unwrap();
         let created = text.find("\"created_at\"").unwrap();

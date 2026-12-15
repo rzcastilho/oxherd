@@ -11,7 +11,7 @@ pub mod wake;
 
 use std::time::Duration;
 
-use crate::adapters::{Classification, DetectedStatus};
+use crate::adapters::{Capabilities, Classification, DetectedStatus};
 use crate::sessions::SessionStatus;
 
 pub use preview::Preview;
@@ -24,7 +24,11 @@ pub const HOLD: u8 = 2;
 pub enum Observed {
     Detected(DetectedStatus),
     Undecidable,
-    /// The session's tool has no detection.
+    /// The session's tool has no detection, but it recognizes readiness, and this screen is ready.
+    Ready,
+    /// The same kind of tool, and this screen is not ready.
+    NotReady,
+    /// The session's tool has no detection and no readiness.
     NoDetection,
 }
 
@@ -48,6 +52,9 @@ pub struct Observation {
     /// Whether that screen asks the user to pick an option (`AgentTool::is_selection_dialog`).
     /// Never saved; `false` while there is no screen.
     pub selection: bool,
+    /// Whether that screen shows the tool ready for typed input (`AgentTool::is_ready`). Never
+    /// saved; `false` until a screen is seen. Read only in a tick that has a screen.
+    pub ready: bool,
     /// A verdict not displayed yet.
     pub pending: Option<Pending>,
     /// The displayed `?` marker; only with Working.
@@ -112,7 +119,9 @@ pub struct Step {
 
 /// The status an observation shows when it holds (`data-model.md` "Per-observation transition"
 /// step 2). An undecidable screen keeps a Starting session Starting and shows every other one as
-/// Working with the `?` marker; a tool without detection is Working with the marker.
+/// Working with the `?` marker; a tool without detection is Working with the marker. A tool with
+/// readiness keeps a Starting session Starting until its screen is ready, and shows every other
+/// session as Working with the marker.
 fn target(displayed: Displayed, observed: Observed) -> Displayed {
     match observed {
         Observed::Detected(detected) => Displayed {
@@ -127,17 +136,23 @@ fn target(displayed: Displayed, observed: Observed) -> Displayed {
             status: SessionStatus::Starting,
             low_confidence: false,
         },
-        Observed::Undecidable | Observed::NoDetection => Displayed {
-            status: SessionStatus::Working,
-            low_confidence: true,
+        Observed::NotReady if displayed.status == SessionStatus::Starting => Displayed {
+            status: SessionStatus::Starting,
+            low_confidence: false,
         },
+        Observed::Undecidable | Observed::Ready | Observed::NotReady | Observed::NoDetection => {
+            Displayed {
+                status: SessionStatus::Working,
+                low_confidence: true,
+            }
+        }
     }
 }
 
 /// One observation against what is displayed (`data-model.md` "Per-observation transition"): a
 /// verdict that differs from the displayed one is displayed when it is seen `HOLD` times in a
 /// row; a different verdict starts the count again. A tool without detection is displayed at
-/// once, with no hold. Exited is terminal and nothing returns to Starting. `now` is the wall
+/// once, with no hold, and so is a readiness observation of a session that left Starting. Exited is terminal and nothing returns to Starting. `now` is the wall
 /// second of this observation.
 pub fn step(displayed: Displayed, pending: Option<Pending>, observed: Observed, now: u64) -> Step {
     if displayed.status == SessionStatus::Exited {
@@ -164,7 +179,12 @@ pub fn step(displayed: Displayed, pending: Option<Pending>, observed: Observed, 
             first_seen: now,
         },
     };
-    if seen.count < HOLD && observed != Observed::NoDetection {
+    let at_once = match observed {
+        Observed::NoDetection => true,
+        Observed::Ready | Observed::NotReady => displayed.status != SessionStatus::Starting,
+        Observed::Detected(_) | Observed::Undecidable => false,
+    };
+    if seen.count < HOLD && !at_once {
         return Step {
             pending: Some(seen),
             change: None,
@@ -176,6 +196,16 @@ pub fn step(displayed: Displayed, pending: Option<Pending>, observed: Observed, 
             shown: target,
             since: (target.status != displayed.status).then_some(seen.first_seen),
         }),
+    }
+}
+
+/// The status a session must display before a held prompt is delivered to it: Idle for a tool
+/// that recognizes Idle, otherwise Working (a ready Starting session is shown as Working `?`).
+pub fn delivery_status(capabilities: Capabilities) -> SessionStatus {
+    if capabilities.idle {
+        SessionStatus::Idle
+    } else {
+        SessionStatus::Working
     }
 }
 
@@ -698,5 +728,83 @@ mod tests {
         let (displayed, since, _) = run(marked, &[WORKING, WORKING], 5);
         assert_eq!(displayed, shown(SessionStatus::Working));
         assert_eq!(since, None);
+    }
+
+    const READY: Observed = Observed::Ready;
+    const NOT_READY: Observed = Observed::NotReady;
+
+    #[test]
+    fn starting_ready_once_stays_starting() {
+        let (displayed, since, pending) = run(shown(SessionStatus::Starting), &[READY], 5);
+        assert_eq!(displayed, shown(SessionStatus::Starting));
+        assert_eq!(since, None);
+        assert_eq!(pending.map(|held| held.count), Some(1));
+    }
+
+    #[test]
+    fn starting_ready_twice_is_working_marked() {
+        let (displayed, since, pending) = run(shown(SessionStatus::Starting), &[READY, READY], 5);
+        assert_eq!(displayed, marked());
+        assert_eq!(since, Some(5), "the time starts at the first Ready");
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn starting_ready_startup_ready_stays_starting() {
+        let (displayed, _, pending) = run(
+            shown(SessionStatus::Starting),
+            &[READY, NOT_READY, READY],
+            5,
+        );
+        assert_eq!(displayed, shown(SessionStatus::Starting));
+        assert_eq!(
+            pending.map(|held| (held.count, held.first_seen)),
+            Some((1, 7))
+        );
+    }
+
+    #[test]
+    fn starting_not_ready_forever_stays_starting() {
+        let (displayed, since, pending) = run(shown(SessionStatus::Starting), &[NOT_READY; 50], 1);
+        assert_eq!(displayed, shown(SessionStatus::Starting));
+        assert_eq!(since, None);
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn after_starting_readiness_observations_are_working_marked_at_once() {
+        for from in [
+            SessionStatus::Working,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+        ] {
+            for observed in [READY, NOT_READY] {
+                let outcome = step(shown(from), None, observed, 9);
+                let change = outcome.change.expect("shown at once");
+                assert_eq!(change.shown, marked(), "{from:?} {observed:?}");
+                assert_eq!(outcome.pending, None);
+                let since = (from != SessionStatus::Working).then_some(9);
+                assert_eq!(change.since, since, "{from:?} {observed:?}");
+            }
+        }
+        for observed in [READY, NOT_READY] {
+            assert_eq!(step(marked(), None, observed, 10).change, None);
+        }
+    }
+
+    #[test]
+    fn delivery_status_is_idle_with_idle_and_working_without() {
+        for (idle, readiness) in [(true, true), (true, false), (false, true), (false, false)] {
+            let expected = if idle {
+                SessionStatus::Idle
+            } else {
+                SessionStatus::Working
+            };
+            assert_eq!(
+                delivery_status(Capabilities { readiness, idle }),
+                expected,
+                "idle {idle}, readiness {readiness}"
+            );
+        }
     }
 }

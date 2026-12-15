@@ -19,8 +19,8 @@ use oxherd::ui::Mode;
 use ratatui::crossterm::event::KeyCode;
 
 use common::{
-    GitOnPath, IsolatedRig, ProjectKind, assert_git_log_allowed, git_detached_commit, git_head,
-    git_output, git_repo, repo_snapshot, snapshot_dir, wait_until, without_time,
+    GitOnPath, IsolatedRig, ProjectKind, ToolCase, assert_git_log_allowed, git_detached_commit,
+    git_head, git_output, git_repo, repo_snapshot, snapshot_dir, wait_until, without_time,
 };
 
 /// Polls fast, so a test that ticks the app does not wait seconds for the first listing.
@@ -105,9 +105,8 @@ fn agent_ended(rig: &IsolatedRig, id: u64) -> bool {
         == AgentState::Ended
 }
 
-#[test]
-fn isolated_session_runs_in_its_worktree() {
-    let mut rig = IsolatedRig::new();
+fn isolated_session_runs_in_its_worktree(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     let out = rig.env.root().join("pwd.txt");
     rig.agents.fake_agent_pwd(&out);
     let head = git_head(&rig.project);
@@ -133,12 +132,15 @@ fn isolated_session_runs_in_its_worktree() {
     // The row shows the branch in place of `project dir`.
     assert_eq!(
         session_rows_with(&mut rig, "session-1"),
-        [">     ◌ Starting  session-1  Claude Code  oxherd/session-1"]
+        [format!(
+            ">     ◌ Starting  session-1  {}  oxherd/session-1",
+            tool.display
+        )]
     );
     // Saved state holds the workspace.
     let state = rig.state();
     let session = &state["sessions"][0];
-    assert_eq!(state["version"], 7);
+    assert_eq!(state["version"], 8);
     assert_eq!(session["isolated"], true);
     assert_eq!(
         session["workspace"]["path"],
@@ -157,16 +159,15 @@ fn isolated_session_runs_in_its_worktree() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn uncommitted_changes_stay_in_the_project_dir() {
-    let mut rig = IsolatedRig::new();
+fn uncommitted_changes_stay_in_the_project_dir(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     let out = rig.env.root().join("pwd.txt");
     rig.agents.fake_agent_pwd(&out);
     fs::write(rig.project.join("file.txt"), "edited\n").unwrap();
     fs::write(rig.project.join("new.txt"), "untracked\n").unwrap();
     let status = git_output(&rig.project, &["status", "--porcelain"]);
 
-    rig.press_char('n');
+    rig.open_form();
     let note = format!(
         "Uncommitted changes in {} are not carried into the workspace.",
         rig.project.display()
@@ -190,9 +191,8 @@ fn uncommitted_changes_stay_in_the_project_dir() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn detached_head_is_the_base() {
-    let mut rig = IsolatedRig::new();
+fn detached_head_is_the_base(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     let out = rig.env.root().join("pwd.txt");
     rig.agents.fake_agent_pwd(&out);
     let detached = git_detached_commit(&rig.project);
@@ -210,9 +210,8 @@ fn detached_head_is_the_base() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn two_isolated_agents_never_see_each_others_files() {
-    let mut rig = IsolatedRig::new();
+fn two_isolated_agents_never_see_each_others_files(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     let out = rig.env.root().to_path_buf();
     rig.write_agent(&format!(
         "n=$(basename \"$PWD\")\ntouch \"marker-$n\"\necho \"$PWD\" > '{}'/\"$n.pwd\"\nwhile :; do sleep 1; done\n",
@@ -248,9 +247,8 @@ fn wait_until_file(path: &Path) -> bool {
     true
 }
 
-#[test]
-fn agent_that_exits_at_once_leaves_no_workspace() {
-    let mut rig = IsolatedRig::build(&[], &[], fast());
+fn agent_that_exits_at_once_leaves_no_workspace(tool: ToolCase) {
+    let mut rig = IsolatedRig::build_for(tool, &[], &[], fast());
     rig.agents.fake_agent_exit();
 
     rig.create_default();
@@ -271,7 +269,10 @@ fn agent_that_exits_at_once_leaves_no_workspace() {
     );
     assert_eq!(
         session_rows_with(&mut rig, "session-1"),
-        [">     ○ Exited  session-1  Claude Code  workspace removed"]
+        [format!(
+            ">     ○ Exited  session-1  {}  workspace removed",
+            tool.display
+        )]
     );
     let workspace_state = &rig.state()["sessions"][0];
     assert_eq!(workspace_state["status"], "exited");
@@ -285,9 +286,8 @@ fn agent_that_exits_at_once_leaves_no_workspace() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn agent_that_writes_and_exits_keeps_its_workspace() {
-    let mut rig = IsolatedRig::build(&[], &[], fast());
+fn agent_that_writes_and_exits_keeps_its_workspace(tool: ToolCase) {
+    let mut rig = IsolatedRig::build_for(tool, &[], &[], fast());
     rig.write_agent("echo changed > new.txt\nexit 0\n");
 
     rig.create_default();
@@ -306,14 +306,16 @@ fn agent_that_writes_and_exits_keeps_its_workspace() {
     assert_eq!(oxherd_branches(&rig.project), ["oxherd/session-1"]);
     assert_eq!(
         session_rows_with(&mut rig, "session-1"),
-        [">     ○ Exited  session-1  Claude Code  oxherd/session-1"]
+        [format!(
+            ">     ○ Exited  session-1  {}  oxherd/session-1",
+            tool.display
+        )]
     );
     assert_eq!(rig.state()["sessions"][0]["workspace"]["removed"], false);
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn git_dir_in_environment_cannot_redirect() {
+fn git_dir_in_environment_cannot_redirect(tool: ToolCase) {
     // A second repository that every scrubbed variable points at.
     let other_parent = tempfile::tempdir().unwrap();
     let other = common::canonical(&git_repo(&other_parent, "other", 1));
@@ -331,7 +333,7 @@ fn git_dir_in_environment_cannot_redirect() {
     .map(|(name, value)| (OsString::from(name), value.into_os_string()))
     .collect();
     let before = snapshot_dir(&other);
-    let mut rig = IsolatedRig::build(&[], &env, SessionTiming::default());
+    let mut rig = IsolatedRig::build_for(tool, &[], &env, SessionTiming::default());
     let out = rig.env.root().join("pwd.txt");
     rig.agents.fake_agent_pwd(&out);
 
@@ -365,10 +367,11 @@ const SIX_FILES: &[(&str, &str)] = &[
 /// left the workspace as `prepare(project, workspace)` made it. Delete then meets an Exited
 /// session, so nothing removes its workspace automatically.
 fn finished_session(
+    tool: ToolCase,
     extra_files: &[(&str, &str)],
     prepare: impl FnOnce(&Path, &Path),
 ) -> IsolatedRig {
-    let mut rig = IsolatedRig::build(extra_files, &[], fast());
+    let mut rig = IsolatedRig::build_for(tool, extra_files, &[], fast());
     let stop = rig.env.root().join("stop");
     rig.write_agent(&format!(
         "while [ ! -e '{}' ]; do sleep 0.05; done\nexit 0\n",
@@ -449,9 +452,8 @@ fn removal_logged(rig: &IsolatedRig) -> bool {
     })
 }
 
-#[test]
-fn clean_delete_removes_worktree_and_branch() {
-    let mut rig = finished_session(&[], |_, _| {});
+fn clean_delete_removes_worktree_and_branch(tool: ToolCase) {
+    let mut rig = finished_session(tool, &[], |_, _| {});
     let workspace = rig.workspace_path("session-1");
     assert!(workspace.exists());
 
@@ -477,9 +479,8 @@ fn clean_delete_removes_worktree_and_branch() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn delete_dialog_counts_changed() {
-    let mut rig = finished_session(SIX_FILES, make_six_changes);
+fn delete_dialog_counts_changed(tool: ToolCase) {
+    let mut rig = finished_session(tool, SIX_FILES, make_six_changes);
     let rows = ask_to_delete(&mut rig);
     assert!(
         rows.contains(&"\"session-1\" has 6 changed files that exist nowhere else.".to_string()),
@@ -489,8 +490,7 @@ fn delete_dialog_counts_changed() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn delete_dialog_counts_unmerged() {
+fn delete_dialog_counts_unmerged(tool: ToolCase) {
     let counted = "\"session-1\" has 1 unmerged commit that exist nowhere else.";
     let clean = "Delete \"session-1\"? Its workspace and branch oxherd/session-1 will be removed.";
     // (what else holds the commit, whether it is counted)
@@ -534,7 +534,7 @@ fn delete_dialog_counts_unmerged() {
         ),
     ];
     for (held_by, protect, is_counted) in cases {
-        let mut rig = finished_session(&[], |project, workspace| {
+        let mut rig = finished_session(tool, &[], |project, workspace| {
             commit_in_workspace(workspace);
             protect(project, workspace);
         });
@@ -550,9 +550,8 @@ fn delete_dialog_counts_unmerged() {
     }
 }
 
-#[test]
-fn delete_dialog_counts_both() {
-    let mut rig = finished_session(&[], |_, workspace| {
+fn delete_dialog_counts_both(tool: ToolCase) {
+    let mut rig = finished_session(tool, &[], |_, workspace| {
         commit_in_workspace(workspace);
         fs::write(workspace.join("file.txt"), "edited\n").unwrap();
     });
@@ -567,9 +566,8 @@ fn delete_dialog_counts_both() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn keep_releases_workspace_untouched() {
-    let mut rig = finished_session(SIX_FILES, make_six_changes);
+fn keep_releases_workspace_untouched(tool: ToolCase) {
+    let mut rig = finished_session(tool, SIX_FILES, make_six_changes);
     let workspace = rig.workspace_path("session-1");
     let files_before = snapshot_dir(&workspace);
     let branch_before = git_output(&rig.project, &["rev-parse", "oxherd/session-1"]);
@@ -597,9 +595,8 @@ fn keep_releases_workspace_untouched() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn delete_everything_removes_dirty_workspace() {
-    let mut rig = finished_session(SIX_FILES, |project, workspace| {
+fn delete_everything_removes_dirty_workspace(tool: ToolCase) {
+    let mut rig = finished_session(tool, SIX_FILES, |project, workspace| {
         // The commit first: it would take the staged changes with it.
         commit_in_workspace(workspace);
         make_six_changes(project, workspace);
@@ -626,9 +623,8 @@ fn delete_everything_removes_dirty_workspace() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn delete_running_agent_ends_then_rechecks() {
-    let mut rig = IsolatedRig::build(&[], &[], fast());
+fn delete_running_agent_ends_then_rechecks(tool: ToolCase) {
+    let mut rig = IsolatedRig::build_for(tool, &[], &[], fast());
     // The agent writes a file while it is being stopped.
     rig.write_agent("trap 'echo late > late.txt; exit 0' HUP\nwhile :; do sleep 0.05; done\n");
     rig.create_default();
@@ -667,9 +663,8 @@ fn delete_running_agent_ends_then_rechecks() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn default_keys_delete_nothing() {
-    let mut rig = finished_session(SIX_FILES, make_six_changes);
+fn default_keys_delete_nothing(tool: ToolCase) {
+    let mut rig = finished_session(tool, SIX_FILES, make_six_changes);
     let workspace = rig.workspace_path("session-1");
     let files_before = snapshot_dir(&workspace);
     let state_before = rig.state();
@@ -715,13 +710,13 @@ fn switch_rows(rig: &mut IsolatedRig) -> Vec<String> {
 
 /// Opens the form of `kind` and asserts the disabled switch with `reason`; then confirms and
 /// asserts the session runs in the project directory.
-fn assert_switch_disabled(kind: ProjectKind, git: GitOnPath, reason: &str) {
-    let mut rig = IsolatedRig::with_project(kind, git);
+fn assert_switch_disabled(tool: ToolCase, kind: ProjectKind, git: GitOnPath, reason: &str) {
+    let mut rig = IsolatedRig::with_project_for(tool, kind, git);
     let out = rig.env.root().join("pwd.txt");
     rig.agents.fake_agent_pwd(&out);
     let project_before = project_files(&rig.project);
 
-    rig.press_char('n');
+    rig.open_form();
     assert_eq!(
         switch_rows(&mut rig),
         ["  Isolated workspace: off", reason],
@@ -737,7 +732,10 @@ fn assert_switch_disabled(kind: ProjectKind, git: GitOnPath, reason: &str) {
     assert_eq!(wait_for_text(&out), rig.project.display().to_string());
     assert_eq!(
         session_rows_with(&mut rig, "session-1"),
-        [">     ◌ Starting  session-1  Claude Code  project dir"]
+        [format!(
+            ">     ◌ Starting  session-1  {}  project dir",
+            tool.display
+        )]
     );
     assert_eq!(project_files(&rig.project), project_before);
     assert!(!rig.parent.path().join("api-oxherd").exists());
@@ -749,10 +747,9 @@ fn assert_switch_disabled(kind: ProjectKind, git: GitOnPath, reason: &str) {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn switch_disabled_plain_dir() {
-    let mut rig = IsolatedRig::with_project(ProjectKind::PlainDir, GitOnPath::Yes);
-    rig.press_char('n');
+fn switch_disabled_plain_dir(tool: ToolCase) {
+    let mut rig = IsolatedRig::with_project_for(tool, ProjectKind::PlainDir, GitOnPath::Yes);
+    rig.open_form();
     let reason = format!(
         "Isolation unavailable: {} is not the top folder of a git repository.",
         rig.project.display()
@@ -765,19 +762,18 @@ fn switch_disabled_plain_dir() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn switch_disabled_no_commits() {
+fn switch_disabled_no_commits(tool: ToolCase) {
     assert_switch_disabled(
+        tool,
         ProjectKind::NoCommits,
         GitOnPath::Yes,
         "Isolation unavailable: the repository has no commits yet.",
     );
 }
 
-#[test]
-fn switch_disabled_subdirectory() {
-    let mut rig = IsolatedRig::with_project(ProjectKind::Subdirectory, GitOnPath::Yes);
-    rig.press_char('n');
+fn switch_disabled_subdirectory(tool: ToolCase) {
+    let mut rig = IsolatedRig::with_project_for(tool, ProjectKind::Subdirectory, GitOnPath::Yes);
+    rig.open_form();
     let reason = format!(
         "Isolation unavailable: {} is not the top folder of a git repository.",
         rig.project.display()
@@ -790,18 +786,17 @@ fn switch_disabled_subdirectory() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn switch_disabled_no_git() {
+fn switch_disabled_no_git(tool: ToolCase) {
     assert_switch_disabled(
+        tool,
         ProjectKind::Repository,
         GitOnPath::No,
         "Isolation unavailable: git was not found on the search path.",
     );
 }
 
-#[test]
-fn switch_off_runs_in_project_dir_without_branch() {
-    let mut rig = IsolatedRig::new();
+fn switch_off_runs_in_project_dir_without_branch(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     let out = rig.env.root().join("pwd.txt");
     rig.agents.fake_agent_pwd(&out);
     let head = git_head(&rig.project);
@@ -809,7 +804,7 @@ fn switch_off_runs_in_project_dir_without_branch() {
     let files_before = project_files(&rig.project);
     let worktrees_before = worktree_paths(&rig.project);
 
-    rig.press_char('n');
+    rig.open_form();
     assert_eq!(switch_rows(&mut rig)[0], "  Isolated workspace: on");
     // Name, then the switch: Space turns it off.
     rig.press_code(KeyCode::Tab);
@@ -821,7 +816,10 @@ fn switch_off_runs_in_project_dir_without_branch() {
     assert_eq!(wait_for_text(&out), rig.project.display().to_string());
     assert_eq!(
         session_rows_with(&mut rig, "session-1"),
-        [">     ◌ Starting  session-1  Claude Code  project dir"]
+        [format!(
+            ">     ◌ Starting  session-1  {}  project dir",
+            tool.display
+        )]
     );
     assert!(oxherd_branches(&rig.project).is_empty());
     assert_eq!(worktree_paths(&rig.project), worktrees_before);
@@ -837,9 +835,8 @@ fn switch_off_runs_in_project_dir_without_branch() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn no_git_still_creates_project_dir_sessions() {
-    let mut rig = IsolatedRig::with_project(ProjectKind::Repository, GitOnPath::No);
+fn no_git_still_creates_project_dir_sessions(tool: ToolCase) {
+    let mut rig = IsolatedRig::with_project_for(tool, ProjectKind::Repository, GitOnPath::No);
     let out = rig.env.root().join("pwd.txt");
     rig.agents.fake_agent_pwd(&out);
 
@@ -938,12 +935,11 @@ fn assert_creation_refused(
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn collision_branch() {
-    let mut rig = IsolatedRig::new();
+fn collision_branch(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     git_output(&rig.project, &["branch", "oxherd/session-1"]);
     let before = repo_snapshot(&rig.project);
-    rig.press_char('n');
+    rig.open_form();
     assert_creation_refused(
         &mut rig,
         "session-1",
@@ -954,13 +950,12 @@ fn collision_branch() {
     assert!(!rig.parent.path().join("api-oxherd").exists());
 }
 
-#[test]
-fn collision_folder() {
-    let mut rig = IsolatedRig::new();
+fn collision_folder(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     let target = rig.workspace_path("session-1");
     fs::create_dir_all(&target).unwrap();
     let before = repo_snapshot(&rig.project);
-    rig.press_char('n');
+    rig.open_form();
     assert_creation_refused(
         &mut rig,
         "session-1",
@@ -972,12 +967,11 @@ fn collision_folder() {
     assert!(oxherd_branches(&rig.project).is_empty());
 }
 
-#[test]
-fn collision_case_only() {
-    let mut rig = IsolatedRig::new();
+fn collision_case_only(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     git_output(&rig.project, &["branch", "oxherd/Fix-Login"]);
     let before = repo_snapshot(&rig.project);
-    rig.press_char('n');
+    rig.open_form();
     type_name(&mut rig, "fix-login");
     assert_creation_refused(
         &mut rig,
@@ -988,12 +982,11 @@ fn collision_case_only() {
     );
 }
 
-#[test]
-fn collision_oxherd_branch() {
-    let mut rig = IsolatedRig::new();
+fn collision_oxherd_branch(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     git_output(&rig.project, &["branch", "Oxherd"]);
     let before = repo_snapshot(&rig.project);
-    rig.press_char('n');
+    rig.open_form();
     assert_creation_refused(
         &mut rig,
         "session-1",
@@ -1003,9 +996,8 @@ fn collision_oxherd_branch() {
     );
 }
 
-#[test]
-fn collision_registered_worktree() {
-    let mut rig = IsolatedRig::new();
+fn collision_registered_worktree(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     let target = rig.workspace_path("session-1");
     // A worktree of another branch registered at the target whose folder was then removed by
     // hand: git still lists it.
@@ -1022,7 +1014,7 @@ fn collision_registered_worktree() {
     );
     fs::remove_dir_all(&target).unwrap();
     let before = repo_snapshot(&rig.project);
-    rig.press_char('n');
+    rig.open_form();
     assert_creation_refused(
         &mut rig,
         "session-1",
@@ -1036,13 +1028,12 @@ fn collision_registered_worktree() {
     assert!(!oxherd_branches(&rig.project).contains(&"oxherd/session-1".to_string()));
 }
 
-#[test]
-fn collision_root_is_file() {
-    let mut rig = IsolatedRig::new();
+fn collision_root_is_file(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     let root = rig.parent.path().join("api-oxherd");
     fs::write(&root, "not a folder\n").unwrap();
     let before = repo_snapshot(&rig.project);
-    rig.press_char('n');
+    rig.open_form();
     assert_creation_refused(
         &mut rig,
         "session-1",
@@ -1053,9 +1044,8 @@ fn collision_root_is_file() {
     assert!(root.is_file());
 }
 
-#[test]
-fn collision_root_case_only() {
-    let mut rig = IsolatedRig::new();
+fn collision_root_case_only(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     let sibling = rig.parent.path().join("API-oxherd");
     fs::create_dir(&sibling).unwrap();
     if rig.parent.path().join("api-oxherd").exists() {
@@ -1065,7 +1055,7 @@ fn collision_root_case_only() {
         return;
     }
     let before = repo_snapshot(&rig.project);
-    rig.press_char('n');
+    rig.open_form();
     assert_creation_refused(
         &mut rig,
         "session-1",
@@ -1077,8 +1067,9 @@ fn collision_root_case_only() {
 }
 
 /// A rig whose git fails for `subcommand` with the shim's disk-full text.
-fn rig_failing_git(subcommand: &str) -> IsolatedRig {
-    IsolatedRig::build(
+fn rig_failing_git(tool: ToolCase, subcommand: &str) -> IsolatedRig {
+    IsolatedRig::build_for(
+        tool,
         &[],
         &[(
             OsString::from("OXHERD_TEST_GIT_FAIL"),
@@ -1090,11 +1081,10 @@ fn rig_failing_git(subcommand: &str) -> IsolatedRig {
 
 const DISK_FULL: &str = "fatal: could not write: No space left on device";
 
-#[test]
-fn disk_full_at_branch_leaves_repository_unchanged() {
-    let mut rig = rig_failing_git("branch");
+fn disk_full_at_branch_leaves_repository_unchanged(tool: ToolCase) {
+    let mut rig = rig_failing_git(tool, "branch");
     let before = repo_snapshot(&rig.project);
-    rig.press_char('n');
+    rig.open_form();
     assert_creation_refused(
         &mut rig,
         "session-1",
@@ -1105,11 +1095,10 @@ fn disk_full_at_branch_leaves_repository_unchanged() {
     assert!(!rig.parent.path().join("api-oxherd").exists());
 }
 
-#[test]
-fn disk_full_at_worktree_leaves_repository_unchanged() {
-    let mut rig = rig_failing_git("worktree add");
+fn disk_full_at_worktree_leaves_repository_unchanged(tool: ToolCase) {
+    let mut rig = rig_failing_git(tool, "worktree add");
     let before = repo_snapshot(&rig.project);
-    rig.press_char('n');
+    rig.open_form();
     let target = rig.workspace_path("session-1");
     assert_creation_refused(
         &mut rig,
@@ -1122,8 +1111,7 @@ fn disk_full_at_worktree_leaves_repository_unchanged() {
     assert!(!rig.parent.path().join("api-oxherd").exists());
 }
 
-#[test]
-fn read_only_parent_leaves_repository_unchanged() {
+fn read_only_parent_leaves_repository_unchanged(tool: ToolCase) {
     use std::os::unix::fs::PermissionsExt;
 
     // Folder permissions do not stop root.
@@ -1132,10 +1120,10 @@ fn read_only_parent_leaves_repository_unchanged() {
         println!("skipped: running as root, which ignores folder permissions");
         return;
     }
-    let mut rig = IsolatedRig::new();
+    let mut rig = IsolatedRig::new_for(tool);
     let parent = rig.parent.path().to_path_buf();
     let before = repo_snapshot(&rig.project);
-    rig.press_char('n');
+    rig.open_form();
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
     rig.confirm();
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1157,14 +1145,13 @@ fn read_only_parent_leaves_repository_unchanged() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn run_in_project_dir_after_collision() {
-    let mut rig = IsolatedRig::new();
+fn run_in_project_dir_after_collision(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     let out = rig.env.root().join("pwd.txt");
     rig.agents.fake_agent_pwd(&out);
     git_output(&rig.project, &["branch", "oxherd/session-1"]);
     let before = repo_snapshot(&rig.project);
-    rig.press_char('n');
+    rig.open_form();
     rig.confirm();
     assert!(matches!(rig.launched.app.mode, Mode::CreateFailed(_)));
 
@@ -1174,7 +1161,10 @@ fn run_in_project_dir_after_collision() {
     assert_eq!(wait_for_text(&out), rig.project.display().to_string());
     assert_eq!(
         session_rows_with(&mut rig, "session-1"),
-        [">     ◌ Starting  session-1  Claude Code  project dir"]
+        [format!(
+            ">     ◌ Starting  session-1  {}  project dir",
+            tool.display
+        )]
     );
     let state = rig.state();
     assert_eq!(state["sessions"][0]["name"], "session-1");
@@ -1185,18 +1175,17 @@ fn run_in_project_dir_after_collision() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn different_name_after_collision_creates_nothing_until_confirmed() {
-    let mut rig = IsolatedRig::new();
+fn different_name_after_collision_creates_nothing_until_confirmed(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     let out = rig.env.root().join("pwd.txt");
     rig.agents.fake_agent_pwd(&out);
     git_output(&rig.project, &["branch", "oxherd/session-1"]);
     let before = repo_snapshot(&rig.project);
-    rig.press_char('n');
+    rig.open_form();
     rig.confirm();
     assert!(matches!(rig.launched.app.mode, Mode::CreateFailed(_)));
 
-    rig.press_char('n');
+    rig.open_form();
 
     // The form is back with the same name and the switch on, and nothing has been made.
     assert!(matches!(rig.launched.app.mode, Mode::NewSession(_)));
@@ -1252,9 +1241,8 @@ fn remove_folder_by_hand(_project: &Path, workspace: &Path) {
     fs::remove_dir_all(workspace).unwrap();
 }
 
-#[test]
-fn delete_after_folder_removed_cleans_registration_and_branch() {
-    let mut rig = finished_session(&[], remove_folder_by_hand);
+fn delete_after_folder_removed_cleans_registration_and_branch(tool: ToolCase) {
+    let mut rig = finished_session(tool, &[], remove_folder_by_hand);
     let workspace = rig.workspace_path("session-1");
     assert!(!workspace.exists());
 
@@ -1281,9 +1269,8 @@ fn delete_after_folder_removed_cleans_registration_and_branch() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn folder_gone_with_unmerged_commits_asks_first() {
-    let mut rig = finished_session(&[], |project, workspace| {
+fn folder_gone_with_unmerged_commits_asks_first(tool: ToolCase) {
+    let mut rig = finished_session(tool, &[], |project, workspace| {
         commit_in_workspace(workspace);
         remove_folder_by_hand(project, workspace);
     });
@@ -1310,10 +1297,9 @@ fn folder_gone_with_unmerged_commits_asks_first() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn branch_checked_out_elsewhere_is_reported() {
+fn branch_checked_out_elsewhere_is_reported(tool: ToolCase) {
     let elsewhere = std::cell::RefCell::new(None);
-    let mut rig = finished_session(&[], |project, workspace| {
+    let mut rig = finished_session(tool, &[], |project, workspace| {
         // The folder is gone and unregistered; a second worktree holds the branch.
         fs::remove_dir_all(workspace).unwrap();
         git_output(project, &["worktree", "prune"]);
@@ -1364,9 +1350,8 @@ fn branch_checked_out_elsewhere_is_reported() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn locked_worktree_is_reported() {
-    let mut rig = finished_session(&[], |project, workspace| {
+fn locked_worktree_is_reported(tool: ToolCase) {
+    let mut rig = finished_session(tool, &[], |project, workspace| {
         git_output(
             project,
             &["worktree", "lock", &workspace.display().to_string()],
@@ -1399,9 +1384,8 @@ fn locked_worktree_is_reported() {
     assert_git_log_allowed(&rig.git_log);
 }
 
-#[test]
-fn project_dir_gone_offers_only_keep() {
-    let mut rig = finished_session(&[], |project, _| {
+fn project_dir_gone_offers_only_keep(tool: ToolCase) {
+    let mut rig = finished_session(tool, &[], |project, _| {
         fs::remove_dir_all(project).unwrap();
     });
     let workspace = rig.workspace_path("session-1");
@@ -1440,9 +1424,8 @@ fn project_dir_gone_offers_only_keep() {
 /// SC-008 of 004: after a create and a delete, the temp parent holds only the project and the
 /// (empty) workspaces folder, and the shim wrote only into its own `TempDir`. The `HostGuard`
 /// cleanup runs when the rig drops at the end of the test.
-#[test]
-fn create_and_delete_leave_no_residue_outside_the_temp_parent() {
-    let mut rig = finished_session(&[], |_, _| {});
+fn create_and_delete_leave_no_residue_outside_the_temp_parent(tool: ToolCase) {
+    let mut rig = finished_session(tool, &[], |_, _| {});
     let workspace = rig.workspace_path("session-1");
     rig.assert_no_residue();
 
@@ -1456,3 +1439,45 @@ fn create_and_delete_leave_no_residue_outside_the_temp_parent() {
     assert!(rig.git_log.starts_with(rig.shim.path()));
     assert_git_log_allowed(&rig.git_log);
 }
+
+for_both_tools!(
+    isolated_session_runs_in_its_worktree,
+    uncommitted_changes_stay_in_the_project_dir,
+    detached_head_is_the_base,
+    two_isolated_agents_never_see_each_others_files,
+    agent_that_exits_at_once_leaves_no_workspace,
+    agent_that_writes_and_exits_keeps_its_workspace,
+    git_dir_in_environment_cannot_redirect,
+    clean_delete_removes_worktree_and_branch,
+    delete_dialog_counts_changed,
+    delete_dialog_counts_unmerged,
+    delete_dialog_counts_both,
+    keep_releases_workspace_untouched,
+    delete_everything_removes_dirty_workspace,
+    delete_running_agent_ends_then_rechecks,
+    default_keys_delete_nothing,
+    switch_disabled_plain_dir,
+    switch_disabled_no_commits,
+    switch_disabled_subdirectory,
+    switch_disabled_no_git,
+    switch_off_runs_in_project_dir_without_branch,
+    no_git_still_creates_project_dir_sessions,
+    collision_branch,
+    collision_folder,
+    collision_case_only,
+    collision_oxherd_branch,
+    collision_registered_worktree,
+    collision_root_is_file,
+    collision_root_case_only,
+    disk_full_at_branch_leaves_repository_unchanged,
+    disk_full_at_worktree_leaves_repository_unchanged,
+    read_only_parent_leaves_repository_unchanged,
+    run_in_project_dir_after_collision,
+    different_name_after_collision_creates_nothing_until_confirmed,
+    delete_after_folder_removed_cleans_registration_and_branch,
+    folder_gone_with_unmerged_commits_asks_first,
+    branch_checked_out_elsewhere_is_reported,
+    locked_worktree_is_reported,
+    project_dir_gone_offers_only_keep,
+    create_and_delete_leave_no_residue_outside_the_temp_parent,
+);

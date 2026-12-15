@@ -16,8 +16,9 @@ use oxherd::ui::{Mode, OutputContent, Selected};
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
 use common::{
-    HostGuard, IsolatedRig, TempEnv, canonical, git_output, key, launch_env, press, render_lines,
-    seed_sessions, serialized, state_dir, type_text, wait_until, write_executable,
+    ANTIGRAVITY, CLAUDE_CODE, HostGuard, IsolatedRig, TempEnv, ToolCase, canonical, choose_tool,
+    git_output, key, launch_env, press, render_lines, seed_sessions, serialized, state_dir,
+    type_text, wait_until, write_executable,
 };
 
 /// The locale of the user's terminal: tmux prints the tabs of its listing as `_` to a client whose
@@ -31,29 +32,36 @@ struct Rig {
     launched: Launched,
     guard: HostGuard,
     env: TempEnv,
+    tool: ToolCase,
 }
 
 impl Rig {
-    /// A rig whose `claude` prints `line` and exits with `status`.
-    fn failing_tool(line: &str, status: i32) -> Self {
-        Self::with_claude(|env| {
-            env.fake_tool_printing_and_exiting("claude", line, status);
+    /// A rig whose `tool` prints `line` and exits with `status`.
+    fn failing_tool(tool: ToolCase, line: &str, status: i32) -> Self {
+        Self::with_tool(tool, |env| {
+            env.fake_tool_printing_and_exiting(tool.command, line, status);
         })
     }
 
-    /// A rig whose `claude` prints `line` and then sleeps until it is stopped.
-    fn sleeping_tool(line: &str) -> Self {
-        Self::with_claude(|env| {
-            env.fake_tool_printing_then_sleeping("claude", line);
+    /// A rig whose `tool` prints `line` and then sleeps until it is stopped.
+    fn sleeping_tool(tool: ToolCase, line: &str) -> Self {
+        Self::with_tool(tool, |env| {
+            env.fake_tool_printing_then_sleeping(tool.command, line);
         })
     }
 
-    fn with_claude(install: impl FnOnce(&TempEnv)) -> Self {
+    /// A rig where `install` writes the fake `tool`; the other session tool is installed too, so
+    /// the form offers both.
+    fn with_tool(tool: ToolCase, install: impl FnOnce(&TempEnv)) -> Self {
         let env = TempEnv::new();
         let guard = HostGuard::new();
         env.symlink_real_tmux();
         install(&env);
-        env.fake_tool("antigravity");
+        for other in [CLAUDE_CODE, ANTIGRAVITY] {
+            if other.command != tool.command {
+                env.fake_tool(other.command);
+            }
+        }
         let project = canonical(&{
             let dir = env.home().join("api");
             fs::create_dir_all(&dir).unwrap();
@@ -69,6 +77,7 @@ impl Rig {
             launched,
             guard,
             env,
+            tool,
         }
     }
 
@@ -78,6 +87,7 @@ impl Rig {
             launched,
             guard,
             env,
+            tool,
         } = self;
         drop(launched);
         let launched = launch(&env, &guard);
@@ -85,6 +95,7 @@ impl Rig {
             launched,
             guard,
             env,
+            tool,
         }
     }
 
@@ -104,6 +115,11 @@ impl Rig {
     /// writes in other test threads.
     fn create_default(&mut self) {
         self.press_char('n');
+        choose_tool(
+            &mut self.launched.app,
+            &mut self.launched.services,
+            self.tool,
+        );
         serialized(|| self.press_code(KeyCode::Enter, KeyModifiers::NONE));
     }
 
@@ -214,9 +230,8 @@ fn tree_holds(dir: &Path, needle: &str) -> bool {
 /// Quickstart scenario B: a tool that dies at launch with a login error. The user reads the error
 /// in the view, nothing typed reaches the dead pane, the view survives a manager restart, leaves
 /// no copy in the state directory, and Delete releases the held output.
-#[test]
-fn a_login_error_is_readable_and_stays_inside_the_manager() {
-    let mut rig = Rig::failing_tool("Error: not logged in (sentinel-B)", 1);
+fn a_login_error_is_readable_and_stays_inside_the_manager(tool: ToolCase) {
+    let mut rig = Rig::failing_tool(tool, "Error: not logged in (sentinel-B)", 1);
 
     rig.create_default();
     rig.tick_until_exited();
@@ -280,9 +295,8 @@ fn a_login_error_is_readable_and_stays_inside_the_manager() {
 /// Quickstart scenario C: the machine restarts after the agent ended, so the host holds nothing.
 /// The Exited row says its output is no longer available and offers Delete, never a blank screen
 /// (SC-003, SC-005); `X` opens the list's own question and `y` removes the row.
-#[test]
-fn a_machine_restart_ends_in_the_gone_message_and_delete() {
-    let mut rig = Rig::failing_tool("Error: not logged in (sentinel-C)", 1);
+fn a_machine_restart_ends_in_the_gone_message_and_delete(tool: ToolCase) {
+    let mut rig = Rig::failing_tool(tool, "Error: not logged in (sentinel-C)", 1);
     rig.create_default();
     rig.tick_until_exited();
     rig.guard.tmux(&["kill-server"]);
@@ -347,9 +361,8 @@ fn detach_to_the_list(rig: &mut IsolatedRig) {
 /// Quickstart scenario A: a tool that dies at launch in an isolated project. The untouched
 /// workspace is removed (feature 004), yet the host still holds the ended pane, so the error stays
 /// readable (US3, FR-008).
-#[test]
-fn a_failed_launch_in_an_isolated_project_leaves_its_error_readable() {
-    let mut rig = IsolatedRig::new();
+fn a_failed_launch_in_an_isolated_project_leaves_its_error_readable(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     rig.write_agent("printf '%s\\n' 'fatal: bad install (sentinel-A)'\nexit 1\n");
     let workspace = rig.workspace_path("session-1");
 
@@ -373,9 +386,8 @@ fn a_failed_launch_in_an_isolated_project_leaves_its_error_readable() {
 
 /// The second case of scenario A: the program cannot be run, so `/bin/sh` itself prints the line
 /// that says why. That line is the output the user reads (FR-008).
-#[test]
-fn a_program_that_cannot_run_shows_the_shells_own_error() {
-    let mut rig = IsolatedRig::new();
+fn a_program_that_cannot_run_shows_the_shells_own_error(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
     // An interpreter that does not exist: `exec "$0"` fails inside the pane's shell.
     write_executable(
         &rig.agents.claude(),
@@ -391,7 +403,7 @@ fn a_program_that_cannot_run_shows_the_shells_own_error() {
     // The pane is 80 columns wide, so a long path wraps over two rows of the held output.
     let line = format!("{}{}", rows[1], rows[2]);
     assert!(
-        line.contains("claude"),
+        line.contains(tool.command),
         "the shell's line does not name the program: {rows:?}"
     );
     // macOS's /bin/sh reports a missing interpreter as "Undefined error: 0".
@@ -408,9 +420,8 @@ fn a_program_that_cannot_run_shows_the_shells_own_error() {
 
 /// Quickstart scenario D: Stop keeps the output, and a dead pane with no record is an Exited
 /// Unassigned row that can be read and deleted (FR-015, FR-018, E-16).
-#[test]
-fn stop_keeps_the_output_and_an_unrecorded_dead_pane_is_an_exited_row() {
-    let mut rig = Rig::sleeping_tool("still here (sentinel-D)");
+fn stop_keeps_the_output_and_an_unrecorded_dead_pane_is_an_exited_row(tool: ToolCase) {
+    let mut rig = Rig::sleeping_tool(tool, "still here (sentinel-D)");
     rig.create_default();
     wait_until("the agent to print its line", || {
         rig.pane_text().contains("sentinel-D")
@@ -482,3 +493,38 @@ fn stop_keeps_the_output_and_an_unrecorded_dead_pane_is_an_exited_row() {
     let listed = rig.guard.tmux(&["list-sessions", "-F", "#{session_name}"]);
     assert!(!listed.lines().any(|line| line == "orphan"), "{listed}");
 }
+
+/// The Quick prompt on an Exited session: refused with the one message, no input opens, and
+/// nothing reaches the ended pane, whichever tool ran it.
+fn quick_prompt_on_an_exited_session_is_refused(tool: ToolCase) {
+    let mut rig = Rig::failing_tool(tool, "Error: not logged in (sentinel-F)", 1);
+    rig.create_default();
+    rig.tick_until_exited();
+    rig.select_session_1();
+    let before = rig.pane_text();
+
+    rig.press_char('p');
+
+    assert_eq!(rig.launched.app.mode, Mode::Browse);
+    let notices: Vec<String> = rig
+        .launched
+        .app
+        .notices
+        .iter()
+        .flat_map(|notice| notice.lines.clone())
+        .collect();
+    assert_eq!(
+        notices,
+        ["\"session-1\" has exited; press Enter to view its last output, or X to delete it."]
+    );
+    assert_eq!(rig.pane_text(), before);
+}
+
+for_both_tools!(
+    quick_prompt_on_an_exited_session_is_refused,
+    a_login_error_is_readable_and_stays_inside_the_manager,
+    a_machine_restart_ends_in_the_gone_message_and_delete,
+    a_failed_launch_in_an_isolated_project_leaves_its_error_readable,
+    a_program_that_cannot_run_shows_the_shells_own_error,
+    stop_keeps_the_output_and_an_unrecorded_dead_pane_is_an_exited_row,
+);
