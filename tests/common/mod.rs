@@ -909,6 +909,21 @@ impl HostGuard {
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
+    /// How many panes the server holds, dead ones included; 0 when there is no server. Unlike
+    /// [`Self::pane_pids`] it counts a dead pane whose pid tmux no longer prints (tmux 3.8 with
+    /// remain-on-exit). The pids it can read are recorded as `pane_pids` records them.
+    pub fn pane_count(&self) -> usize {
+        self.pane_pids();
+        let output = self.tmux_output(&["list-panes", "-a", "-F", "#{pane_id}"]);
+        if !output.status.success() {
+            return 0;
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count()
+    }
+
     /// The pid of every pane of every session on this server; empty when there is no server.
     /// Each pid is recorded for the no-residue check when the guard drops.
     pub fn pane_pids(&self) -> Vec<i32> {

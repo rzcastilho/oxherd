@@ -287,7 +287,7 @@ impl Rig {
     /// `<session> <pane_dead>` of every pane the host holds, sorted: the host keeps the pane of an
     /// ended agent (`pane_dead` 1) until Delete.
     fn host_panes(&self) -> Vec<String> {
-        if self.guard.pane_pids().is_empty() {
+        if self.guard.pane_count() == 0 {
             return Vec::new();
         }
         let mut panes: Vec<String> = self
@@ -301,7 +301,7 @@ impl Rig {
     }
 
     fn host_sessions_or_none(&self) -> Vec<String> {
-        if self.guard.pane_pids().is_empty() {
+        if self.guard.pane_count() == 0 {
             Vec::new()
         } else {
             self.host_sessions()
@@ -998,7 +998,7 @@ fn delete_running_and_exited() {
         Some(Selected::Project(oxherd::projects::ProjectId(1)))
     );
     assert!(recorded_ids(&rig).is_empty());
-    assert!(rig.guard.pane_pids().is_empty());
+    assert_eq!(rig.guard.pane_count(), 0);
     assert!(rig.session_notices().is_empty());
 
     // Nothing in the project directory was touched, and the record is gone after a restart.

@@ -268,12 +268,12 @@ fn a_login_error_is_readable_and_stays_inside_the_manager() {
     );
 
     // Delete releases the held output (FR-018): the host no longer lists the session.
-    assert_eq!(rig.guard.pane_pids().len(), 1);
+    assert_eq!(rig.guard.pane_count(), 1);
     rig.press_char('X');
     serialized(|| rig.press_char('y'));
     assert!(rig.launched.app.sessions.get(SessionId(1)).is_none());
     wait_until("the host releases the ended pane", || {
-        rig.guard.pane_pids().is_empty()
+        rig.guard.pane_count() == 0
     });
 }
 
@@ -394,8 +394,11 @@ fn a_program_that_cannot_run_shows_the_shells_own_error() {
         line.contains("claude"),
         "the shell's line does not name the program: {rows:?}"
     );
+    // macOS's /bin/sh reports a missing interpreter as "Undefined error: 0".
     assert!(
-        line.contains("not found") || line.contains("No such file"),
+        line.contains("not found")
+            || line.contains("No such file")
+            || line.contains("Undefined error"),
         "the shell's line does not say why: {rows:?}"
     );
     assert_eq!(rows[5], "Ctrl+] Back");

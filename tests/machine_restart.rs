@@ -270,7 +270,7 @@ fn assert_saved_exited(restart: &Restart) {
 fn restart_shows_every_record_exited_no_server() {
     let restart = Restart::new();
     // The machine just started: no tmux server exists on the socket.
-    assert!(restart.guard.pane_pids().is_empty());
+    assert_eq!(restart.guard.pane_count(), 0);
 
     let mut launched = restart.launch();
 
