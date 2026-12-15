@@ -62,7 +62,8 @@ pub(super) fn interpret(result: Result<ProcessOutput, RunError>, timeout: Durati
 
 /// `<name>\t<pid>\t<0|1>\t<activity>` per line, or `None` when any line does not have that shape.
 /// The line is read from the right, so a name may hold a tab. The activity is advisory: a value
-/// that is not a number only leaves it out.
+/// that is not a number only leaves it out. A dead pane may have no pid: tmux 3.8 prints an empty
+/// `#{pane_pid}` once the process has ended. Its pid is then 0, which is never signaled.
 fn parse_panes(stdout: &str) -> Option<BTreeMap<String, PaneInfo>> {
     let mut panes = BTreeMap::new();
     for line in stdout.lines().filter(|line| !line.is_empty()) {
@@ -76,11 +77,14 @@ fn parse_panes(stdout: &str) -> Option<BTreeMap<String, PaneInfo>> {
         if name.is_empty() {
             return None;
         }
-        let pid = pid.parse::<u32>().ok()?;
         let dead = match dead {
             "0" => false,
             "1" => true,
             _ => return None,
+        };
+        let pid = match pid {
+            "" if dead => 0,
+            pid => pid.parse::<u32>().ok()?,
         };
         let activity = activity.parse::<u64>().ok();
         panes.insert(
@@ -154,6 +158,31 @@ mod tests {
             }
         );
         assert_eq!(panes.len(), 3);
+    }
+
+    #[test]
+    fn a_dead_pane_without_a_pid_is_ended() {
+        // tmux 3.8 with remain-on-exit: the dead pane keeps no pid.
+        let liveness = answer(0, "oxherd-1\t\t1\t1797337618\noxherd-2\t4243\t0\t\n", "");
+        let Liveness::Listing(panes) = &liveness else {
+            panic!("expected Listing, got {liveness:?}");
+        };
+        assert_eq!(
+            panes["oxherd-1"],
+            PaneInfo {
+                pid: 0,
+                dead: true,
+                activity: Some(1_797_337_618)
+            }
+        );
+        assert_eq!(state(&liveness, 1), AgentState::Ended);
+        assert_eq!(state(&liveness, 2), AgentState::Alive(4243));
+    }
+
+    #[test]
+    fn a_live_pane_without_a_pid_is_unknown() {
+        let liveness = answer(0, "oxherd-1\t\t0\t\n", "");
+        assert_eq!(failure(liveness).what, "list the running agents");
     }
 
     #[test]
