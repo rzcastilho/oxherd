@@ -167,13 +167,16 @@ fn is_prompt(inner: &str) -> bool {
     }
 }
 
-/// A row of box-drawing characters at least [`FRAME_WIDTH`] wide, or the top or bottom border of a
-/// box.
+/// A row of box-drawing characters at least [`FRAME_WIDTH`] wide, a row that opens with such a
+/// run and carries a title (Claude Code writes the session title into the separator above its
+/// prompt: `──── title ─`), or the top or bottom border of a box.
 fn is_frame_row(row: &str) -> bool {
     let row = row.trim();
     let drawing = row.chars().filter(|&c| is_box_drawing(c)).count();
     let only_drawing = row.chars().all(|c| c == ' ' || is_box_drawing(c));
+    let leading = row.chars().take_while(|&c| is_box_drawing(c)).count();
     (only_drawing && drawing >= FRAME_WIDTH)
+        || leading >= FRAME_WIDTH
         || (row.starts_with('╭') && row.ends_with('╮'))
         || (row.starts_with('╰') && row.ends_with('╯'))
 }
@@ -423,6 +426,22 @@ mod tests {
         assert_eq!(verdict(&rows), IDLE);
         let rows = ["╭────╮", "│ ❯ Try \"fix it\" │", "╰────╯"];
         assert_eq!(verdict(&rows), IDLE);
+    }
+
+    #[test]
+    fn a_titled_separator_above_the_prompt_is_a_frame_row() {
+        let rows = [
+            "✻ Sautéed for 1m 1s · done 22:00",
+            "────────────────────────────────── Constitution compliance against repo ─",
+            "❯ ",
+            FRAME,
+            "  ~/project on main",
+            "  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents",
+        ];
+        assert_eq!(verdict(&rows), IDLE);
+        // A short run before text is not a frame.
+        let rows = ["── note ─", "❯", FRAME];
+        assert_eq!(verdict(&rows), Verdict::Undecidable);
     }
 
     #[test]
