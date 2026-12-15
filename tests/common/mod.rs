@@ -1077,8 +1077,10 @@ draw() {{
   printf '\033[H\033[2J'
   screen
 }}
-draw
+# Read `last` before the first draw: a screen set between the two is then seen as a change at the
+# first poll. Read after the draw, it would be taken as already drawn and never shown.
 last=$(screen)
+draw
 while [ ! -e "$SCREEN_DIR/exit" ]; do
   now=$(screen 2>/dev/null)
   if [ "$now" != "$last" ]; then
@@ -1877,6 +1879,9 @@ impl IsolatedRig {
     ) -> Self {
         let env = TempEnv::new();
         let agents = FakeAgentDir::new();
+        // A `claude` must be installed, or `n` refuses with "no supported agent tool". A test that
+        // needs another fake agent overwrites this one.
+        agents.fake_agent_sleep();
         let guard = HostGuard::new();
         let parent = tempfile::tempdir().unwrap();
         let project = match kind {
