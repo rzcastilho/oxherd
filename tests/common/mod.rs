@@ -259,19 +259,26 @@ fn collect_snapshot(root: &Path, dir: &Path, entries: &mut DirSnapshot) {
 
 static SERVER_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-/// A throwaway tmux server on socket `oxherd-test-<pid>-<n>` with `TMUX_TMPDIR`
-/// inside the test temp dir. Never touches the socket `oxherd`. `kill-server` on drop.
+/// A private `TMUX_TMPDIR` in `/tmp`. A socket path must fit `sun_path` (104 bytes on macOS),
+/// and the default temp folder of macOS (`/var/folders/…/T/`) is too long for it.
+fn tmux_tempdir(prefix: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+/// A throwaway tmux server on socket `oxherd-test-<pid>-<n>` with its own `TMUX_TMPDIR` in
+/// `/tmp`. Never touches the socket `oxherd`. `kill-server` on drop.
 pub struct TmuxTestServer {
     socket: String,
-    tmux_tmpdir: PathBuf,
+    tmux_tmpdir: TempDir,
 }
 
 impl TmuxTestServer {
-    pub fn new(env: &TempEnv) -> Self {
+    pub fn new(_env: &TempEnv) -> Self {
         let n = SERVER_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let tmux_tmpdir = env.root().join("tmux-tmp");
-        fs::create_dir_all(&tmux_tmpdir).unwrap();
-        fs::set_permissions(&tmux_tmpdir, fs::Permissions::from_mode(0o700)).unwrap();
+        let tmux_tmpdir = tmux_tempdir("oxherd-tmux-");
         Self {
             socket: format!("oxherd-test-{}-{}", std::process::id(), n),
             tmux_tmpdir,
@@ -296,7 +303,7 @@ impl TmuxTestServer {
     fn tmux_output(&self, args: &[&str]) -> std::process::Output {
         Command::new(real_tmux())
             .env_clear()
-            .env("TMUX_TMPDIR", &self.tmux_tmpdir)
+            .env("TMUX_TMPDIR", self.tmux_tmpdir.path())
             .env("PATH", "/usr/bin:/bin")
             .arg("-L")
             .arg(&self.socket)
@@ -779,10 +786,7 @@ impl HostGuard {
 
     /// A guard that owns a per-test `TMUX_TMPDIR`.
     pub fn with_tmux_tmpdir() -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix("oxherd-guard-")
-            .tempdir()
-            .unwrap();
+        let dir = tmux_tempdir("oxherd-guard-");
         Self {
             socket: Self::next_socket(),
             tmux_tmpdir: Some(dir),
@@ -793,10 +797,7 @@ impl HostGuard {
     /// A guard for the built binary, which uses the socket `oxherd` (its default): the guard owns a
     /// per-test `TMUX_TMPDIR` and addresses that socket in it.
     pub fn for_binary() -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix("oxherd-guard-")
-            .tempdir()
-            .unwrap();
+        let dir = tmux_tempdir("oxherd-guard-");
         Self {
             socket: "oxherd".to_string(),
             tmux_tmpdir: Some(dir),

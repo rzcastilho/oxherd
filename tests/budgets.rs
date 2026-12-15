@@ -659,7 +659,9 @@ fn isolated_session_running_within_three_seconds() {
 
     assert_eq!(
         fs::read_to_string(&out).unwrap().trim(),
-        rig.workspace_path("session-1").display().to_string()
+        canonical(&rig.workspace_path("session-1"))
+            .display()
+            .to_string()
     );
     assert!(elapsed <= Duration::from_secs(3), "took {elapsed:?}");
 }
