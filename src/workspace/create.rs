@@ -546,6 +546,12 @@ mod tests {
     fn a_parent_entry_that_differs_from_the_shared_folder_only_by_case_is_a_collision() {
         let setup = setup();
         std::fs::create_dir(setup.real.join("API-oxherd")).unwrap();
+        // On a case-insensitive volume (macOS) `API-oxherd` is the shared folder itself, which
+        // rule 4 of `find_collision` accepts; the collision exists on a case-sensitive one only.
+        if setup.real.join("api-oxherd").exists() {
+            eprintln!("skipped: the volume of the temp folder ignores letter case");
+            return;
+        }
         let (git, runner) = git_for(&setup, script(&setup, Vec::new()));
         let fs = FaultyFs::new();
         let error = create(&git, &fs, &setup.plan).unwrap_err();
