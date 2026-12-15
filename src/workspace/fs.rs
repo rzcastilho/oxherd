@@ -133,10 +133,12 @@ mod tests {
     #[test]
     fn entries_lists_names_in_byte_order() {
         let tmp = tempfile::tempdir().unwrap();
-        for name in ["b", "B", "a"] {
+        // No two names differ only by letter case, so the test holds on a case-insensitive
+        // volume (macOS) too: byte order puts the upper-case `C` first.
+        for name in ["b", "C", "a"] {
             fs::write(tmp.path().join(name), "").unwrap();
         }
-        assert_eq!(StdWorkspaceFs.entries(tmp.path()).unwrap(), ["B", "a", "b"]);
+        assert_eq!(StdWorkspaceFs.entries(tmp.path()).unwrap(), ["C", "a", "b"]);
         assert!(StdWorkspaceFs.entries(&tmp.path().join("nope")).is_err());
     }
 

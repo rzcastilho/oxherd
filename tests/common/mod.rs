@@ -30,15 +30,35 @@ use ratatui::text::Span;
 use serde::Serialize;
 use tempfile::TempDir;
 
-/// Held while a script is written and while a process is spawned. A child forked in one test
-/// thread inherits the descriptors another thread has open for writing, and running a script
-/// that is still open for writing fails with "Text file busy"; the lock keeps the two apart.
+/// Held while a process is spawned by tests that need their spawns in one order. Scripts are
+/// written by [`write_executable`], which needs no lock.
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 /// Runs `action` with [`SPAWN_LOCK`] held.
 pub fn serialized<T>(action: impl FnOnce() -> T) -> T {
     let _held = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     action()
+}
+
+/// Writes the executable `path` through a child process, which opens, writes and closes it. This
+/// test process never holds the script open for writing, so no child forked by another test
+/// thread can inherit such a descriptor, and running the script never fails with "Text file
+/// busy" (ETXTBSY), whatever spawns at the same time.
+pub fn write_executable(path: &Path, body: impl AsRef<[u8]>, mode: u32) {
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod \"$1\" \"$0\""])
+        .arg(path)
+        .arg(format!("{mode:o}"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let mut stdin = writer.stdin.take().unwrap();
+        stdin.write_all(body.as_ref()).unwrap();
+    }
+    let status = writer.wait().unwrap();
+    assert!(status.success(), "writing {path:?}: {status}");
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -102,10 +122,7 @@ impl TempEnv {
     /// Writes `body` as an executable-or-not script named `name` in `bin/`.
     pub fn write_script(&self, name: &str, body: &str, mode: u32) -> PathBuf {
         let path = self.bin().join(name);
-        serialized(|| {
-            fs::write(&path, body).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-        });
+        write_executable(&path, body, mode);
         path
     }
 
@@ -259,19 +276,26 @@ fn collect_snapshot(root: &Path, dir: &Path, entries: &mut DirSnapshot) {
 
 static SERVER_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-/// A throwaway tmux server on socket `oxherd-test-<pid>-<n>` with `TMUX_TMPDIR`
-/// inside the test temp dir. Never touches the socket `oxherd`. `kill-server` on drop.
+/// A private `TMUX_TMPDIR` in `/tmp`. A socket path must fit `sun_path` (104 bytes on macOS),
+/// and the default temp folder of macOS (`/var/folders/…/T/`) is too long for it.
+fn tmux_tempdir(prefix: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+/// A throwaway tmux server on socket `oxherd-test-<pid>-<n>` with its own `TMUX_TMPDIR` in
+/// `/tmp`. Never touches the socket `oxherd`. `kill-server` on drop.
 pub struct TmuxTestServer {
     socket: String,
-    tmux_tmpdir: PathBuf,
+    tmux_tmpdir: TempDir,
 }
 
 impl TmuxTestServer {
-    pub fn new(env: &TempEnv) -> Self {
+    pub fn new(_env: &TempEnv) -> Self {
         let n = SERVER_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let tmux_tmpdir = env.root().join("tmux-tmp");
-        fs::create_dir_all(&tmux_tmpdir).unwrap();
-        fs::set_permissions(&tmux_tmpdir, fs::Permissions::from_mode(0o700)).unwrap();
+        let tmux_tmpdir = tmux_tempdir("oxherd-tmux-");
         Self {
             socket: format!("oxherd-test-{}-{}", std::process::id(), n),
             tmux_tmpdir,
@@ -296,7 +320,7 @@ impl TmuxTestServer {
     fn tmux_output(&self, args: &[&str]) -> std::process::Output {
         Command::new(real_tmux())
             .env_clear()
-            .env("TMUX_TMPDIR", &self.tmux_tmpdir)
+            .env("TMUX_TMPDIR", self.tmux_tmpdir.path())
             .env("PATH", "/usr/bin:/bin")
             .arg("-L")
             .arg(&self.socket)
@@ -387,6 +411,10 @@ pub fn git_output(dir: &Path, args: &[&str]) -> String {
                 "user.email=t@t",
                 "-c",
                 "init.defaultBranch=main",
+                // No background maintenance after a commit: its lock file in `.git/objects`
+                // would come and go between the snapshots a test compares.
+                "-c",
+                "maintenance.auto=false",
             ])
             .args(args)
             .output()
@@ -779,10 +807,7 @@ impl HostGuard {
 
     /// A guard that owns a per-test `TMUX_TMPDIR`.
     pub fn with_tmux_tmpdir() -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix("oxherd-guard-")
-            .tempdir()
-            .unwrap();
+        let dir = tmux_tempdir("oxherd-guard-");
         Self {
             socket: Self::next_socket(),
             tmux_tmpdir: Some(dir),
@@ -793,10 +818,7 @@ impl HostGuard {
     /// A guard for the built binary, which uses the socket `oxherd` (its default): the guard owns a
     /// per-test `TMUX_TMPDIR` and addresses that socket in it.
     pub fn for_binary() -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix("oxherd-guard-")
-            .tempdir()
-            .unwrap();
+        let dir = tmux_tempdir("oxherd-guard-");
         Self {
             socket: "oxherd".to_string(),
             tmux_tmpdir: Some(dir),
@@ -981,10 +1003,7 @@ impl FakeAgentDir {
 
     fn write_claude(&self, body: &str) -> PathBuf {
         let path = self.claude();
-        serialized(|| {
-            fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        });
+        write_executable(&path, format!("#!/bin/sh\n{body}"), 0o755);
         path
     }
 
@@ -1077,8 +1096,10 @@ draw() {{
   printf '\033[H\033[2J'
   screen
 }}
-draw
+# Read `last` before the first draw: a screen set between the two is then seen as a change at the
+# first poll. Read after the draw, it would be taken as already drawn and never shown.
 last=$(screen)
+draw
 while [ ! -e "$SCREEN_DIR/exit" ]; do
   now=$(screen 2>/dev/null)
   if [ "$now" != "$last" ]; then
@@ -1374,10 +1395,7 @@ pub fn install_git_shim(dir: &Path) -> PathBuf {
         .replace("@LOG@", &sh_quote(&log.to_string_lossy()))
         .replace("@REAL_GIT@", &sh_quote(&real.to_string_lossy()));
     let shim = dir.join("git");
-    serialized(|| {
-        fs::write(&shim, script).unwrap();
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
-    });
+    write_executable(&shim, script, 0o755);
     log
 }
 
@@ -1877,8 +1895,15 @@ impl IsolatedRig {
     ) -> Self {
         let env = TempEnv::new();
         let agents = FakeAgentDir::new();
+        // A `claude` must be installed, or `n` refuses with "no supported agent tool". A test that
+        // needs another fake agent overwrites this one.
+        agents.fake_agent_sleep();
         let guard = HostGuard::new();
-        let parent = tempfile::tempdir().unwrap();
+        // In the canonical `/tmp`: oxherd shows canonical paths, and on macOS the default temp
+        // folder is both a symlink (`/var` to `/private/var`) and long enough to cut screen rows.
+        let parent = tempfile::Builder::new()
+            .tempdir_in(canonical(Path::new("/tmp")))
+            .unwrap();
         let project = match kind {
             ProjectKind::Repository => canonical(&git_repo(&parent, "api", 1)),
             ProjectKind::NoCommits => canonical(&git_repo(&parent, "api", 0)),
@@ -2026,10 +2051,7 @@ impl IsolatedRig {
     /// Replaces the fake `claude` with `body` (a shell script body).
     pub fn write_agent(&self, body: &str) {
         let path = self.agents.claude();
-        serialized(|| {
-            fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        });
+        write_executable(&path, format!("#!/bin/sh\n{body}"), 0o755);
     }
 
     /// Runs the loop's ticks until `done` holds: each pass moves the app on by the real timer.

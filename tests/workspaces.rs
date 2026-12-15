@@ -340,7 +340,9 @@ fn git_dir_in_environment_cannot_redirect() {
     // The workspace is the project's, and the other repository did not change by a byte.
     assert_eq!(
         wait_for_text(&out),
-        rig.workspace_path("session-1").display().to_string()
+        common::canonical(&rig.workspace_path("session-1"))
+            .display()
+            .to_string()
     );
     assert_eq!(oxherd_branches(&rig.project), ["oxherd/session-1"]);
     assert!(oxherd_branches(&other).is_empty());

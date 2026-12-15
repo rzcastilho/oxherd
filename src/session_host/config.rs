@@ -24,6 +24,9 @@ pub const HOST_CONFIG: &[&str] = &[
     "unbind-key", "-a", "-T", "copy-mode", ";",
     "bind-key", "-T", "copy-mode-vi", "C-]", "detach-client", ";",
     "unbind-key", "-a", "-T", "copy-mode-vi", ";",
+    // tmux 3.8 has a default `move` table (floating panes); older tmux gets it empty here.
+    "bind-key", "-T", "move", "C-]", "detach-client", ";",
+    "unbind-key", "-a", "-T", "move", ";",
     "bind-key", "-T", "root", "C-]", "detach-client", ";",
     "set-option", "-g", "mouse", "off", ";",
     "set-option", "-g", "remain-on-exit", "off", ";",
@@ -99,7 +102,7 @@ mod tests {
             .iter()
             .rposition(|command| command[0] == "bind-key")
             .unwrap();
-        for table in ["prefix", "root", "copy-mode", "copy-mode-vi"] {
+        for table in ["prefix", "root", "copy-mode", "copy-mode-vi", "move"] {
             let unbind = commands
                 .iter()
                 .position(|command| command[0] == "unbind-key" && command.contains(&table))
