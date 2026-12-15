@@ -14,7 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use oxherd::clock::FixedClock;
 use oxherd::launch::{FixedTerminalProbe, LaunchDeps, Launched, run_launch};
 use oxherd::process::{StdForegroundRunner, StdProcessRunner};
-use oxherd::session_host::{CreateRequest, Handle, Liveness, SessionGateway, TmuxGateway};
+use oxherd::session_host::{
+    AgentState, CreateRequest, Handle, Liveness, SessionGateway, TmuxGateway,
+};
 use oxherd::sessions::{SessionId, SessionStatus};
 use oxherd::ui::{NoticeKind, Selected};
 
@@ -94,15 +96,20 @@ fn empty_private_host_lists_empty() {
     start(&gateway, &env, 1, agent_until(&env, &stop));
     assert!(matches!(gateway.liveness(), Liveness::Listing(panes) if panes.len() == 1));
 
-    // The last agent ends on its own.
+    // The last agent ends on its own: the host holds its pane, ended, until the session is
+    // removed.
     fs::write(&stop, "").unwrap();
     wait_until_observed(
-        "the host to list nothing",
+        "the host to list the ended pane",
         || gateway.liveness(),
-        |liveness| matches!(liveness, Liveness::Listing(panes) if panes.is_empty()),
+        |liveness| matches!(liveness, Liveness::Listing(panes) if panes.values().all(|pane| pane.dead) && panes.len() == 1),
     );
+    let handle = Handle::of(SessionId(1));
+    assert_eq!(gateway.liveness().state_of(&handle), AgentState::Ended);
 
-    // The server is still up: `list-sessions` exits 0 (`HostGuard::tmux` panics otherwise).
+    // Removing it empties the host, and the server is still up: `list-sessions` exits 0
+    // (`HostGuard::tmux` panics otherwise).
+    gateway.remove(&handle).unwrap();
     assert_eq!(guard.tmux(&["list-sessions"]), "");
     assert_eq!(gateway.liveness(), Liveness::Listing(Default::default()));
 }
@@ -397,7 +404,9 @@ fn stop_and_delete_act_on_an_unrecorded_running_session() {
         driven.status("scratch") == Some(SessionStatus::Exited)
     });
     assert_eq!(driven.status("other"), Some(SessionStatus::Working));
-    assert!(!guard.tmux(&["list-sessions"]).contains("scratch"));
+    // The host holds the stopped session's ended pane until it is deleted.
+    let panes = guard.tmux(&["list-panes", "-a", "-F", "#{session_name} #{pane_dead}"]);
+    assert!(panes.lines().any(|pane| pane == "scratch 1"), "{panes}");
 
     // Delete + y on a running one: it is ended and removed from the host and from the list.
     driven.select("other");
@@ -414,6 +423,7 @@ fn stop_and_delete_act_on_an_unrecorded_running_session() {
     driven.press("Xy");
     assert_eq!(driven.status("scratch"), None);
     assert!(driven.launched.app.unassigned.rows().is_empty());
+    assert!(!guard.tmux(&["list-sessions"]).contains("scratch"));
 
     // No file or directory was removed, and no record was written.
     assert_eq!(snapshot_dir(&project), project_before);
@@ -657,7 +667,11 @@ fn last_agent_exit_keeps_host_and_shows_no_message() {
     });
     assert_eq!(host_lost_notices(&driven), 0);
     assert!(driven.launched.app.notices.is_empty());
-    assert_eq!(guard.tmux(&["list-sessions"]), "");
+    // The host also holds both ended panes, so their output can be read until Delete.
+    assert_eq!(
+        guard.tmux(&["list-panes", "-a", "-F", "#{session_name} #{pane_dead}"]),
+        "oxherd-1 1\noxherd-2 1\n"
+    );
 }
 
 // ---- nothing is removed (SC-006, FR-007, FR-021) ----

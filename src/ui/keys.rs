@@ -75,6 +75,10 @@ pub enum SummaryState {
     ConfirmDeleteUnverified,
     /// Waiting for the answer to the creation-failure dialog.
     CreateFailed,
+    /// The final output view of an ended session, or its "no output" message.
+    FinalOutput,
+    /// The "final output no longer available" message of an ended session.
+    OutputGone,
 }
 
 /// A key and the modifiers held with it.
@@ -190,8 +194,9 @@ impl KeyBindings {
                 self.pair(Action::Quit),
             ),
             SummaryState::BrowseExited => format!(
-                "{}  X Delete  ↑↓ {}  {}  {}",
+                "{}  {}  X Delete  ↑↓ {}  {}  {}",
                 self.pair(Action::NewSession),
+                self.pair(Action::Attach),
                 Action::SelectUp.label(),
                 self.pair(Action::Fold),
                 self.pair(Action::Quit),
@@ -204,7 +209,8 @@ impl KeyBindings {
                 self.pair(Action::Quit),
             ),
             SummaryState::BrowseUnassignedExited => format!(
-                "X Delete  ↑↓ {}  {}",
+                "{}  X Delete  ↑↓ {}  {}",
+                self.pair(Action::Attach),
                 Action::SelectUp.label(),
                 self.pair(Action::Quit),
             ),
@@ -229,6 +235,8 @@ impl KeyBindings {
             SummaryState::CreateFailed => {
                 "n Different name  p Run in project directory  any other key Cancel".to_string()
             }
+            SummaryState::FinalOutput => format!("{DETACH_LABEL} Back"),
+            SummaryState::OutputGone => format!("X Delete  {DETACH_LABEL} Back  Esc Back"),
         };
         format!("{jump}{summary}")
     }
@@ -270,6 +278,18 @@ pub fn is_force_quit(event: &KeyEvent) -> bool {
         && event.modifiers == KeyModifiers::CONTROL
 }
 
+/// What the host's status line and the manager's messages call the key that leaves a session.
+pub const DETACH_LABEL: &str = "Ctrl+]";
+
+/// Whether `event` is the detach key: a press of Ctrl+]. A legacy terminal sends it as byte 0x1D,
+/// which crossterm reports as Ctrl+5; a terminal with the kitty keyboard protocol reports Ctrl+]
+/// itself. It is not in the bindings: it acts only in the final output view.
+pub fn is_detach(event: &KeyEvent) -> bool {
+    event.kind == KeyEventKind::Press
+        && matches!(event.code, KeyCode::Char(']' | '5'))
+        && event.modifiers == KeyModifiers::CONTROL
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +300,50 @@ mod tests {
 
     fn action(code: KeyCode, modifiers: KeyModifiers) -> Option<Action> {
         KeyBindings::default().action_for(&press(code, modifiers))
+    }
+
+    #[test]
+    fn detach_key_is_ctrl_right_bracket_in_both_encodings() {
+        // A kitty-protocol terminal reports Ctrl+] as `]`; a legacy one sends 0x1D, which
+        // crossterm reports as `5` (E-10).
+        assert!(is_detach(&press(KeyCode::Char(']'), KeyModifiers::CONTROL)));
+        assert!(is_detach(&press(KeyCode::Char('5'), KeyModifiers::CONTROL)));
+        assert_eq!(DETACH_LABEL, "Ctrl+]");
+    }
+
+    #[test]
+    fn detach_key_needs_a_press_and_exactly_control() {
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            for c in [']', '5'] {
+                let mut event = press(KeyCode::Char(c), KeyModifiers::CONTROL);
+                event.kind = kind;
+                assert!(!is_detach(&event), "{kind:?} {c}");
+            }
+        }
+        for modifiers in [
+            KeyModifiers::NONE,
+            KeyModifiers::SHIFT,
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ] {
+            assert!(
+                !is_detach(&press(KeyCode::Char(']'), modifiers)),
+                "{modifiers:?}"
+            );
+            assert!(
+                !is_detach(&press(KeyCode::Char('5'), modifiers)),
+                "{modifiers:?}"
+            );
+        }
+        for code in [
+            KeyCode::Char('c'),
+            KeyCode::Char('['),
+            KeyCode::Enter,
+            KeyCode::Esc,
+        ] {
+            assert!(!is_detach(&press(code, KeyModifiers::CONTROL)), "{code:?}");
+        }
     }
 
     #[test]
@@ -372,7 +436,7 @@ mod tests {
         );
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseExited, false),
-            "n New session  X Delete  ↑↓ Select  f Fold  q Quit"
+            "n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::NewSession, false),
@@ -413,7 +477,7 @@ mod tests {
         );
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseUnassignedExited, false),
-            "X Delete  ↑↓ Select  q Quit"
+            "Enter Attach  X Delete  ↑↓ Select  q Quit"
         );
         for state in [
             SummaryState::BrowseUnassigned,
@@ -426,6 +490,34 @@ mod tests {
                 "{state:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_final_output_summary_is_the_detach_key() {
+        let bindings = KeyBindings::default();
+        assert_eq!(
+            bindings.summary_for(SummaryState::FinalOutput, false),
+            "Ctrl+] Back"
+        );
+        // The jump prefix belongs to the browse states only (E-14).
+        assert_eq!(
+            bindings.summary_for(SummaryState::FinalOutput, true),
+            "Ctrl+] Back"
+        );
+    }
+
+    #[test]
+    fn the_output_gone_summary_lists_the_keys_that_act() {
+        let bindings = KeyBindings::default();
+        assert_eq!(
+            bindings.summary_for(SummaryState::OutputGone, false),
+            "X Delete  Ctrl+] Back  Esc Back"
+        );
+        // The jump prefix belongs to the browse states only (E-14).
+        assert_eq!(
+            bindings.summary_for(SummaryState::OutputGone, true),
+            "X Delete  Ctrl+] Back  Esc Back"
+        );
     }
 
     #[test]

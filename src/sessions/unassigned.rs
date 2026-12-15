@@ -1,4 +1,4 @@
-//! Running host sessions that no saved record claims: the Unassigned group (research R-04, R-05,
+//! Host sessions (running, or held after their agent ended) that no saved record claims: the Unassigned group (research R-04, R-05,
 //! R-14). Reads `Liveness` values and runs nothing.
 
 use std::cmp::Ordering;
@@ -50,7 +50,7 @@ impl UnassignedList {
                     })
                     .collect();
                 for (name, pane) in panes {
-                    if !pane.dead && !claimed(records, name) && !self.holds(name) {
+                    if !claimed(records, name) && !self.holds(name) {
                         rows.push(found(Handle::listed(name), pane, now));
                     }
                 }
@@ -135,13 +135,17 @@ impl UnassignedSession {
     }
 }
 
-/// A newly seen running session. Its time in status starts at this check (C-14), not at the host's
-/// activity time.
+/// A newly seen session: Working when its pane runs, Exited when the host holds it dead (E-16).
+/// Its time in status starts at this check (C-14), not at the host's activity time.
 fn found(handle: Handle, pane: &PaneInfo, now: u64) -> UnassignedSession {
     UnassignedSession {
         handle,
         pid: pane.pid,
-        status: SessionStatus::Working,
+        status: if pane.dead {
+            SessionStatus::Exited
+        } else {
+            SessionStatus::Working
+        },
         since: now,
     }
 }
@@ -319,9 +323,41 @@ mod tests {
     }
 
     #[test]
-    fn only_running_panes_are_discovered() {
+    fn dead_unrecorded_pane_is_an_exited_row() {
         let list = found(&[("dead", 1, true, None), ("alive", 2, false, None)], 100);
-        assert_eq!(names(&list), ["alive"]);
+        assert_eq!(names(&list), ["alive", "dead"]);
+        assert_eq!(list.rows()[0].status, SessionStatus::Working);
+        assert_eq!(list.rows()[1].status, SessionStatus::Exited);
+        assert_eq!(list.rows()[1].since, 100);
+
+        // A dead pane that a record of any status claims is still not a row.
+        let records = records(&[
+            record(1, SessionStatus::Working),
+            record(2, SessionStatus::Exited),
+        ]);
+        let liveness = listing_named(&[
+            ("oxherd-1", 10, true, None),
+            ("oxherd-2", 11, true, None),
+            ("oxherd-3", 12, true, None),
+        ]);
+        let list = UnassignedList::default().observed(&liveness, &records, 100);
+        assert_eq!(names(&list), ["oxherd-3"]);
+
+        // An Exited row stays through later checks, until `without`.
+        let list = found(&[("dead", 1, true, None)], 100);
+        let still = listing_named(&[("dead", 1, true, None)]);
+        let list = list.observed(&still, &SessionList::default(), 200);
+        assert_eq!(list.rows()[0].status, SessionStatus::Exited);
+        assert_eq!(list.rows()[0].since, 100);
+        let list = list.observed(&listing_named(&[]), &SessionList::default(), 300);
+        assert_eq!(names(&list), ["dead"]);
+        assert!(list.without(&Handle::listed("dead")).rows().is_empty());
+
+        // The same name running again is Working.
+        let again = listing_named(&[("dead", 9, false, None)]);
+        let list = list.observed(&again, &SessionList::default(), 400);
+        assert_eq!(list.rows()[0].status, SessionStatus::Working);
+        assert_eq!(list.rows()[0].pid, 9);
     }
 
     #[test]

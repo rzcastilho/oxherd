@@ -6,8 +6,8 @@ use std::io;
 use std::rc::Rc;
 
 use super::{
-    AttachClient, CreateRequest, Created, Handle, HostFailure, Liveness, PaneInfo, Screens,
-    SessionGateway,
+    AttachClient, CreateRequest, Created, FinalOutput, Handle, HostFailure, Liveness, PaneInfo,
+    Screens, SessionGateway,
 };
 use crate::sessions::SessionId;
 use crate::sessions::prompt::PromptText;
@@ -22,6 +22,8 @@ pub enum HostCall {
     Attach { handle: Handle, hint: String },
     Screens(Vec<Handle>),
     SendText { handle: Handle, text: String },
+    FinalOutput(Handle),
+    Detach(Handle),
 }
 
 /// The tmux client of a scripted attach: `try_wait` answers `Ok(false)` for the first `polls`
@@ -81,6 +83,10 @@ struct Script {
     send: VecDeque<Result<(), HostFailure>>,
     /// The sends that were answered `Ok`.
     sent: Vec<(Handle, String)>,
+    /// Answers of `final_output`, in order; the last one repeats. Empty: `Gone`.
+    final_output: VecDeque<FinalOutput>,
+    /// Answers of `detach`, in order; empty: `Ok(())`.
+    detach: VecDeque<Result<(), HostFailure>>,
     calls: Vec<HostCall>,
 }
 
@@ -103,6 +109,8 @@ impl Default for ScriptedHost {
                 screens: VecDeque::new(),
                 send: VecDeque::new(),
                 sent: Vec::new(),
+                final_output: VecDeque::new(),
+                detach: VecDeque::new(),
                 calls: Vec::new(),
             })),
         }
@@ -220,6 +228,17 @@ impl ScriptedHost {
         self.script.borrow_mut().send.push_back(answer);
     }
 
+    /// Queues the answer of the next unanswered `final_output`; the last one queued repeats, and
+    /// an unscripted host answers `Gone`.
+    pub fn push_final_output(&self, answer: FinalOutput) {
+        self.script.borrow_mut().final_output.push_back(answer);
+    }
+
+    /// Queues the answer of the next unanswered `detach`; an unscripted one is `Ok(())`.
+    pub fn push_detach(&self, answer: Result<(), HostFailure>) {
+        self.script.borrow_mut().detach.push_back(answer);
+    }
+
     /// The handle and text of every `send_text` that answered `Ok`, in order.
     pub fn sent(&self) -> Vec<(Handle, String)> {
         self.script.borrow().sent.clone()
@@ -295,6 +314,23 @@ impl SessionGateway for ScriptedHost {
         answer
     }
 
+    fn final_output(&self, handle: &Handle) -> FinalOutput {
+        let mut script = self.script.borrow_mut();
+        script.calls.push(HostCall::FinalOutput(handle.clone()));
+        if script.final_output.len() > 1 {
+            script.final_output.pop_front()
+        } else {
+            script.final_output.front().cloned()
+        }
+        .unwrap_or(FinalOutput::Gone)
+    }
+
+    fn detach(&self, handle: &Handle) -> Result<(), HostFailure> {
+        let mut script = self.script.borrow_mut();
+        script.calls.push(HostCall::Detach(handle.clone()));
+        script.detach.pop_front().unwrap_or(Ok(()))
+    }
+
     fn attach(&self, handle: &Handle, hint: &str) -> Result<Box<dyn AttachClient>, HostFailure> {
         let mut script = self.script.borrow_mut();
         script.calls.push(HostCall::Attach {
@@ -357,6 +393,50 @@ mod tests {
             ]
         );
         assert_eq!(host.sent(), [(handle(2), "hello\nworld".to_string())]);
+    }
+
+    #[test]
+    fn final_output_answers_in_order_repeats_the_last_and_defaults_to_gone() {
+        let host = ScriptedHost::new();
+        assert_eq!(host.final_output(&handle(1)), FinalOutput::Gone);
+
+        host.push_final_output(FinalOutput::Held(vec!["one".to_string()]));
+        host.push_final_output(FinalOutput::Held(Vec::new()));
+        assert_eq!(
+            host.final_output(&handle(1)),
+            FinalOutput::Held(vec!["one".to_string()])
+        );
+        assert_eq!(host.final_output(&handle(2)), FinalOutput::Held(Vec::new()));
+        assert_eq!(host.final_output(&handle(3)), FinalOutput::Held(Vec::new()));
+    }
+
+    #[test]
+    fn detach_answers_from_its_queue_then_succeeds() {
+        let host = ScriptedHost::new();
+        let failure = HostFailure {
+            what: "detach from the ended session".to_string(),
+            detail: "boom".to_string(),
+        };
+        host.push_detach(Err(failure.clone()));
+        assert_eq!(host.detach(&handle(1)), Err(failure));
+        assert_eq!(host.detach(&handle(1)), Ok(()));
+        assert_eq!(host.detach(&handle(1)), Ok(()));
+    }
+
+    #[test]
+    fn final_output_and_detach_calls_are_recorded_with_their_handles() {
+        let host = ScriptedHost::new();
+        host.final_output(&handle(1));
+        let _ = host.detach(&handle(2));
+        host.final_output(&handle(3));
+        assert_eq!(
+            host.calls(),
+            [
+                HostCall::FinalOutput(handle(1)),
+                HostCall::Detach(handle(2)),
+                HostCall::FinalOutput(handle(3)),
+            ]
+        );
     }
 
     #[test]

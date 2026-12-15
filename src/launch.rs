@@ -1586,13 +1586,18 @@ mod tests {
 
         let launched = run_launch(&machine.env, &deps).unwrap();
 
-        // Natural order; a dead pane is not running, so it is not listed.
+        // Natural order; a dead pane is listed too, as an Exited row (E-16).
         assert_eq!(
             unassigned_names(&launched),
-            ["oxherd-2", "oxherd-10", "scratch"]
+            ["gone", "oxherd-2", "oxherd-10", "scratch"]
         );
         for row in launched.app.unassigned.rows() {
-            assert_eq!(row.status, SessionStatus::Working);
+            let status = if row.handle.as_str() == "gone" {
+                SessionStatus::Exited
+            } else {
+                SessionStatus::Working
+            };
+            assert_eq!(row.status, status, "{}", row.handle.as_str());
             assert_eq!(row.since, 1_797_239_999);
         }
         // Discovery asks once, sends nothing, and saves nothing.

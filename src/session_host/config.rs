@@ -1,6 +1,8 @@
 //! The private host configuration and the text that reaches tmux arguments (research S-06, S-08,
 //! S-14).
 
+use crate::ui::keys;
+
 /// The configuration applied on every create and attach, as argv entries: each element is its own
 /// argument and the commands are separated by the argument `;`. The chain has no trailing
 /// separator; the caller adds one before the next command.
@@ -29,7 +31,7 @@ pub const HOST_CONFIG: &[&str] = &[
     "unbind-key", "-a", "-T", "move", ";",
     "bind-key", "-T", "root", "C-]", "detach-client", ";",
     "set-option", "-g", "mouse", "off", ";",
-    "set-option", "-g", "remain-on-exit", "off", ";",
+    "set-option", "-g", "remain-on-exit", "on", ";",
     "set-option", "-s", "exit-empty", "off", ";",
     "set-option", "-g", "status", "on", ";",
     "set-option", "-g", "status-position", "bottom", ";",
@@ -62,7 +64,7 @@ pub fn escape_hint(hint: &str) -> String {
 
 /// What the status line says while attached: how to leave, and where the user is.
 pub fn hint_text(session: &str, project: &str) -> String {
-    format!("Ctrl+] Detach  {session} · {project}")
+    format!("{} Detach  {session} · {project}", keys::DETACH_LABEL)
 }
 
 #[cfg(test)]
@@ -135,7 +137,7 @@ mod tests {
         assert!(commands.contains(&vec!["set-option", "-g", "prefix2", "None"]));
         assert!(commands.contains(&vec!["set-option", "-g", "escape-time", "10"]));
         assert!(commands.contains(&vec!["set-option", "-g", "mouse", "off"]));
-        assert!(commands.contains(&vec!["set-option", "-g", "remain-on-exit", "off"]));
+        assert!(commands.contains(&vec!["set-option", "-g", "remain-on-exit", "on"]));
     }
 
     #[test]
@@ -143,7 +145,7 @@ mod tests {
         let commands = commands();
         let remain = commands
             .iter()
-            .position(|command| *command == ["set-option", "-g", "remain-on-exit", "off"])
+            .position(|command| *command == ["set-option", "-g", "remain-on-exit", "on"])
             .unwrap();
         assert_eq!(
             commands[remain + 1],
@@ -190,10 +192,22 @@ mod tests {
     }
 
     #[test]
+    fn remain_on_exit_is_on() {
+        let commands = commands();
+        assert!(commands.contains(&vec!["set-option", "-g", "remain-on-exit", "on"]));
+        assert!(!commands.contains(&vec!["set-option", "-g", "remain-on-exit", "off"]));
+    }
+
+    #[test]
     fn the_hint_names_the_key_the_session_and_the_project() {
         assert_eq!(
             hint_text("fix-login", "api"),
             "Ctrl+] Detach  fix-login · api"
         );
+    }
+
+    #[test]
+    fn the_hint_label_is_the_detach_key_label() {
+        assert!(hint_text("s", "p").starts_with(&format!("{} Detach  ", keys::DETACH_LABEL)));
     }
 }

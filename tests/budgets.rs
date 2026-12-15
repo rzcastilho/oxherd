@@ -17,12 +17,12 @@ use oxherd::launch::{FixedTerminalProbe, LaunchDeps, Launched, run_launch};
 use oxherd::process::{StdForegroundRunner, StdPollTimer, StdProcessRunner, SystemSignals};
 use oxherd::projects::probe::StdDirProbe;
 use oxherd::session_host::TmuxGateway;
-use oxherd::sessions::SessionId;
 use oxherd::sessions::prompt::PROMPT_LIMIT;
 use oxherd::sessions::stop::SessionTiming;
+use oxherd::sessions::{SessionId, SessionStatus};
 use oxherd::store::{FileSink, StateLocation};
 use oxherd::ui::terminal::RecordingBell;
-use oxherd::ui::{App, Mode, NoticeKind, PathContext, Services, run};
+use oxherd::ui::{App, Mode, NoticeKind, OutputContent, PathContext, Selected, Services, run};
 use oxherd::workspace::GitWorkspaces;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -934,4 +934,102 @@ fn prompt_keys_within_100ms() {
         );
         assert_key_budget(elapsed, format!("{event:?}"));
     }
+}
+
+// ---- 011: final output of an ended session ----
+
+/// SC-001, SC-004: with a real throwaway tmux host holding the ended pane of an agent that printed
+/// 300 lines, Enter on the Exited row (the `final_output` call, the key handling, and the first
+/// draw) shows the end of the output within 500 ms, and the detach key shows the list again, with
+/// the same row selected, within 500 ms.
+#[test]
+fn final_output_view_opens_within_500_ms() {
+    const BUDGET: Duration = Duration::from_millis(500);
+    let env = TempEnv::new();
+    let guard = HostGuard::new();
+    env.symlink_real_tmux();
+    let script: String = (1..=300)
+        .map(|n| format!("printf 'line %s\\n' {n}\n"))
+        .collect();
+    env.write_script("claude", &format!("#!/bin/sh\n{script}exit 1\n"), 0o755);
+    env.fake_tool("antigravity");
+    let project = canonical(&{
+        let dir = env.home().join("api");
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    });
+    seed_sessions(
+        &env,
+        &[(1, "api", project.to_str().unwrap(), false, false)],
+        &[],
+    );
+    let mut launch = launch_env(&env, &env.home());
+    launch.agent_env = vec![
+        (OsString::from("PATH"), env.path_value()),
+        (OsString::from("HOME"), env.home_value()),
+        (OsString::from("LANG"), OsString::from("C.UTF-8")),
+    ];
+    let deps = LaunchDeps {
+        terminal: Box::new(FixedTerminalProbe::INTERACTIVE),
+        socket_name: guard.socket().to_string(),
+        ..LaunchDeps::default()
+    };
+    let mut launched = serialized(|| run_launch(&launch, &deps)).unwrap();
+    launched.app.handle_event(&key('n'), &mut launched.services);
+    serialized(|| {
+        launched.app.handle_event(
+            &press(KeyCode::Enter, KeyModifiers::NONE),
+            &mut launched.services,
+        );
+    });
+    wait_until_observed(
+        "the session to show Exited",
+        || {
+            launched
+                .app
+                .tick(launched.services.timer.now(), &mut launched.services);
+            launched
+                .app
+                .sessions
+                .get(SessionId(1))
+                .map(|session| session.status)
+        },
+        |status| *status == Some(SessionStatus::Exited),
+    );
+    launched.app.selected = Some(Selected::Session(SessionId(1)));
+
+    // Timed from inside the spawn lock, so a wait for another test thread is not counted.
+    let (rows, opened) = serialized(|| {
+        let started = Instant::now();
+        launched.app.handle_event(
+            &press(KeyCode::Enter, KeyModifiers::NONE),
+            &mut launched.services,
+        );
+        let rows = render_lines(&mut launched.app, &launched.services, 110, 24);
+        (rows, started.elapsed())
+    });
+    assert!(
+        matches!(
+            &launched.app.mode,
+            Mode::FinalOutput(view) if matches!(&view.content, OutputContent::Lines(_))
+        ),
+        "the view is not open: {rows:?}"
+    );
+    assert!(rows.iter().any(|row| row.contains("line 300")), "{rows:?}");
+    assert_budget(opened <= BUDGET, opened, "opening the final output view");
+
+    let started = Instant::now();
+    launched.app.handle_event(
+        &press(KeyCode::Char(']'), KeyModifiers::CONTROL),
+        &mut launched.services,
+    );
+    render_lines(&mut launched.app, &launched.services, 110, 24);
+    let detached = started.elapsed();
+    assert_eq!(launched.app.mode, Mode::Browse);
+    assert_eq!(launched.app.selected, Some(Selected::Session(SessionId(1))));
+    assert_budget(
+        detached <= BUDGET,
+        detached,
+        "leaving the final output view",
+    );
 }

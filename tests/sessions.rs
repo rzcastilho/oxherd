@@ -284,6 +284,22 @@ fn form_opens_with_tool_proposed_name_and_disabled_switch() {
 
 impl Rig {
     /// The sessions of the host, or none when no server runs.
+    /// `<session> <pane_dead>` of every pane the host holds, sorted: the host keeps the pane of an
+    /// ended agent (`pane_dead` 1) until Delete.
+    fn host_panes(&self) -> Vec<String> {
+        if self.guard.pane_pids().is_empty() {
+            return Vec::new();
+        }
+        let mut panes: Vec<String> = self
+            .guard
+            .tmux(&["list-panes", "-a", "-F", "#{session_name} #{pane_dead}"])
+            .lines()
+            .map(str::to_string)
+            .collect();
+        panes.sort();
+        panes
+    }
+
     fn host_sessions_or_none(&self) -> Vec<String> {
         if self.guard.pane_pids().is_empty() {
             Vec::new()
@@ -725,7 +741,8 @@ fn relaunch_shows_live_and_exited() {
     assert_eq!(state["sessions"][0]["status"], "starting");
     assert_eq!(state["sessions"][1]["status"], "exited");
 
-    // The live row can be attached; the ended one only offers Delete.
+    // The live row can be attached; the ended one opens its final output view instead (the host
+    // entry was killed here, so there is nothing to show).
     rig.press_char('j');
     rig.press_code(KeyCode::Enter);
     assert_eq!(rig.launched.app.effect, Some(Effect::Attach(SessionId(1))));
@@ -733,7 +750,8 @@ fn relaunch_shows_live_and_exited() {
     rig.press_char('j');
     rig.press_code(KeyCode::Enter);
     assert_eq!(rig.launched.app.effect, None);
-    assert_eq!(rig.session_notices().len(), 1);
+    assert!(matches!(rig.launched.app.mode, Mode::FinalOutput(_)));
+    assert!(rig.session_notices().is_empty());
 }
 
 #[test]
@@ -839,8 +857,8 @@ fn stop_ends_a_cooperating_agent() {
     );
     assert!(rig.session_notices().is_empty());
     assert_eq!(rig.state()["sessions"][0]["status"], "exited");
-    // With no session left the private server has exited too.
-    assert!(rig.guard.pane_pids().is_empty());
+    // The host holds the ended pane, so its output can be read, until the session is deleted.
+    assert_eq!(rig.host_panes(), ["oxherd-1 1"]);
     assert_eq!(snapshot_dir(&rig.project), before);
 }
 
@@ -871,8 +889,8 @@ fn stop_escalates_for_an_agent_ignoring_hangup() {
     );
     assert!(rig.session_notices().is_empty());
     assert_eq!(rig.state()["sessions"][0]["status"], "exited");
-    wait_until("the host entry is gone", || {
-        rig.guard.pane_pids().is_empty()
+    wait_until("the host holds the ended pane", || {
+        rig.host_panes() == ["oxherd-1 1"]
     });
     assert_eq!(snapshot_dir(&rig.project), before);
 }
@@ -889,7 +907,8 @@ fn stop_leaves_other_sessions_running() {
     stop_selected(&mut rig);
     tick_until_stopped(&mut rig, Duration::from_secs(4));
 
-    assert_eq!(rig.host_sessions(), ["oxherd-2"]);
+    // The stopped agent's pane is held, ended; the other one still runs.
+    assert_eq!(rig.host_panes(), ["oxherd-1 1", "oxherd-2 0"]);
     let statuses: Vec<_> = rig
         .launched
         .app

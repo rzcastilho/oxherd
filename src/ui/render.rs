@@ -10,12 +10,13 @@ use std::path::Path;
 
 use super::editor::{FORM_PROMPT_LINES, INPUT_LINES};
 use super::form::{FormFocus, FormIsolation, SessionForm};
-use super::keys::{Action, KeyBindings, SummaryState};
+use super::keys::{Action, DETACH_LABEL, KeyBindings, SummaryState};
 use super::{
-    App, DeleteDecision, ListRow, Mode, Notice, NoticeKind, Prompt, QuickPrompt, Selected,
-    Services, confirm_clean_line, confirm_delete_line, confirm_delete_unassigned_line,
-    confirm_remove_line, confirm_stop_line, dirty_line, missing_delete_lines, missing_plain_line,
-    prompt_selection_line, unverified_lines, wall_seconds,
+    App, DeleteDecision, ListRow, Mode, Notice, NoticeKind, OutputContent, OutputView, Prompt,
+    QuickPrompt, Selected, Services, confirm_clean_line, confirm_delete_line,
+    confirm_delete_unassigned_line, confirm_remove_line, confirm_stop_line, dirty_line,
+    missing_delete_lines, missing_plain_line, prompt_selection_line, unverified_lines,
+    wall_seconds,
 };
 use crate::projects::{Project, ProjectId};
 use crate::session_counts::{SessionCounts, StatusCounts};
@@ -78,7 +79,7 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
             form_cursor = cursor;
             lines
         }
-        Mode::QuickPrompt(_) | Mode::Browse => Vec::new(),
+        Mode::QuickPrompt(_) | Mode::Browse | Mode::FinalOutput(_) => Vec::new(),
     };
     let input_height = match &app.mode {
         Mode::Input(_) => u16::try_from(input_lines.len() + 1).unwrap_or(u16::MAX),
@@ -90,7 +91,7 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
         | Mode::CreateFailed(_)
         | Mode::NewSession(_) => u16::try_from(input_lines.len()).unwrap_or(u16::MAX),
         Mode::QuickPrompt(_) => panel.as_ref().map_or(0, |panel| panel.height),
-        Mode::Browse => 0,
+        Mode::Browse | Mode::FinalOutput(_) => 0,
     };
 
     let [list, notices, input, summary] = Layout::vertical([
@@ -101,7 +102,9 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
     ])
     .areas(area);
 
-    if app.projects.projects.is_empty() && app.unassigned.rows().is_empty() {
+    if let Mode::FinalOutput(view) = &app.mode {
+        render_final_output(frame, list, view);
+    } else if app.projects.projects.is_empty() && app.unassigned.rows().is_empty() {
         render_hint(frame, list);
     } else {
         scroll_to_selection(app, usize::from(list.height));
@@ -128,7 +131,7 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
                 render_quick_prompt(frame, input, quick, panel);
             }
         }
-        Mode::Browse => {}
+        Mode::Browse | Mode::FinalOutput(_) => {}
     }
     let any_waiting = app
         .sessions
@@ -467,7 +470,46 @@ pub(super) fn summary_state(app: &App) -> SummaryState {
         ) => SummaryState::ConfirmDeleteUnverified,
         Mode::ConfirmDelete(_) | Mode::ConfirmDeleteUnassigned(_) => SummaryState::ConfirmDelete,
         Mode::CreateFailed(_) => SummaryState::CreateFailed,
+        Mode::FinalOutput(view) if view.content == OutputContent::Gone => SummaryState::OutputGone,
+        Mode::FinalOutput(_) => SummaryState::FinalOutput,
     }
+}
+
+/// The final output screen in place of the list: the header and the last rows that fit, each
+/// clipped to the width and never wrapped (FR-017), or the message for an output of no rows or
+/// of none held, wrapped from row 0 (contracts/main-screen.md §2 to §4). Plain text, no style from the agent
+/// (FR-014).
+fn render_final_output(frame: &mut Frame, area: Rect, view: &OutputView) {
+    let lines = match &view.content {
+        OutputContent::Lines(rows) => {
+            let room = usize::from(area.height).saturating_sub(1);
+            let shown = &rows[rows.len().saturating_sub(room)..];
+            std::iter::once(format!(
+                "\"{}\" \u{2014} final output (read-only)",
+                view.name
+            ))
+            .chain(shown.iter().cloned())
+            .collect()
+        }
+        OutputContent::Empty => wrap(
+            &format!(
+                "\"{}\": the agent ended without any output. Press {DETACH_LABEL} to go back.",
+                view.name
+            ),
+            usize::from(area.width),
+        ),
+        OutputContent::Gone => wrap(
+            &format!(
+                "\"{}\": final output no longer available. Press X to delete it, or {DETACH_LABEL} to go back.",
+                view.name
+            ),
+            usize::from(area.width),
+        ),
+    };
+    frame.render_widget(
+        Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>()),
+        area,
+    );
 }
 
 /// Moves `app.offset` the least that shows the selected row in a window of `height` rows
@@ -1247,7 +1289,7 @@ mod tests {
     const SUMMARY_BROWSE: &str = "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  q Quit";
     const SUMMARY_WORKING: &str =
         "n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  q Quit";
-    const SUMMARY_EXITED: &str = "n New session  X Delete  ↑↓ Select  f Fold  q Quit";
+    const SUMMARY_EXITED: &str = "n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  q Quit";
     const SUMMARY_FORM: &str = "Enter Create  Tab Next field  Esc Cancel";
 
     #[test]
@@ -2009,7 +2051,7 @@ mod tests {
                 "scratch",
                 "Enter Attach  S Stop  X Delete  ↑↓ Select  q Quit",
             ),
-            ("old-run", "X Delete  ↑↓ Select  q Quit"),
+            ("old-run", "Enter Attach  X Delete  ↑↓ Select  q Quit"),
         ] {
             let app = app_with_unassigned_selected(name);
             assert_eq!(top_rows(&draw(&app, 80, 8), 8)[7], summary, "{name}");
@@ -2019,7 +2061,7 @@ mod tests {
         app.sessions = sessions(&[(1, 1, "w", SessionStatus::Waiting)]);
         assert_eq!(
             top_rows(&draw(&app, 80, 8), 8)[7],
-            "w Next waiting  X Delete  ↑↓ Select  q Quit"
+            "w Next waiting  Enter Attach  X Delete  ↑↓ Select  q Quit"
         );
     }
 
@@ -3605,7 +3647,8 @@ mod tests {
                 "/home/dev/code/api-oxherd/fix-login and branch",
                 "oxherd/fix-login were already gone; removed the stale",
                 "registration.",
-                SUMMARY_EXITED,
+                // The summary is wider than 60 columns and is cut at the width.
+                "n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  q",
             ]
         );
     }
@@ -4786,5 +4829,235 @@ mod tests {
         assert!(last.starts_with("Enter Send"), "{last}");
         let first_panel: String = (0..40).map(|x| buffer[(x, 3)].symbol()).collect();
         assert!(first_panel.starts_with("┌Prompt to"), "{first_panel}");
+    }
+
+    use crate::ui::{OutputContent, OutputTarget, OutputView};
+
+    /// An app showing `content` for the session named `session-1`.
+    fn output_app(content: OutputContent) -> App {
+        let mut app = app_with_projects(&[("/work/api", true, false)], 0);
+        app.mode = Mode::FinalOutput(OutputView {
+            target: OutputTarget::Session(SessionId(1)),
+            name: "session-1".to_string(),
+            content,
+        });
+        app
+    }
+
+    fn rows(rows: &[&str]) -> OutputContent {
+        OutputContent::Lines(rows.iter().map(|row| (*row).to_string()).collect())
+    }
+
+    #[test]
+    fn view_shows_the_end_of_a_long_output() {
+        let long: Vec<String> = (1..=9).map(|n| format!("line {n}")).collect();
+        let long: Vec<&str> = long.iter().map(String::as_str).collect();
+        let terminal = draw(&output_app(rows(&long)), 40, 6);
+        // List height 5: the header, then the last 4 rows, the last one just above the summary.
+        terminal.backend().assert_buffer_lines(screen(
+            40,
+            &[
+                "\"session-1\" — final output (read-only)",
+                "line 6",
+                "line 7",
+                "line 8",
+                "line 9",
+                "Ctrl+] Back",
+            ],
+        ));
+    }
+
+    #[test]
+    fn a_short_output_starts_at_row_one() {
+        let terminal = draw(&output_app(rows(&["one", "", "three"])), 40, 7);
+        terminal.backend().assert_buffer_lines(screen(
+            40,
+            &[
+                "\"session-1\" — final output (read-only)",
+                "one",
+                "",
+                "three",
+                "",
+                "",
+                "Ctrl+] Back",
+            ],
+        ));
+    }
+
+    #[test]
+    fn narrow_view_clips_rows_and_keeps_the_summary() {
+        let terminal = draw(
+            &output_app(rows(&["first row of the output that runs long", "short"])),
+            20,
+            6,
+        );
+        // Clipped at the width, never wrapped (FR-017); the summary still fits.
+        terminal.backend().assert_buffer_lines(screen(
+            20,
+            &[
+                "\"session-1\" — final",
+                "first row of the out",
+                "short",
+                "",
+                "",
+                "Ctrl+] Back",
+            ],
+        ));
+    }
+
+    #[test]
+    fn the_view_header_names_the_session() {
+        let mut app = output_app(rows(&["x"]));
+        if let Mode::FinalOutput(view) = &mut app.mode {
+            view.name = "fix-login".to_string();
+        }
+        let terminal = draw(&app, 50, 3);
+        terminal.backend().assert_buffer_lines(screen(
+            50,
+            &[
+                "\"fix-login\" — final output (read-only)",
+                "x",
+                "Ctrl+] Back",
+            ],
+        ));
+    }
+
+    #[test]
+    fn the_no_output_message_is_wrapped_from_row_zero() {
+        let app = output_app(OutputContent::Empty);
+        let terminal = draw(&app, 80, 4);
+        terminal.backend().assert_buffer_lines(screen(
+            80,
+            &[
+                "\"session-1\": the agent ended without any output. Press Ctrl+] to go back.",
+                "",
+                "",
+                "Ctrl+] Back",
+            ],
+        ));
+        let terminal = draw(&app, 20, 6);
+        terminal.backend().assert_buffer_lines(screen(
+            20,
+            &[
+                "\"session-1\": the",
+                "agent ended without",
+                "any output. Press",
+                "Ctrl+] to go back.",
+                "",
+                "Ctrl+] Back",
+            ],
+        ));
+    }
+
+    #[test]
+    fn a_notice_is_drawn_above_the_summary_and_the_view_gives_way() {
+        let notice = Notice {
+            kind: NoticeKind::MissingTools,
+            lines: vec!["Something is missing".to_string()],
+            dismiss: Dismiss::Never,
+        };
+        let mut app = output_app(rows(&["a", "b", "c", "d", "e", "f"]));
+        app.notices.push(notice);
+        let terminal = draw(&app, 40, 7);
+        // List height 5: the header and the last 4 rows, then the notice, then the summary.
+        terminal.backend().assert_buffer_lines(screen(
+            40,
+            &[
+                "\"session-1\" — final output (read-only)",
+                "c",
+                "d",
+                "e",
+                "f",
+                "Something is missing",
+                "Ctrl+] Back",
+            ],
+        ));
+    }
+
+    #[test]
+    fn rows_that_were_sanitized_are_drawn_as_the_plain_text_they_hold() {
+        // The host strips escapes before the view is built (FR-014); the view draws what it has,
+        // with no style of the agent's.
+        let terminal = draw(&output_app(rows(&["red text", "tab here"])), 40, 4);
+        let buffer = terminal.backend().buffer();
+        assert!(
+            buffer
+                .content()
+                .iter()
+                .all(|cell| cell.style() == ratatui::buffer::Cell::default().style()),
+            "the view carries a style"
+        );
+        let second: String = (0..40).map(|x| buffer[(x, 2)].symbol()).collect();
+        assert!(second.starts_with("tab"), "{second:?}");
+    }
+
+    const GONE: &str = "\"session-1\": final output no longer available. Press X to delete it, or Ctrl+] to go back.";
+
+    #[test]
+    fn the_gone_message_is_wrapped_from_row_zero_above_the_delete_summary() {
+        let app = output_app(OutputContent::Gone);
+        let terminal = draw(&app, 100, 4);
+        terminal.backend().assert_buffer_lines(screen(
+            100,
+            &[GONE, "", "", "X Delete  Ctrl+] Back  Esc Back"],
+        ));
+    }
+
+    #[test]
+    fn narrow_messages_wrap_above_the_summary() {
+        let app = output_app(OutputContent::Gone);
+        let terminal = draw(&app, 20, 8);
+        terminal.backend().assert_buffer_lines(screen(
+            20,
+            &[
+                "\"session-1\": final",
+                "output no longer",
+                "available. Press X",
+                "to delete it, or",
+                "Ctrl+] to go back.",
+                "",
+                "",
+                "X Delete  Ctrl+] Bac",
+            ],
+        ));
+    }
+
+    #[test]
+    fn a_notice_is_drawn_above_the_summary_under_the_gone_message() {
+        let notice = Notice {
+            kind: NoticeKind::MissingTools,
+            lines: vec!["Something is missing".to_string()],
+            dismiss: Dismiss::Never,
+        };
+        let mut app = output_app(OutputContent::Gone);
+        app.notices.push(notice);
+        let terminal = draw(&app, 100, 4);
+        terminal.backend().assert_buffer_lines(screen(
+            100,
+            &[
+                GONE,
+                "",
+                "Something is missing",
+                "X Delete  Ctrl+] Back  Esc Back",
+            ],
+        ));
+    }
+
+    #[test]
+    fn the_gone_message_has_the_delete_summary() {
+        assert_eq!(
+            summary_state(&output_app(OutputContent::Gone)),
+            SummaryState::OutputGone
+        );
+    }
+
+    #[test]
+    fn the_view_and_the_no_output_message_have_the_back_summary() {
+        for content in [rows(&["x"]), OutputContent::Empty] {
+            assert_eq!(
+                summary_state(&output_app(content)),
+                SummaryState::FinalOutput
+            );
+        }
     }
 }

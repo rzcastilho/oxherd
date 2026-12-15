@@ -4,6 +4,7 @@ pub mod config;
 #[cfg(test)]
 pub mod fake;
 pub mod listing;
+mod output;
 pub mod screens;
 mod send;
 
@@ -23,6 +24,7 @@ use crate::search_path::find_executable;
 use crate::sessions::SessionId;
 use crate::sessions::prompt::PromptText;
 
+pub use self::output::{FINAL_OUTPUT_ROWS, FinalOutput};
 pub use self::screens::Screens;
 
 /// The private tmux namespace: every server command oxherd runs passes `-L oxherd`.
@@ -222,6 +224,12 @@ pub trait SessionGateway: Debug {
     /// session-host.md §1). The caller has already decided that the session is live. `Ok` means
     /// the host accepted the input, not that the agent read it.
     fn send_text(&self, handle: &Handle, text: &PromptText) -> Result<(), HostFailure>;
+    /// What the host still holds of the ended session `handle`, in one host call. Never fails:
+    /// every failure is [`FinalOutput::Gone`].
+    fn final_output(&self, handle: &Handle) -> FinalOutput;
+    /// `detach-client -s` of exactly this handle: every client attached to it returns. `Ok` also
+    /// when no client is attached, or the session or the server is gone.
+    fn detach(&self, handle: &Handle) -> Result<(), HostFailure>;
 }
 
 /// What failed to start an agent.
@@ -365,6 +373,14 @@ impl SessionGateway for TmuxGateway {
 
     fn send_text(&self, handle: &Handle, text: &PromptText) -> Result<(), HostFailure> {
         self.send_prompt(handle, text)
+    }
+
+    fn final_output(&self, handle: &Handle) -> FinalOutput {
+        self.read_final_output(handle)
+    }
+
+    fn detach(&self, handle: &Handle) -> Result<(), HostFailure> {
+        self.detach_clients(handle)
     }
 
     fn create(&self, request: &CreateRequest) -> Result<Created, HostFailure> {
