@@ -369,11 +369,21 @@ impl SessionRig {
         Self::build_with(recorded, total, false)
     }
 
+    /// `count` `sleep` sessions in `api`, plus a second saved project `gone` whose directory is
+    /// never created (feature 010).
+    fn sleeping_with_missing_project(count: u64) -> Self {
+        Self::assemble(count, count, false, true)
+    }
+
     fn build(count: u64, screens: bool) -> Self {
         Self::build_with(count, count, screens)
     }
 
     fn build_with(count: u64, hosted: u64, screens: bool) -> Self {
+        Self::assemble(count, hosted, screens, false)
+    }
+
+    fn assemble(count: u64, hosted: u64, screens: bool, missing_project: bool) -> Self {
         let env = TempEnv::new();
         let agents = FakeAgentDir::new();
         agents.fake_agent_sleep();
@@ -389,11 +399,12 @@ impl SessionRig {
             .zip(&names)
             .map(|(id, name)| (id, 1, name.as_str(), "working"))
             .collect();
-        seed_sessions(
-            &env,
-            &[(1, "api", project.to_str().unwrap(), false, false)],
-            &sessions,
-        );
+        let gone = env.home().join("gone");
+        let mut projects = vec![(1, "api", project.to_str().unwrap(), false, false)];
+        if missing_project {
+            projects.push((2, "gone", gone.to_str().unwrap(), false, false));
+        }
+        seed_sessions(&env, &projects, &sessions);
         let fake_claude = env.bin().join("claude");
         for id in 1..=hosted {
             let name = format!("oxherd-{id}");
@@ -696,6 +707,94 @@ fn ten_sessions_idle_cpu_under_two_percent() {
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn ten_sessions_idle_cpu_under_two_percent() {
+    eprintln!("skipped: process CPU time is read from /proc, which exists on Linux only");
+}
+
+// ---- 010: missing project directories (SC-006) ----
+
+/// SC-006: with ten sessions and a second saved project whose directory does not exist, the
+/// launch up to and including the first draw takes under 1 s, and that draw already marks the
+/// project `missing` (FR-002).
+#[test]
+fn ten_sessions_launch_with_a_missing_project_is_interactive_within_one_second() {
+    let rig = SessionRig::sleeping_with_missing_project(TEN);
+
+    let (mut launched, started) = rig.launch();
+    let rows = render_lines(&mut launched.app, &launched.services, 140, 16);
+    let elapsed = started.elapsed();
+
+    assert!(
+        rows.iter().any(|row| row.contains("session-10")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("gone  missing  Starting")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().all(|row| !row.contains("api  missing")),
+        "{rows:?}"
+    );
+    assert_budget(
+        elapsed <= Duration::from_secs(1),
+        elapsed,
+        "the first draw with ten sessions and a missing project",
+    );
+}
+
+/// SC-006: with two saved projects, one of them missing, and no session, the run loop idling for
+/// 6 s (so at least two availability passes run) uses under 2% of one core, and the missing
+/// project still shows its mark at the end.
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_cpu_with_a_missing_project_stays_under_two_percent() {
+    let rig = SessionRig::sleeping_with_missing_project(0);
+    let (mut launched, _) = rig.launch();
+    let mut terminal = Terminal::new(TestBackend::new(140, 8)).unwrap();
+    let window = Duration::from_secs(6);
+    let mut events = IdleFor {
+        until: Instant::now() + window,
+    };
+
+    let cpu_before = thread_cpu_ticks();
+    let started = Instant::now();
+    run(
+        &mut launched.app,
+        &mut launched.services,
+        &mut events,
+        &mut terminal,
+    )
+    .unwrap();
+    let elapsed_ticks = started.elapsed().as_secs_f64() * clock_ticks_per_second();
+    let cpu_used = (thread_cpu_ticks() - cpu_before) as f64;
+
+    assert!(launched.app.should_quit);
+    // At least one pass ran in the window: the schedule moved past its first due time.
+    assert!(
+        launched
+            .app
+            .next_check
+            .is_some_and(|due| due >= Duration::from_secs(4)),
+        "{:?}",
+        launched.app.next_check
+    );
+    let rows = render_lines(&mut launched.app, &launched.services, 140, 8);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("gone  missing  Starting")),
+        "{rows:?}"
+    );
+    assert!(
+        cpu_used < elapsed_ticks * 0.02,
+        "used {cpu_used} ticks of {elapsed_ticks:.0}"
+    );
+}
+
+/// The idle CPU reading needs `/proc`.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn idle_cpu_with_a_missing_project_stays_under_two_percent() {
     eprintln!("skipped: process CPU time is read from /proc, which exists on Linux only");
 }
 

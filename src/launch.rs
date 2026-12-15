@@ -17,6 +17,7 @@ use crate::process::{
     SystemSignals,
 };
 use crate::projects::ProjectList;
+use crate::projects::availability::ProjectCheck;
 use crate::projects::path::PathContext;
 use crate::projects::probe::{DirProbe, StdDirProbe};
 use crate::session_host::{
@@ -275,14 +276,18 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
     // Step 5: after the terminal check, so that a launch that stops there never reads saved state.
     let loaded = store::load_or_create(&location, deps.clock.as_ref())?;
 
-    // Step 5a: a directory may have become (or stopped being) a repository since the last run.
-    // A failed save never fails the launch: the new flags are used for this run only.
+    // Step 5a: a directory may have become (or stopped being) a repository since the last run, or
+    // may be gone: one pass finds both. A failed save never fails the launch: the new flags are
+    // used for this run only. An inconclusive probe leaves a project available (feature 010).
     let mut sink = (deps.sink)(&location);
     let settings = Settings::from(&loaded.state.settings);
     let sessions = SessionList::from(&loaded.state);
-    let (projects, changed) =
-        ProjectList::from(&loaded.state).with_rechecked_flags(deps.dirs.as_ref());
-    let recheck_notice = if changed {
+    let ProjectCheck {
+        projects,
+        flags_changed,
+        missing,
+    } = ProjectList::from(&loaded.state).checked(deps.dirs.as_ref(), &BTreeSet::new());
+    let recheck_notice = if flags_changed {
         match sink.save(&SavedState::from((&projects, &sessions, &settings))) {
             Ok(()) => None,
             // The new file is in place but the directory flush failed.
@@ -336,6 +341,7 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
     app.launched_at = launched_at;
     app.found_at_launch = reconciled.found_at_launch;
     app.settings = settings;
+    app.missing = missing;
     let services = Services {
         sink,
         dirs: Box::new(Arc::clone(&deps.dirs)),
@@ -1027,6 +1033,66 @@ mod tests {
 
         assert_eq!(flags(&launched), [true]);
         assert!(saves().is_empty());
+    }
+
+    #[test]
+    fn launch_marks_a_missing_project_before_the_first_frame() {
+        let machine = both_tools();
+        let paths = state_with_projects(&machine, &[("here", false), ("gone", true)]);
+        fs::create_dir(&paths[0]).unwrap();
+
+        let launched = run_launch(&machine.env, &recording_deps(None)).unwrap();
+
+        let ids: Vec<_> = launched
+            .app
+            .projects
+            .projects
+            .iter()
+            .map(|project| project.id)
+            .collect();
+        assert_eq!(launched.app.missing, [ids[1]].into());
+        // The mark is never saved, and a mark alone writes nothing.
+        assert!(saves().is_empty());
+        assert!(launched.app.notices.is_empty());
+    }
+
+    /// A probe that cannot tell about any path: every answer is `PermissionDenied`.
+    #[derive(Debug)]
+    struct DeniedProbe;
+
+    impl DirProbe for DeniedProbe {
+        fn canonicalize(&self, _path: &Path) -> io::Result<PathBuf> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+
+        fn metadata_is_dir(&self, _path: &Path) -> io::Result<bool> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+
+        fn list(&self, _path: &Path) -> io::Result<()> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+
+        fn git_entry(&self, _dir: &Path) -> io::Result<bool> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+
+    #[test]
+    fn launch_with_inconclusive_probe_shows_no_mark() {
+        let machine = both_tools();
+        state_with_projects(&machine, &[("locked", true)]);
+        let deps = LaunchDeps {
+            dirs: Arc::new(DeniedProbe),
+            ..recording_deps(None)
+        };
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert!(launched.app.missing.is_empty());
+        assert_eq!(flags(&launched), [true]);
+        assert!(saves().is_empty());
+        assert!(launched.app.notices.is_empty());
     }
 
     #[test]

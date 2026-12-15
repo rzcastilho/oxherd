@@ -86,7 +86,8 @@ impl Rig {
     }
 
     /// A rig launched over a seeded version-3 state: `(name, repository, folded)` per project, ids
-    /// from 1, paths `/srv/p/<name>` (never on disk, so the launch re-check keeps the flags).
+    /// from 1, paths `/srv/p/<name>` (never on disk, so the launch re-check keeps the flags and
+    /// marks every header [`MISSING`]).
     fn seeded(projects: &[(&str, bool, bool)]) -> Self {
         Self::seeded_with_sessions(projects, &[])
     }
@@ -784,6 +785,8 @@ fn a_repository_flag_that_changed_on_disk_is_rewritten_once_at_the_next_launch()
 
 // ---- navigating and folding ----
 
+/// What the header of a project whose directory is not on disk shows after its name (010).
+const MISSING: &str = "  missing";
 const TAIL: &str = "  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0";
 const NO_SESSIONS_TAIL: &str = "  no sessions · n New session";
 
@@ -823,13 +826,13 @@ fn seeded_projects_launch_with_the_first_selected_and_the_fold_state_shown() {
 
     assert_eq!(selected_index(&rig.launched.app), Some(0));
     assert_eq!(
-        rig.screen(110, 8),
+        rig.screen(120, 8),
         screen(
-            110,
+            120,
             &[
-                &format!("> ▾ api{TAIL}{NO_SESSIONS_TAIL}"),
-                &format!("  ▸ notes{TAIL}  no isolation{NO_SESSIONS_TAIL}"),
-                &format!("  ▾ web{TAIL}{NO_SESSIONS_TAIL}"),
+                &format!("> ▾ api{MISSING}{TAIL}{NO_SESSIONS_TAIL}"),
+                &format!("  ▸ notes{MISSING}{TAIL}  no isolation{NO_SESSIONS_TAIL}"),
+                &format!("  ▾ web{MISSING}{TAIL}{NO_SESSIONS_TAIL}"),
                 "",
                 "",
                 "",
@@ -885,7 +888,7 @@ fn fold_toggles_the_selected_project_keeps_its_counts_and_is_saved() {
     let rows = rig.screen(110, 8);
     assert_eq!(
         rows[0],
-        screen(110, &[&format!("> ▸ api{TAIL}{NO_SESSIONS_TAIL}")])[0]
+        screen(110, &[&format!("> ▸ api{MISSING}{TAIL}{NO_SESSIONS_TAIL}")])[0]
     );
     assert_eq!(
         String::from_utf8(rig.state()).unwrap(),
@@ -904,7 +907,7 @@ fn fold_toggles_the_selected_project_keeps_its_counts_and_is_saved() {
     let rows = rig.screen(110, 8);
     assert_eq!(
         rows[0],
-        screen(110, &[&format!("> ▾ api{TAIL}{NO_SESSIONS_TAIL}")])[0]
+        screen(110, &[&format!("> ▾ api{MISSING}{TAIL}{NO_SESSIONS_TAIL}")])[0]
     );
     assert!(!rig.launched.app.projects.projects[0].folded);
 }
@@ -978,15 +981,16 @@ fn the_longest_valid_name_is_truncated_with_an_ellipsis_and_never_wraps() {
     let name = "x".repeat(255);
     let mut rig = Rig::seeded(&[(&name, true, false)]);
 
-    // 110 columns: 4 + name + 81 columns of tail, so the name keeps 24 characters and `…`.
+    // 110 columns: 4 + name + 90 columns of tail (the `missing` word included), so the name keeps
+    // 15 characters and `…`.
     let rows = rig.screen(110, 8);
-    let expected = format!("> ▾ {}…{TAIL}{NO_SESSIONS_TAIL}", "x".repeat(24));
+    let expected = format!("> ▾ {}…{MISSING}{TAIL}{NO_SESSIONS_TAIL}", "x".repeat(15));
     assert_eq!(rows[0], screen(110, &[&expected])[0]);
     assert!(rows[1].trim().is_empty(), "{rows:?}");
 
     // 80 columns: no room for any of the name, so it is `…`, and the row is clipped.
     let rows = rig.screen(80, 8);
-    let full = format!("> ▾ …{TAIL}{NO_SESSIONS_TAIL}");
+    let full = format!("> ▾ …{MISSING}{TAIL}{NO_SESSIONS_TAIL}");
     let clipped: String = full.chars().take(80).collect();
     assert_eq!(rows[0], clipped);
     assert!(rows[1].trim().is_empty(), "{rows:?}");

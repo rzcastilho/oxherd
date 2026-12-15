@@ -14,8 +14,8 @@ use super::keys::{Action, KeyBindings, SummaryState};
 use super::{
     App, DeleteDecision, ListRow, Mode, Notice, NoticeKind, Prompt, QuickPrompt, Selected,
     Services, confirm_clean_line, confirm_delete_line, confirm_delete_unassigned_line,
-    confirm_remove_line, confirm_stop_line, dirty_line, prompt_selection_line, unverified_lines,
-    wall_seconds,
+    confirm_remove_line, confirm_stop_line, dirty_line, missing_delete_lines, missing_plain_line,
+    prompt_selection_line, unverified_lines, wall_seconds,
 };
 use crate::projects::{Project, ProjectId};
 use crate::session_counts::{SessionCounts, StatusCounts};
@@ -302,6 +302,19 @@ fn wrapped_delete_lines(app: &App, decision: &DeleteDecision, width: u16) -> Vec
         DeleteDecision::Dirty {
             changed, unmerged, ..
         } => wrap(&dirty_line(name, *changed, *unmerged, running), width),
+        DeleteDecision::ProjectMissing { path, .. } => session
+            .workspace
+            .as_ref()
+            .map(|workspace| missing_delete_lines(name, workspace, path, running))
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|line| wrap(line, width))
+            .collect(),
+        DeleteDecision::PlainProjectMissing { path, .. } => {
+            let mut lines = wrap(&confirm_delete_line(name, running), width);
+            lines.extend(wrap(&missing_plain_line(path), width));
+            lines
+        }
         DeleteDecision::Unverified { detail, .. } => session
             .workspace
             .as_ref()
@@ -449,9 +462,9 @@ pub(super) fn summary_state(app: &App) -> SummaryState {
         Mode::ConfirmRemove(_) => SummaryState::ConfirmRemove,
         Mode::ConfirmStop(_) | Mode::ConfirmStopUnassigned(_) => SummaryState::ConfirmStop,
         Mode::ConfirmDelete(DeleteDecision::Dirty { .. }) => SummaryState::ConfirmDeleteDirty,
-        Mode::ConfirmDelete(DeleteDecision::Unverified { .. }) => {
-            SummaryState::ConfirmDeleteUnverified
-        }
+        Mode::ConfirmDelete(
+            DeleteDecision::Unverified { .. } | DeleteDecision::ProjectMissing { .. },
+        ) => SummaryState::ConfirmDeleteUnverified,
         Mode::ConfirmDelete(_) | Mode::ConfirmDeleteUnassigned(_) => SummaryState::ConfirmDelete,
         Mode::CreateFailed(_) => SummaryState::CreateFailed,
     }
@@ -500,6 +513,7 @@ fn render_rows(frame: &mut Frame, list: Rect, app: &App, now: u64) {
                     project,
                     selected,
                     app.sessions.counts(project.id),
+                    app.missing.contains(&project.id),
                     &app.bindings,
                     width,
                 )
@@ -701,20 +715,26 @@ fn unassigned_line(
 
 /// The header row of a project (contracts/main-screen.md "Group header row") for a list area
 /// `width` columns wide: the name is cut first so the counts stay readable; what is still too
-/// wide is clipped by the paragraph.
+/// wide is clipped by the paragraph. A `missing` project's directory is gone: the word comes
+/// first in the tail, so it stays visible when the name is cut (research R-15).
 fn header_line(
     project: &Project,
     selected: bool,
     counts: StatusCounts,
+    missing: bool,
     bindings: &KeyBindings,
     width: usize,
 ) -> String {
     let marker = if selected { "> " } else { "  " };
     let fold = if project.folded { '▸' } else { '▾' };
-    let mut tail = format!(
+    let mut tail = String::new();
+    if missing {
+        tail.push_str("  missing");
+    }
+    tail.push_str(&format!(
         "  Starting {}  Working {}  Waiting {}  Idle {}  Exited {}",
         counts.starting, counts.working, counts.waiting, counts.idle, counts.exited,
-    );
+    ));
     // A folded group hides its sessions, so it says when one of them waits (FR-017).
     if project.folded && counts.waiting > 0 {
         tail.push_str("  ! waiting");
@@ -3362,6 +3382,52 @@ mod tests {
     }
 
     #[test]
+    fn missing_isolated_delete_question() {
+        let question = "Could not check \"fix-login\" for uncommitted changes or unmerged commits, because the project directory /a/p1 is missing. Deleting removes the session from the list and leaves its workspace folder /home/dev/code/api-oxherd/fix-login and branch oxherd/fix-login in place.";
+        let decision = || DeleteDecision::ProjectMissing {
+            id: SessionId(1),
+            path: "/a/p1".to_string(),
+        };
+        // No counts, whether the agent works or has exited; the summary is the unverified one.
+        let exited = delete_app(SessionStatus::Exited, decision());
+        assert_eq!(bottom_rows(&exited, 300, 2), [question, SUMMARY_UNVERIFIED]);
+        let running = delete_app(SessionStatus::Working, decision());
+        assert_eq!(
+            bottom_rows(&running, 400, 2),
+            [
+                format!("{question} Its agent is still running and will be ended first."),
+                SUMMARY_UNVERIFIED.to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_plain_delete_question() {
+        let decision = || DeleteDecision::PlainProjectMissing {
+            id: SessionId(1),
+            path: "/a/p1".to_string(),
+        };
+        let exited = delete_app(SessionStatus::Exited, decision());
+        assert_eq!(
+            bottom_rows(&exited, 110, 3),
+            [
+                "Delete \"fix-login\"? Files are not touched.",
+                "The project directory /a/p1 is missing; Delete removes no files.",
+                SUMMARY_CLEAN,
+            ]
+        );
+        let running = delete_app(SessionStatus::Working, decision());
+        assert_eq!(
+            bottom_rows(&running, 110, 3),
+            [
+                "Delete \"fix-login\"? Its agent is still running and will be ended first. Files are not touched.",
+                "The project directory /a/p1 is missing; Delete removes no files.",
+                SUMMARY_CLEAN,
+            ]
+        );
+    }
+
+    #[test]
     fn a_vanished_session_draws_no_delete_question_but_keeps_the_summary() {
         let mut app = delete_app(
             SessionStatus::Exited,
@@ -4001,6 +4067,93 @@ mod tests {
             header,
             "> ▸ p1  Starting 0  Working 0  Waiting 1  Idle 1  Exited 0  ! waiting"
         );
+    }
+
+    #[test]
+    fn missing_header_unfolded_and_folded() {
+        let mut app = app_with_projects(&[("/a/api", true, false), ("/a/web", false, true)], 0);
+        app.sessions = sessions(&[
+            (1, 1, "build-fix", SessionStatus::Working),
+            (2, 2, "review", SessionStatus::Waiting),
+        ]);
+        app.missing = [ProjectId(1), ProjectId(2)].into();
+
+        let rows = screen_rows(&app, 100, 6);
+
+        assert_eq!(
+            rows[0],
+            "> ▾ api  missing  Starting 0  Working 1  Waiting 0  Idle 0  Exited 0"
+        );
+        assert!(rows[1].contains("Working  build-fix"), "{}", rows[1]);
+        assert_eq!(
+            rows[2],
+            "  ▸ web  missing  Starting 0  Working 0  Waiting 1  Idle 0  Exited 0  ! waiting  no isolation"
+        );
+    }
+
+    #[test]
+    fn missing_comes_first_after_the_name_and_survives_a_cut_name() {
+        let mut app = app_with_projects(&[("/a/a-long-project-name", false, false)], 0);
+        app.missing = [ProjectId(1)].into();
+
+        let rows = screen_rows(&app, 140, 3);
+        assert!(
+            rows[0].ends_with("Exited 0  no isolation  no sessions · n New session"),
+            "{}",
+            rows[0]
+        );
+        assert!(
+            rows[0].starts_with("> ▾ a-long-project-name  missing  Starting 0"),
+            "{}",
+            rows[0]
+        );
+
+        let narrow = screen_rows(&app, 115, 3)[0].clone();
+        assert!(narrow.contains('…'), "{narrow}");
+        assert!(narrow.contains("  missing  Starting 0"), "{narrow}");
+    }
+
+    #[test]
+    fn an_available_project_header_has_no_missing_word() {
+        let mut app = app_with_projects(&[("/a/api", true, false), ("/a/web", true, false)], 0);
+        app.missing = [ProjectId(2)].into();
+
+        let rows = screen_rows(&app, 100, 4);
+
+        assert!(!rows[0].contains("missing"), "{}", rows[0]);
+        assert!(rows[1].contains("web  missing"), "{}", rows[1]);
+    }
+
+    #[test]
+    fn the_unassigned_header_never_shows_the_missing_word() {
+        let mut app = app_with_projects(&[("/a/api", true, false)], 0);
+        app.unassigned = unassigned_rows(&[("stray", 3, false)]);
+        // A set that wrongly held an id for the group must not reach its header.
+        app.missing = [ProjectId(0), ProjectId(1)].into();
+
+        let rows = screen_rows(&app, 100, 6);
+
+        let header = rows
+            .iter()
+            .find(|row| row.contains("Unassigned"))
+            .unwrap_or_else(|| panic!("no Unassigned header in {rows:?}"));
+        assert!(!header.contains("missing"), "{header}");
+    }
+
+    #[test]
+    fn key_summary_unchanged_for_missing_project() {
+        let mut app = app_with_statuses(&[SessionStatus::Working]);
+        let last = |app: &App| screen_rows(app, 100, 4).last().cloned();
+        let header_before = last(&app);
+        select_session(&mut app, 1);
+        let session_before = last(&app);
+        select_index(&mut app, 0);
+
+        app.missing = [ProjectId(1)].into();
+
+        assert_eq!(last(&app), header_before);
+        select_session(&mut app, 1);
+        assert_eq!(last(&app), session_before);
     }
 
     #[test]

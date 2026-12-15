@@ -22,6 +22,8 @@ pub struct SessionTiming {
     pub attach_check: Duration,
     /// The closed interval after a wake check in which at most one bell rings (feature 009).
     pub wake_window: Duration,
+    /// Between two availability passes over the project directories (feature 010).
+    pub project_check: Duration,
 }
 
 impl Default for SessionTiming {
@@ -34,6 +36,7 @@ impl Default for SessionTiming {
             detach_quiet: Duration::from_secs(1),
             attach_check: Duration::from_millis(50),
             wake_window: Duration::from_secs(2),
+            project_check: Duration::from_secs(2),
         }
     }
 }
@@ -183,6 +186,7 @@ mod tests {
         detach_quiet: Duration::from_secs(1),
         attach_check: Duration::from_millis(50),
         wake_window: Duration::from_secs(2),
+        project_check: Duration::from_secs(2),
     };
 
     fn ms(n: u64) -> Duration {

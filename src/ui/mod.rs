@@ -23,6 +23,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use crate::adapters::{AgentTool, Classification, ToolLookup, ToolPresence, Verdict};
 use crate::clock::Clock;
 use crate::process::{GroupSignals, PollTimer, SignalOutcome};
+use crate::projects::availability::{DirState, dir_state};
 use crate::projects::name::{NameError, validate_name};
 pub use crate::projects::path::PathContext;
 use crate::projects::path::interpret_path;
@@ -205,6 +206,21 @@ impl Notice {
             location.dir.display(),
         );
         Self::state_write(with_os_lines(summary, source))
+    }
+
+    /// M-P-MISSING: New session or Quick prompt on a project whose directory is missing.
+    pub fn project_missing(name: &str, path: &str) -> Self {
+        Self::session(vec![project_missing_line(name, path)])
+    }
+
+    /// M-P-MISSING-DELETED: a session of a missing project was deleted; its workspace folder and
+    /// branch were left in place because the project directory could not be reached.
+    pub fn deleted_project_missing(name: &str, workspace: &Workspace, path: &str) -> Self {
+        Self::session(vec![format!(
+            "Deleted session \"{name}\". Its workspace folder {} and branch {} were not cleaned up because the project directory {path} is missing; remove them yourself if you no longer need them.",
+            workspace.path.display(),
+            workspace.branch,
+        )])
     }
 
     /// M-S-LIMIT: no session can be created while the limit is reached.
@@ -462,6 +478,13 @@ fn with_detail_lines(summary: String, detail: &str) -> Vec<String> {
 fn limit_line(count: usize, limit: usize) -> String {
     format!(
         "Cannot create a session: {count} of {limit} sessions are not Exited (limit {limit}). Nothing was created. Stop or delete a session first; the limit will be adjustable in Settings in a later release."
+    )
+}
+
+/// M-P-MISSING: the one text of the refusal notice and of the form's inline error line.
+pub fn project_missing_line(name: &str, path: &str) -> String {
+    format!(
+        "Cannot create a session in \"{name}\": its directory {path} no longer exists. Nothing was created. Restore or rename the directory back to {path} and the \"missing\" mark clears, or, once the project has no sessions, remove it from the list and add it again at its new location."
     )
 }
 
@@ -740,6 +763,31 @@ pub fn unverified_lines(name: &str, workspace: &Workspace, detail: &str) -> Vec<
     )
 }
 
+/// M-P-MISSING-DELETE: the project directory is missing, so the workspace of `name` could not be
+/// checked. Deleting removes the record only; the workspace folder and branch stay.
+pub fn missing_delete_lines(
+    name: &str,
+    workspace: &Workspace,
+    path: &str,
+    running: bool,
+) -> Vec<String> {
+    let ended_first = if running {
+        " Its agent is still running and will be ended first."
+    } else {
+        ""
+    };
+    vec![format!(
+        "Could not check \"{name}\" for uncommitted changes or unmerged commits, because the project directory {path} is missing. Deleting removes the session from the list and leaves its workspace folder {} and branch {} in place.{ended_first}",
+        workspace.path.display(),
+        workspace.branch,
+    )]
+}
+
+/// M-P-MISSING-PLAIN: the line added under the plain delete question of a missing project.
+pub fn missing_plain_line(path: &str) -> String {
+    format!("The project directory {path} is missing; Delete removes no files.")
+}
+
 /// What an open text input is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptKind {
@@ -879,6 +927,13 @@ pub enum DeleteDecision {
     },
     /// The workspace could not be checked; `detail` is the verbatim text.
     Unverified { id: SessionId, detail: String },
+    /// The project directory is missing and the session has a workspace that was not removed:
+    /// nothing is checked and only the record can go. `path` is the project path when the
+    /// question opened.
+    ProjectMissing { id: SessionId, path: String },
+    /// The project directory is missing and there is no workspace to look at: the plain question
+    /// with a note that no file is touched.
+    PlainProjectMissing { id: SessionId, path: String },
 }
 
 impl DeleteDecision {
@@ -887,7 +942,9 @@ impl DeleteDecision {
             Self::Plain { id }
             | Self::Clean { id }
             | Self::Dirty { id, .. }
-            | Self::Unverified { id, .. } => *id,
+            | Self::Unverified { id, .. }
+            | Self::ProjectMissing { id, .. }
+            | Self::PlainProjectMissing { id, .. } => *id,
         }
     }
 
@@ -915,7 +972,8 @@ impl DeleteDecision {
     }
 
     /// What a key answers: `y` for a plain or clean question, `k` and `d` for a dirty one, `k`
-    /// for an unverified one. No modifier acts; every other key cancels.
+    /// for an unverified or a missing-project one, `y` for the plain missing-project one. No
+    /// modifier acts; every other key cancels.
     fn intent_for(&self, key: &KeyEvent) -> Option<DeleteIntent> {
         if !key.modifiers.is_empty() {
             return None;
@@ -924,7 +982,9 @@ impl DeleteDecision {
             return None;
         };
         let (choice, told_changed, told_unmerged) = match (self, pressed) {
-            (Self::Plain { .. } | Self::Clean { .. }, 'y') => (DeleteChoice::Delete, 0, 0),
+            (Self::Plain { .. } | Self::Clean { .. } | Self::PlainProjectMissing { .. }, 'y') => {
+                (DeleteChoice::Delete, 0, 0)
+            }
             (
                 Self::Dirty {
                     changed, unmerged, ..
@@ -938,6 +998,7 @@ impl DeleteDecision {
                 'k',
             ) => (DeleteChoice::Keep, *changed, *unmerged),
             (Self::Unverified { .. }, 'k') => (DeleteChoice::Keep, 0, 0),
+            (Self::ProjectMissing { .. }, 'k') => (DeleteChoice::KeepUnchecked, 0, 0),
             _ => return None,
         };
         Some(DeleteIntent {
@@ -951,7 +1012,10 @@ impl DeleteDecision {
     /// (FR-018).
     fn exceeds(&self, told: &DeleteIntent) -> bool {
         match self {
-            Self::Plain { .. } | Self::Clean { .. } => false,
+            Self::Plain { .. }
+            | Self::Clean { .. }
+            | Self::ProjectMissing { .. }
+            | Self::PlainProjectMissing { .. } => false,
             Self::Dirty {
                 changed, unmerged, ..
             } => *changed > told.told_changed || *unmerged > told.told_unmerged,
@@ -969,6 +1033,15 @@ pub enum DeleteChoice {
     DeleteEverything,
     /// `k`: remove the session only; the workspace and branch stay.
     Keep,
+    /// `k` in a missing project: the same, and the notice says the workspace was not cleaned up.
+    KeepUnchecked,
+}
+
+impl DeleteChoice {
+    /// Whether the choice removes the workspace and branch.
+    fn removes_workspace(self) -> bool {
+        matches!(self, Self::Delete | Self::DeleteEverything)
+    }
 }
 
 /// A delete choice waiting for the agent to end, with the counts the user was shown.
@@ -1090,6 +1163,12 @@ pub struct App {
     /// `wake` (research R-07). A session leaves at its first change, after `HOLD` agreeing
     /// observations, or when it ends; never saved.
     pub woken: BTreeSet<SessionId>,
+    /// The projects whose directory was found missing by the latest availability pass or by a
+    /// fresh probe at a point of no return (feature 010). Never saved.
+    pub missing: BTreeSet<ProjectId>,
+    /// When the next availability pass is due, on the timer's clock; `None` with no projects or
+    /// before the first schedule.
+    pub next_check: Option<Duration>,
 }
 
 /// The collaborators the main screen acts through, injected so tests can fake each of them
@@ -1251,7 +1330,29 @@ impl App {
     /// any session is not Exited or a stop runs (at once when none is scheduled yet), or until the
     /// earliest stop deadline if that comes first; `None` (wait for input) when nothing can
     /// change by itself (research S-12).
+    ///
+    /// The availability pass wakes the loop too, also with nothing live (feature 010, research
+    /// R-06): the earlier of the two wake times wins.
     pub fn next_wake(&self, now: Duration) -> Option<Duration> {
+        match (self.next_poll_wake(now), self.next_check_wake(now)) {
+            (Some(poll), Some(check)) => Some(poll.min(check)),
+            (poll, check) => poll.or(check),
+        }
+    }
+
+    /// The time left until the next availability pass: at once when none is scheduled yet;
+    /// `None` with no projects, since nothing is ever checked then (C-3).
+    fn next_check_wake(&self, now: Duration) -> Option<Duration> {
+        if self.projects.projects.is_empty() {
+            return None;
+        }
+        Some(self.next_check.unwrap_or(now).saturating_sub(now))
+    }
+
+    /// [`App::next_wake`] without the availability pass: what the attached loop sleeps by. It
+    /// never runs the pass, so a check deadline that had passed would make it sleep zero every
+    /// round (research R-06).
+    fn next_poll_wake(&self, now: Duration) -> Option<Duration> {
         if !self.has_live_work() {
             return None;
         }
@@ -1291,6 +1392,50 @@ impl App {
         if poll_due || stop_due {
             self.poll_host(now, services);
         }
+    }
+
+    /// Runs the availability pass when it is due (research R-05). With no projects nothing is
+    /// scheduled; the first call with projects only schedules, since launch already ran a pass;
+    /// a due call runs one pass and schedules the next. The pass marks and unmarks projects in
+    /// `missing`, and writes the repository flags it found once, if any changed (R-08). It
+    /// never calls `SessionGateway` or `WorkspaceGateway` and raises no notice for a project that
+    /// is missing or could not be probed (FR-005, FR-006, FR-008).
+    pub fn check_projects(&mut self, now: Duration, services: &mut Services) {
+        if self.projects.projects.is_empty() {
+            self.next_check = None;
+            return;
+        }
+        match self.next_check {
+            None => {
+                self.next_check = Some(now + services.timing.project_check);
+                return;
+            }
+            Some(due) if now < due => return,
+            Some(_) => {}
+        }
+        self.next_check = Some(now + services.timing.project_check);
+        let check = self.projects.checked(services.dirs.as_ref(), &self.missing);
+        self.missing = check.missing;
+        if !check.flags_changed {
+            return;
+        }
+        // Whatever the write does, the new flags are used: the next pass then finds no
+        // difference, so a failed write is told once and not retried (C-5).
+        match services.sink.save(&SavedState::from((
+            &check.projects,
+            &self.sessions,
+            &self.settings,
+        ))) {
+            Ok(()) => {}
+            Err(error) if error.committed => self
+                .notices
+                .push(Notice::save_unconfirmed(&services.location, &error.source)),
+            Err(error) => self.notices.push(Notice::recheck_save_failed(
+                &services.location,
+                &error.source,
+            )),
+        }
+        self.projects = check.projects;
     }
 
     /// One observation tick (research L-02): one liveness query, then one screen capture of every
@@ -1613,6 +1758,15 @@ impl App {
             let Some(project) = self.project_path_of(session) else {
                 continue;
             };
+            // Never run git in a directory that is gone or cannot be read; the record is kept.
+            match dir_state(services.dirs.as_ref(), &project) {
+                DirState::Present => {}
+                DirState::Missing => {
+                    self.missing.insert(session.project);
+                    continue;
+                }
+                DirState::Inconclusive(_) => continue,
+            }
             let inspection = services.workspaces.inspect(&project, workspace);
             if !inspection.is_untouched(&workspace.base) {
                 continue;
@@ -2284,12 +2438,20 @@ impl App {
     /// `check_dir` the project directory is checked too, as `p` has no later chance to say so
     /// before the user has typed a task.
     fn open_session_form(&mut self, services: &Services, focus: FormFocus, check_dir: bool) {
-        let Some((project, path)) = self
-            .selected_project()
-            .map(|project| (project.id, PathBuf::from(&project.path)))
-        else {
+        let Some((project, name, path)) = self.selected_project().map(|project| {
+            (
+                project.id,
+                project.name.clone(),
+                PathBuf::from(&project.path),
+            )
+        }) else {
             return;
         };
+        if self.missing.contains(&project) {
+            self.notices
+                .push(Notice::project_missing(&name, &path.to_string_lossy()));
+            return;
+        }
         let tools = tool_choices(services);
         if tools.is_empty() {
             self.notices
@@ -2303,13 +2465,19 @@ impl App {
             return;
         }
         if check_dir {
-            let lines = match services.dirs.metadata_is_dir(&path) {
-                Ok(true) => None,
-                Ok(false) => Some(no_dir_lines(&path.to_string_lossy(), None)),
-                Err(error) => Some(no_dir_lines(&path.to_string_lossy(), Some(&error))),
+            let notice = match dir_state(services.dirs.as_ref(), &path) {
+                DirState::Present => None,
+                DirState::Missing => {
+                    self.missing.insert(project);
+                    Some(Notice::project_missing(&name, &path.to_string_lossy()))
+                }
+                DirState::Inconclusive(error) => Some(Notice::session(no_dir_lines(
+                    &path.to_string_lossy(),
+                    Some(&error),
+                ))),
             };
-            if let Some(lines) = lines {
-                self.notices.push(Notice::session(lines));
+            if let Some(notice) = notice {
+                self.notices.push(notice);
                 return;
             }
         }
@@ -2588,11 +2756,15 @@ impl App {
             .find(|presence| ToolId::parse(presence.command) == Some(tool.id))
             .and_then(|presence| presence.found)
             .ok_or_else(|| start_tool_lines(name))?;
-        let dir = Path::new(&project.path);
-        match services.dirs.metadata_is_dir(dir) {
-            Ok(true) => {}
-            Ok(false) => return Err(no_dir_lines(&project.path, None).into()),
-            Err(error) => return Err(no_dir_lines(&project.path, Some(&error)).into()),
+        match dir_state(services.dirs.as_ref(), Path::new(&project.path)) {
+            DirState::Present => {}
+            DirState::Missing => {
+                self.missing.insert(project.id);
+                return Err(vec![project_missing_line(&project.name, &project.path)].into());
+            }
+            DirState::Inconclusive(error) => {
+                return Err(no_dir_lines(&project.path, Some(&error)).into());
+            }
         }
         // The switch is only ever on while isolation was available when the form opened; the
         // gateway checks again, so a project that stopped qualifying fails here (FR-002).
@@ -2905,10 +3077,18 @@ impl App {
         let Some(session) = self.sessions.get(id) else {
             return;
         };
-        let decision = match (
-            session.workspace.as_ref().filter(|w| !w.removed),
-            self.project_path_of(session),
-        ) {
+        let workspace = session.workspace.as_ref().filter(|w| !w.removed);
+        let project = self.project_path_of(session);
+        // A missing project is not looked at: no git check, and Delete touches no file.
+        let decision = match (workspace, project) {
+            (workspace, Some(project)) if self.missing.contains(&session.project) => {
+                let path = project.to_string_lossy().into_owned();
+                if workspace.is_some() {
+                    DeleteDecision::ProjectMissing { id, path }
+                } else {
+                    DeleteDecision::PlainProjectMissing { id, path }
+                }
+            }
             (Some(workspace), Some(project)) => DeleteDecision::from_inspection(
                 id,
                 services.workspaces.inspect(&project, workspace),
@@ -2979,6 +3159,7 @@ impl App {
         };
         let name = session.name.clone();
         let handle = session.handle.clone();
+        let project_id = session.project;
         let tracked = session
             .workspace
             .clone()
@@ -2987,8 +3168,23 @@ impl App {
         // Without a recorded choice nothing is removed from disk.
         let choice = intent.map_or(DeleteChoice::Keep, |intent| intent.choice);
         if let (Some((workspace, project)), Some(told)) = (&tracked, intent)
-            && told.choice != DeleteChoice::Keep
+            && told.choice.removes_workspace()
         {
+            // A directory that went away since the question was asked is not inspected: the
+            // question is asked again as the missing-project one and nothing is removed.
+            if matches!(
+                dir_state(services.dirs.as_ref(), project),
+                DirState::Missing
+            ) {
+                self.missing.insert(project_id);
+                if self.mode == Mode::Browse {
+                    self.mode = Mode::ConfirmDelete(DeleteDecision::ProjectMissing {
+                        id,
+                        path: project.to_string_lossy().into_owned(),
+                    });
+                }
+                return;
+            }
             let now = DeleteDecision::from_inspection(
                 id,
                 services.workspaces.inspect(project, workspace),
@@ -3039,18 +3235,24 @@ impl App {
                     .cloned()
             });
         }
-        if let Some((workspace, project)) = tracked
-            && choice != DeleteChoice::Keep
-        {
-            let report = services.workspaces.remove(
-                &project,
-                &workspace,
-                choice == DeleteChoice::DeleteEverything,
-            );
-            // The session has left the list whatever the report says; nothing is retried
-            // (FR-021, FR-022).
-            self.notices
-                .extend(Notice::workspace_deleted(&name, &workspace, &report));
+        if let Some((workspace, project)) = tracked {
+            if choice.removes_workspace() {
+                let report = services.workspaces.remove(
+                    &project,
+                    &workspace,
+                    choice == DeleteChoice::DeleteEverything,
+                );
+                // The session has left the list whatever the report says; nothing is retried
+                // (FR-021, FR-022).
+                self.notices
+                    .extend(Notice::workspace_deleted(&name, &workspace, &report));
+            } else if choice == DeleteChoice::KeepUnchecked {
+                self.notices.push(Notice::deleted_project_missing(
+                    &name,
+                    &workspace,
+                    &project.to_string_lossy(),
+                ));
+            }
         }
     }
 
@@ -3107,6 +3309,7 @@ impl App {
     /// nothing; a failed query raises the host-query notice and changes nothing. The same row
     /// stays selected.
     pub fn after_attach(&mut self, id: SessionId, liveness: Liveness, services: &mut Services) {
+        self.check_projects_at_once(services);
         let Some(session) = self.sessions.get(id) else {
             return;
         };
@@ -3132,6 +3335,14 @@ impl App {
         }
     }
 
+    /// Makes the availability pass run before the next draw, so the list shown right after a
+    /// detach already has the right marks (C-4, research R-07).
+    fn check_projects_at_once(&mut self, services: &Services) {
+        if !self.projects.projects.is_empty() {
+            self.next_check = Some(services.timer.now());
+        }
+    }
+
     /// What the host says after the user came back from attaching to the Unassigned session
     /// `handle`. An agent that ended makes its row Exited, with a notice; one that still runs
     /// changes nothing; a failed query raises the host-query notice. The same row stays selected,
@@ -3142,6 +3353,7 @@ impl App {
         liveness: &Liveness,
         services: &Services,
     ) {
+        self.check_projects_at_once(services);
         if self.unassigned.get(handle).is_none() {
             return;
         }
@@ -3511,8 +3723,11 @@ where
             }
         }
         app.tick(services.timer.now(), services);
+        app.check_projects(services.timer.now(), services);
         if let Some(effect) = app.effect.take() {
             perform(effect, app, services, terminal, screen)?;
+            // A detach set the pass due: it runs before the next draw (C-4).
+            app.check_projects(services.timer.now(), services);
         }
     }
 }
@@ -3533,9 +3748,10 @@ fn wait_for_client(client: &mut dyn AttachClient, app: &mut App, services: &mut 
                 let now = services.timer.now();
                 app.tick(now, services);
                 let check = services.timing.attach_check;
-                services
-                    .timer
-                    .sleep(app.next_wake(now).map_or(check, |wake| wake.min(check)));
+                services.timer.sleep(
+                    app.next_poll_wake(now)
+                        .map_or(check, |wake| wake.min(check)),
+                );
             }
         }
     }
@@ -5462,13 +5678,18 @@ mod tests {
     #[test]
     fn next_wake_is_none_with_no_sessions() {
         assert_eq!(App::default().next_wake(Duration::ZERO), None);
-        assert_eq!(app_over(&["/a/one"]).next_wake(ms(500)), None);
+        // With a project, the availability pass is the only thing due: at once while unscheduled.
+        let mut app = app_over(&["/a/one"]);
+        assert_eq!(app.next_poll_wake(ms(500)), None);
+        assert_eq!(app.next_wake(ms(500)), Some(Duration::ZERO));
+        app.next_check = Some(SECOND * 2);
+        assert_eq!(app.next_wake(ms(500)), Some(ms(1500)));
     }
 
     #[test]
     fn next_wake_is_none_when_every_session_has_exited_and_nothing_is_stopping() {
         let app = app_with_statuses(&[Status::Exited, Status::Exited]);
-        assert_eq!(app.next_wake(Duration::ZERO), None);
+        assert_eq!(app.next_poll_wake(Duration::ZERO), None);
     }
 
     #[test]
@@ -5481,10 +5702,13 @@ mod tests {
     fn next_wake_is_the_time_left_until_the_next_poll() {
         let mut app = app_with_statuses(&[Status::Exited, Status::Working]);
         app.next_poll = Some(SECOND);
-        assert_eq!(app.next_wake(Duration::ZERO), Some(SECOND));
-        assert_eq!(app.next_wake(ms(400)), Some(ms(600)));
+        assert_eq!(app.next_poll_wake(Duration::ZERO), Some(SECOND));
+        assert_eq!(app.next_poll_wake(ms(400)), Some(ms(600)));
         // Overdue: no wait at all.
-        assert_eq!(app.next_wake(Duration::from_secs(3)), Some(Duration::ZERO));
+        assert_eq!(
+            app.next_poll_wake(Duration::from_secs(3)),
+            Some(Duration::ZERO)
+        );
     }
 
     #[test]
@@ -5493,7 +5717,7 @@ mod tests {
         app.stopping
             .insert(SessionId(1), stopping(1, Duration::from_secs(5)));
         app.next_poll = Some(SECOND);
-        assert_eq!(app.next_wake(Duration::ZERO), Some(SECOND));
+        assert_eq!(app.next_poll_wake(Duration::ZERO), Some(SECOND));
     }
 
     #[test]
@@ -5503,11 +5727,11 @@ mod tests {
         app.stopping
             .insert(SessionId(1), stopping(1, Duration::from_secs(5)));
         app.stopping.insert(SessionId(2), stopping(2, ms(1200)));
-        assert_eq!(app.next_wake(ms(1100)), Some(Duration::ZERO));
+        assert_eq!(app.next_poll_wake(ms(1100)), Some(Duration::ZERO));
 
         // A deadline before the next poll wakes the loop for the deadline.
         app.next_poll = Some(Duration::from_secs(4));
-        assert_eq!(app.next_wake(ms(1000)), Some(ms(200)));
+        assert_eq!(app.next_poll_wake(ms(1000)), Some(ms(200)));
     }
 
     #[test]
@@ -5586,7 +5810,8 @@ mod tests {
     #[test]
     fn the_loop_blocks_for_input_when_nothing_can_change_by_itself() {
         let (mut services, timer) = timed_services();
-        let mut app = app_over(&["/a/one"]);
+        // No project, so no availability pass is ever due either.
+        let mut app = App::default();
         let mut events = ScriptedEvents::new(&timer, [Step::Event(char_key('q'))]);
 
         run(&mut app, &mut services, &mut events, &mut draw_terminal()).unwrap();
@@ -5629,6 +5854,8 @@ mod tests {
         let (mut services, timer) = timed_services();
         let mut app = app_with_statuses(&[Status::Working]);
         app.next_poll = Some(SECOND);
+        // The availability pass is not due before the poll.
+        app.next_check = Some(Duration::from_secs(60));
         let mut events = ScriptedEvents::new(
             &timer,
             [Step::Event(char_key('j')), Step::Event(char_key('q'))],
@@ -6238,7 +6465,7 @@ mod tests {
         }
 
         #[test]
-        fn a_missing_directory_is_the_no_dir_text_and_keeps_the_form() {
+        fn a_missing_directory_is_the_missing_text_and_keeps_the_form() {
             let mut probe = ScriptedProbe::ok("/work/api");
             probe.metadata_is_dir = Ok(false);
             let mut rig = Rig::over(MemorySink::default(), probe);
@@ -6246,9 +6473,7 @@ mod tests {
             rig.press(KeyCode::Enter);
             assert_eq!(
                 rig.form().errors,
-                [
-                    "Cannot create a session: /work/api does not exist or is not a directory. Nothing was created. Restore the directory, then try again."
-                ]
+                [project_missing_line("api", "/work/api")]
             );
             assert!(rig.host.calls().is_empty());
         }
@@ -6256,17 +6481,14 @@ mod tests {
         #[test]
         fn a_directory_error_adds_the_os_text_on_its_own_line() {
             let mut probe = ScriptedProbe::ok("/work/api");
-            probe.metadata_is_dir = Err(Fault::new(
-                io::ErrorKind::NotFound,
-                "No such file or directory (os error 2)",
-            ));
+            probe.metadata_is_dir = Err(Fault::denied());
             let mut rig = Rig::over(MemorySink::default(), probe);
             rig.open_form();
             rig.press(KeyCode::Enter);
             let errors = &rig.form().errors;
             assert_eq!(errors.len(), 2);
             assert!(errors[0].starts_with("Cannot create a session: /work/api does not exist"));
-            assert_eq!(errors[1], "No such file or directory (os error 2)");
+            assert_eq!(errors[1], "Permission denied (os error 13)");
         }
 
         #[test]
@@ -7101,7 +7323,11 @@ mod tests {
             assert_eq!(rig.app.mode, Mode::Browse);
             assert_eq!(rig.app.notices.len(), 1);
             assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
-            assert_eq!(rig.app.notices[0].lines, no_dir_lines("/work/api", None));
+            assert_eq!(
+                rig.app.notices[0].lines,
+                [project_missing_line("api", "/work/api")]
+            );
+            assert!(rig.app.missing.contains(&ProjectId(1)));
             assert!(rig.host.calls().is_empty());
             assert!(rig.sink.saved().is_empty());
         }
@@ -13277,7 +13503,7 @@ mod tests {
             let mut rig = Rig::new();
             rig.stop();
             rig.tick(ms(0));
-            assert_eq!(rig.app.next_wake(ms(0)), Some(ms(500)));
+            assert_eq!(rig.app.next_poll_wake(ms(0)), Some(ms(500)));
         }
 
         #[test]
@@ -13287,7 +13513,7 @@ mod tests {
             rig.stop();
             rig.host.script_liveness([listing(&[])]);
             rig.tick(ms(1000));
-            assert_eq!(rig.app.next_wake(ms(1000)), None);
+            assert_eq!(rig.app.next_poll_wake(ms(1000)), None);
         }
 
         #[test]
@@ -14714,7 +14940,7 @@ mod tests {
         fn live_unassigned_keeps_polling() {
             let mut rig = Rig::new();
             rig.app.sessions = SessionList::default();
-            assert!(rig.app.next_wake(Duration::ZERO).is_some());
+            assert!(rig.app.next_poll_wake(Duration::ZERO).is_some());
             rig.tick(Duration::ZERO);
             assert_eq!(rig.app.next_poll, Some(POLL));
             rig.tick(POLL);
@@ -14723,7 +14949,7 @@ mod tests {
 
             // Only an Exited row left: nothing can change by itself.
             rig.app.unassigned = unassigned_rows(&[("old-run", 502, true)]);
-            assert_eq!(rig.app.next_wake(POLL * 2), None);
+            assert_eq!(rig.app.next_poll_wake(POLL * 2), None);
             rig.tick(POLL * 2);
             assert_eq!(rig.app.next_poll, None);
         }
@@ -15318,7 +15544,7 @@ mod tests {
 
             // Every row is Exited, so polling stopped. A new session brings live work back, and
             // a listing that shows it re-arms the watch.
-            assert_eq!(rig.app.next_wake(SECOND), None);
+            assert_eq!(rig.app.next_poll_wake(SECOND), None);
             rig.app.sessions = sessions(&[
                 (1, 1, "session-1", SessionStatus::Exited),
                 (2, 1, "session-2", SessionStatus::Working),
@@ -15367,6 +15593,1158 @@ mod tests {
             // The watch survived the failed query, so the loss is still reported.
             rig.poll(SECOND * 2, Liveness::NoServer);
             assert_eq!(rig.host_lost_count(), 1);
+        }
+    }
+
+    mod missing {
+        use super::*;
+
+        #[test]
+        fn the_missing_notice_says_what_happened_and_names_the_path() {
+            let notice = Notice::project_missing("api", "/work/api");
+
+            assert_eq!(notice.kind, NoticeKind::Session);
+            assert_eq!(notice.dismiss, Dismiss::OnNextNonQuitKey);
+            assert_eq!(notice.lines, [project_missing_line("api", "/work/api")]);
+            assert_eq!(
+                notice.lines[0],
+                "Cannot create a session in \"api\": its directory /work/api no longer exists. Nothing was created. Restore or rename the directory back to /work/api and the \"missing\" mark clears, or, once the project has no sessions, remove it from the list and add it again at its new location."
+            );
+        }
+
+        #[test]
+        fn a_new_app_has_no_missing_project_and_no_check_scheduled() {
+            let app = App::with_projects(Vec::new(), ProjectList::default());
+
+            assert!(app.missing.is_empty());
+            assert_eq!(app.next_check, None);
+        }
+
+        // ---- the availability pass (US1) ----
+
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::rc::Rc;
+
+        use crate::process::{GroupSignal, RecordingSignals};
+        use crate::projects::probe::fake::{PathProbe, ScriptedProbe};
+        use crate::session_host::fake::{HostCall, ScriptedClient, ScriptedHost, listing};
+        use crate::ui::testing::{
+            FakeTimer, RecordingScreen, ScriptedEvents, Step, location, services_full, sessions,
+            unassigned_rows,
+        };
+
+        const API: &str = "/work/api";
+        const WEB: &str = "/work/web";
+
+        /// An app over `paths` (unfolded, repository flag set, the first selected), every one of
+        /// them a directory with a `.git` entry for the `PathProbe` the test keeps in hand, and a
+        /// `claude` executable on the tool lookup's `PATH`.
+        struct Rig {
+            app: App,
+            services: Services,
+            probe: Rc<PathProbe>,
+            sink: MemorySink,
+            host: ScriptedHost,
+            signals: RecordingSignals,
+            timer: FakeTimer,
+            _bin: tempfile::TempDir,
+        }
+
+        impl Rig {
+            fn new(paths: &[&str]) -> Self {
+                Self::over(paths, MemorySink::default())
+            }
+
+            fn over(paths: &[&str], sink: MemorySink) -> Self {
+                let bin = tempfile::tempdir().unwrap();
+                let claude = bin.path().join("claude");
+                fs::write(&claude, "#!/bin/sh\n").unwrap();
+                fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+                let probe = Rc::new(PathProbe::new());
+                for path in paths {
+                    probe.set_present(*path, true);
+                }
+                let host = ScriptedHost::new();
+                let timer = FakeTimer::default();
+                let signals = RecordingSignals::new();
+                let mut services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/unused"),
+                    host.clone(),
+                    signals.clone(),
+                    timer.clone(),
+                );
+                services.dirs = Box::new(Rc::clone(&probe));
+                services.tools = ToolLookup::for_sessions(Some(bin.path().as_os_str().to_owned()));
+                Self {
+                    app: app_over(paths),
+                    services,
+                    probe,
+                    sink,
+                    host,
+                    signals,
+                    timer,
+                    _bin: bin,
+                }
+            }
+
+            /// The pass the run loop makes at `at`.
+            fn pass(&mut self, at: Duration) {
+                self.app.check_projects(at, &mut self.services);
+            }
+
+            /// Schedules the first pass (a no-op pass) and runs the next at `project_check`.
+            fn scheduled_and_due(&mut self) -> Duration {
+                self.pass(Duration::ZERO);
+                let due = self.services.timing.project_check;
+                assert_eq!(self.app.next_check, Some(due));
+                due
+            }
+
+            fn marked(&self) -> Vec<u64> {
+                self.app.missing.iter().map(|id| id.0).collect()
+            }
+
+            fn flags(&self) -> Vec<bool> {
+                self.app
+                    .projects
+                    .projects
+                    .iter()
+                    .map(|project| project.repository)
+                    .collect()
+            }
+
+            fn press(&mut self, c: char) {
+                self.app.handle_event(&char_key(c), &mut self.services);
+            }
+
+            fn notice_lines(&self) -> Vec<String> {
+                self.app
+                    .notices
+                    .iter()
+                    .flat_map(|notice| notice.lines.iter().cloned())
+                    .collect()
+            }
+
+            /// No `SessionGateway` call was made (FR-008).
+            fn host_untouched(&self) {
+                assert_eq!(self.host.calls(), []);
+            }
+
+            /// Marks the project of `path` as the pass would, without a pass.
+            fn mark(&mut self, id: u64) {
+                self.app.missing.insert(ProjectId(id));
+            }
+
+            /// Selects the header of project `id`.
+            fn select_header(&mut self, id: u64) {
+                self.app.selected = Some(Selected::Project(ProjectId(id)));
+            }
+
+            /// Nothing was created, sent, signalled, or written.
+            fn nothing_happened(&self) {
+                self.host_untouched();
+                assert_eq!(self.sink.saved(), []);
+                assert_eq!(self.signals.calls(), []);
+            }
+        }
+
+        /// Row 0 of the drawn frame, trimmed.
+        fn first_row(terminal: &Terminal<TestBackend>) -> String {
+            let buffer = terminal.backend().buffer();
+            let row: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, 0)].symbol())
+                .collect();
+            row.trim_end().to_string()
+        }
+
+        #[test]
+        fn check_runs_every_interval_without_live_sessions() {
+            let mut rig = Rig::new(&[API]);
+            assert!(!rig.app.has_live_work());
+
+            // The first call only schedules: launch already ran a pass.
+            rig.pass(Duration::ZERO);
+            assert_eq!(rig.app.next_check, Some(SECOND * 2));
+            assert_eq!(rig.probe.metadata_calls.get(), 0);
+
+            rig.pass(ms(1900));
+            assert_eq!(rig.probe.metadata_calls.get(), 0);
+
+            rig.pass(SECOND * 2);
+            assert_eq!(rig.probe.metadata_calls.get(), 1);
+            assert_eq!(rig.probe.git_calls.get(), 1);
+            assert_eq!(rig.app.next_check, Some(SECOND * 4));
+
+            // Late by half a second: the next one counts from when it ran.
+            rig.pass(ms(4500));
+            assert_eq!(rig.probe.metadata_calls.get(), 2);
+            assert_eq!(rig.app.next_check, Some(ms(6500)));
+            rig.host_untouched();
+        }
+
+        #[test]
+        fn the_check_follows_the_injected_interval() {
+            let mut rig = Rig::new(&[API]);
+            rig.services.timing.project_check = ms(300);
+
+            rig.pass(ms(10));
+            assert_eq!(rig.app.next_check, Some(ms(310)));
+            rig.pass(ms(310));
+            assert_eq!(rig.probe.metadata_calls.get(), 1);
+            assert_eq!(rig.app.next_check, Some(ms(610)));
+        }
+
+        #[test]
+        fn one_pass_probes_each_project_once_in_list_order() {
+            let mut rig = Rig::new(&[API, WEB]);
+            let due = rig.scheduled_and_due();
+
+            rig.pass(due);
+
+            assert_eq!(
+                *rig.probe.metadata_paths.borrow(),
+                [std::path::PathBuf::from(API), std::path::PathBuf::from(WEB)]
+            );
+            assert_eq!(rig.probe.git_calls.get(), 2);
+        }
+
+        #[test]
+        fn no_check_is_scheduled_without_projects() {
+            let mut rig = Rig::new(&[]);
+            rig.app.next_check = Some(SECOND);
+
+            rig.pass(SECOND * 5);
+
+            assert_eq!(rig.app.next_check, None);
+            assert_eq!(rig.probe.metadata_calls.get(), 0);
+            assert_eq!(rig.app.next_wake(SECOND * 5), None);
+            assert!(rig.app.missing.is_empty());
+        }
+
+        #[test]
+        fn removed_directory_is_marked_within_two_seconds() {
+            let mut rig = Rig::new(&[API]);
+            rig.probe.set_missing(API);
+            let screen = RecordingScreen::over(&rig.host);
+            let mut terminal = draw_terminal();
+
+            // 0 s: the first call schedules. 1.9 s: not due. Then the pass at 2 s marks.
+            let mut events = ScriptedEvents::new(
+                &rig.timer,
+                [
+                    Step::Timeout(Duration::ZERO),
+                    Step::Timeout(ms(1900)),
+                    Step::Event(char_key('q')),
+                ],
+            );
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &screen,
+            )
+            .unwrap();
+            // Nothing probed yet: the loop woke exactly when the pass is due.
+            assert_eq!(rig.marked(), Vec::<u64>::new());
+            assert_eq!(
+                events.timeouts,
+                [Some(Duration::ZERO), Some(SECOND * 2), Some(ms(100))]
+            );
+
+            let mut events = ScriptedEvents::new(
+                &rig.timer,
+                [Step::Timeout(ms(100)), Step::Event(char_key('q'))],
+            );
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &screen,
+            )
+            .unwrap();
+
+            assert_eq!(rig.timer.now(), SECOND * 2);
+            assert_eq!(rig.marked(), [1]);
+            assert_eq!(
+                first_row(&terminal),
+                "> ▾ api  missing  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session"
+            );
+            rig.host_untouched();
+        }
+
+        #[test]
+        fn next_wake_includes_the_project_check() {
+            let mut app = app_with_statuses(&[Status::Working]);
+            app.next_poll = Some(SECOND);
+
+            // Unscheduled: due at once.
+            assert_eq!(app.next_wake(ms(100)), Some(Duration::ZERO));
+            // Before the poll: the check wins.
+            app.next_check = Some(ms(300));
+            assert_eq!(app.next_wake(Duration::ZERO), Some(ms(300)));
+            // After the poll: the poll wins.
+            app.next_check = Some(SECOND * 5);
+            assert_eq!(app.next_wake(Duration::ZERO), Some(SECOND));
+            // Nothing live: the check alone sets the wake.
+            let mut idle = app_over(&["/a/one"]);
+            idle.next_check = Some(SECOND * 2);
+            assert_eq!(idle.next_wake(ms(500)), Some(ms(1500)));
+            // Overdue: no wait at all.
+            assert_eq!(idle.next_wake(SECOND * 3), Some(Duration::ZERO));
+        }
+
+        /// The attached loop with a check that is long overdue.
+        fn attached_with_an_overdue_check(rig: &mut Rig, polls: usize) {
+            rig.app.next_check = Some(Duration::ZERO);
+            rig.probe.set_missing(API);
+            let mut client = ScriptedClient::after(polls);
+            wait_for_client(&mut client, &mut rig.app, &mut rig.services);
+        }
+
+        #[test]
+        fn attached_sleep_ignores_the_project_check() {
+            let mut rig = Rig::new(&[API]);
+
+            attached_with_an_overdue_check(&mut rig, 3);
+
+            // Each of the 3 rounds slept the whole attach interval, not the overdue check's 0.
+            assert_eq!(rig.timer.now(), rig.services.timing.attach_check * 3);
+        }
+
+        #[test]
+        fn no_check_runs_while_attached() {
+            let mut rig = Rig::new(&[API]);
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            rig.host.script_liveness([listing(&[(1, 101, false)])]);
+
+            attached_with_an_overdue_check(&mut rig, 30);
+
+            assert_eq!(rig.probe.metadata_calls.get(), 0);
+            assert!(rig.app.missing.is_empty());
+            assert_eq!(rig.app.next_check, Some(Duration::ZERO));
+        }
+
+        #[test]
+        fn list_after_detach_already_shows_the_mark() {
+            let mut rig = Rig::new(&[API]);
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            rig.host.script_liveness([listing(&[(1, 101, false)])]);
+            rig.host.push_attach(Ok(ScriptedClient::after(3)));
+            // The directory went away while the user was in the agent; no pass is due yet.
+            rig.probe.set_missing(API);
+            rig.app.next_check = Some(Duration::from_secs(3600));
+            let screen = RecordingScreen::over(&rig.host);
+            let mut terminal = draw_terminal();
+            let mut events = ScriptedEvents::new(
+                &rig.timer,
+                [
+                    Step::Event(key(KeyCode::Enter, KeyModifiers::NONE)),
+                    Step::Event(char_key('q')),
+                ],
+            );
+
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &screen,
+            )
+            .unwrap();
+
+            assert_eq!(rig.marked(), [1]);
+            // The frame drawn right after the detach is the one the user sees.
+            assert!(first_row(&terminal).contains("api  missing  Starting"));
+            assert_eq!(rig.probe.metadata_calls.get(), 1);
+            // The only host calls are the attach and its liveness question.
+            assert!(
+                rig.host
+                    .calls()
+                    .iter()
+                    .all(|call| matches!(call, HostCall::Attach { .. } | HostCall::Liveness)),
+                "{:?}",
+                rig.host.calls()
+            );
+        }
+
+        #[test]
+        fn flag_change_is_saved_once() {
+            let mut rig = Rig::new(&[API, WEB]);
+            let due = rig.scheduled_and_due();
+            // Both lose their `.git`.
+            rig.probe.set_present(API, false);
+            rig.probe.set_present(WEB, false);
+
+            rig.pass(due);
+
+            // One write carrying both new flags.
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert_eq!(
+                rig.sink.saved()[0]
+                    .projects
+                    .iter()
+                    .map(|project| project.repository)
+                    .collect::<Vec<_>>(),
+                [false, false]
+            );
+            assert_eq!(rig.flags(), [false, false]);
+            assert!(rig.notice_lines().is_empty());
+
+            // Nothing changed since: no second write.
+            rig.pass(due * 2);
+            assert_eq!(rig.sink.saved().len(), 1);
+
+            // A later change writes again.
+            rig.probe.set_present(WEB, true);
+            rig.pass(due * 3);
+            assert_eq!(rig.sink.saved().len(), 2);
+            assert_eq!(rig.flags(), [false, true]);
+        }
+
+        #[test]
+        fn mark_change_alone_never_writes() {
+            let mut rig = Rig::new(&[API]);
+            let due = rig.scheduled_and_due();
+            rig.probe.set_missing(API);
+
+            rig.pass(due);
+            assert_eq!(rig.marked(), [1]);
+            rig.probe.set_present(API, true);
+            rig.pass(due * 2);
+
+            assert!(rig.app.missing.is_empty());
+            assert_eq!(rig.sink.saved(), []);
+            assert!(rig.notice_lines().is_empty());
+            rig.host_untouched();
+        }
+
+        #[test]
+        fn failed_flag_save_raises_one_notice() {
+            for (committed, expected) in [
+                (
+                    false,
+                    Notice::recheck_save_failed(&location(), &io::Error::other("Disk full")),
+                ),
+                (
+                    true,
+                    Notice::save_unconfirmed(&location(), &io::Error::other("Disk full")),
+                ),
+            ] {
+                let mut rig = Rig::over(&[API], MemorySink::failing(committed, "Disk full"));
+                let due = rig.scheduled_and_due();
+                rig.probe.set_present(API, false);
+
+                rig.pass(due);
+
+                // The new flag is used for this run, and the notice says so.
+                assert_eq!(rig.flags(), [false]);
+                assert_eq!(rig.app.notices, [expected]);
+
+                // The next passes see no difference: no second write, no second notice.
+                let writes = rig.sink.saved().len();
+                rig.pass(due * 2);
+                rig.pass(due * 3);
+                assert_eq!(rig.sink.saved().len(), writes);
+                assert_eq!(rig.app.notices.len(), 1);
+            }
+        }
+
+        #[test]
+        fn inconclusive_pass_raises_no_notice() {
+            let mut rig = Rig::new(&[API, WEB]);
+            let due = rig.scheduled_and_due();
+            rig.probe.set_denied(API);
+            rig.probe.set_denied(WEB);
+            // One of them was marked before: an inconclusive probe keeps that.
+            rig.app.missing = [ProjectId(2)].into();
+
+            rig.pass(due);
+
+            assert_eq!(rig.marked(), [2]);
+            assert!(rig.app.notices.is_empty());
+            assert_eq!(rig.sink.saved(), []);
+            assert_eq!(rig.flags(), [true, true]);
+        }
+
+        #[test]
+        fn unassigned_group_is_never_checked_or_marked() {
+            let mut rig = Rig::new(&[API]);
+            rig.app.unassigned = unassigned_rows(&[("stray", 3, false)]);
+            let due = rig.scheduled_and_due();
+            rig.probe.set_missing(API);
+
+            rig.pass(due);
+
+            assert_eq!(rig.marked(), [1]);
+            // Only the project's directory was asked about.
+            assert_eq!(
+                *rig.probe.metadata_paths.borrow(),
+                [std::path::PathBuf::from(API)]
+            );
+            rig.host_untouched();
+
+            // With no project at all, Unassigned rows schedule no check.
+            let mut only = Rig::new(&[]);
+            only.app.unassigned = unassigned_rows(&[("stray", 3, false)]);
+            only.pass(SECOND * 10);
+            assert_eq!(only.app.next_check, None);
+            assert_eq!(only.probe.metadata_calls.get(), 0);
+            assert!(only.app.missing.is_empty());
+        }
+
+        #[test]
+        fn session_exit_in_missing_project_shows_exited_and_keeps_mark() {
+            let mut rig = Rig::new(&[API]);
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            let due = rig.scheduled_and_due();
+            rig.probe.set_missing(API);
+            rig.pass(due);
+            assert_eq!(rig.marked(), [1]);
+
+            // The next poll finds the server up and the agent gone.
+            rig.host.script_liveness([listing(&[])]);
+            rig.app.next_poll = Some(due);
+            rig.app.tick(due, &mut rig.services);
+
+            let status = rig.app.sessions.get(SessionId(1)).map(|s| s.status);
+            assert_eq!(status, Some(SessionStatus::Exited));
+            assert_eq!(rig.marked(), [1]);
+
+            // And the next pass leaves the mark as it was.
+            rig.pass(due * 2);
+            assert_eq!(rig.marked(), [1]);
+            assert_eq!(rig.app.sessions.get(SessionId(1)).map(|s| s.status), status);
+        }
+
+        #[test]
+        fn restored_directory_clears_the_mark_and_opens_the_form() {
+            let mut rig = Rig::new(&[API]);
+            let due = rig.scheduled_and_due();
+            rig.probe.set_missing(API);
+            rig.pass(due);
+            assert_eq!(rig.marked(), [1]);
+
+            // Back, but without a `.git` entry this time.
+            rig.probe.set_present(API, false);
+            rig.pass(due * 2);
+
+            assert!(rig.app.missing.is_empty());
+            assert_eq!(rig.flags(), [false]);
+            assert_eq!(rig.sink.saved().len(), 1);
+            rig.press('n');
+            assert!(
+                matches!(rig.app.mode, Mode::NewSession(_)),
+                "{:?}",
+                rig.app.mode
+            );
+            assert!(rig.app.notices.is_empty());
+            rig.host_untouched();
+        }
+
+        // ---- refusing new sessions (US2) ----
+
+        fn refusal() -> Vec<String> {
+            vec![project_missing_line("api", API)]
+        }
+
+        #[test]
+        fn new_session_on_missing_project_is_refused() {
+            // The header of a project with sessions, one of its session rows, and the header of a
+            // project with none.
+            for (selected, sessions_of) in [
+                (Selected::Project(ProjectId(1)), true),
+                (Selected::Session(SessionId(1)), true),
+                (Selected::Project(ProjectId(1)), false),
+            ] {
+                let mut rig = Rig::new(&[API]);
+                if sessions_of {
+                    rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Exited)]);
+                }
+                rig.mark(1);
+                rig.app.selected = Some(selected);
+
+                rig.press('n');
+
+                assert_eq!(rig.app.mode, Mode::Browse);
+                assert_eq!(rig.app.notices.len(), 1);
+                assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+                assert_eq!(rig.app.notices[0].lines, refusal());
+                rig.nothing_happened();
+                // The refusal never probes: the mark is the answer.
+                assert_eq!(rig.probe.metadata_calls.get(), 0);
+            }
+        }
+
+        #[test]
+        fn quick_prompt_on_missing_header_is_refused() {
+            let mut rig = Rig::new(&[API]);
+            rig.mark(1);
+            rig.select_header(1);
+            // A fresh probe that says Present does not lift a mark: only a pass does.
+            rig.press('p');
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.notices[0].lines, refusal());
+            assert_eq!(rig.marked(), [1]);
+
+            // Not marked yet, but gone since the last pass: `p` probes again and marks.
+            let mut rig = Rig::new(&[API]);
+            rig.probe.set_missing(API);
+            rig.select_header(1);
+            rig.press('p');
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            assert_eq!(rig.app.notices[0].lines, refusal());
+            assert_eq!(rig.marked(), [1]);
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn quick_prompt_on_header_with_inconclusive_probe_keeps_the_os_text_and_no_mark() {
+            let mut rig = Rig::new(&[API]);
+            rig.probe.set_denied(API);
+            rig.select_header(1);
+
+            rig.press('p');
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            let err = io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Permission denied (os error 13)",
+            );
+            assert_eq!(rig.app.notices[0].lines, no_dir_lines(API, Some(&err)));
+            assert!(rig.app.missing.is_empty());
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn quick_prompt_on_running_row_of_missing_project_opens() {
+            let mut rig = Rig::new(&[API]);
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            rig.mark(1);
+
+            rig.press('p');
+
+            assert!(
+                matches!(rig.app.mode, Mode::QuickPrompt(_)),
+                "{:?}",
+                rig.app.mode
+            );
+            assert!(rig.app.notices.is_empty());
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn attach_on_running_row_of_missing_project_attaches() {
+            let mut rig = Rig::new(&[API]);
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            rig.mark(1);
+
+            rig.app
+                .handle_event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut rig.services);
+
+            assert_eq!(rig.app.effect, Some(Effect::Attach(SessionId(1))));
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn stop_on_running_row_of_missing_project_stops() {
+            let mut rig = Rig::new(&[API]);
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            rig.mark(1);
+            rig.host.script_liveness([listing(&[(1, 101, false)])]);
+
+            rig.press('S');
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+            rig.press('y');
+
+            // The same request an available project gets: the hang-up to the agent's group.
+            assert_eq!(rig.signals.calls(), [(101, GroupSignal::Hangup)]);
+            assert!(rig.app.stopping.contains_key(&SessionId(1)));
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn missing_refusal_comes_before_limit_and_no_tool() {
+            let mut rig = Rig::new(&[API]);
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            rig.services.limit = 1;
+            rig.services.tools = ToolLookup::for_sessions(Some("/nonexistent".into()));
+            rig.mark(1);
+            rig.app.selected = Some(Selected::Project(ProjectId(1)));
+
+            rig.press('n');
+
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].lines, refusal());
+
+            // The same state in an available project is the limit, then the tool.
+            let mut rig = Rig::new(&[API]);
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            rig.services.limit = 1;
+            rig.press('n');
+            assert!(rig.app.notices[0].lines[0].starts_with("Cannot create a session: 1 of 1"));
+        }
+
+        #[test]
+        fn missing_refusal_is_dismissed_by_the_next_key() {
+            let mut rig = Rig::new(&[API]);
+            rig.mark(1);
+
+            rig.press('n');
+            assert_eq!(rig.app.notices.len(), 1);
+
+            rig.press('j');
+            assert!(rig.app.notices.is_empty());
+            assert_eq!(rig.app.mode, Mode::Browse);
+        }
+
+        #[test]
+        fn confirm_in_vanished_directory_is_refused_inline() {
+            let mut rig = Rig::new(&[API]);
+            rig.press('n');
+            assert!(matches!(rig.app.mode, Mode::NewSession(_)));
+            rig.press('x');
+            // The directory goes away while the form is open and no pass has run.
+            rig.probe.set_missing(API);
+            assert!(rig.app.missing.is_empty());
+
+            rig.app
+                .handle_event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut rig.services);
+
+            let Mode::NewSession(form) = &rig.app.mode else {
+                panic!("form closed: {:?}", rig.app.mode);
+            };
+            assert_eq!(form.errors, refusal());
+            assert_eq!(form.name.text, "session-1x");
+            assert_eq!(rig.marked(), [1]);
+            assert!(rig.app.sessions.sessions.is_empty());
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn confirm_with_inconclusive_probe_keeps_os_error() {
+            let mut rig = Rig::new(&[API]);
+            rig.press('n');
+            rig.probe.set_denied(API);
+
+            rig.app
+                .handle_event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut rig.services);
+
+            let Mode::NewSession(form) = &rig.app.mode else {
+                panic!("form closed: {:?}", rig.app.mode);
+            };
+            let err = io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Permission denied (os error 13)",
+            );
+            assert_eq!(form.errors, no_dir_lines(API, Some(&err)));
+            assert!(rig.app.missing.is_empty());
+            rig.nothing_happened();
+        }
+
+        #[test]
+        fn refusal_notice_stays_after_the_mark_clears() {
+            let mut rig = Rig::new(&[API]);
+            let due = rig.scheduled_and_due();
+            rig.probe.set_missing(API);
+            rig.pass(due);
+            assert_eq!(rig.marked(), [1]);
+            rig.press('n');
+            assert_eq!(rig.app.notices[0].lines, refusal());
+
+            // The directory comes back; the next pass clears the mark, not the notice.
+            rig.probe.set_present(API, true);
+            rig.pass(due * 2);
+
+            assert!(rig.app.missing.is_empty());
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].lines, refusal());
+
+            // The next key dismisses it, and `n` opens the form again.
+            rig.press('n');
+            assert!(matches!(rig.app.mode, Mode::NewSession(_)));
+            assert!(rig.app.notices.is_empty());
+        }
+
+        // ---- deleting a session of a missing project (US3) ----
+
+        use crate::workspace::fake::ScriptedWorkspaces;
+        use crate::workspace::{Inspection, ObjectId};
+
+        fn base() -> ObjectId {
+            ObjectId::parse(&"a".repeat(40)).unwrap()
+        }
+
+        fn workspace(name: &str, removed: bool) -> Workspace {
+            Workspace {
+                path: PathBuf::from(format!("/work/api-oxherd/{name}")),
+                branch: format!("oxherd/{name}"),
+                base: base(),
+                removed,
+            }
+        }
+
+        fn clean() -> Inspection {
+            Inspection::Present {
+                changed: 0,
+                unmerged: 0,
+                branch_tip: Some(base()),
+                head: base(),
+            }
+        }
+
+        fn missing_isolated(id: u64) -> Mode {
+            Mode::ConfirmDelete(DeleteDecision::ProjectMissing {
+                id: SessionId(id),
+                path: API.to_string(),
+            })
+        }
+
+        fn missing_plain(id: u64) -> Mode {
+            Mode::ConfirmDelete(DeleteDecision::PlainProjectMissing {
+                id: SessionId(id),
+                path: API.to_string(),
+            })
+        }
+
+        impl Rig {
+            /// One session `fix` (id 1) of project 1 with the given status, selected, isolated
+            /// with its workspace recorded as `removed` or not when `workspace` is set, over a
+            /// recording workspace fake that has no scripted answer (an `inspect` would panic).
+            fn with_session(
+                &mut self,
+                status: SessionStatus,
+                workspace: Option<bool>,
+            ) -> ScriptedWorkspaces {
+                self.app.sessions = sessions(&[(1, 1, "fix", status)]);
+                if let Some(removed) = workspace {
+                    self.app.sessions.sessions[0].isolated = true;
+                    self.app.sessions.sessions[0].workspace = Some(self::workspace("fix", removed));
+                }
+                self.app.selected = Some(Selected::Session(SessionId(1)));
+                let workspaces = ScriptedWorkspaces::new();
+                self.services.workspaces = Box::new(workspaces.clone());
+                workspaces
+            }
+
+            fn recorded(&self) -> bool {
+                self.app.sessions.get(SessionId(1)).is_some()
+            }
+        }
+
+        const DELETED: &str = "Deleted session \"fix\". Its workspace folder /work/api-oxherd/fix and branch oxherd/fix were not cleaned up because the project directory /work/api is missing; remove them yourself if you no longer need them.";
+
+        #[test]
+        fn the_missing_delete_texts_are_the_contract_texts() {
+            let workspace = workspace("fix", false);
+            let question = "Could not check \"fix\" for uncommitted changes or unmerged commits, because the project directory /work/api is missing. Deleting removes the session from the list and leaves its workspace folder /work/api-oxherd/fix and branch oxherd/fix in place.";
+            assert_eq!(
+                missing_delete_lines("fix", &workspace, API, false),
+                [question]
+            );
+            assert_eq!(
+                missing_delete_lines("fix", &workspace, API, true),
+                [format!(
+                    "{question} Its agent is still running and will be ended first."
+                )]
+            );
+            assert_eq!(
+                missing_plain_line(API),
+                "The project directory /work/api is missing; Delete removes no files."
+            );
+            let notice = Notice::deleted_project_missing("fix", &workspace, API);
+            assert_eq!(notice.kind, NoticeKind::Session);
+            assert_eq!(notice.dismiss, Dismiss::OnNextNonQuitKey);
+            assert_eq!(notice.lines, [DELETED]);
+        }
+
+        #[test]
+        fn missing_isolated_delete_needs_k() {
+            for status in [SessionStatus::Exited, SessionStatus::Working] {
+                let mut rig = Rig::new(&[API]);
+                let workspaces = rig.with_session(status, Some(false));
+                rig.mark(1);
+
+                rig.press('X');
+                // No `inspect` call: the question is built from the mark alone.
+                assert_eq!(rig.app.mode, missing_isolated(1));
+                assert_eq!(workspaces.calls(), []);
+                rig.nothing_happened();
+
+                // Every other key cancels, `y` and `d` included.
+                for other in ['y', 'd', 'x'] {
+                    rig.app.mode = missing_isolated(1);
+                    rig.press(other);
+                    assert_eq!(rig.app.mode, Mode::Browse, "{other}");
+                    assert!(rig.recorded());
+                }
+                rig.app.mode = missing_isolated(1);
+                rig.app.handle_event(
+                    &key(KeyCode::Char('k'), KeyModifiers::CONTROL),
+                    &mut rig.services,
+                );
+                assert_eq!(rig.app.mode, Mode::Browse);
+                assert!(rig.recorded());
+                assert_eq!(workspaces.calls(), []);
+                assert_eq!(rig.sink.saved(), []);
+            }
+        }
+
+        #[test]
+        fn missing_isolated_delete_removes_only_the_record_on_k() {
+            let mut rig = Rig::new(&[API]);
+            let workspaces = rig.with_session(SessionStatus::Exited, Some(false));
+            rig.mark(1);
+
+            rig.press('X');
+            rig.press('k');
+
+            assert!(!rig.recorded());
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert!(saved[0].sessions.is_empty());
+            assert_eq!(workspaces.calls(), []);
+            assert_eq!(rig.signals.calls(), []);
+        }
+
+        #[test]
+        fn missing_delete_keeps_workspace_and_says_so() {
+            let mut rig = Rig::new(&[API]);
+            let workspaces = rig.with_session(SessionStatus::Exited, Some(false));
+            rig.mark(1);
+
+            rig.press('X');
+            rig.press('k');
+
+            assert_eq!(rig.notice_lines(), [DELETED]);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::Session);
+            assert_eq!(workspaces.calls(), []);
+            // The notice goes with the next key that is not Quit.
+            rig.press('j');
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn a_running_session_of_a_missing_project_is_ended_first_then_only_the_record_goes() {
+            let mut rig = Rig::new(&[API]);
+            let workspaces = rig.with_session(SessionStatus::Working, Some(false));
+            rig.mark(1);
+            rig.host.script_liveness([listing(&[(1, 101, false)])]);
+
+            rig.press('X');
+            rig.press('k');
+
+            // The hang-up goes out; the record stays until the agent has ended.
+            assert_eq!(rig.signals.calls(), [(101, GroupSignal::Hangup)]);
+            assert!(rig.recorded());
+            assert!(rig.app.stopping.contains_key(&SessionId(1)));
+            assert_eq!(
+                rig.app.pending_delete[&SessionId(1)].choice,
+                DeleteChoice::KeepUnchecked
+            );
+
+            rig.host.script_liveness([listing(&[])]);
+            rig.app.tick(SECOND, &mut rig.services);
+            rig.app.tick(SECOND * 2, &mut rig.services);
+
+            assert!(!rig.recorded());
+            assert_eq!(rig.notice_lines(), [DELETED]);
+            assert_eq!(workspaces.calls(), []);
+        }
+
+        #[test]
+        fn untouched_workspace_of_missing_project_is_kept() {
+            // Marked and gone; not marked yet but gone; unreadable.
+            for (marked, probe_answer) in [(true, "missing"), (false, "missing"), (false, "denied")]
+            {
+                let mut rig = Rig::new(&[API]);
+                let workspaces = rig.with_session(SessionStatus::Working, Some(false));
+                rig.app.unobserved.insert(SessionId(1));
+                rig.app.next_poll = Some(SECOND);
+                if marked {
+                    rig.mark(1);
+                }
+                match probe_answer {
+                    "missing" => rig.probe.set_missing(API),
+                    _ => rig.probe.set_denied(API),
+                }
+                rig.host.script_liveness([listing(&[])]);
+
+                rig.app.tick(SECOND, &mut rig.services);
+
+                let session = rig.app.sessions.get(SessionId(1)).unwrap();
+                assert_eq!(session.status, SessionStatus::Exited);
+                // The workspace record is kept: nothing was inspected or removed.
+                assert!(!session.workspace.as_ref().unwrap().removed);
+                assert_eq!(workspaces.calls(), [], "{marked} {probe_answer}");
+                assert!(rig.app.notices.is_empty());
+                // A fresh Missing marks the project; an unreadable one leaves it alone.
+                assert_eq!(
+                    rig.marked(),
+                    if probe_answer == "missing" {
+                        vec![1]
+                    } else {
+                        Vec::new()
+                    }
+                );
+            }
+        }
+
+        #[test]
+        fn missing_question_answered_after_directory_returns_touches_nothing() {
+            let mut rig = Rig::new(&[API]);
+            let workspaces = rig.with_session(SessionStatus::Exited, Some(false));
+            let due = rig.scheduled_and_due();
+            rig.probe.set_missing(API);
+            rig.pass(due);
+            assert_eq!(rig.marked(), [1]);
+            rig.press('X');
+            assert_eq!(rig.app.mode, missing_isolated(1));
+
+            // The directory is back and a pass cleared the mark, but the question stands.
+            rig.probe.set_present(API, true);
+            rig.pass(due * 2);
+            assert!(rig.app.missing.is_empty());
+            assert_eq!(rig.app.mode, missing_isolated(1));
+            rig.press('k');
+
+            assert!(!rig.recorded());
+            assert_eq!(workspaces.calls(), []);
+            assert_eq!(rig.notice_lines(), [DELETED]);
+        }
+
+        #[test]
+        fn removing_choice_reasks_when_project_goes_missing() {
+            let mut rig = Rig::new(&[API]);
+            let workspaces = rig.with_session(SessionStatus::Exited, Some(false));
+            script_clean_inspection(&workspaces);
+            rig.press('X');
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Clean { id: SessionId(1) })
+            );
+            let asked = workspaces.calls();
+            assert_eq!(asked.len(), 1);
+            assert!(rig.app.missing.is_empty());
+
+            // The directory goes away after the question opened and before the answer.
+            rig.probe.set_missing(API);
+            rig.press('y');
+
+            assert_eq!(rig.app.mode, missing_isolated(1));
+            assert_eq!(rig.marked(), [1]);
+            assert!(rig.recorded());
+            assert_eq!(rig.sink.saved(), []);
+            // Nothing was inspected again or removed.
+            assert_eq!(workspaces.calls(), asked);
+
+            // Answering the new question removes the record and nothing else.
+            rig.press('k');
+            assert!(!rig.recorded());
+            assert_eq!(workspaces.calls(), asked);
+            assert_eq!(rig.notice_lines(), [DELETED]);
+        }
+
+        /// Gives the workspace fake a clean inspection to answer with (clones share state).
+        fn script_clean_inspection(workspaces: &ScriptedWorkspaces) {
+            let _ = workspaces.clone().with_inspect(vec![clean()]);
+        }
+
+        #[test]
+        fn removing_choice_does_not_replace_an_open_form_when_project_goes_missing() {
+            let mut rig = Rig::new(&[API]);
+            let workspaces = rig.with_session(SessionStatus::Exited, Some(false));
+            script_clean_inspection(&workspaces);
+            rig.press('X');
+            rig.probe.set_missing(API);
+            // The agent was live when `y` was pressed; by the time it ended the user had gone on.
+            let intent = DeleteIntent {
+                choice: DeleteChoice::Delete,
+                told_changed: 0,
+                told_unmerged: 0,
+            };
+            rig.app.pending_delete.insert(SessionId(1), intent);
+            rig.app.mode = Mode::Input(Prompt::add_path());
+
+            rig.app
+                .finish_delete(SessionId(1), &Liveness::NoServer, &mut rig.services);
+
+            assert_eq!(rig.app.mode, Mode::Input(Prompt::add_path()));
+            assert!(rig.recorded());
+            assert_eq!(rig.marked(), [1]);
+        }
+
+        #[test]
+        fn last_session_deleted_project_stays_marked_and_removable() {
+            let mut rig = Rig::new(&[API]);
+            let workspaces = rig.with_session(SessionStatus::Exited, Some(false));
+            rig.mark(1);
+            rig.press('X');
+            rig.press('k');
+            assert!(!rig.recorded());
+
+            // The group stays, still marked, and the zero-session rule lets it be removed.
+            assert_eq!(rig.marked(), [1]);
+            assert_eq!(rig.app.projects.projects.len(), 1);
+            rig.press('j');
+            rig.select_header(1);
+            rig.press('X');
+            assert_eq!(rig.app.mode, Mode::ConfirmRemove(ProjectId(1)));
+            rig.press('y');
+            assert!(rig.app.projects.projects.is_empty());
+            assert_eq!(workspaces.calls(), []);
+        }
+
+        #[test]
+        fn plain_delete_in_missing_project_needs_y_and_touches_no_file() {
+            // No workspace at all, and a workspace recorded as removed.
+            for workspace in [None, Some(true)] {
+                let mut rig = Rig::new(&[API]);
+                let workspaces = rig.with_session(SessionStatus::Exited, workspace);
+                rig.mark(1);
+
+                rig.press('X');
+                assert_eq!(rig.app.mode, missing_plain(1));
+
+                for other in ['k', 'd', 'x'] {
+                    rig.app.mode = missing_plain(1);
+                    rig.press(other);
+                    assert_eq!(rig.app.mode, Mode::Browse, "{other}");
+                    assert!(rig.recorded());
+                }
+
+                rig.press('X');
+                rig.press('y');
+
+                assert!(!rig.recorded());
+                assert_eq!(rig.sink.saved().len(), 1);
+                // The existing completion: no extra notice.
+                assert!(rig.app.notices.is_empty());
+                assert_eq!(workspaces.calls(), []);
+                assert_eq!(rig.signals.calls(), []);
+            }
+        }
+
+        #[test]
+        fn an_available_project_keeps_the_existing_delete_questions() {
+            let mut rig = Rig::new(&[API]);
+            rig.with_session(SessionStatus::Exited, None);
+
+            rig.press('X');
+
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) })
+            );
         }
     }
 }

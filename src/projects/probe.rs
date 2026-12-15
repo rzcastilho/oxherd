@@ -83,7 +83,8 @@ impl DirProbe for StdDirProbe {
 #[cfg(test)]
 pub(crate) mod fake {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
 
     /// An `io::Error` that can be built again for every call.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,13 +157,177 @@ pub(crate) mod fake {
             self.git_entry.clone().map_err(|fault| fault.error())
         }
     }
+
+    /// What `PathProbe` answers for one path.
+    #[derive(Debug, Clone)]
+    struct PathAnswer {
+        metadata_is_dir: Result<bool, Fault>,
+        git_entry: Result<bool, Fault>,
+    }
+
+    /// A probe with a separate answer per path, for "one project missing, one present". A test
+    /// can flip a path between passes with `set`. A path nobody configured is absent: not found,
+    /// and not a repository. `canonicalize` and `list` are not part of an availability pass and
+    /// answer `Unsupported`.
+    #[derive(Debug, Default)]
+    pub(crate) struct PathProbe {
+        answers: RefCell<BTreeMap<PathBuf, PathAnswer>>,
+        pub metadata_calls: Cell<usize>,
+        pub git_calls: Cell<usize>,
+        /// The paths `metadata_is_dir` was asked about, in call order.
+        pub metadata_paths: RefCell<Vec<PathBuf>>,
+    }
+
+    impl PathProbe {
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
+        /// Replaces the answers for `path`.
+        pub(crate) fn set(
+            &self,
+            path: impl Into<PathBuf>,
+            metadata_is_dir: Result<bool, Fault>,
+            git_entry: Result<bool, Fault>,
+        ) {
+            self.answers.borrow_mut().insert(
+                path.into(),
+                PathAnswer {
+                    metadata_is_dir,
+                    git_entry,
+                },
+            );
+        }
+
+        /// `path` is a directory, with or without a `.git` entry.
+        pub(crate) fn set_present(&self, path: impl Into<PathBuf>, git: bool) {
+            self.set(path, Ok(true), Ok(git));
+        }
+
+        /// `path` is gone.
+        pub(crate) fn set_missing(&self, path: impl Into<PathBuf>) {
+            let gone = Fault::new(
+                io::ErrorKind::NotFound,
+                "No such file or directory (os error 2)",
+            );
+            self.set(path, Err(gone), Ok(false));
+        }
+
+        /// Every call about `path` fails with `EACCES`.
+        pub(crate) fn set_denied(&self, path: impl Into<PathBuf>) {
+            self.set(path, Err(Fault::denied()), Err(Fault::denied()));
+        }
+
+        fn answer(&self, path: &Path) -> PathAnswer {
+            self.answers
+                .borrow()
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| PathAnswer {
+                    metadata_is_dir: Err(Fault::new(
+                        io::ErrorKind::NotFound,
+                        "No such file or directory (os error 2)",
+                    )),
+                    git_entry: Ok(false),
+                })
+        }
+    }
+
+    /// A test keeps its own handle on a probe it flips between passes.
+    impl<T: DirProbe + ?Sized> DirProbe for std::rc::Rc<T> {
+        fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+            (**self).canonicalize(path)
+        }
+
+        fn metadata_is_dir(&self, path: &Path) -> io::Result<bool> {
+            (**self).metadata_is_dir(path)
+        }
+
+        fn list(&self, path: &Path) -> io::Result<()> {
+            (**self).list(path)
+        }
+
+        fn git_entry(&self, dir: &Path) -> io::Result<bool> {
+            (**self).git_entry(dir)
+        }
+    }
+
+    impl DirProbe for PathProbe {
+        fn canonicalize(&self, _path: &Path) -> io::Result<PathBuf> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn metadata_is_dir(&self, path: &Path) -> io::Result<bool> {
+            self.metadata_calls.set(self.metadata_calls.get() + 1);
+            self.metadata_paths.borrow_mut().push(path.to_path_buf());
+            self.answer(path)
+                .metadata_is_dir
+                .map_err(|fault| fault.error())
+        }
+
+        fn list(&self, _path: &Path) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn git_entry(&self, dir: &Path) -> io::Result<bool> {
+            self.git_calls.set(self.git_calls.get() + 1);
+            self.answer(dir).git_entry.map_err(|fault| fault.error())
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fake::{Fault, ScriptedProbe};
+    use super::fake::{Fault, PathProbe, ScriptedProbe};
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn the_path_probe_answers_per_path_flips_them_and_counts_calls() {
+        let probe = PathProbe::new();
+        probe.set_present("/work/api", true);
+        probe.set_missing("/work/web");
+        probe.set_denied("/work/locked");
+
+        assert!(probe.metadata_is_dir(Path::new("/work/api")).unwrap());
+        assert!(probe.git_entry(Path::new("/work/api")).unwrap());
+        let gone = probe.metadata_is_dir(Path::new("/work/web")).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+        let locked = probe
+            .metadata_is_dir(Path::new("/work/locked"))
+            .unwrap_err();
+        assert_eq!(locked.kind(), io::ErrorKind::PermissionDenied);
+        let locked = probe.git_entry(Path::new("/work/locked")).unwrap_err();
+        assert_eq!(locked.to_string(), "Permission denied (os error 13)");
+        let unset = probe.metadata_is_dir(Path::new("/work/unset")).unwrap_err();
+        assert_eq!(unset.kind(), io::ErrorKind::NotFound);
+        assert!(!probe.git_entry(Path::new("/work/unset")).unwrap());
+
+        probe.set_present("/work/web", false);
+        assert!(probe.metadata_is_dir(Path::new("/work/web")).unwrap());
+        assert!(!probe.git_entry(Path::new("/work/web")).unwrap());
+
+        assert_eq!(probe.metadata_calls.get(), 5);
+        assert_eq!(probe.git_calls.get(), 4);
+        assert_eq!(
+            *probe.metadata_paths.borrow(),
+            [
+                PathBuf::from("/work/api"),
+                PathBuf::from("/work/web"),
+                PathBuf::from("/work/locked"),
+                PathBuf::from("/work/unset"),
+                PathBuf::from("/work/web"),
+            ]
+        );
+        assert_eq!(
+            probe.canonicalize(Path::new("/x")).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            probe.list(Path::new("/x")).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
 
     #[test]
     fn a_git_directory_is_a_repository() {
