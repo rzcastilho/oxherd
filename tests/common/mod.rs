@@ -30,15 +30,35 @@ use ratatui::text::Span;
 use serde::Serialize;
 use tempfile::TempDir;
 
-/// Held while a script is written and while a process is spawned. A child forked in one test
-/// thread inherits the descriptors another thread has open for writing, and running a script
-/// that is still open for writing fails with "Text file busy"; the lock keeps the two apart.
+/// Held while a process is spawned by tests that need their spawns in one order. Scripts are
+/// written by [`write_executable`], which needs no lock.
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 /// Runs `action` with [`SPAWN_LOCK`] held.
 pub fn serialized<T>(action: impl FnOnce() -> T) -> T {
     let _held = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     action()
+}
+
+/// Writes the executable `path` through a child process, which opens, writes and closes it. This
+/// test process never holds the script open for writing, so no child forked by another test
+/// thread can inherit such a descriptor, and running the script never fails with "Text file
+/// busy" (ETXTBSY), whatever spawns at the same time.
+pub fn write_executable(path: &Path, body: impl AsRef<[u8]>, mode: u32) {
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod \"$1\" \"$0\""])
+        .arg(path)
+        .arg(format!("{mode:o}"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let mut stdin = writer.stdin.take().unwrap();
+        stdin.write_all(body.as_ref()).unwrap();
+    }
+    let status = writer.wait().unwrap();
+    assert!(status.success(), "writing {path:?}: {status}");
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -102,10 +122,7 @@ impl TempEnv {
     /// Writes `body` as an executable-or-not script named `name` in `bin/`.
     pub fn write_script(&self, name: &str, body: &str, mode: u32) -> PathBuf {
         let path = self.bin().join(name);
-        serialized(|| {
-            fs::write(&path, body).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-        });
+        write_executable(&path, body, mode);
         path
     }
 
@@ -986,10 +1003,7 @@ impl FakeAgentDir {
 
     fn write_claude(&self, body: &str) -> PathBuf {
         let path = self.claude();
-        serialized(|| {
-            fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        });
+        write_executable(&path, format!("#!/bin/sh\n{body}"), 0o755);
         path
     }
 
@@ -1381,10 +1395,7 @@ pub fn install_git_shim(dir: &Path) -> PathBuf {
         .replace("@LOG@", &sh_quote(&log.to_string_lossy()))
         .replace("@REAL_GIT@", &sh_quote(&real.to_string_lossy()));
     let shim = dir.join("git");
-    serialized(|| {
-        fs::write(&shim, script).unwrap();
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
-    });
+    write_executable(&shim, script, 0o755);
     log
 }
 
@@ -2040,10 +2051,7 @@ impl IsolatedRig {
     /// Replaces the fake `claude` with `body` (a shell script body).
     pub fn write_agent(&self, body: &str) {
         let path = self.agents.claude();
-        serialized(|| {
-            fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        });
+        write_executable(&path, format!("#!/bin/sh\n{body}"), 0o755);
     }
 
     /// Runs the loop's ticks until `done` holds: each pass moves the app on by the real timer.

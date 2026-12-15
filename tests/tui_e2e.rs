@@ -399,7 +399,7 @@ fn projects_added_by_typing_and_by_paste_survive_a_restart() {
 
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -431,8 +431,7 @@ impl AttachRun {
         symlink(real_tmux(), agents.path().join("tmux")).unwrap();
         // A second tool that is installed, so no missing-tool notice takes rows of the screen.
         let antigravity = agents.path().join("antigravity");
-        fs::write(&antigravity, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&antigravity, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(&antigravity, "#!/bin/sh\nexit 0\n", 0o755);
         let rows: Vec<(u64, String, String)> = projects
             .iter()
             .enumerate()
@@ -501,10 +500,7 @@ impl AttachRun {
     /// writer for.
     fn write_agent(&self, body: &str) {
         let path = self.agents.claude();
-        common::serialized(|| {
-            fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        });
+        common::write_executable(&path, format!("#!/bin/sh\n{body}"), 0o755);
     }
 
     fn screen(&self) -> String {
