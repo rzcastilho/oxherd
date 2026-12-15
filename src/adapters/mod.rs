@@ -138,6 +138,8 @@ pub const SESSION_TOOLS: &[&dyn AgentTool] = SUPPORTED_TOOLS;
 /// Whether one tool is installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPresence {
+    /// The tool's stored id ([`AgentTool::id`]), which need not match its command.
+    pub id: &'static str,
     pub display_name: &'static str,
     pub command: &'static str,
     /// The executable that was found; `None` means the tool is missing.
@@ -149,6 +151,7 @@ pub fn detect(tools: &[&dyn AgentTool], path: Option<&OsStr>) -> Vec<ToolPresenc
     tools
         .iter()
         .map(|tool| ToolPresence {
+            id: tool.id(),
             display_name: tool.display_name(),
             command: tool.command(),
             found: find_executable(tool.command(), path),
@@ -190,6 +193,11 @@ impl ToolLookup {
     /// The command names of every tool, for messages that say what was looked for.
     pub fn commands(&self) -> Vec<&'static str> {
         self.tools.iter().map(|tool| tool.command()).collect()
+    }
+
+    /// The stored id of every tool, in the same order as [`ToolLookup::commands`].
+    pub fn ids(&self) -> Vec<&'static str> {
+        self.tools.iter().map(|tool| tool.id()).collect()
     }
 
     /// The display name of every tool, in the same order as [`ToolLookup::commands`].
@@ -376,7 +384,7 @@ mod tests {
     };
     const ANTIGRAVITY: FakeTool = FakeTool {
         display_name: "Antigravity",
-        command: "antigravity",
+        command: "agy",
     };
 
     fn install(dir: &Path, name: &str, mode: u32) {
@@ -396,7 +404,7 @@ mod tests {
     fn both_executable() {
         let tmp = tempfile::tempdir().unwrap();
         install(tmp.path(), "claude", 0o755);
-        install(tmp.path(), "antigravity", 0o755);
+        install(tmp.path(), "agy", 0o755);
         assert_eq!(found_in(tmp.path()), [true, true]);
     }
 
@@ -410,7 +418,7 @@ mod tests {
     #[test]
     fn claude_missing() {
         let tmp = tempfile::tempdir().unwrap();
-        install(tmp.path(), "antigravity", 0o755);
+        install(tmp.path(), "agy", 0o755);
         assert_eq!(found_in(tmp.path()), [false, true]);
     }
 
@@ -424,7 +432,7 @@ mod tests {
     fn a_file_that_is_not_executable_is_not_installed() {
         let tmp = tempfile::tempdir().unwrap();
         install(tmp.path(), "claude", 0o644);
-        install(tmp.path(), "antigravity", 0o755);
+        install(tmp.path(), "agy", 0o755);
         assert_eq!(found_in(tmp.path()), [false, true]);
     }
 
@@ -433,7 +441,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         install(tmp.path(), "real-claude", 0o755);
         symlink(tmp.path().join("real-claude"), tmp.path().join("claude")).unwrap();
-        install(tmp.path(), "antigravity", 0o755);
+        install(tmp.path(), "agy", 0o755);
         assert_eq!(found_in(tmp.path()), [true, true]);
     }
 
@@ -447,13 +455,15 @@ mod tests {
             presence,
             [
                 ToolPresence {
+                    id: "claude",
                     display_name: "Claude Code",
                     command: "claude",
                     found: Some(tmp.path().join("claude")),
                 },
                 ToolPresence {
+                    id: "agy",
                     display_name: "Antigravity",
-                    command: "antigravity",
+                    command: "agy",
                     found: None,
                 },
             ]
@@ -737,7 +747,7 @@ mod tests {
     fn display_names_follow_the_order_of_commands() {
         const BOTH: &[&dyn AgentTool] = &[&CLAUDE, &ANTIGRAVITY];
         let lookup = ToolLookup::new(BOTH, None);
-        assert_eq!(lookup.commands(), ["claude", "antigravity"]);
+        assert_eq!(lookup.commands(), ["claude", "agy"]);
         assert_eq!(lookup.display_names(), ["Claude Code", "Antigravity"]);
         assert_eq!(
             lookup_in(Path::new("/nonexistent")).display_names(),
@@ -751,9 +761,6 @@ mod tests {
             .iter()
             .map(|tool| (tool.display_name(), tool.command()))
             .collect();
-        assert_eq!(
-            names,
-            [("Claude Code", "claude"), ("Antigravity", "antigravity")]
-        );
+        assert_eq!(names, [("Claude Code", "claude"), ("Antigravity", "agy")]);
     }
 }

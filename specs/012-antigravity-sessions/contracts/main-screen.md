@@ -25,7 +25,7 @@ The layout is unchanged: the tool field is the first row of the form.
 and the display names with `" or "`.
 
 ```text
-Cannot create a session: no supported agent tool is installed (looked for: claude, antigravity). Nothing was created. Install Claude Code or Antigravity, then press n again.
+Cannot create a session: no supported agent tool is installed (looked for: claude, agy). Nothing was created. Install Claude Code or Antigravity, then press n again.
 ```
 
 **M-S-START-TOOL** (CHANGED). It names the chosen tool:
@@ -35,10 +35,10 @@ Could not create session "<name>": the executable "<command>" was not found on P
 ```
 
 For Claude Code this gives the unchanged text, with `"claude"` and `Claude Code`. For
-Antigravity: `the executable "antigravity" … Install Antigravity, then press Enter again.`
+Antigravity: `the executable "agy" … Install Antigravity, then press Enter again.`
 
 **Launch "not found" notices**: unchanged (for example
-`Antigravity (antigravity) not found: sessions using Antigravity cannot be created; install it and restart oxherd`).
+`Antigravity (agy) not found: sessions using Antigravity cannot be created; install it and restart oxherd`).
 
 **Held prompt notices**: unchanged texts. They now also appear for Antigravity sessions.
 

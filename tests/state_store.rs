@@ -35,7 +35,7 @@ impl Fixture {
         let env = TempEnv::new();
         env.fake_tmux_ok();
         env.fake_tool("claude");
-        env.fake_tool("antigravity");
+        env.fake_tool("agy");
         let launch_env = LaunchEnv {
             path: Some(env.path_value()),
             home: Some(env.home_value()),

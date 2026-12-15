@@ -240,7 +240,7 @@ impl TempEnv {
             trigger = sh_quote(&self.antigravity_ready_trigger().to_string_lossy()),
             input = sh_quote(&self.antigravity_input_path().to_string_lossy()),
         );
-        self.write_script("antigravity", &body, 0o755)
+        self.write_script("agy", &body, 0o755)
     }
 
     /// Fake `antigravity` that records how it was started to
@@ -259,7 +259,7 @@ impl TempEnv {
              while :; do /bin/sleep 1; done\n",
             record = sh_quote(&self.antigravity_launch_record_path().to_string_lossy()),
         );
-        self.write_script("antigravity", &body, 0o755)
+        self.write_script("agy", &body, 0o755)
     }
 
     /// Symlink `bin/tmux` to the real tmux found on the test process `PATH`.
@@ -649,7 +649,7 @@ pub fn env_with_both_tools() -> TempEnv {
     let env = TempEnv::new();
     env.symlink_real_tmux();
     env.fake_tool("claude");
-    env.fake_tool("antigravity");
+    env.fake_tool("agy");
     env
 }
 
@@ -742,8 +742,8 @@ pub fn launch_in_process(env: &TempEnv, launch_dir: &Path) -> Launched {
     ensure_script(env, "claude", || {
         env.fake_tool("claude");
     });
-    ensure_script(env, "antigravity", || {
-        env.fake_tool("antigravity");
+    ensure_script(env, "agy", || {
+        env.fake_tool("agy");
     });
     let deps = LaunchDeps {
         terminal: Box::new(FixedTerminalProbe::INTERACTIVE),
@@ -1092,21 +1092,24 @@ impl Drop for HostGuard {
     }
 }
 
-/// A session tool the parity tests of 012 run against: the executable name on `PATH` and the
-/// name a session row and the form show for it.
+/// A session tool the parity tests of 012 run against: the id the state file stores, the
+/// executable name on `PATH`, and the name a session row and the form show for it.
 #[derive(Debug, Clone, Copy)]
 pub struct ToolCase {
+    pub id: &'static str,
     pub command: &'static str,
     pub display: &'static str,
 }
 
 pub const CLAUDE_CODE: ToolCase = ToolCase {
+    id: "claude",
     command: "claude",
     display: "Claude Code",
 };
 
 pub const ANTIGRAVITY: ToolCase = ToolCase {
-    command: "antigravity",
+    id: "antigravity",
+    command: "agy",
     display: "Antigravity",
 };
 
@@ -1472,7 +1475,7 @@ pub fn seed_sessions_of(
         .collect();
     let text = state_json_v8(next_project, projects, next_session, &rows, true).replace(
         "\"tool\": \"claude\"",
-        &format!("\"tool\": \"{}\"", tool.command),
+        &format!("\"tool\": \"{}\"", tool.id),
     );
     seed_state(env, &text);
 }

@@ -44,7 +44,7 @@ pub const SESSION_TOOLS: &[&dyn AgentTool] = SUPPORTED_TOOLS;                // 
 | C4 | No `idle` capability means never `Detected(Idle)`. | Over every screen. |
 | C5 | No `readiness` capability means `is_ready` is always `false`. | Over every screen. |
 | C6 | `classify == None` for a screen means `is_selection_dialog == false` for it. | Over every screen. |
-| C7 | `id() == command()` for every entry of `SESSION_TOOLS`. | Direct. |
+| C7 | Every entry of `SESSION_TOOLS` has an `id()` that `ToolId::parse` accepts, and no two entries share an `id()` or a `command()`. The id and the command may differ (Antigravity: id `antigravity`, command `agy`). | Direct. |
 | C8 | Never sends input, never reads files or the environment. | `tests/architecture.rs` (`input_is_sent_only_by_session_host_send`, `detection_reads_only_screens`), unchanged. |
 
 The suite runs `check_contract(tool, screens)` against:

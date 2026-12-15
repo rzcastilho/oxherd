@@ -63,7 +63,7 @@ repositories, and fake executables on a temporary `PATH`. Each test removes its 
 
 ### A. Readiness and held prompt, end to end (US1, US3)
 
-1. Install a fake `antigravity` that:
+1. Install a fake `agy` that:
    - prints a `Loading workspace…` screen;
    - waits until `$TMP/ready` exists;
    - prints a bordered box with `│ > │`;
@@ -86,11 +86,11 @@ existing scripted Idle; Antigravity fake: Working `?`).
 
 ### C. Install combinations and uninstall (US4)
 
-1. For each of {none, claude, antigravity, both} on the temp `PATH`, press `n` and assert the
+1. For each of {none, claude, agy, both} on the temp `PATH`, press `n` and assert the
    offered tools or the M-S-NO-TOOL text.
 2. Saved state of version 8 with two Antigravity records whose handles are not on the host, and
-   no `antigravity` on `PATH`: launch. Expect both rows `Exited`, the launch notice
-   `Antigravity (antigravity) not found…`, and `n` offering only Claude Code.
+   no `agy` on `PATH`: launch. Expect both rows `Exited`, the launch notice
+   `Antigravity (agy) not found…`, and `n` offering only Claude Code.
 3. Start an Antigravity session, then delete the fake executable. Expect the row still live and
    Attach working.
 

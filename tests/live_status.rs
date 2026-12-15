@@ -920,7 +920,7 @@ fn antigravity_waiting_rings_and_w_jumps() {
                 work = env.root().join("work").display(),
                 ask = env.root().join("ask").display(),
             );
-            env.write_script("antigravity", &body, 0o755);
+            env.write_script("agy", &body, 0o755);
         },
         "unused",
     );

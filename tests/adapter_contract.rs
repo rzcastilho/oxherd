@@ -222,11 +222,26 @@ fn antigravity_keeps_the_contract() {
     }
 }
 
-/// C7: every session tool is stored and launched under one name.
+/// C7: every session tool has a stored id the state file accepts, and no two session tools share
+/// an id or a command. The id and the command are separate names: Antigravity is stored as
+/// `antigravity` but launched as `agy`.
 #[test]
-fn session_tools_have_id_equal_to_command() {
+fn session_tools_have_known_ids_and_distinct_commands() {
     assert!(!SESSION_TOOLS.is_empty());
+    let mut ids = std::collections::HashSet::new();
+    let mut commands = std::collections::HashSet::new();
     for tool in SESSION_TOOLS {
-        assert_eq!(tool.id(), tool.command(), "C7, {}", tool.display_name());
+        assert!(
+            oxherd::sessions::ToolId::parse(tool.id()).is_some(),
+            "C7, {}: unknown id {}",
+            tool.display_name(),
+            tool.id()
+        );
+        assert!(ids.insert(tool.id()), "C7, duplicate id {}", tool.id());
+        assert!(
+            commands.insert(tool.command()),
+            "C7, duplicate command {}",
+            tool.command()
+        );
     }
 }

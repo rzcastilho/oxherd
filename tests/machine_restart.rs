@@ -121,7 +121,7 @@ impl Restart {
             // Delete and a new isolated session run git on the launch `PATH`.
             symlink(real_git(), env.bin().join("git")).unwrap();
             env.fake_tool("claude");
-            env.fake_tool("antigravity");
+            env.fake_tool("agy");
         }
         let mut launch = launch_env(env, &env.home());
         launch.agent_env = vec![

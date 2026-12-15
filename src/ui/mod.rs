@@ -517,7 +517,7 @@ fn missing_tool_lines(name: &str, chosen: Option<ToolId>, tools: &ToolLookup) ->
     let commands = tools.commands();
     let names = tools.display_names();
     let at = chosen
-        .and_then(|id| commands.iter().position(|command| *command == id.as_str()))
+        .and_then(|id| tools.ids().iter().position(|stored| *stored == id.as_str()))
         .unwrap_or(0);
     start_tool_lines(name, commands[at], names[at])
 }
@@ -2823,7 +2823,7 @@ impl App {
             .tools
             .installed()
             .into_iter()
-            .find(|presence| ToolId::parse(presence.command) == Some(tool.id))
+            .find(|presence| ToolId::parse(presence.id) == Some(tool.id))
             .and_then(|presence| presence.found)
             .ok_or_else(|| missing_tool_lines(name, Some(tool.id), &services.tools))?;
         match dir_state(services.dirs.as_ref(), Path::new(&project.path)) {
@@ -3796,9 +3796,8 @@ fn tool_choices(services: &Services) -> Vec<ToolChoice> {
         .tools
         .installed()
         .into_iter()
-        // A session tool's command is also its stored id.
         .filter_map(|presence| {
-            ToolId::parse(presence.command).map(|id| ToolChoice {
+            ToolId::parse(presence.id).map(|id| ToolChoice {
                 id,
                 display_name: presence.display_name,
             })
@@ -4045,6 +4044,11 @@ mod tests {
         installed: bool,
     ) -> ToolPresence {
         ToolPresence {
+            id: if command == "agy" {
+                "antigravity"
+            } else {
+                command
+            },
             display_name,
             command,
             found: installed.then(|| std::path::PathBuf::from("/usr/bin").join(command)),
@@ -4055,7 +4059,7 @@ mod tests {
     fn both_tools(claude: bool, antigravity: bool) -> Vec<ToolPresence> {
         vec![
             presence("Claude Code", "claude", claude),
-            presence("Antigravity", "antigravity", antigravity),
+            presence("Antigravity", "agy", antigravity),
         ]
     }
 
@@ -4081,7 +4085,7 @@ mod tests {
         let notice = Notice::missing_tools(&both_tools(true, false)).unwrap();
         assert_eq!(
             only_line(notice),
-            "Antigravity (antigravity) not found: sessions using Antigravity cannot be created; install it and restart oxherd"
+            "Antigravity (agy) not found: sessions using Antigravity cannot be created; install it and restart oxherd"
         );
     }
 
@@ -4099,7 +4103,7 @@ mod tests {
         let notice = Notice::missing_tools(&both_tools(false, false)).unwrap();
         assert_eq!(
             only_line(notice),
-            "No supported agent tool found (Claude Code: claude, Antigravity: antigravity): no sessions can be created; install Claude Code or Antigravity and restart oxherd"
+            "No supported agent tool found (Claude Code: claude, Antigravity: agy): no sessions can be created; install Claude Code or Antigravity and restart oxherd"
         );
     }
 
@@ -4300,7 +4304,7 @@ mod tests {
     fn missing_tools_notice() -> Notice {
         Notice {
             kind: NoticeKind::MissingTools,
-            lines: vec!["Antigravity (antigravity) not found".to_string()],
+            lines: vec!["Antigravity (agy) not found".to_string()],
             dismiss: Dismiss::Never,
         }
     }
@@ -6518,7 +6522,7 @@ mod tests {
             (id, name, SessionStatus::Working)
         }
 
-        const NO_TOOL_TEXT: &str = "Cannot create a session: no supported agent tool is installed (looked for: claude, antigravity). Nothing was created. Install Claude Code or Antigravity, then press n again.";
+        const NO_TOOL_TEXT: &str = "Cannot create a session: no supported agent tool is installed (looked for: claude, agy). Nothing was created. Install Claude Code or Antigravity, then press n again.";
 
         pub(super) fn limit_text(count: usize) -> String {
             format!(
@@ -6644,7 +6648,7 @@ mod tests {
                 fs::remove_file(rig.claude()).unwrap();
             }
             if antigravity {
-                rig.install("antigravity");
+                rig.install("agy");
             }
             rig.press(KeyCode::Char('n'));
             match &rig.app.mode {
@@ -6675,7 +6679,7 @@ mod tests {
         fn antigravity_only_is_selected_at_open() {
             let mut rig = Rig::new();
             fs::remove_file(rig.claude()).unwrap();
-            rig.install("antigravity");
+            rig.install("agy");
             rig.open_form();
             let form = rig.form();
             assert_eq!(form.tool, 0);
@@ -6697,7 +6701,7 @@ mod tests {
             assert_eq!(rig.form().tool, 0);
 
             rig.press(KeyCode::Esc);
-            rig.install("antigravity");
+            rig.install("agy");
             rig.open_form();
             assert_eq!(
                 rig.form().chosen_tool().map(|tool| tool.id),
@@ -6729,7 +6733,7 @@ mod tests {
             assert_eq!(rig.app.mode, Mode::Browse);
             assert_eq!(
                 rig.notice_text(),
-                "Cannot create a session: no supported agent tool is installed (looked for: claude, antigravity). Nothing was created. Install Claude Code or Antigravity, then press n again."
+                "Cannot create a session: no supported agent tool is installed (looked for: claude, agy). Nothing was created. Install Claude Code or Antigravity, then press n again."
             );
         }
 
@@ -6737,14 +6741,14 @@ mod tests {
         fn antigravity_removed_before_confirm_names_it() {
             let mut rig = Rig::new();
             fs::remove_file(rig.claude()).unwrap();
-            rig.install("antigravity");
+            rig.install("agy");
             rig.open_form();
-            fs::remove_file(rig.bin.path().join("antigravity")).unwrap();
+            fs::remove_file(rig.bin.path().join("agy")).unwrap();
             rig.press(KeyCode::Enter);
             assert_eq!(
                 rig.form().errors,
                 [
-                    "Could not create session \"session-1\": the executable \"antigravity\" was not found on PATH. Nothing was created and no agent is left running. Install Antigravity, then press Enter again."
+                    "Could not create session \"session-1\": the executable \"agy\" was not found on PATH. Nothing was created and no agent is left running. Install Antigravity, then press Enter again."
                 ]
             );
             assert!(rig.host.calls().is_empty());
@@ -19580,7 +19584,7 @@ mod tests {
         /// A form rig with both tools installed and `rows` seeded.
         fn form_rig(rows: &[UnderTestRow]) -> FormRig {
             let mut rig = FormRig::new();
-            rig.install("antigravity");
+            rig.install("agy");
             rig.app.sessions =
                 rows.iter()
                     .fold(SessionList::default(), |list, &(tool, id, name, status)| {

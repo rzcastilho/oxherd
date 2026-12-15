@@ -520,7 +520,7 @@ mod tests {
     }
 
     fn both_tools() -> Machine {
-        Machine::new(&["claude", "antigravity"])
+        Machine::new(&["claude", "agy"])
     }
 
     #[test]
@@ -842,7 +842,7 @@ mod tests {
             found,
             [
                 ("claude", Some(bin.join("claude"))),
-                ("antigravity", Some(bin.join("antigravity")))
+                ("agy", Some(bin.join("agy")))
             ]
         );
     }
@@ -854,7 +854,7 @@ mod tests {
         let notices = &launched.app.notices;
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].kind, NoticeKind::MissingTools);
-        assert!(notices[0].lines[0].starts_with("Antigravity (antigravity) not found"));
+        assert!(notices[0].lines[0].starts_with("Antigravity (agy) not found"));
     }
 
     #[test]
@@ -1295,8 +1295,8 @@ mod tests {
             row(""),
             row(""),
             row(""),
-            row("Antigravity (antigravity) not found: sessions using"),
-            row("Antigravity cannot be created; install it and restart oxherd"),
+            row("Antigravity (agy) not found: sessions using Antigravity"),
+            row("cannot be created; install it and restart oxherd"),
             row("a Add project  q Quit"),
         ]);
         // A relaunch after the guard is released sees the replacement state: no notice.

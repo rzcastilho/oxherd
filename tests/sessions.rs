@@ -363,7 +363,7 @@ fn confirm_starts_the_agent_in_the_project_dir_and_selects_the_row(tool: ToolCas
     let session = &state["sessions"][0];
     assert_eq!(session["handle"], "oxherd-1");
     assert_eq!(session["name"], "session-1");
-    assert_eq!(session["tool"], tool.command);
+    assert_eq!(session["tool"], tool.id);
     assert_eq!(session["status"], "starting");
     assert_eq!(session["isolated"], false);
     assert_eq!(rig.host_sessions(), ["oxherd-1"]);

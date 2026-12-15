@@ -1050,14 +1050,19 @@ mod tests {
 
     /// Claude Code then Antigravity; `true` means the tool was found.
     fn app_with_tools(claude: bool, antigravity: bool) -> App {
-        let presence = |display_name, command, installed: bool| ToolPresence {
+        let presence = |display_name, command: &'static str, installed: bool| ToolPresence {
+            id: if command == "agy" {
+                "antigravity"
+            } else {
+                command
+            },
             display_name,
             command,
             found: installed.then(|| std::path::PathBuf::from("/usr/bin").join(command)),
         };
         let tools = [
             presence("Claude Code", "claude", claude),
-            presence("Antigravity", "antigravity", antigravity),
+            presence("Antigravity", "agy", antigravity),
         ];
         App::new(Notice::missing_tools(&tools).into_iter().collect())
     }
@@ -1074,8 +1079,8 @@ mod tests {
                 "                   Add a project to begin",
                 "",
                 "",
-                "Antigravity (antigravity) not found: sessions using",
-                "Antigravity cannot be created; install it and restart oxherd",
+                "Antigravity (agy) not found: sessions using Antigravity",
+                "cannot be created; install it and restart oxherd",
                 "a Add project  q Quit",
             ],
         ));
@@ -1112,8 +1117,8 @@ mod tests {
                 "",
                 "",
                 "No supported agent tool found (Claude Code: claude,",
-                "Antigravity: antigravity): no sessions can be created;",
-                "install Claude Code or Antigravity and restart oxherd",
+                "Antigravity: agy): no sessions can be created; install",
+                "Claude Code or Antigravity and restart oxherd",
                 "a Add project  q Quit",
             ],
         ));
@@ -1161,8 +1166,8 @@ mod tests {
                 "agents with no record are listed under Unassigned; add your",
                 "projects again with a.",
                 "expected value at line 1 column 1",
-                "Antigravity (antigravity) not found: sessions using",
-                "Antigravity cannot be created; install it and restart oxherd",
+                "Antigravity (agy) not found: sessions using Antigravity",
+                "cannot be created; install it and restart oxherd",
                 "a Add project  q Quit",
             ],
         ));

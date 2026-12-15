@@ -60,8 +60,8 @@ const SCREEN_60X8_ANTIGRAVITY_MISSING: [&str; 8] = [
     "                   Add a project to begin",
     "",
     "",
-    "Antigravity (antigravity) not found: sessions using",
-    "Antigravity cannot be created; install it and restart oxherd",
+    "Antigravity (agy) not found: sessions using Antigravity",
+    "cannot be created; install it and restart oxherd",
     "a Add project  q Quit",
 ];
 
@@ -435,7 +435,7 @@ impl AttachRun {
         let agents = FakeAgentDir::new();
         symlink(real_tmux(), agents.path().join("tmux")).unwrap();
         // A second tool that is installed, so no missing-tool notice takes rows of the screen.
-        let antigravity = agents.path().join("antigravity");
+        let antigravity = agents.path().join("agy");
         common::write_executable(&antigravity, "#!/bin/sh\nexit 0\n", 0o755);
         let rows: Vec<(u64, String, String)> = projects
             .iter()

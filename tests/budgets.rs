@@ -953,7 +953,7 @@ fn final_output_view_opens_within_500_ms() {
         .map(|n| format!("printf 'line %s\\n' {n}\n"))
         .collect();
     env.write_script("claude", &format!("#!/bin/sh\n{script}exit 1\n"), 0o755);
-    env.fake_tool("antigravity");
+    env.fake_tool("agy");
     let project = canonical(&{
         let dir = env.home().join("api");
         fs::create_dir_all(&dir).unwrap();
@@ -1085,7 +1085,7 @@ fn antigravity_status_change_within_2_s() {
                 ready = env.antigravity_ready_trigger().display(),
                 end = env.root().join("end").display(),
             );
-            env.write_script("antigravity", &body, 0o755);
+            env.write_script("agy", &body, 0o755);
         },
         "unused",
     );
@@ -1129,7 +1129,7 @@ fn antigravity_waiting_within_2_s() {
                  while :; do /bin/sleep 1; done\n",
                 ask = env.root().join("ask").display(),
             );
-            env.write_script("antigravity", &body, 0o755);
+            env.write_script("agy", &body, 0o755);
         },
         "unused",
     );

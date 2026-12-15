@@ -55,7 +55,7 @@ impl AgentTool for Antigravity {
     }
 
     fn command(&self) -> &'static str {
-        "antigravity"
+        "agy"
     }
 
     /// Full: an answer for every screen (research R-02). Reduced: no detection (research L-15).

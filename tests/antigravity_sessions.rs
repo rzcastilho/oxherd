@@ -83,7 +83,7 @@ fn no_secret_or_output_in_state() {
                  printf '%s\\n' '╭──────────╮' '│ >        │' '╰──────────╯'\n\
                  while :; do /bin/sleep 1; done\n"
             );
-            env.write_script("antigravity", &body, 0o755);
+            env.write_script("agy", &body, 0o755);
         },
         &secret,
     );
@@ -189,7 +189,7 @@ fn relaunch_shows_waiting_without_bell() {
                 work = env.root().join("work").display(),
                 ask = env.root().join("ask").display(),
             );
-            env.write_script("antigravity", &body, 0o755);
+            env.write_script("agy", &body, 0o755);
         },
         &random_marker(),
     );
@@ -246,7 +246,7 @@ fn uninstalled_antigravity_ended_records_show_exited() {
         .find(|notice| notice.kind == NoticeKind::MissingTools)
         .expect("the missing-tool notice");
     assert!(
-        notice.lines[0].starts_with("Antigravity (antigravity) not found: sessions using"),
+        notice.lines[0].starts_with("Antigravity (agy) not found: sessions using"),
         "{:?}",
         notice.lines
     );
@@ -274,7 +274,7 @@ fn running_agent_stays_live_after_executable_removed() {
     rig.create_default();
     rig.tick_until_row("the row to be Idle", "◇ Idle");
 
-    fs::remove_file(rig.env.bin().join("antigravity")).unwrap();
+    fs::remove_file(rig.env.bin().join("agy")).unwrap();
     for _ in 0..20 {
         rig.tick();
         thread::sleep(Duration::from_millis(50));
@@ -294,7 +294,7 @@ fn antigravity_failing_at_launch_is_exited_with_output() {
     const LINE: &str = "Error: cannot start (sentinel-AG)";
     let mut rig = AntigravityRig::new(
         |env| {
-            env.fake_tool_printing_and_exiting("antigravity", LINE, 1);
+            env.fake_tool_printing_and_exiting("agy", LINE, 1);
         },
         &random_marker(),
     );
