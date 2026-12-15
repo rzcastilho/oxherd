@@ -14,7 +14,7 @@ use oxherd::status::screen::ScreenText;
 const SAMPLE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/samples/claude_code");
 
 /// The files of contracts/tool-adapter.md "Required set", with the `expect` of each.
-const REQUIRED: [(&str, &str); 18] = [
+const REQUIRED: [(&str, &str); 19] = [
     ("starting-blank", "undecidable"),
     ("starting-welcome-loading", "undecidable"),
     ("starting-login", "undecidable"),
@@ -29,6 +29,7 @@ const REQUIRED: [(&str, &str); 18] = [
     ("idle-empty", "idle"),
     ("idle-placeholder", "idle"),
     ("idle-transcript-old-dialog", "idle"),
+    ("idle-network-error", "idle"),
     ("unrecognized-updated-layout", "undecidable"),
     ("conflicting-activity-and-dialog", "undecidable"),
     ("blank-redraw", "undecidable"),

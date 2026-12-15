@@ -35,12 +35,24 @@ pub enum Attached {
     Until(SessionId, Duration),
 }
 
+/// The refresh after a sleep: until `until`, the first ringing tick rings and every later one is
+/// silent, so the changes found by the wake check and the ticks after it make one bell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WakeWindow {
+    /// `PollTimer` time at which the window closes, inclusive.
+    pub until: Duration,
+    /// The window's one bell has rung.
+    pub rung: bool,
+}
+
 /// What the bell remembers between ticks. Plain values, dropped on quit (FR-011, FR-015).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BellState {
     /// `PollTimer` time of the last ring, or ring attempt; `None` before the first.
     pub last_rung: Option<Duration>,
     pub attached: Attached,
+    /// The wake window, from the wake check until the first decision after it closes.
+    pub wake: Option<WakeWindow>,
 }
 
 impl BellState {
@@ -54,8 +66,19 @@ impl BellState {
         self.attached = Attached::Until(id, until);
     }
 
+    /// The wake check ran at `now`: a ring before the sleep no longer absorbs a ring, and a new
+    /// window of `window` opens with its bell available, replacing any open one (FR-005, FR-008).
+    pub fn woke(&mut self, now: Duration, window: Duration) {
+        self.last_rung = None;
+        self.wake = Some(WakeWindow {
+            until: now + window,
+            rung: false,
+        });
+    }
+
     /// One decision per observation tick: `true` means ring once now. A change that is quiet never
-    /// touches `last_rung`; a change absorbed by the interval is dropped, never queued.
+    /// touches `last_rung`; a change absorbed by the interval is dropped, never queued. Inside the
+    /// wake window the first ringing tick rings and the rest are silent.
     pub fn decide(
         &mut self,
         candidates: &[Candidate],
@@ -69,11 +92,22 @@ impl BellState {
         if matches!(self.attached, Attached::Until(_, until) if now > until) {
             self.attached = Attached::None;
         }
+        if matches!(self.wake, Some(window) if now > window.until) {
+            self.wake = None;
+        }
         let ringing = candidates
             .iter()
             .any(|c| c.qualifies && c.decided && !c.stopping && !self.is_quiet(c.id));
         if !ringing {
             return false;
+        }
+        if let Some(window) = self.wake.as_mut() {
+            if window.rung {
+                return false;
+            }
+            window.rung = true;
+            self.last_rung = Some(now);
+            return true;
         }
         let open = match self.last_rung {
             None => true,
@@ -165,6 +199,7 @@ mod tests {
         let mut state = BellState {
             last_rung: None,
             attached: Attached::Until(SessionId(9), ms(1_000)),
+            wake: None,
         };
         let before = state.clone();
         assert!(!state.decide(&[ringing(1)], ms(5_000), false, COALESCE));
@@ -336,6 +371,178 @@ mod tests {
         }
         // Each bell is on a tick that has a change.
         assert!(rung.iter().all(|at| ticks.iter().any(|(t, _)| t == at)));
+    }
+
+    const WAKE_WINDOW: Duration = Duration::from_secs(2);
+
+    /// A bell state whose wake check was at `at` ms, with the default window.
+    fn woke(at: u64) -> BellState {
+        let mut state = BellState::default();
+        state.woke(ms(at), WAKE_WINDOW);
+        state
+    }
+
+    #[test]
+    fn wake_window_rings_once_for_changes_on_different_ticks() {
+        // B1: two sessions change on the same tick.
+        let mut state = woke(0);
+        assert_eq!(
+            bells(&mut state, &[(500, vec![ringing(1), ringing(2)])]),
+            [500]
+        );
+        // B2: a second change one second later is inside the window and silent.
+        let mut state = woke(0);
+        assert_eq!(
+            bells(
+                &mut state,
+                &[(500, vec![ringing(1)]), (1_500, vec![ringing(2)])]
+            ),
+            [500]
+        );
+    }
+
+    #[test]
+    fn wake_window_bound_is_inclusive() {
+        // B3: a change exactly `wake_window` after the wake check is still inside the window.
+        let mut state = woke(0);
+        assert_eq!(
+            bells(
+                &mut state,
+                &[(500, vec![ringing(1)]), (2_000, vec![ringing(3)])]
+            ),
+            [500]
+        );
+    }
+
+    #[test]
+    fn after_window_ordinary_rules_apply() {
+        // B4: the change 2.0 s after the wake bell is past the window and past the interval.
+        let mut state = woke(0);
+        assert_eq!(
+            bells(
+                &mut state,
+                &[(500, vec![ringing(1)]), (2_500, vec![ringing(2)])]
+            ),
+            [500, 2_500]
+        );
+        // B5: the wake bell at 2.0 s, a change 0.5 s later: past the window, coalesced.
+        let mut state = woke(0);
+        assert_eq!(
+            bells(
+                &mut state,
+                &[(2_000, vec![ringing(1)]), (2_500, vec![ringing(2)])]
+            ),
+            [2_000]
+        );
+        assert_eq!(state.wake, None, "the window closed on the later tick");
+    }
+
+    #[test]
+    fn second_wake_opens_a_new_window() {
+        let mut state = woke(0);
+        assert_eq!(bells(&mut state, &[(500, vec![ringing(1)])]), [500]);
+        // A second wake while the first window is open: its bell is available again.
+        state.woke(ms(1_000), WAKE_WINDOW);
+        assert_eq!(
+            bells(
+                &mut state,
+                &[(1_500, vec![ringing(2)]), (2_500, vec![ringing(3)])]
+            ),
+            [1_500]
+        );
+        assert_eq!(
+            state.wake,
+            Some(WakeWindow {
+                until: ms(3_000),
+                rung: true
+            })
+        );
+    }
+
+    #[test]
+    fn pre_sleep_ring_does_not_absorb_wake_bell() {
+        // B6: a ring at 10.0 s, a wake check at 10.3 s, one ringing change at 10.8 s.
+        let mut state = BellState::default();
+        assert_eq!(bells(&mut state, &[(10_000, vec![ringing(1)])]), [10_000]);
+        state.woke(ms(10_300), WAKE_WINDOW);
+        assert_eq!(state.last_rung, None);
+        assert_eq!(bells(&mut state, &[(10_800, vec![ringing(2)])]), [10_800]);
+    }
+
+    #[test]
+    fn quiet_change_does_not_use_up_wake_bell() {
+        let attached = |state: &mut BellState| state.attach_started(SessionId(1));
+        let stopping = Candidate {
+            stopping: true,
+            ..ringing(3)
+        };
+        // B7 and B8: the attached session changes first, then another one.
+        let mut state = woke(0);
+        attached(&mut state);
+        assert_eq!(
+            bells(
+                &mut state,
+                &[(500, vec![ringing(1)]), (1_000, vec![ringing(2)])]
+            ),
+            [1_000]
+        );
+        // B8: only the attached session changes.
+        let mut state = woke(0);
+        attached(&mut state);
+        assert!(bells(&mut state, &[(500, vec![ringing(1)])]).is_empty());
+        assert_eq!(
+            state.wake,
+            Some(WakeWindow {
+                until: ms(2_000),
+                rung: false
+            })
+        );
+        // B13: a session being stopped changes, then another one.
+        let mut state = woke(0);
+        assert_eq!(
+            bells(
+                &mut state,
+                &[(500, vec![stopping]), (1_000, vec![ringing(2)])]
+            ),
+            [1_000]
+        );
+    }
+
+    #[test]
+    fn wake_with_bell_off_rings_nothing() {
+        // B10: bell off, nothing rings, and the window is left as it was.
+        let mut state = woke(0);
+        let before = state.clone();
+        assert!(!state.decide(&[ringing(1), ringing(2)], ms(500), false, COALESCE));
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn undecided_baseline_stays_silent_at_wake() {
+        // B12: the baseline was not decided before the sleep.
+        let mut state = woke(0);
+        let undecided = Candidate {
+            decided: false,
+            ..ringing(1)
+        };
+        assert!(bells(&mut state, &[(500, vec![undecided])]).is_empty());
+        assert_eq!(
+            state.wake,
+            Some(WakeWindow {
+                until: ms(2_000),
+                rung: false
+            })
+        );
+    }
+
+    #[test]
+    fn exited_only_and_no_change_ring_nothing_at_wake() {
+        // B11: a change to Exited does not qualify.
+        let mut state = woke(0);
+        assert!(bells(&mut state, &[(500, vec![change(1, Working, Exited)])]).is_empty());
+        // B9: nothing changed.
+        let mut state = woke(0);
+        assert!(bells(&mut state, &[(500, vec![])]).is_empty());
     }
 
     #[test]

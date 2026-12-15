@@ -616,6 +616,15 @@ pub fn load_or_create(
     location: &StateLocation,
     clock: &dyn Clock,
 ) -> Result<LoadedState, LaunchError> {
+    load_or_create_with(location, clock, |from, to| fs::rename(from, to))
+}
+
+/// [`load_or_create`] with the rename of a damaged file made by `rename`, so a test can fail it.
+fn load_or_create_with(
+    location: &StateLocation,
+    clock: &dyn Clock,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<LoadedState, LaunchError> {
     let unusable = |source: io::Error| LaunchError::StateUnusable {
         path: location.state_file.clone(),
         source,
@@ -639,7 +648,7 @@ pub fn load_or_create(
         }),
         LoadOutcome::Damaged { error } => {
             let copy = free_damaged_name(location, clock).map_err(unusable)?;
-            fs::rename(&location.state_file, &copy).map_err(unusable)?;
+            rename(&location.state_file, &copy).map_err(unusable)?;
             write_default(location).map_err(unusable)?;
             Ok(LoadedState {
                 state: SavedState::default(),
@@ -1115,6 +1124,35 @@ mod tests {
             fs::read(location.dir.join(copy_name(""))).unwrap(),
             b"not json"
         );
+    }
+
+    #[test]
+    fn a_failed_rename_leaves_the_file_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let location = location(&tmp);
+        fs::write(&location.state_file, b"not json").unwrap();
+
+        let err = load_or_create_with(&location, &clock(), |_, _| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                &err,
+                LaunchError::StateUnusable { path, source }
+                    if *path == location.state_file
+                        && source.kind() == io::ErrorKind::PermissionDenied
+            ),
+            "{err:?}"
+        );
+        assert_eq!(fs::read(&location.state_file).unwrap(), b"not json");
+        // No damaged copy, no default file, no temp file: only the state file is there.
+        let names: Vec<_> = fs::read_dir(&location.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["state.json"]);
     }
 
     // ---- version 2 ----

@@ -61,6 +61,14 @@ impl Fixture {
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    /// Makes the fake tmux list the sessions with these ids as running, so a recorded
+    /// working session is not found missing at launch.
+    fn live(&self, ids: &[u64]) {
+        let hosts: Vec<String> = ids.iter().map(|id| format!("oxherd-{id}")).collect();
+        let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
+        self._env.fake_tmux_listing(&hosts);
+    }
+
     fn state_file(&self) -> PathBuf {
         self.dir.join("state.json")
     }
@@ -217,7 +225,7 @@ fn a_damaged_state_is_preserved_replaced_and_reported_once() {
         assert_eq!(
             notice.lines[0],
             format!(
-                "Saved state could not be read; defaults were loaded. Damaged copy kept at {}",
+                "Saved state could not be read, so defaults were loaded and no projects are listed. The damaged file was kept unchanged at {}. Running agents with no record are listed under Unassigned; add your projects again with a.",
                 copy.display()
             ),
             "{label}"
@@ -304,6 +312,37 @@ fn an_existing_damaged_copy_is_never_overwritten() {
             assert_eq!(&fs::read(path).unwrap(), original, "{path:?} was changed");
         }
     }
+}
+
+#[test]
+fn a_read_only_state_dir_with_damage_exits_unchanged() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    fs::write(fixture.state_file(), b"not json").unwrap();
+    fs::set_permissions(&fixture.dir, fs::Permissions::from_mode(0o500)).unwrap();
+    // A user who bypasses permission checks (root) cannot produce this failure.
+    let bypassed = fs::File::create(fixture.dir.join("probe")).is_ok();
+    let before = snapshot_dir(&fixture.dir);
+
+    let result = fixture.launch();
+
+    fs::set_permissions(&fixture.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    if bypassed {
+        return;
+    }
+    let err = result.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LaunchError::StateDirUnusable { .. } | LaunchError::StateUnusable { .. }
+        ),
+        "{err:?}"
+    );
+    // The damaged file is as it was, and no copy, default, or temp file appeared.
+    assert_eq!(fs::read(fixture.state_file()).unwrap(), b"not json");
+    assert!(!fixture.damaged_path("").exists());
+    assert!(!fixture.dir.join("state.json.tmp").exists());
+    assert_eq!(snapshot_dir(&fixture.dir), before);
 }
 
 #[test]
@@ -770,6 +809,7 @@ fn a_version_3_body_that_does_not_deserialize_is_damaged_with_the_serde_error() 
 fn a_session_write_leaves_a_private_file_with_the_sessions_in_the_exact_format() {
     let fixture = Fixture::new();
     fixture.create_dir();
+    fixture.live(&[2]);
     let seed = common::state_json_v3(
         2,
         &[(1, "api", "/tmp/x/api", true, false)],
@@ -1682,6 +1722,7 @@ fn v3_to_v6_load_without_pending_prompts_not_rewritten() {
         assert!(!text.contains("pending_prompt"), "{label}");
         let fixture = Fixture::new();
         fixture.create_dir();
+        fixture.live(&[1]);
         fs::write(fixture.state_file(), &text).unwrap();
 
         let mut launched = fixture.launch_ok();
@@ -1718,6 +1759,7 @@ fn v3_to_v6_load_without_pending_prompts_not_rewritten() {
 fn v7_round_trips_pending_prompt() {
     let fixture = Fixture::new();
     fixture.create_dir();
+    fixture.live(&[1, 2]);
     let rows = [
         (
             1,
@@ -1833,6 +1875,7 @@ fn v7_invalid_pending_prompt_is_damaged() {
 fn v7_exited_with_prompt_drops_it() {
     let fixture = Fixture::new();
     fixture.create_dir();
+    fixture.live(&[2]);
     let text = v7_text(&[
         (1, "alpha", "exited", Some("never delivered")),
         (2, "beta", "working", Some("kept")),

@@ -1,10 +1,11 @@
 //! Registered projects: names, paths, directory probing, and the project list.
 
+pub mod availability;
 pub mod name;
 pub mod path;
 pub mod probe;
 
-use std::path::Path;
+use std::collections::BTreeSet;
 
 use self::name::default_name;
 use self::probe::DirProbe;
@@ -109,23 +110,10 @@ impl ProjectList {
 
     /// The list with each inspectable project's `repository` flag recomputed, and whether any
     /// flag changed. A project whose directory is missing or is not a directory, or whose probe
-    /// fails, keeps the stored flag (research P-08, P-18).
+    /// fails, keeps the stored flag (research P-08, P-18). One [`ProjectList::checked`] pass.
     pub fn with_rechecked_flags(&self, probe: &dyn DirProbe) -> (Self, bool) {
-        let mut next = self.clone();
-        let mut changed = false;
-        for project in &mut next.projects {
-            let path = Path::new(&project.path);
-            if !matches!(probe.metadata_is_dir(path), Ok(true)) {
-                continue;
-            }
-            if let Ok(repository) = probe.git_entry(path)
-                && repository != project.repository
-            {
-                project.repository = repository;
-                changed = true;
-            }
-        }
-        (next, changed)
+        let check = self.checked(probe, &BTreeSet::new());
+        (check.projects, check.flags_changed)
     }
 
     fn with_project(&self, id: ProjectId, change: impl FnOnce(&mut Project)) -> Self {

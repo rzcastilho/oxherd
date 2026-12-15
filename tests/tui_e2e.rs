@@ -141,8 +141,9 @@ fn damaged_copies(env: &TempEnv) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-const DAMAGED_SUMMARY: &str =
-    "Saved state could not be read; defaults were loaded. Damaged copy kept at";
+const DAMAGED_SUMMARY: &str = "Saved state could not be read, so defaults were loaded and no projects are listed. The damaged file was kept unchanged at";
+const DAMAGED_NEXT_STEP: &str =
+    "Running agents with no record are listed under Unassigned; add your projects again with a.";
 
 #[test]
 fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_repeat() {
@@ -166,8 +167,12 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
     let copies = damaged_copies(&env);
     assert_eq!(copies.len(), 1, "{copies:?}");
     assert_eq!(std::fs::read(&copies[0]).unwrap(), b"not json");
-    let summary = format!("{DAMAGED_SUMMARY} {}", copies[0].display());
-    assert!(screen.contains(&summary), "{screen:?}");
+    let summary = format!(
+        "{DAMAGED_SUMMARY} {}. {DAMAGED_NEXT_STEP}",
+        copies[0].display()
+    );
+    // The line is longer than the pane is wide, so it wraps at a space.
+    assert!(screen.join(" ").contains(&summary), "{screen:?}");
     assert!(
         screen.iter().any(|line| line.contains(&parse_error)),
         "{screen:?}"
@@ -720,7 +725,7 @@ fn agent_ending_while_attached_returns_with_notice() {
     let run = AttachRun::new(&[("api", "api")]);
     let flag = run.env.root().join("end-now");
     run.write_agent(&format!(
-        "while [ ! -e '{}' ]; do sleep 0.1; done\n",
+        "echo 'last words (sentinel-attached)'\nwhile [ ! -e '{}' ]; do sleep 0.1; done\n",
         flag.display()
     ));
     run.start(120, 12, &[]);
@@ -737,6 +742,17 @@ fn agent_ending_while_attached_returns_with_notice() {
     let screen = run.screen();
     assert!(screen.contains("○ Exited  session-1"), "{screen}");
     assert!(screen.contains("Working 0"), "{screen}");
+    assert!(!exit_file(&run.env).exists());
+
+    // The ended pane is still held: Enter on the row shows its final output, Ctrl+] returns.
+    run.server.send_keys(SESSION, &["Enter"]);
+    run.wait_for_text(
+        "the final output view",
+        "\"session-1\" — final output (read-only)",
+    );
+    let view = run.screen();
+    assert!(view.contains("last words (sentinel-attached)"), "{view}");
+    run.detach_to("Exited 1");
     assert!(!exit_file(&run.env).exists());
 }
 

@@ -56,6 +56,29 @@ mod tests {
     }
 
     #[test]
+    fn future_start_shows_zero_seconds() {
+        let now: u64 = 1_000;
+        let since = now + 60;
+        assert_eq!(format_elapsed(now.saturating_sub(since)), "0s");
+    }
+
+    #[test]
+    fn three_day_gap_shows_3d() {
+        assert_eq!(format_elapsed(3 * 86_400), "3d");
+        assert_eq!(format_elapsed(3 * 86_400 + 3_599), "3d");
+    }
+
+    #[test]
+    fn u32_max_gap_does_not_panic() {
+        assert_eq!(format_elapsed(u64::from(u32::MAX)), "49710d");
+    }
+
+    #[test]
+    fn u64_max_does_not_panic() {
+        assert_eq!(format_elapsed(u64::MAX), "213503982334601d");
+    }
+
+    #[test]
     fn slow_start_needs_more_than_30_seconds_of_starting() {
         assert!(!slow_start(SessionStatus::Starting, 100, 130));
         assert!(slow_start(SessionStatus::Starting, 100, 131));

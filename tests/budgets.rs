@@ -17,12 +17,12 @@ use oxherd::launch::{FixedTerminalProbe, LaunchDeps, Launched, run_launch};
 use oxherd::process::{StdForegroundRunner, StdPollTimer, StdProcessRunner, SystemSignals};
 use oxherd::projects::probe::StdDirProbe;
 use oxherd::session_host::TmuxGateway;
-use oxherd::sessions::SessionId;
 use oxherd::sessions::prompt::PROMPT_LIMIT;
 use oxherd::sessions::stop::SessionTiming;
+use oxherd::sessions::{SessionId, SessionStatus};
 use oxherd::store::{FileSink, StateLocation};
 use oxherd::ui::terminal::RecordingBell;
-use oxherd::ui::{App, Mode, NoticeKind, PathContext, Services, run};
+use oxherd::ui::{App, Mode, NoticeKind, OutputContent, PathContext, Selected, Services, run};
 use oxherd::workspace::GitWorkspaces;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -363,7 +363,27 @@ impl SessionRig {
         Self::build(count, true)
     }
 
+    /// `total` `sleep` panes on the host, of which only the first `recorded` have a saved record:
+    /// the rest are Unassigned.
+    fn mixed(recorded: u64, total: u64) -> Self {
+        Self::build_with(recorded, total, false)
+    }
+
+    /// `count` `sleep` sessions in `api`, plus a second saved project `gone` whose directory is
+    /// never created (feature 010).
+    fn sleeping_with_missing_project(count: u64) -> Self {
+        Self::assemble(count, count, false, true)
+    }
+
     fn build(count: u64, screens: bool) -> Self {
+        Self::build_with(count, count, screens)
+    }
+
+    fn build_with(count: u64, hosted: u64, screens: bool) -> Self {
+        Self::assemble(count, hosted, screens, false)
+    }
+
+    fn assemble(count: u64, hosted: u64, screens: bool, missing_project: bool) -> Self {
         let env = TempEnv::new();
         let agents = FakeAgentDir::new();
         agents.fake_agent_sleep();
@@ -379,13 +399,14 @@ impl SessionRig {
             .zip(&names)
             .map(|(id, name)| (id, 1, name.as_str(), "working"))
             .collect();
-        seed_sessions(
-            &env,
-            &[(1, "api", project.to_str().unwrap(), false, false)],
-            &sessions,
-        );
+        let gone = env.home().join("gone");
+        let mut projects = vec![(1, "api", project.to_str().unwrap(), false, false)];
+        if missing_project {
+            projects.push((2, "gone", gone.to_str().unwrap(), false, false));
+        }
+        seed_sessions(&env, &projects, &sessions);
         let fake_claude = env.bin().join("claude");
-        for id in 1..=count {
+        for id in 1..=hosted {
             let name = format!("oxherd-{id}");
             if screens.is_some() {
                 guard.tmux(&[
@@ -494,6 +515,31 @@ fn ten_sessions_launch_is_interactive_within_one_second() {
         elapsed <= Duration::from_secs(1),
         elapsed,
         "the first draw with ten sessions",
+    );
+}
+
+/// SC-007: with ten sessions on the host, half of them with no record, the launch up to and
+/// including the first draw takes under 1 s and lists the five unmatched ones.
+#[test]
+fn launch_with_ten_mixed_sessions_within_1s() {
+    let rig = SessionRig::mixed(5, TEN);
+
+    let (mut launched, started) = rig.launch();
+    // Tall enough for the eleven list rows below the tools notice's two lines and the summary.
+    let rows = render_lines(&mut launched.app, &launched.services, 110, 18);
+    let elapsed = started.elapsed();
+
+    assert_eq!(launched.app.unassigned.rows().len(), 5);
+    assert!(rows.iter().any(|row| row.contains("session-5")), "{rows:?}");
+    assert!(
+        rows.iter().any(|row| row.starts_with("    Unassigned  5")),
+        "{rows:?}"
+    );
+    assert!(rows.iter().any(|row| row.contains("oxherd-10")), "{rows:?}");
+    assert_budget(
+        elapsed <= Duration::from_secs(1),
+        elapsed,
+        "the first draw with ten mixed sessions",
     );
 }
 
@@ -664,6 +710,94 @@ fn ten_sessions_idle_cpu_under_two_percent() {
     eprintln!("skipped: process CPU time is read from /proc, which exists on Linux only");
 }
 
+// ---- 010: missing project directories (SC-006) ----
+
+/// SC-006: with ten sessions and a second saved project whose directory does not exist, the
+/// launch up to and including the first draw takes under 1 s, and that draw already marks the
+/// project `missing` (FR-002).
+#[test]
+fn ten_sessions_launch_with_a_missing_project_is_interactive_within_one_second() {
+    let rig = SessionRig::sleeping_with_missing_project(TEN);
+
+    let (mut launched, started) = rig.launch();
+    let rows = render_lines(&mut launched.app, &launched.services, 140, 16);
+    let elapsed = started.elapsed();
+
+    assert!(
+        rows.iter().any(|row| row.contains("session-10")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("gone  missing  Starting")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().all(|row| !row.contains("api  missing")),
+        "{rows:?}"
+    );
+    assert_budget(
+        elapsed <= Duration::from_secs(1),
+        elapsed,
+        "the first draw with ten sessions and a missing project",
+    );
+}
+
+/// SC-006: with two saved projects, one of them missing, and no session, the run loop idling for
+/// 6 s (so at least two availability passes run) uses under 2% of one core, and the missing
+/// project still shows its mark at the end.
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_cpu_with_a_missing_project_stays_under_two_percent() {
+    let rig = SessionRig::sleeping_with_missing_project(0);
+    let (mut launched, _) = rig.launch();
+    let mut terminal = Terminal::new(TestBackend::new(140, 8)).unwrap();
+    let window = Duration::from_secs(6);
+    let mut events = IdleFor {
+        until: Instant::now() + window,
+    };
+
+    let cpu_before = thread_cpu_ticks();
+    let started = Instant::now();
+    run(
+        &mut launched.app,
+        &mut launched.services,
+        &mut events,
+        &mut terminal,
+    )
+    .unwrap();
+    let elapsed_ticks = started.elapsed().as_secs_f64() * clock_ticks_per_second();
+    let cpu_used = (thread_cpu_ticks() - cpu_before) as f64;
+
+    assert!(launched.app.should_quit);
+    // At least one pass ran in the window: the schedule moved past its first due time.
+    assert!(
+        launched
+            .app
+            .next_check
+            .is_some_and(|due| due >= Duration::from_secs(4)),
+        "{:?}",
+        launched.app.next_check
+    );
+    let rows = render_lines(&mut launched.app, &launched.services, 140, 8);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("gone  missing  Starting")),
+        "{rows:?}"
+    );
+    assert!(
+        cpu_used < elapsed_ticks * 0.02,
+        "used {cpu_used} ticks of {elapsed_ticks:.0}"
+    );
+}
+
+/// The idle CPU reading needs `/proc`.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn idle_cpu_with_a_missing_project_stays_under_two_percent() {
+    eprintln!("skipped: process CPU time is read from /proc, which exists on Linux only");
+}
+
 // ---- 004: isolated workspaces ----
 
 /// SC-002 of 004: with a repository of 9,000 files, an isolated session is running (its agent has
@@ -800,4 +934,102 @@ fn prompt_keys_within_100ms() {
         );
         assert_key_budget(elapsed, format!("{event:?}"));
     }
+}
+
+// ---- 011: final output of an ended session ----
+
+/// SC-001, SC-004: with a real throwaway tmux host holding the ended pane of an agent that printed
+/// 300 lines, Enter on the Exited row (the `final_output` call, the key handling, and the first
+/// draw) shows the end of the output within 500 ms, and the detach key shows the list again, with
+/// the same row selected, within 500 ms.
+#[test]
+fn final_output_view_opens_within_500_ms() {
+    const BUDGET: Duration = Duration::from_millis(500);
+    let env = TempEnv::new();
+    let guard = HostGuard::new();
+    env.symlink_real_tmux();
+    let script: String = (1..=300)
+        .map(|n| format!("printf 'line %s\\n' {n}\n"))
+        .collect();
+    env.write_script("claude", &format!("#!/bin/sh\n{script}exit 1\n"), 0o755);
+    env.fake_tool("antigravity");
+    let project = canonical(&{
+        let dir = env.home().join("api");
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    });
+    seed_sessions(
+        &env,
+        &[(1, "api", project.to_str().unwrap(), false, false)],
+        &[],
+    );
+    let mut launch = launch_env(&env, &env.home());
+    launch.agent_env = vec![
+        (OsString::from("PATH"), env.path_value()),
+        (OsString::from("HOME"), env.home_value()),
+        (OsString::from("LANG"), OsString::from("C.UTF-8")),
+    ];
+    let deps = LaunchDeps {
+        terminal: Box::new(FixedTerminalProbe::INTERACTIVE),
+        socket_name: guard.socket().to_string(),
+        ..LaunchDeps::default()
+    };
+    let mut launched = serialized(|| run_launch(&launch, &deps)).unwrap();
+    launched.app.handle_event(&key('n'), &mut launched.services);
+    serialized(|| {
+        launched.app.handle_event(
+            &press(KeyCode::Enter, KeyModifiers::NONE),
+            &mut launched.services,
+        );
+    });
+    wait_until_observed(
+        "the session to show Exited",
+        || {
+            launched
+                .app
+                .tick(launched.services.timer.now(), &mut launched.services);
+            launched
+                .app
+                .sessions
+                .get(SessionId(1))
+                .map(|session| session.status)
+        },
+        |status| *status == Some(SessionStatus::Exited),
+    );
+    launched.app.selected = Some(Selected::Session(SessionId(1)));
+
+    // Timed from inside the spawn lock, so a wait for another test thread is not counted.
+    let (rows, opened) = serialized(|| {
+        let started = Instant::now();
+        launched.app.handle_event(
+            &press(KeyCode::Enter, KeyModifiers::NONE),
+            &mut launched.services,
+        );
+        let rows = render_lines(&mut launched.app, &launched.services, 110, 24);
+        (rows, started.elapsed())
+    });
+    assert!(
+        matches!(
+            &launched.app.mode,
+            Mode::FinalOutput(view) if matches!(&view.content, OutputContent::Lines(_))
+        ),
+        "the view is not open: {rows:?}"
+    );
+    assert!(rows.iter().any(|row| row.contains("line 300")), "{rows:?}");
+    assert_budget(opened <= BUDGET, opened, "opening the final output view");
+
+    let started = Instant::now();
+    launched.app.handle_event(
+        &press(KeyCode::Char(']'), KeyModifiers::CONTROL),
+        &mut launched.services,
+    );
+    render_lines(&mut launched.app, &launched.services, 110, 24);
+    let detached = started.elapsed();
+    assert_eq!(launched.app.mode, Mode::Browse);
+    assert_eq!(launched.app.selected, Some(Selected::Session(SessionId(1))));
+    assert_budget(
+        detached <= BUDGET,
+        detached,
+        "leaving the final output view",
+    );
 }
