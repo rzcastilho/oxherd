@@ -216,8 +216,9 @@ impl EventSource for ScriptedEvents {
     }
 }
 
-/// A [`Screen`] that records each call with the number of calls the scripted host had received by
-/// then, so a test can tell what happened between a suspend and the matching resume.
+/// A [`Screen`] that records each call (`suspend`, `resume`, `mouse on`, `mouse off`) with the number
+/// of calls the scripted host had received by then, so a test can tell what happened between a
+/// suspend and the matching resume.
 #[derive(Debug)]
 pub(crate) struct RecordingScreen {
     host: ScriptedHost,
@@ -237,6 +238,14 @@ impl RecordingScreen {
         self.calls.borrow().clone()
     }
 
+    /// [`RecordingScreen::calls`] without the mouse requests, which the run loop makes before every
+    /// draw: the hand-over of the terminal to an attached agent and back.
+    pub(crate) fn calls_without_mouse(&self) -> Vec<String> {
+        let mut calls = self.calls();
+        calls.retain(|call| !call.starts_with("mouse "));
+        calls
+    }
+
     fn record(&self, step: &str) {
         let seen = self.host.calls().len();
         self.calls
@@ -254,6 +263,12 @@ impl Screen for RecordingScreen {
     fn resume(&self) -> io::Result<()> {
         self.record("resume");
         Ok(())
+    }
+
+    /// Records `"mouse on"` or `"mouse off"` on every call, including one that changes nothing, so
+    /// a test can count draws.
+    fn set_mouse_reports(&self, on: bool) {
+        self.record(if on { "mouse on" } else { "mouse off" });
     }
 }
 

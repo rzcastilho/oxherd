@@ -29,7 +29,7 @@ pub use guard::InstanceGuard;
 pub use sink::{FileSink, SaveError, StateSink};
 
 /// The saved-state format this build reads and writes.
-pub const CURRENT_VERSION: u32 = 9;
+pub const CURRENT_VERSION: u32 = 10;
 
 /// The contents of `state.json`. Fields this build does not know are ignored when loading.
 ///
@@ -39,8 +39,8 @@ pub const CURRENT_VERSION: u32 = 9;
 /// (contracts/state-store.md "Load classification"); a version-3 or version-4 file loads with every
 /// `status_since` null; a file of version 1 to 5 loads with the bell on; a file of version 3 to 6
 /// loads with no pending prompt; a file of version 1 to 8 loads with the defaults of the theme,
-/// default tool, default isolation, and session limit (contracts/state-store.md "Load
-/// classification"). `version` holds the number of the file that was read; every write is version
+/// default tool, default isolation, and session limit, and a file of version 1 to 9 loads with the
+/// mouse on (contracts/state-store.md "Load classification"). `version` holds the number of the file that was read; every write is version
 /// [`CURRENT_VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedState {
@@ -49,7 +49,7 @@ pub struct SavedState {
     pub projects: Vec<StoredProject>,
     pub next_session_id: u64,
     pub sessions: Vec<StoredSession>,
-    /// Required in version 6, with all five fields in version 9; a file of version 1 to 5 has none.
+    /// Required in version 6, with all six fields in version 10; a file of version 1 to 5 has none.
     pub settings: StoredSettings,
 }
 
@@ -60,6 +60,7 @@ pub struct SavedState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredSettings {
     pub theme: String,
+    pub mouse_enabled: bool,
     pub bell_enabled: bool,
     /// `null` until a tool is chosen; an absent field is an error.
     #[serde(deserialize_with = "present_or_null")]
@@ -78,6 +79,7 @@ impl From<&Settings> for StoredSettings {
     fn from(settings: &Settings) -> Self {
         Self {
             theme: settings.theme.as_str().to_string(),
+            mouse_enabled: settings.mouse_enabled,
             bell_enabled: settings.bell_enabled,
             default_tool: settings.default_tool.map(|tool| tool.as_str().to_string()),
             default_isolation: settings.default_isolation,
@@ -93,6 +95,7 @@ impl From<&StoredSettings> for Settings {
         let defaults = Self::default();
         Self {
             theme: ThemeChoice::parse(&stored.theme).unwrap_or(defaults.theme),
+            mouse_enabled: stored.mouse_enabled,
             bell_enabled: stored.bell_enabled,
             default_tool: stored.default_tool.as_deref().and_then(ToolId::parse),
             default_isolation: stored.default_isolation,
@@ -612,10 +615,11 @@ pub fn load(state_file: &Path) -> LoadOutcome {
             Err(err) => damaged(err.to_string()),
         },
         // Version 3 predates workspaces, version 4 live status, version 5 settings, version 6
-        // pending prompts, and version 9 the theme, default tool, default isolation, and session
-        // limit: every session loads without the first two (`workspace` and `status_since` null)
-        // and without a pending prompt (null), a file older than 6 loads with the bell on, a file
-        // older than 9 loads with the defaults of the four newer settings, and the file stays as it
+        // pending prompts, version 9 the theme, default tool, default isolation, and session
+        // limit, and version 10 the mouse: every session loads without the first two (`workspace`
+        // and `status_since` null) and without a pending prompt (null), a file older than 6 loads
+        // with the bell on, a file older than 9 loads with the defaults of the four settings
+        // version 9 added, a file older than 10 loads with the mouse on, and the file stays as it
         // is until the first change writes the current version.
         3..=8 => {
             let mut value = value;
@@ -649,6 +653,24 @@ pub fn load(state_file: &Path) -> LoadOutcome {
                 Err(err) => damaged(err.to_string()),
             }
         }
+        // Version 9 holds the five settings of version 9 and no mouse: only the mouse is filled in,
+        // so a missing or mistyped version-9 field is still reported.
+        9 => {
+            let mut value = value;
+            if let Some(settings) = value.get_mut("settings").and_then(|v| v.as_object_mut()) {
+                settings.insert(
+                    "mouse_enabled".to_string(),
+                    serde_json::Value::Bool(StoredSettings::default().mouse_enabled),
+                );
+            }
+            match serde_json::from_value::<SavedState>(value) {
+                Ok(state) => match state.validate() {
+                    Ok(()) => LoadOutcome::Valid(state),
+                    Err(reason) => damaged(reason),
+                },
+                Err(err) => damaged(err.to_string()),
+            }
+        }
         _ => match serde_json::from_value::<SavedState>(value) {
             Ok(state) => match state.validate() {
                 Ok(()) => LoadOutcome::Valid(state),
@@ -659,8 +681,8 @@ pub fn load(state_file: &Path) -> LoadOutcome {
     }
 }
 
-/// Puts the defaults of the four settings that version 9 added into the `settings` object of an
-/// older file, replacing any value of the same name (an older file cannot hold them).
+/// Puts the defaults of the five settings that versions 9 and 10 added into the `settings` object
+/// of a file older than 9, replacing any value of the same name (an older file cannot hold them).
 fn insert_new_setting_defaults(settings: &mut serde_json::Map<String, serde_json::Value>) {
     if let Ok(serde_json::Value::Object(defaults)) = serde_json::to_value(StoredSettings::default())
     {
@@ -964,8 +986,8 @@ mod tests {
     #[test]
     fn a_newer_version_is_newer_whatever_else_the_file_holds() {
         assert_eq!(
-            load_bytes(b"{\"version\":10}"),
-            LoadOutcome::Newer { found: 10 }
+            load_bytes(b"{\"version\":11}"),
+            LoadOutcome::Newer { found: 11 }
         );
         assert_eq!(
             load_bytes(b"{\"version\":99,\"x\":1}"),
@@ -1032,7 +1054,7 @@ mod tests {
     const FIXED_TIMESTAMP: &str = "20261214T090807Z";
 
     /// contracts/state-store.md "Default".
-    const DEFAULT_TEXT: &str = "{\n  \"version\": 9,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10\n  }\n}\n";
+    const DEFAULT_TEXT: &str = "{\n  \"version\": 10,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10\n  }\n}\n";
 
     fn clock() -> FixedClock {
         FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_287))
@@ -1148,21 +1170,21 @@ mod tests {
     fn a_newer_file_fails_launch_and_stays_exactly_as_it_was() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
-        fs::write(&location.state_file, b"{\"version\":10,\"x\":1}").unwrap();
+        fs::write(&location.state_file, b"{\"version\":11,\"x\":1}").unwrap();
 
         let err = load_or_create(&location, &clock()).unwrap_err();
 
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found: 10, supported: 9 }
+                LaunchError::StateFromNewerVersion { path, found: 11, supported: 10 }
                     if *path == location.state_file
             ),
             "{err:?}"
         );
         assert_eq!(
             fs::read(&location.state_file).unwrap(),
-            b"{\"version\":10,\"x\":1}"
+            b"{\"version\":11,\"x\":1}"
         );
         let names: Vec<_> = fs::read_dir(&location.dir).unwrap().collect();
         assert_eq!(names.len(), 1, "{names:?}");
@@ -1465,7 +1487,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&list, &sessions, &Settings::default())),
             SavedState {
-                version: 9,
+                version: 10,
                 ..state
             }
         );
@@ -1494,7 +1516,7 @@ mod tests {
             &SessionList::from(&loaded),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 9);
+        assert_eq!(written.version, 10);
     }
 
     // ---- version 3 ----
@@ -1900,7 +1922,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&ProjectList::from(&state), &list, &Settings::default())),
             SavedState {
-                version: 9,
+                version: 10,
                 ..state
             }
         );
@@ -1965,7 +1987,7 @@ mod tests {
         assert_eq!(
             written,
             SavedState {
-                version: 9,
+                version: 10,
                 ..state_v5(3, state.sessions.clone())
             }
         );
@@ -2171,8 +2193,8 @@ mod tests {
     #[test]
     fn a_version_10_file_is_newer() {
         assert_eq!(
-            load_bytes(b"{\"version\":10,\"x\":1}"),
-            LoadOutcome::Newer { found: 10 }
+            load_bytes(b"{\"version\":11,\"x\":1}"),
+            LoadOutcome::Newer { found: 11 }
         );
     }
 
@@ -2238,7 +2260,7 @@ mod tests {
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
         assert!(
             text.ends_with(
-                "\"settings\":{\"theme\":\"system\",\"bell_enabled\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10}}"
+                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10}}"
             ),
             "{text}"
         );
@@ -2266,7 +2288,7 @@ mod tests {
     #[test]
     fn the_default_state_carries_the_bell_on() {
         let state = SavedState::default();
-        assert_eq!(state.version, 9);
+        assert_eq!(state.version, 10);
         assert!(state.settings.bell_enabled);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
     }
@@ -2280,7 +2302,7 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 9);
+            assert_eq!(state.version, 10);
             assert_eq!(state.settings.bell_enabled, bell_enabled);
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -2398,7 +2420,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&ProjectList::from(&loaded), &list, &Settings::default())),
             SavedState {
-                version: 9,
+                version: 10,
                 ..loaded
             }
         );
@@ -2461,7 +2483,7 @@ mod tests {
             &SessionList::from(&loaded.state),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 9);
+        assert_eq!(written.version, 10);
     }
 
     #[test]
@@ -2497,7 +2519,7 @@ mod tests {
             &sessions,
             &Settings::default(),
         ));
-        assert_eq!(state.version, 9);
+        assert_eq!(state.version, 10);
         assert_eq!(state.sessions[0].pending_prompt.as_deref(), Some("hello"));
         let text = serde_json::to_string(&state.sessions[0]).unwrap();
         let created = text.find("\"created_at\"").unwrap();
@@ -2635,6 +2657,7 @@ mod tests {
     fn non_default_settings() -> StoredSettings {
         StoredSettings {
             theme: "dark".to_string(),
+            mouse_enabled: true,
             bell_enabled: false,
             default_tool: Some("antigravity".to_string()),
             default_isolation: false,
@@ -2688,6 +2711,7 @@ mod tests {
                 default_tool: Some(ToolId::Antigravity),
                 default_isolation: false,
                 session_limit: SessionLimit::parse("7").unwrap(),
+                ..Settings::default()
             }
         );
     }
@@ -2697,7 +2721,7 @@ mod tests {
         let text = serde_json::to_string(&state_v9(StoredSettings::default())).unwrap();
         assert!(
             text.ends_with(
-                "\"settings\":{\"theme\":\"system\",\"bell_enabled\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10}}"
+                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10}}"
             ),
             "{text}"
         );
@@ -2707,7 +2731,7 @@ mod tests {
     fn every_write_carries_all_five_settings() {
         let settings = Settings::from(&non_default_settings());
         let state = SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-        assert_eq!(state.version, 9);
+        assert_eq!(state.version, 10);
         assert_eq!(state.settings, non_default_settings());
         assert_eq!(Settings::from(&state.settings), settings);
     }
@@ -2715,7 +2739,7 @@ mod tests {
     #[test]
     fn the_default_state_carries_the_five_defaults() {
         let state = SavedState::default();
-        assert_eq!(state.version, 9);
+        assert_eq!(state.version, 10);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
         assert_eq!(state.settings.theme, "system");
         assert_eq!(state.settings.default_tool, None);
@@ -2871,6 +2895,7 @@ mod tests {
                 default_tool: Some(ToolId::ClaudeCode),
                 default_isolation: true,
                 session_limit: SessionLimit::parse("25").unwrap(),
+                ..Settings::default()
             }
         );
     }
@@ -3006,6 +3031,237 @@ mod tests {
             settings["session_limit"] = serde_json::json!(limit);
             let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
             assert!(matches!(load_bytes(text.as_bytes()), LoadOutcome::Valid(_)));
+        }
+    }
+
+    // ---- version 10: mouse_enabled ----
+
+    fn state_v10(settings: StoredSettings) -> SavedState {
+        SavedState {
+            version: 10,
+            settings,
+            ..state_v9(StoredSettings::default())
+        }
+    }
+
+    fn v10_settings_json() -> serde_json::Value {
+        serde_json::json!({
+            "theme": "light",
+            "mouse_enabled": false,
+            "bell_enabled": true,
+            "default_tool": "claude",
+            "default_isolation": true,
+            "session_limit": 25
+        })
+    }
+
+    fn v10_value_with(settings: serde_json::Value) -> serde_json::Value {
+        let mut value = serde_json::to_value(state_v10(StoredSettings::default())).unwrap();
+        value["settings"] = settings;
+        value
+    }
+
+    #[test]
+    fn v10_round_trips_mouse_off_byte_stable() {
+        let state = state_v10(StoredSettings {
+            mouse_enabled: false,
+            ..non_default_settings()
+        });
+        let text = serde_json::to_string_pretty(&state).unwrap();
+
+        let LoadOutcome::Valid(loaded) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+
+        assert_eq!(loaded, state);
+        assert_eq!(serde_json::to_string_pretty(&loaded).unwrap(), text);
+        assert!(!Settings::from(&loaded.settings).mouse_enabled);
+    }
+
+    #[test]
+    fn v10_writes_the_six_settings_with_mouse_after_theme() {
+        let text = serde_json::to_string(&state_v10(StoredSettings::default())).unwrap();
+        assert!(
+            text.ends_with(
+                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10}}"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_default_state_is_version_10_with_mouse_on() {
+        let state = SavedState::default();
+        assert_eq!(state.version, 10);
+        assert!(state.settings.mouse_enabled);
+        assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
+    }
+
+    #[test]
+    fn every_write_carries_the_mouse_setting() {
+        for mouse_enabled in [true, false] {
+            let settings = Settings {
+                mouse_enabled,
+                ..Settings::default()
+            };
+            let state =
+                SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
+            assert_eq!(state.version, 10);
+            assert_eq!(state.settings.mouse_enabled, mouse_enabled);
+            assert_eq!(Settings::from(&state.settings), settings);
+        }
+    }
+
+    #[test]
+    fn versions_1_to_8_load_with_mouse_on() {
+        for version in 1..=8u32 {
+            let text = match version {
+                1 => "{\"version\":1}".to_string(),
+                2 => "{\"version\":2,\"next_project_id\":1,\"projects\":[]}".to_string(),
+                _ => {
+                    let mut value = serde_json::to_value(SavedState {
+                        version,
+                        ..state_v8(vec![stored_session(1, 1, "a")])
+                    })
+                    .unwrap();
+                    value["settings"] = serde_json::json!({ "bell_enabled": false });
+                    for session in value["sessions"].as_array_mut().unwrap() {
+                        let session = session.as_object_mut().unwrap();
+                        if version <= 6 {
+                            session.remove("pending_prompt");
+                        }
+                        if version == 3 {
+                            session.remove("workspace");
+                        }
+                        if version <= 4 {
+                            session.remove("status_since");
+                        }
+                    }
+                    serde_json::to_string(&value).unwrap()
+                }
+            };
+
+            let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+                panic!("expected Valid for version {version}");
+            };
+
+            assert_eq!(state.version, version);
+            assert!(state.settings.mouse_enabled, "version {version}");
+            assert!(
+                Settings::from(&state.settings).mouse_enabled,
+                "version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn v9_with_all_five_fields_loads_with_mouse_on_and_keeps_the_five() {
+        let text = serde_json::to_string(&v9_value_with(v9_settings_json())).unwrap();
+
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+
+        assert_eq!(state.version, 9);
+        assert_eq!(
+            Settings::from(&state.settings),
+            Settings {
+                theme: ThemeChoice::Light,
+                mouse_enabled: true,
+                bell_enabled: true,
+                default_tool: Some(ToolId::ClaudeCode),
+                default_isolation: true,
+                session_limit: SessionLimit::parse("25").unwrap(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_mouse_enabled_inside_a_v9_file_is_replaced_by_the_default() {
+        let mut settings = v9_settings_json();
+        settings["mouse_enabled"] = serde_json::json!(false);
+        let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+
+        assert!(state.settings.mouse_enabled);
+    }
+
+    #[test]
+    fn a_v9_file_is_not_rewritten_at_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let location = location(&tmp);
+        fs::create_dir_all(&location.dir).unwrap();
+        let text = serde_json::to_string_pretty(&v9_value_with(v9_settings_json())).unwrap();
+        fs::write(&location.state_file, &text).unwrap();
+
+        let loaded = load_or_create(&location, &clock()).unwrap();
+
+        assert_eq!(loaded.damaged, None);
+        assert_eq!(loaded.state.version, 9);
+        assert!(loaded.state.settings.mouse_enabled);
+        assert_eq!(fs::read_to_string(&location.state_file).unwrap(), text);
+    }
+
+    #[test]
+    fn a_v9_file_lacking_a_field_stays_damaged_with_the_same_message() {
+        let mut settings = v9_settings_json();
+        settings.as_object_mut().unwrap().remove("session_limit");
+        let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+        assert_eq!(
+            damaged_error(text.as_bytes()),
+            "missing field `session_limit`"
+        );
+    }
+
+    #[test]
+    fn v10_with_all_six_fields_valid_loads() {
+        let text = serde_json::to_string(&v10_value_with(v10_settings_json())).unwrap();
+
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+
+        assert_eq!(state.version, 10);
+        assert!(!Settings::from(&state.settings).mouse_enabled);
+    }
+
+    #[test]
+    fn v10_without_mouse_enabled_is_damaged() {
+        let mut settings = v10_settings_json();
+        settings.as_object_mut().unwrap().remove("mouse_enabled");
+        let text = serde_json::to_string(&v10_value_with(settings)).unwrap();
+        assert_eq!(
+            damaged_error(text.as_bytes()),
+            "missing field `mouse_enabled`"
+        );
+    }
+
+    #[test]
+    fn v10_mouse_enabled_that_is_not_a_boolean_is_damaged() {
+        for (replacement, reason) in [
+            (
+                serde_json::json!("no"),
+                "invalid type: string \"no\", expected a boolean",
+            ),
+            (
+                serde_json::json!(0),
+                "invalid type: integer `0`, expected a boolean",
+            ),
+            (
+                serde_json::json!(null),
+                "invalid type: null, expected a boolean",
+            ),
+        ] {
+            let mut settings = v10_settings_json();
+            settings["mouse_enabled"] = replacement;
+            let text = serde_json::to_string(&v10_value_with(settings)).unwrap();
+            assert!(
+                damaged_error(text.as_bytes()).starts_with(reason),
+                "{reason}"
+            );
         }
     }
 }

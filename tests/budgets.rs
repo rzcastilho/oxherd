@@ -15,19 +15,25 @@ use oxherd::adapters::ToolLookup;
 use oxherd::clock::SystemClock;
 use oxherd::launch::{FixedTerminalProbe, LaunchDeps, Launched, run_launch};
 use oxherd::process::{StdForegroundRunner, StdPollTimer, StdProcessRunner, SystemSignals};
+use oxherd::projects::ProjectId;
 use oxherd::projects::probe::StdDirProbe;
 use oxherd::session_host::TmuxGateway;
 use oxherd::sessions::prompt::PROMPT_LIMIT;
 use oxherd::sessions::stop::SessionTiming;
 use oxherd::sessions::{SessionId, SessionStatus};
 use oxherd::store::{FileSink, StateLocation};
+use oxherd::ui::mouse::DrawnLine;
 use oxherd::ui::terminal::RecordingBell;
 use oxherd::ui::theme::ColorFgBg;
-use oxherd::ui::{App, Mode, NoticeKind, OutputContent, PathContext, Selected, Services, run};
+use oxherd::ui::{
+    App, Effect, ListRow, Mode, NoticeKind, OutputContent, PathContext, Selected, Services, run,
+};
 use oxherd::workspace::GitWorkspaces;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use common::{
     AntigravityRig, FakeAgentDir, HostGuard, IsolatedRig, SCREEN_40X7, SESSION, TempEnv,
@@ -585,6 +591,102 @@ fn ten_sessions_key_feedback_within_100ms() {
     }
 
     assert_key_budget(slowest, "the slowest event");
+}
+
+/// SC-001, SC-008: with ten sessions whose screens keep changing, a click on a row, a click on a
+/// header, and the second press of a double-click on a session each show their result in under
+/// 100 ms, handled and drawn: the selection, the fold, and `Effect::Attach` for that session. Each
+/// step asserts its result as well as its time. Observation ticks run between the events, as the
+/// run loop does, so every draw follows fresh statuses.
+#[test]
+fn mouse_click_within_100_milliseconds_with_10_sessions() {
+    let rig = SessionRig::with_screens(TEN);
+    let (mut launched, _) = rig.launch();
+    set_screen(rig.screens(), "idle-empty");
+    tick_until_rows("ten Idle sessions", &mut launched, 24, |rows| {
+        rows[0].contains("Idle 10")
+    });
+    let samples = ["working-thinking", "waiting-permission-bash", "idle-empty"];
+
+    // One step: new screens, a tick, then the timed event and draw. Returns the elapsed time.
+    let step = |launched: &mut Launched, round: usize, event: Option<Event>| {
+        for id in 1..=TEN {
+            set_screen_of(
+                rig.screens(),
+                id,
+                samples[(round + id as usize) % samples.len()],
+            );
+        }
+        launched
+            .app
+            .tick(launched.services.timer.now(), &mut launched.services);
+        // The press lands where the last frame drew the row.
+        render_lines(&mut launched.app, &launched.services, 110, 24);
+        let started = Instant::now();
+        if let Some(event) = event {
+            launched.app.handle_event(&event, &mut launched.services);
+            render_lines(&mut launched.app, &launched.services, 110, 24);
+        }
+        started.elapsed()
+    };
+    let row_of = |launched: &Launched, wanted: ListRow| -> u16 {
+        let drawn = &launched.app.drawn;
+        let index = drawn
+            .lines
+            .iter()
+            .position(|line| *line == DrawnLine::Row(wanted.clone()))
+            .unwrap_or_else(|| panic!("{wanted:?} is not drawn: {drawn:?}"));
+        drawn.top + u16::try_from(index).unwrap()
+    };
+    let press_at = |row: u16| {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let mut slowest = Duration::ZERO;
+
+    // A click on a row selects it.
+    step(&mut launched, 0, None);
+    let row = row_of(&launched, ListRow::Session(SessionId(6)));
+    slowest = slowest.max(step(&mut launched, 1, Some(press_at(row))));
+    assert_eq!(launched.app.selected, Some(Selected::Session(SessionId(6))));
+    assert_eq!(launched.app.effect, None);
+
+    // A click on the header selects it and folds the project, with its fsynced write.
+    thread::sleep(Duration::from_millis(120));
+    step(&mut launched, 2, None);
+    let row = row_of(&launched, ListRow::Project(ProjectId(1)));
+    slowest = slowest.max(step(&mut launched, 3, Some(press_at(row))));
+    assert_eq!(launched.app.selected, Some(Selected::Project(ProjectId(1))));
+    assert!(launched.app.projects.projects[0].folded);
+
+    // Past the double-click window, the next header click unfolds.
+    thread::sleep(Duration::from_millis(600));
+    step(&mut launched, 4, None);
+    let row = row_of(&launched, ListRow::Project(ProjectId(1)));
+    step(&mut launched, 5, Some(press_at(row)));
+    assert!(!launched.app.projects.projects[0].folded);
+
+    // Two presses on one session row, the second inside the window: the second asks to attach.
+    thread::sleep(Duration::from_millis(600));
+    step(&mut launched, 6, None);
+    let row = row_of(&launched, ListRow::Session(SessionId(3)));
+    launched
+        .app
+        .handle_event(&press_at(row), &mut launched.services);
+    assert_eq!(launched.app.effect, None);
+    let started = Instant::now();
+    launched
+        .app
+        .handle_event(&press_at(row), &mut launched.services);
+    render_lines(&mut launched.app, &launched.services, 110, 24);
+    slowest = slowest.max(started.elapsed());
+    assert_eq!(launched.app.effect, Some(Effect::Attach(SessionId(3))));
+
+    assert_key_budget(slowest, "the slowest mouse click");
 }
 
 /// SC-001, SC-009: with ten sessions whose screens keep changing, opening Settings, moving through
