@@ -181,6 +181,22 @@ fn target_os_cfg_is_only_in_platform_rs() {
     assert_only_in("cfg(target_os", "platform.rs");
 }
 
+/// A Detach key becomes a tmux key name in one place (016 key-identity §4, session-host-detach
+/// §2): `tmux_key_name` and its `C-`, `M-`, and `S-` prefixes are written only in
+/// `session_host/config.rs`, so `ui/keys.rs` and `ui/bindings_screen.rs` stay free of tmux.
+#[test]
+fn tmux_key_names_are_written_only_in_session_host_config() {
+    for needle in ["tmux_key_name", "\"C-\"", "\"M-\"", "\"S-\""] {
+        assert_only_in(needle, "session_host/config.rs");
+    }
+    // The file itself must write them, so the guard cannot pass on an empty match.
+    assert_eq!(
+        files_containing("tmux_key_name"),
+        ["session_host/config.rs"],
+        "`tmux_key_name` must be defined in src/session_host/config.rs"
+    );
+}
+
 #[test]
 fn no_unsafe_in_src() {
     let found: Vec<String> = sources()

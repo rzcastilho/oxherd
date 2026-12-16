@@ -18,6 +18,7 @@ use oxherd::session_host::{
     AgentState, CreateRequest, Handle, Liveness, SessionGateway, TmuxGateway,
 };
 use oxherd::sessions::{SessionId, SessionStatus};
+use oxherd::ui::keys::Key;
 use oxherd::ui::{NoticeKind, Selected};
 
 use common::{
@@ -52,6 +53,7 @@ fn start(gateway: &TmuxGateway, env: &TempEnv, id: u64, program: PathBuf) -> u32
             dir: env.home(),
             size: (80, 24),
             hint: "hint".to_string(),
+            detach: Key::default_detach(),
             env_names: Vec::new(),
         })
         .unwrap()
@@ -316,6 +318,7 @@ fn start_named(gateway: &TmuxGateway, env: &TempEnv, name: &str, program: PathBu
             dir: env.home(),
             size: (80, 24),
             hint: "hint".to_string(),
+            detach: Key::default_detach(),
             env_names: Vec::new(),
         })
         .unwrap();

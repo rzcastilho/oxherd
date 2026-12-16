@@ -11,7 +11,7 @@ use crate::adapters::{AgentTool, Classification, ScriptedTool, ToolLookup};
 use crate::clock::{Clock, FixedClock};
 use crate::process::{PollTimer, RecordingSignals};
 use crate::workspace::fake::ScriptedWorkspaces;
-use ratatui::crossterm::event::Event;
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
 use crate::projects::ProjectId;
 use crate::projects::path::PathContext;
@@ -27,6 +27,16 @@ use crate::store::{SaveError, SavedState, StateLocation, StateSink};
 use super::terminal::{RecordingBell, Screen};
 use super::theme::{Brightness, ThemeSignal};
 use super::{App, EventSource, Selected, Services};
+
+/// A press of `code` with `modifiers` held, as the terminal reports it.
+pub(crate) fn key_with(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, modifiers)
+}
+
+/// A press of the character `c` alone.
+pub(crate) fn char_key(c: char) -> KeyEvent {
+    key_with(KeyCode::Char(c), KeyModifiers::NONE)
+}
 
 /// A terminal signal that answers what the test sets and counts its reads. Clones share one
 /// answer and one count, so a test keeps a handle after boxing a clone into `Services`.

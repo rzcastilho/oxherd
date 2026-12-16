@@ -1,26 +1,119 @@
 //! Key bindings and key summary.
 
+use std::collections::BTreeMap;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-/// What a key press asks the manager to do.
+/// What a key press asks the manager to do: the fifteen actions the user can bind (data-model.md
+/// `Action`), in the row order of the Key bindings section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    Quit,
-    AddProject,
     SelectUp,
     SelectDown,
     Fold,
+    AddProject,
     Rename,
-    Remove,
     NewSession,
-    Attach,
-    Stop,
-    NextWaiting,
     QuickPrompt,
+    Attach,
+    NextWaiting,
+    Stop,
+    Remove,
     Settings,
+    Help,
+    Quit,
+    Detach,
 }
 
 impl Action {
+    /// Every action, in row order.
+    pub const ALL: [Action; 15] = [
+        Self::SelectUp,
+        Self::SelectDown,
+        Self::Fold,
+        Self::AddProject,
+        Self::Rename,
+        Self::NewSession,
+        Self::QuickPrompt,
+        Self::Attach,
+        Self::NextWaiting,
+        Self::Stop,
+        Self::Remove,
+        Self::Settings,
+        Self::Help,
+        Self::Quit,
+        Self::Detach,
+    ];
+
+    /// The position in [`Action::ALL`].
+    pub fn index(self) -> usize {
+        match self {
+            Self::SelectUp => 0,
+            Self::SelectDown => 1,
+            Self::Fold => 2,
+            Self::AddProject => 3,
+            Self::Rename => 4,
+            Self::NewSession => 5,
+            Self::QuickPrompt => 6,
+            Self::Attach => 7,
+            Self::NextWaiting => 8,
+            Self::Stop => 9,
+            Self::Remove => 10,
+            Self::Settings => 11,
+            Self::Help => 12,
+            Self::Quit => 13,
+            Self::Detach => 14,
+        }
+    }
+
+    /// The name of the action's row in the Key bindings section.
+    pub fn row_name(self) -> &'static str {
+        match self {
+            Self::SelectUp => "Move up",
+            Self::SelectDown => "Move down",
+            Self::Fold => "Fold",
+            Self::AddProject => "Add project",
+            Self::Rename => "Rename",
+            Self::NewSession => "New session",
+            Self::QuickPrompt => "Quick prompt",
+            Self::Attach => "Attach",
+            Self::NextWaiting => "Jump to next Waiting",
+            Self::Stop => "Stop",
+            Self::Remove => "Delete",
+            Self::Settings => "Settings",
+            Self::Help => "Help",
+            Self::Quit => "Quit",
+            Self::Detach => "Detach",
+        }
+    }
+
+    /// The name of the action in the saved file.
+    pub fn stored_id(self) -> &'static str {
+        match self {
+            Self::SelectUp => "move_up",
+            Self::SelectDown => "move_down",
+            Self::Fold => "fold",
+            Self::AddProject => "add_project",
+            Self::Rename => "rename",
+            Self::NewSession => "new_session",
+            Self::QuickPrompt => "quick_prompt",
+            Self::Attach => "attach",
+            Self::NextWaiting => "next_waiting",
+            Self::Stop => "stop",
+            Self::Remove => "delete",
+            Self::Settings => "settings",
+            Self::Help => "help",
+            Self::Quit => "quit",
+            Self::Detach => "detach",
+        }
+    }
+
+    /// Whether the main list dispatches the action; Detach acts in the session host and in the
+    /// final-output views.
+    pub fn is_main_list(self) -> bool {
+        self != Self::Detach
+    }
+
     /// Word shown next to the key in the key summary.
     fn label(self) -> &'static str {
         match self {
@@ -36,6 +129,8 @@ impl Action {
             Self::NextWaiting => "Next waiting",
             Self::QuickPrompt => "Quick prompt",
             Self::Settings => "Settings",
+            Self::Help => "Help",
+            Self::Detach => "Detach",
         }
     }
 }
@@ -85,79 +180,488 @@ pub enum SummaryState {
     Settings,
     /// The Settings screen is open with the session-limit entry.
     SettingsEntry,
+    /// The Key bindings section of Settings is open.
+    KeyBindings,
+    /// The Key bindings section is waiting for the new key of an action.
+    KeyBindingsCapture,
 }
 
-/// A key and the modifiers held with it.
+/// One key as the user would name it, after normalization (research KB-03).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KeyChord {
+pub struct Key {
     pub code: KeyCode,
     pub modifiers: KeyModifiers,
 }
 
-impl KeyChord {
-    fn matches(&self, event: &KeyEvent) -> bool {
-        self.code == event.code && self.modifiers == event.modifiers
+impl Key {
+    /// The key that leaves a session until the user binds another: `Ctrl+]`.
+    pub fn default_detach() -> Key {
+        Key {
+            code: KeyCode::Char(']'),
+            modifiers: KeyModifiers::CONTROL,
+        }
     }
 
-    /// Text for the key summary: the character itself, or a name for other keys. Enter,
-    /// Backspace and Delete get fixed names: crossterm calls them Return, Delete and Fwd Del on
-    /// macOS, and the summary is the same on every platform.
-    fn describe(&self) -> String {
+    /// `Ctrl+c` can never be bound: outside Settings it force-quits.
+    pub const CTRL_C: Key = Key {
+        code: KeyCode::Char('c'),
+        modifiers: KeyModifiers::CONTROL,
+    };
+    /// `Esc` can never be bound: it cancels the capture.
+    pub const ESC: Key = Key {
+        code: KeyCode::Esc,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    /// The key a press stands for (contracts/key-identity.md §1); `None` for a press that is not a
+    /// key of the vocabulary: a release, a repeat, a modifier alone, or a key without a name.
+    pub fn from_event(event: &KeyEvent) -> Option<Key> {
+        if event.kind != KeyEventKind::Press {
+            return None;
+        }
+        let mut modifiers = event.modifiers;
+        if modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META) {
+            return None;
+        }
+        let mut code = event.code;
+        match code {
+            KeyCode::F(n) if !(1..=12).contains(&n) => return None,
+            KeyCode::Char(c) if c != ' ' && (c.is_control() || c.is_whitespace()) => return None,
+            KeyCode::Modifier(_)
+            | KeyCode::CapsLock
+            | KeyCode::ScrollLock
+            | KeyCode::NumLock
+            | KeyCode::PrintScreen
+            | KeyCode::Pause
+            | KeyCode::Menu
+            | KeyCode::KeypadBegin
+            | KeyCode::Media(_)
+            | KeyCode::Null => return None,
+            _ => {}
+        }
+        if code == KeyCode::BackTab {
+            code = KeyCode::Tab;
+            modifiers |= KeyModifiers::SHIFT;
+        }
+        if let KeyCode::Char(c) = code {
+            if modifiers.contains(KeyModifiers::CONTROL) {
+                // The legacy control forms of named keys and the digits that arrive as control
+                // bytes.
+                let named = match c.to_ascii_lowercase() {
+                    'm' => Some(KeyCode::Enter),
+                    'i' => Some(KeyCode::Tab),
+                    'h' => Some(KeyCode::Backspace),
+                    _ if c == '[' => Some(KeyCode::Esc),
+                    _ => None,
+                };
+                if let Some(named) = named {
+                    return Some(Key {
+                        code: named,
+                        modifiers: modifiers - KeyModifiers::CONTROL,
+                    });
+                }
+                code = KeyCode::Char(match c {
+                    '4' => '\\',
+                    '5' => ']',
+                    '6' => '^',
+                    '7' => '_',
+                    other => other.to_ascii_lowercase(),
+                });
+            } else if modifiers.contains(KeyModifiers::SHIFT) && c.is_ascii_lowercase() {
+                code = KeyCode::Char(c.to_ascii_uppercase());
+            }
+            modifiers -= KeyModifiers::SHIFT;
+        }
+        Some(Key { code, modifiers })
+    }
+
+    /// The text on screen and in the saved file (contracts/key-identity.md §2): the same on every
+    /// platform, unlike crossterm's own `Display`.
+    pub fn describe(&self) -> String {
+        let mut text = String::new();
+        if self.modifiers.contains(KeyModifiers::CONTROL) {
+            text.push_str("Ctrl+");
+        }
+        if self.modifiers.contains(KeyModifiers::ALT) {
+            text.push_str("Alt+");
+        }
+        if self.modifiers.contains(KeyModifiers::SHIFT) && !matches!(self.code, KeyCode::Char(_)) {
+            text.push_str("Shift+");
+        }
         match self.code {
-            KeyCode::Char(c) => c.to_string(),
-            KeyCode::Enter => "Enter".to_string(),
-            KeyCode::Backspace => "Backspace".to_string(),
-            KeyCode::Delete => "Del".to_string(),
-            other => other.to_string(),
+            KeyCode::Char(' ') => text.push_str("Space"),
+            KeyCode::Char(c) => text.push(c),
+            KeyCode::F(n) => text.push_str(&format!("F{n}")),
+            other => text.push_str(named_text(other).unwrap_or_default()),
+        }
+        text
+    }
+
+    /// The inverse of [`Key::describe`]: only the texts it produces for a normalized key.
+    pub fn parse(text: &str) -> Option<Key> {
+        let mut rest = text;
+        let mut modifiers = KeyModifiers::NONE;
+        for (prefix, flag) in [
+            ("Ctrl+", KeyModifiers::CONTROL),
+            ("Alt+", KeyModifiers::ALT),
+        ] {
+            if let Some(tail) = rest.strip_prefix(prefix) {
+                rest = tail;
+                modifiers |= flag;
+            }
+        }
+        let code = if let Some(code) = code_named(rest) {
+            code
+        } else if let Some(tail) = rest.strip_prefix("Shift+") {
+            modifiers |= KeyModifiers::SHIFT;
+            code_named(tail).filter(|code| *code != KeyCode::Char(' '))?
+        } else {
+            let mut chars = rest.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() || c.is_control() || c.is_whitespace() {
+                return None;
+            }
+            KeyCode::Char(c)
+        };
+        let key = Key { code, modifiers };
+        key.is_canonical().then_some(key)
+    }
+
+    /// Whether `from_event` can produce this key.
+    fn is_canonical(&self) -> bool {
+        let ctrl = self.modifiers.contains(KeyModifiers::CONTROL);
+        match self.code {
+            KeyCode::Char(c) => {
+                !self.modifiers.contains(KeyModifiers::SHIFT)
+                    && !(ctrl
+                        && (c.is_ascii_uppercase()
+                            || matches!(c, 'm' | 'i' | 'h' | '[' | '4' | '5' | '6' | '7')))
+            }
+            KeyCode::F(n) => (1..=12).contains(&n),
+            KeyCode::BackTab => false,
+            _ => true,
+        }
+    }
+
+    /// Whether the session host can bind this key as Detach (contracts/key-identity.md §4).
+    pub fn is_detach_capable(&self) -> bool {
+        let ctrl = self.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = self.modifiers.contains(KeyModifiers::ALT);
+        let shift = self.modifiers.contains(KeyModifiers::SHIFT);
+        match self.code {
+            KeyCode::F(n) => (1..=12).contains(&n),
+            KeyCode::Char(c) if !shift && ctrl => {
+                let letter = c.is_ascii_lowercase() && !matches!(c, 'h' | 'i' | 'm');
+                let control_byte = matches!(c, '\\' | ']' | '^' | '_' | ' ');
+                // Plain Ctrl+c is the force-quit key and never Detach; with Alt it is a free key.
+                (letter && (c != 'c' || alt)) || control_byte
+            }
+            KeyCode::Char(c) if !shift && alt => {
+                c == ' ' || (c.is_ascii_graphic() && !matches!(c, '[' | 'O'))
+            }
+            _ => false,
         }
     }
 }
 
-/// Compile-time key bindings, identical on Linux and macOS.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The text of a named key without modifiers.
+fn named_text(code: KeyCode) -> Option<&'static str> {
+    Some(match code {
+        KeyCode::Enter => "Enter",
+        KeyCode::Tab => "Tab",
+        KeyCode::Char(' ') => "Space",
+        KeyCode::Backspace => "Backspace",
+        KeyCode::Delete => "Del",
+        KeyCode::Esc => "Esc",
+        KeyCode::Up => "Up",
+        KeyCode::Down => "Down",
+        KeyCode::Left => "Left",
+        KeyCode::Right => "Right",
+        KeyCode::Home => "Home",
+        KeyCode::End => "End",
+        KeyCode::PageUp => "PageUp",
+        KeyCode::PageDown => "PageDown",
+        KeyCode::Insert => "Insert",
+        _ => return None,
+    })
+}
+
+/// The named key a text stands for: the names of [`named_text`] and `F1` to `F12`.
+fn code_named(text: &str) -> Option<KeyCode> {
+    if let Some(number) = text.strip_prefix('F') {
+        // No named key starts with `F` but the function keys; `F` alone is the character.
+        return number
+            .parse::<u8>()
+            .ok()
+            .filter(|n| (1..=12).contains(n) && number == n.to_string())
+            .map(KeyCode::F);
+    }
+    [
+        KeyCode::Enter,
+        KeyCode::Tab,
+        KeyCode::Char(' '),
+        KeyCode::Backspace,
+        KeyCode::Delete,
+        KeyCode::Esc,
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::Left,
+        KeyCode::Right,
+        KeyCode::Home,
+        KeyCode::End,
+        KeyCode::PageUp,
+        KeyCode::PageDown,
+        KeyCode::Insert,
+    ]
+    .into_iter()
+    .find(|code| named_text(*code) == Some(text))
+}
+
+/// The keys of one action (data-model.md `Keys`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keys {
+    /// Always present: no action is ever unbound. The hint line and the messages write it.
+    pub first: Key,
+    /// Held only by the defaults of Move up and Move down, or by a saved file that lists two;
+    /// a remap never sets it.
+    pub second: Option<Key>,
+}
+
+impl Keys {
+    /// An action that holds exactly one key.
+    pub fn one(key: Key) -> Self {
+        Self {
+            first: key,
+            second: None,
+        }
+    }
+
+    fn two(first: Key, second: Key) -> Self {
+        Self {
+            first,
+            second: Some(second),
+        }
+    }
+
+    /// Whether `key` is one of the keys.
+    pub fn contains(&self, key: Key) -> bool {
+        self.first == key || self.second == Some(key)
+    }
+
+    /// The keys, first one first.
+    pub fn iter(&self) -> impl Iterator<Item = Key> {
+        std::iter::once(self.first).chain(self.second)
+    }
+
+    /// The texts joined with ` / `, for example `Up / k`.
+    pub fn describe(&self) -> String {
+        self.iter()
+            .map(|key| key.describe())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+}
+
+/// The binding set: the keys of the fifteen actions, indexed by [`Action::index`]. Identical on
+/// Linux and macOS by default; held in `Settings` and saved with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyBindings {
-    entries: Vec<(KeyChord, Action)>,
+    pub keys: [Keys; 15],
 }
 
 impl Default for KeyBindings {
     fn default() -> Self {
-        let plain = |code| KeyChord {
+        let plain = |code| Key {
             code,
             modifiers: KeyModifiers::NONE,
         };
-        // Terminals differ in whether an upper-case letter arrives with Shift, so `X` and `S` have
-        // both.
-        let shifted = |c| KeyChord {
-            code: KeyCode::Char(c),
-            modifiers: KeyModifiers::SHIFT,
-        };
-        Self {
-            entries: vec![
-                (plain(KeyCode::Char('a')), Action::AddProject),
-                (plain(KeyCode::Up), Action::SelectUp),
-                (plain(KeyCode::Char('k')), Action::SelectUp),
-                (plain(KeyCode::Down), Action::SelectDown),
-                (plain(KeyCode::Char('j')), Action::SelectDown),
-                (plain(KeyCode::Char('f')), Action::Fold),
-                (plain(KeyCode::Char('r')), Action::Rename),
-                (plain(KeyCode::Char('X')), Action::Remove),
-                (shifted('X'), Action::Remove),
-                (plain(KeyCode::Char('n')), Action::NewSession),
-                (plain(KeyCode::Char('p')), Action::QuickPrompt),
-                (plain(KeyCode::Char('s')), Action::Settings),
-                (plain(KeyCode::Enter), Action::Attach),
-                (plain(KeyCode::Char('w')), Action::NextWaiting),
-                (plain(KeyCode::Char('S')), Action::Stop),
-                (shifted('S'), Action::Stop),
-                (plain(KeyCode::Char('q')), Action::Quit),
-            ],
-        }
+        let ch = |c| plain(KeyCode::Char(c));
+        let mut keys = [Keys::one(ch('?')); 15];
+        let mut set = |action: Action, held: Keys| keys[action.index()] = held;
+        set(Action::SelectUp, Keys::two(plain(KeyCode::Up), ch('k')));
+        set(Action::SelectDown, Keys::two(plain(KeyCode::Down), ch('j')));
+        set(Action::Fold, Keys::one(ch('f')));
+        set(Action::AddProject, Keys::one(ch('a')));
+        set(Action::Rename, Keys::one(ch('r')));
+        set(Action::NewSession, Keys::one(ch('n')));
+        set(Action::QuickPrompt, Keys::one(ch('p')));
+        set(Action::Attach, Keys::one(plain(KeyCode::Enter)));
+        set(Action::NextWaiting, Keys::one(ch('w')));
+        set(Action::Stop, Keys::one(ch('S')));
+        set(Action::Remove, Keys::one(ch('X')));
+        set(Action::Settings, Keys::one(ch('s')));
+        set(Action::Help, Keys::one(ch('?')));
+        set(Action::Quit, Keys::one(ch('q')));
+        set(Action::Detach, Keys::one(Key::default_detach()));
+        Self { keys }
     }
 }
 
 impl KeyBindings {
+    /// The keys of `action`.
+    pub fn keys_of(&self, action: Action) -> Keys {
+        self.keys[action.index()]
+    }
+
+    /// The first key of `action`: the one the hint line and the messages write.
+    pub fn first_key(&self, action: Action) -> Key {
+        self.keys_of(action).first
+    }
+
+    /// The key that leaves a session.
+    pub fn detach(&self) -> Key {
+        self.first_key(Action::Detach)
+    }
+
+    /// The main-list action that holds `key`; Detach is never returned.
+    pub fn holder_of(&self, key: Key) -> Option<Action> {
+        Action::ALL
+            .into_iter()
+            .filter(|action| action.is_main_list())
+            .find(|action| self.keys_of(*action).contains(key))
+    }
+
+    /// A copy where `action` holds exactly `key`.
+    pub fn with(&self, action: Action, key: Key) -> Self {
+        let mut next = *self;
+        next.keys[action.index()] = Keys::one(key);
+        next
+    }
+
+    /// The main-list action a key press asks for; releases, repeats, and presses that are not a
+    /// key do nothing.
+    pub fn action_for(&self, event: &KeyEvent) -> Option<Action> {
+        self.holder_of(Key::from_event(event)?)
+    }
+
+    /// The first key of `action`, as the key summary writes it.
+    pub fn key_for(&self, action: Action) -> Option<String> {
+        Some(self.first_key(action).describe())
+    }
+
+    /// The arrows while both select actions hold their defaults; otherwise the first keys of Move
+    /// up and Move down.
+    pub fn select_label(&self) -> String {
+        let defaults = Self::default();
+        if self.keys_of(Action::SelectUp) == defaults.keys_of(Action::SelectUp)
+            && self.keys_of(Action::SelectDown) == defaults.keys_of(Action::SelectDown)
+        {
+            "↑↓".to_string()
+        } else {
+            format!(
+                "{}/{}",
+                self.first_key(Action::SelectUp).describe(),
+                self.first_key(Action::SelectDown).describe()
+            )
+        }
+    }
+
+    /// Checks the rules of the set (data-model.md `KeyBindings`); the error is the reason a saved
+    /// file holding this set is damaged (contracts/state-store.md §3, rules 7 to 9).
+    pub fn validate(&self) -> Result<(), String> {
+        let main_list = Action::ALL
+            .into_iter()
+            .filter(|action| action.is_main_list());
+        for (at, action) in main_list.clone().enumerate() {
+            for key in self.keys_of(action).iter() {
+                if let Some(other) = main_list
+                    .clone()
+                    .skip(at + 1)
+                    .find(|other| self.keys_of(*other).contains(key))
+                {
+                    return Err(format!(
+                        "settings.key_bindings: \"{}\" is on both \"{}\" and \"{}\"",
+                        key.describe(),
+                        action.stored_id(),
+                        other.stored_id()
+                    ));
+                }
+            }
+        }
+        let detach = self.keys_of(Action::Detach);
+        if detach.second.is_some() || !detach.first.is_detach_capable() {
+            return Err(format!(
+                "settings.key_bindings.detach \"{}\" cannot be Detach",
+                detach.describe()
+            ));
+        }
+        for action in Action::ALL {
+            if let Some(key) = self
+                .keys_of(action)
+                .iter()
+                .find(|key| *key == Key::CTRL_C || *key == Key::ESC)
+            {
+                return Err(format!(
+                    "settings.key_bindings.\"{}\" uses the reserved key \"{}\"",
+                    action.stored_id(),
+                    key.describe()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The saved form: stored action id to key texts (contracts/state-store.md §1).
+    pub fn to_stored(&self) -> BTreeMap<String, Vec<String>> {
+        Action::ALL
+            .into_iter()
+            .map(|action| {
+                let keys = self.keys_of(action);
+                let texts = keys.iter().map(|key| key.describe()).collect();
+                (action.stored_id().to_string(), texts)
+            })
+            .collect()
+    }
+
+    /// The set a saved form holds; the error is the reason the file is damaged
+    /// (contracts/state-store.md §3, rules 2 to 9).
+    pub fn from_stored(stored: &BTreeMap<String, Vec<String>>) -> Result<Self, String> {
+        let by_id = |id: &str| {
+            Action::ALL
+                .into_iter()
+                .find(|action| action.stored_id() == id)
+        };
+        if let Some(id) = stored.keys().find(|id| by_id(id).is_none()) {
+            return Err(format!(
+                "settings.key_bindings has an unknown action \"{id}\""
+            ));
+        }
+        let mut set = Self::default();
+        for action in Action::ALL {
+            let id = action.stored_id();
+            let Some(texts) = stored.get(id) else {
+                return Err(format!("settings.key_bindings has no keys for \"{id}\""));
+            };
+            if texts.is_empty() || texts.len() > 2 {
+                return Err(format!(
+                    "settings.key_bindings.\"{id}\" must hold 1 or 2 keys"
+                ));
+            }
+            let mut parsed = Vec::with_capacity(2);
+            for text in texts {
+                let Some(key) = Key::parse(text) else {
+                    return Err(format!(
+                        "settings.key_bindings.\"{id}\" has an unknown key \"{text}\""
+                    ));
+                };
+                if parsed.contains(&key) {
+                    return Err(format!(
+                        "settings.key_bindings.\"{id}\" lists \"{text}\" twice"
+                    ));
+                }
+                parsed.push(key);
+            }
+            set.keys[action.index()] = Keys {
+                first: parsed[0],
+                second: parsed.get(1).copied(),
+            };
+        }
+        set.validate()?;
+        Ok(set)
+    }
+
     /// The key summary of a state: `<key> <label>` pairs separated by two spaces. While a session
-    /// is Waiting (`any_waiting`), the three browse summaries start with the pair of the jump key.
+    /// is Waiting (`any_waiting`), the five browse summaries start with the pair of the jump key.
     pub fn summary_for(&self, state: SummaryState, any_waiting: bool) -> String {
         let jump = match state {
             SummaryState::Browse
@@ -171,6 +675,9 @@ impl KeyBindings {
             }
             _ => String::new(),
         };
+        let select = format!("{} Select", self.select_label());
+        let delete = format!("{} Delete", self.first_key(Action::Remove).describe());
+        let detach = self.detach().describe();
         let summary = match state {
             SummaryState::BrowseEmpty => {
                 format!(
@@ -181,11 +688,10 @@ impl KeyBindings {
                 )
             }
             SummaryState::Browse => format!(
-                "{}  {}  {}  ↑↓ {}  {}  {}  {}  {}  {}",
+                "{}  {}  {}  {select}  {}  {}  {}  {}  {}",
                 self.pair(Action::AddProject),
                 self.pair(Action::NewSession),
                 self.pair(Action::QuickPrompt),
-                Action::SelectUp.label(),
                 self.pair(Action::Fold),
                 self.pair(Action::Rename),
                 self.pair(Action::Remove),
@@ -193,37 +699,33 @@ impl KeyBindings {
                 self.pair(Action::Quit),
             ),
             SummaryState::BrowseRunning => format!(
-                "{}  {}  {}  {}  X Delete  ↑↓ {}  {}  {}  {}",
+                "{}  {}  {}  {}  {delete}  {select}  {}  {}  {}",
                 self.pair(Action::NewSession),
                 self.pair(Action::QuickPrompt),
                 self.pair(Action::Attach),
                 self.pair(Action::Stop),
-                Action::SelectUp.label(),
                 self.pair(Action::Fold),
                 self.pair(Action::Settings),
                 self.pair(Action::Quit),
             ),
             SummaryState::BrowseExited => format!(
-                "{}  {}  X Delete  ↑↓ {}  {}  {}  {}",
+                "{}  {}  {delete}  {select}  {}  {}  {}",
                 self.pair(Action::NewSession),
                 self.pair(Action::Attach),
-                Action::SelectUp.label(),
                 self.pair(Action::Fold),
                 self.pair(Action::Settings),
                 self.pair(Action::Quit),
             ),
             SummaryState::BrowseUnassigned => format!(
-                "{}  {}  X Delete  ↑↓ {}  {}  {}",
+                "{}  {}  {delete}  {select}  {}  {}",
                 self.pair(Action::Attach),
                 self.pair(Action::Stop),
-                Action::SelectUp.label(),
                 self.pair(Action::Settings),
                 self.pair(Action::Quit),
             ),
             SummaryState::BrowseUnassignedExited => format!(
-                "{}  X Delete  ↑↓ {}  {}  {}",
+                "{}  {delete}  {select}  {}  {}",
                 self.pair(Action::Attach),
-                Action::SelectUp.label(),
                 self.pair(Action::Settings),
                 self.pair(Action::Quit),
             ),
@@ -248,41 +750,20 @@ impl KeyBindings {
             SummaryState::CreateFailed => {
                 "n Different name  p Run in project directory  any other key Cancel".to_string()
             }
-            SummaryState::FinalOutput => format!("{DETACH_LABEL} Back"),
-            SummaryState::OutputGone => format!("X Delete  {DETACH_LABEL} Back  Esc Back"),
-            SummaryState::Settings => "↑↓ Select  Enter/Space Change  Esc Back".to_string(),
+            SummaryState::FinalOutput => format!("{detach} Back"),
+            SummaryState::OutputGone => format!("{delete}  {detach} Back  Esc Back"),
+            SummaryState::Settings | SummaryState::KeyBindings => {
+                "↑↓ Select  Enter/Space Change  Esc Back".to_string()
+            }
             SummaryState::SettingsEntry => "Enter Confirm  Esc Cancel".to_string(),
+            SummaryState::KeyBindingsCapture => "Press the new key  Esc Cancel".to_string(),
         };
         format!("{jump}{summary}")
     }
 
-    /// The key bound to `action`, as the key summary writes it (the first binding when there are
-    /// several).
-    pub fn key_for(&self, action: Action) -> Option<String> {
-        self.entries
-            .iter()
-            .find(|(_, bound)| *bound == action)
-            .map(|(chord, _)| chord.describe())
-    }
-
-    /// `<key> <label>` of one action; the key is empty when nothing is bound to it.
+    /// `<key> <label>` of one action.
     fn pair(&self, action: Action) -> String {
-        format!(
-            "{} {}",
-            self.key_for(action).unwrap_or_default(),
-            action.label()
-        )
-    }
-
-    /// The action bound to a key press; releases and repeats of a key do nothing.
-    pub fn action_for(&self, event: &KeyEvent) -> Option<Action> {
-        if event.kind != KeyEventKind::Press {
-            return None;
-        }
-        self.entries
-            .iter()
-            .find(|(chord, _)| chord.matches(event))
-            .map(|(_, action)| *action)
+        format!("{} {}", self.first_key(action).describe(), action.label())
     }
 }
 
@@ -290,18 +771,6 @@ impl KeyBindings {
 pub fn is_force_quit(event: &KeyEvent) -> bool {
     event.kind == KeyEventKind::Press
         && event.code == KeyCode::Char('c')
-        && event.modifiers == KeyModifiers::CONTROL
-}
-
-/// What the host's status line and the manager's messages call the key that leaves a session.
-pub const DETACH_LABEL: &str = "Ctrl+]";
-
-/// Whether `event` is the detach key: a press of Ctrl+]. A legacy terminal sends it as byte 0x1D,
-/// which crossterm reports as Ctrl+5; a terminal with the kitty keyboard protocol reports Ctrl+]
-/// itself. It is not in the bindings: it acts only in the final output view.
-pub fn is_detach(event: &KeyEvent) -> bool {
-    event.kind == KeyEventKind::Press
-        && matches!(event.code, KeyCode::Char(']' | '5'))
         && event.modifiers == KeyModifiers::CONTROL
 }
 
@@ -320,44 +789,63 @@ mod tests {
     #[test]
     fn detach_key_is_ctrl_right_bracket_in_both_encodings() {
         // A kitty-protocol terminal reports Ctrl+] as `]`; a legacy one sends 0x1D, which
-        // crossterm reports as `5` (E-10).
-        assert!(is_detach(&press(KeyCode::Char(']'), KeyModifiers::CONTROL)));
-        assert!(is_detach(&press(KeyCode::Char('5'), KeyModifiers::CONTROL)));
-        assert_eq!(DETACH_LABEL, "Ctrl+]");
+        // crossterm reports as `5` (E-10). Both are the one key of the default set.
+        let detach = KeyBindings::default().detach();
+        assert_eq!(detach, key(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        for c in [']', '5'] {
+            assert_eq!(
+                Key::from_event(&press(KeyCode::Char(c), KeyModifiers::CONTROL)),
+                Some(detach),
+                "{c}"
+            );
+        }
+        assert_eq!(detach.describe(), "Ctrl+]");
     }
 
     #[test]
     fn detach_key_needs_a_press_and_exactly_control() {
+        let detach = KeyBindings::default().detach();
         for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
             for c in [']', '5'] {
                 let mut event = press(KeyCode::Char(c), KeyModifiers::CONTROL);
                 event.kind = kind;
-                assert!(!is_detach(&event), "{kind:?} {c}");
+                assert_eq!(Key::from_event(&event), None, "{kind:?} {c}");
             }
         }
         for modifiers in [
             KeyModifiers::NONE,
             KeyModifiers::SHIFT,
             KeyModifiers::ALT,
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
             KeyModifiers::CONTROL | KeyModifiers::ALT,
         ] {
-            assert!(
-                !is_detach(&press(KeyCode::Char(']'), modifiers)),
-                "{modifiers:?}"
-            );
-            assert!(
-                !is_detach(&press(KeyCode::Char('5'), modifiers)),
-                "{modifiers:?}"
-            );
+            for c in [']', '5'] {
+                assert_ne!(
+                    Key::from_event(&press(KeyCode::Char(c), modifiers)),
+                    Some(detach),
+                    "{c} {modifiers:?}"
+                );
+            }
         }
+        // Shift is no part of a character key (KB-03): a terminal that reports it still sends
+        // the key Ctrl+].
+        assert_eq!(
+            Key::from_event(&press(
+                KeyCode::Char(']'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            )),
+            Some(detach)
+        );
         for code in [
             KeyCode::Char('c'),
             KeyCode::Char('['),
             KeyCode::Enter,
             KeyCode::Esc,
         ] {
-            assert!(!is_detach(&press(code, KeyModifiers::CONTROL)), "{code:?}");
+            assert_ne!(
+                Key::from_event(&press(code, KeyModifiers::CONTROL)),
+                Some(detach),
+                "{code:?}"
+            );
         }
     }
 
@@ -421,7 +909,11 @@ mod tests {
         );
         assert_eq!(bindings.key_for(Action::Settings).as_deref(), Some("s"));
         assert_eq!(Action::Settings.label(), "Settings");
-        assert_eq!(action(KeyCode::Char('s'), KeyModifiers::SHIFT), None);
+        // A kitty-protocol terminal reports Shift+s as `s` with Shift: the key `S` (KB-03).
+        assert_eq!(
+            action(KeyCode::Char('s'), KeyModifiers::SHIFT),
+            Some(Action::Stop)
+        );
         assert_eq!(action(KeyCode::Char('s'), KeyModifiers::CONTROL), None);
         assert_eq!(
             action(KeyCode::Char('S'), KeyModifiers::NONE),
@@ -788,6 +1280,798 @@ mod tests {
             assert_eq!(bindings.action_for(&q), None, "{kind:?}");
             assert!(!is_force_quit(&ctrl_c), "{kind:?}");
         }
+    }
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> Key {
+        Key { code, modifiers }
+    }
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+    const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+    const ALT: KeyModifiers = KeyModifiers::ALT;
+    const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+
+    /// Every subset of Ctrl, Alt, and Shift.
+    fn modifier_subsets() -> Vec<KeyModifiers> {
+        (0..8u8)
+            .map(|bits| {
+                let mut modifiers = NONE;
+                if bits & 1 != 0 {
+                    modifiers |= CTRL;
+                }
+                if bits & 2 != 0 {
+                    modifiers |= ALT;
+                }
+                if bits & 4 != 0 {
+                    modifiers |= SHIFT;
+                }
+                modifiers
+            })
+            .collect()
+    }
+
+    /// Every named (non-character) key of the vocabulary.
+    fn named_codes() -> Vec<KeyCode> {
+        let mut codes = vec![
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::Char(' '),
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Esc,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Insert,
+        ];
+        codes.extend((1..=12).map(KeyCode::F));
+        codes
+    }
+
+    #[test]
+    fn normalization_table() {
+        use ratatui::crossterm::event::{MediaKeyCode, ModifierKeyCode};
+        let cases: Vec<(KeyEvent, Option<Key>)> = vec![
+            // Upper-case letters, with or without Shift, and the lower-case letter with Shift.
+            (
+                press(KeyCode::Char('X'), NONE),
+                Some(key(KeyCode::Char('X'), NONE)),
+            ),
+            (
+                press(KeyCode::Char('X'), SHIFT),
+                Some(key(KeyCode::Char('X'), NONE)),
+            ),
+            (
+                press(KeyCode::Char('x'), SHIFT),
+                Some(key(KeyCode::Char('X'), NONE)),
+            ),
+            (
+                press(KeyCode::Char('x'), NONE),
+                Some(key(KeyCode::Char('x'), NONE)),
+            ),
+            (
+                press(KeyCode::Char('?'), NONE),
+                Some(key(KeyCode::Char('?'), NONE)),
+            ),
+            (
+                press(KeyCode::Char('?'), SHIFT),
+                Some(key(KeyCode::Char('?'), NONE)),
+            ),
+            // Ctrl+] and Ctrl+\ in both encodings.
+            (
+                press(KeyCode::Char(']'), CTRL),
+                Some(key(KeyCode::Char(']'), CTRL)),
+            ),
+            (
+                press(KeyCode::Char('5'), CTRL),
+                Some(key(KeyCode::Char(']'), CTRL)),
+            ),
+            (
+                press(KeyCode::Char('\\'), CTRL),
+                Some(key(KeyCode::Char('\\'), CTRL)),
+            ),
+            (
+                press(KeyCode::Char('4'), CTRL),
+                Some(key(KeyCode::Char('\\'), CTRL)),
+            ),
+            (
+                press(KeyCode::Char('6'), CTRL),
+                Some(key(KeyCode::Char('^'), CTRL)),
+            ),
+            (
+                press(KeyCode::Char('7'), CTRL),
+                Some(key(KeyCode::Char('_'), CTRL)),
+            ),
+            // Ctrl+letter is lower case and drops Shift.
+            (
+                press(KeyCode::Char('a'), CTRL),
+                Some(key(KeyCode::Char('a'), CTRL)),
+            ),
+            (
+                press(KeyCode::Char('A'), CTRL),
+                Some(key(KeyCode::Char('a'), CTRL)),
+            ),
+            (
+                press(KeyCode::Char('a'), CTRL | SHIFT),
+                Some(key(KeyCode::Char('a'), CTRL)),
+            ),
+            (
+                press(KeyCode::Char('a'), CTRL | ALT),
+                Some(key(KeyCode::Char('a'), CTRL | ALT)),
+            ),
+            // The legacy control forms of named keys.
+            (
+                press(KeyCode::Char('m'), CTRL),
+                Some(key(KeyCode::Enter, NONE)),
+            ),
+            (
+                press(KeyCode::Char('M'), CTRL),
+                Some(key(KeyCode::Enter, NONE)),
+            ),
+            (press(KeyCode::Enter, NONE), Some(key(KeyCode::Enter, NONE))),
+            (
+                press(KeyCode::Char('i'), CTRL),
+                Some(key(KeyCode::Tab, NONE)),
+            ),
+            (press(KeyCode::Tab, NONE), Some(key(KeyCode::Tab, NONE))),
+            (
+                press(KeyCode::Char('h'), CTRL),
+                Some(key(KeyCode::Backspace, NONE)),
+            ),
+            (
+                press(KeyCode::Backspace, NONE),
+                Some(key(KeyCode::Backspace, NONE)),
+            ),
+            (
+                press(KeyCode::Char('['), CTRL),
+                Some(key(KeyCode::Esc, NONE)),
+            ),
+            (press(KeyCode::Esc, NONE), Some(key(KeyCode::Esc, NONE))),
+            (
+                press(KeyCode::Char('m'), CTRL | ALT),
+                Some(key(KeyCode::Enter, ALT)),
+            ),
+            // Back-tab is Shift+Tab.
+            (
+                press(KeyCode::BackTab, SHIFT),
+                Some(key(KeyCode::Tab, SHIFT)),
+            ),
+            (
+                press(KeyCode::BackTab, NONE),
+                Some(key(KeyCode::Tab, SHIFT)),
+            ),
+            (press(KeyCode::Tab, SHIFT), Some(key(KeyCode::Tab, SHIFT))),
+            // Space: Ctrl+Space is byte 0x00; Shift is dropped.
+            (
+                press(KeyCode::Char(' '), CTRL),
+                Some(key(KeyCode::Char(' '), CTRL)),
+            ),
+            (
+                press(KeyCode::Char(' '), SHIFT),
+                Some(key(KeyCode::Char(' '), NONE)),
+            ),
+            // Shift stays on a named key.
+            (press(KeyCode::Up, SHIFT), Some(key(KeyCode::Up, SHIFT))),
+            (press(KeyCode::Up, NONE), Some(key(KeyCode::Up, NONE))),
+            (press(KeyCode::Enter, CTRL), Some(key(KeyCode::Enter, CTRL))),
+            (press(KeyCode::F(5), NONE), Some(key(KeyCode::F(5), NONE))),
+            (press(KeyCode::F(12), CTRL), Some(key(KeyCode::F(12), CTRL))),
+            // Not keys of the vocabulary.
+            (press(KeyCode::F(13), NONE), None),
+            (press(KeyCode::CapsLock, NONE), None),
+            (press(KeyCode::ScrollLock, NONE), None),
+            (press(KeyCode::NumLock, NONE), None),
+            (press(KeyCode::PrintScreen, NONE), None),
+            (press(KeyCode::Pause, NONE), None),
+            (press(KeyCode::Menu, NONE), None),
+            (press(KeyCode::KeypadBegin, NONE), None),
+            (press(KeyCode::Null, NONE), None),
+            (
+                press(KeyCode::Modifier(ModifierKeyCode::LeftShift), NONE),
+                None,
+            ),
+            (press(KeyCode::Media(MediaKeyCode::Play), NONE), None),
+            // Super, Hyper, and Meta are not Ctrl, Alt, or Shift.
+            (press(KeyCode::Char('a'), KeyModifiers::SUPER), None),
+            (press(KeyCode::Char('a'), KeyModifiers::HYPER), None),
+            (press(KeyCode::Char('a'), KeyModifiers::META), None),
+            (press(KeyCode::Char('a'), CTRL | KeyModifiers::SUPER), None),
+        ];
+        for (event, expected) in cases {
+            assert_eq!(Key::from_event(&event), expected, "{event:?}");
+        }
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            for (code, modifiers) in [
+                (KeyCode::Char('a'), NONE),
+                (KeyCode::Char('x'), CTRL),
+                (KeyCode::Enter, NONE),
+                (KeyCode::Up, NONE),
+            ] {
+                let event = KeyEvent::new_with_kind(code, modifiers, kind);
+                assert_eq!(Key::from_event(&event), None, "{event:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn describe_texts_are_the_documented_names() {
+        let cases = [
+            (key(KeyCode::Char('a'), NONE), "a"),
+            (key(KeyCode::Char('X'), NONE), "X"),
+            (key(KeyCode::Char('?'), NONE), "?"),
+            (key(KeyCode::Char(']'), CTRL), "Ctrl+]"),
+            (key(KeyCode::Char('x'), ALT), "Alt+x"),
+            (key(KeyCode::Char('a'), CTRL | ALT), "Ctrl+Alt+a"),
+            (key(KeyCode::Char(' '), NONE), "Space"),
+            (key(KeyCode::Char(' '), CTRL), "Ctrl+Space"),
+            (key(KeyCode::Enter, NONE), "Enter"),
+            (key(KeyCode::Tab, SHIFT), "Shift+Tab"),
+            (key(KeyCode::Backspace, NONE), "Backspace"),
+            (key(KeyCode::Delete, NONE), "Del"),
+            (key(KeyCode::Esc, NONE), "Esc"),
+            (key(KeyCode::Up, NONE), "Up"),
+            (key(KeyCode::Up, CTRL | ALT | SHIFT), "Ctrl+Alt+Shift+Up"),
+            (key(KeyCode::PageUp, NONE), "PageUp"),
+            (key(KeyCode::PageDown, NONE), "PageDown"),
+            (key(KeyCode::Insert, NONE), "Insert"),
+            (key(KeyCode::F(5), NONE), "F5"),
+            (key(KeyCode::F(12), CTRL), "Ctrl+F12"),
+        ];
+        for (k, text) in cases {
+            assert_eq!(k.describe(), text);
+            assert_eq!(Key::parse(text), Some(k), "{text}");
+        }
+    }
+
+    #[test]
+    fn describe_parse_round_trip_over_the_vocabulary() {
+        // Every named key with every modifier subset.
+        for code in named_codes() {
+            for modifiers in modifier_subsets() {
+                let event = press(code, modifiers);
+                let Some(k) = Key::from_event(&event) else {
+                    panic!("{event:?} is a key of the vocabulary");
+                };
+                assert_eq!(Key::parse(&k.describe()), Some(k), "{event:?}");
+                assert_eq!(Key::from_event(&press(k.code, k.modifiers)), Some(k));
+            }
+        }
+        // Every printable ASCII character with none, Ctrl, Alt, and Ctrl+Alt.
+        let mut seen = 0;
+        for c in '!'..='~' {
+            for modifiers in [NONE, CTRL, ALT, CTRL | ALT] {
+                let event = press(KeyCode::Char(c), modifiers);
+                let Some(k) = Key::from_event(&event) else {
+                    continue;
+                };
+                seen += 1;
+                assert_eq!(Key::parse(&k.describe()), Some(k), "{event:?}");
+                assert_eq!(Key::from_event(&press(k.code, k.modifiers)), Some(k));
+            }
+        }
+        assert!(seen >= 94 * 4, "every character press is a key: {seen}");
+    }
+
+    #[test]
+    fn parse_rejects_non_canonical_texts() {
+        for text in [
+            "Shift+X",
+            "Ctrl+A",
+            "Ctrl+5",
+            "Ctrl+m",
+            "Ctrl+i",
+            "Ctrl+h",
+            "Ctrl+[",
+            "Page Up",
+            "Return",
+            "Delete",
+            "Alt+Ctrl+a",
+            "Shift+Ctrl+Up",
+            "Shift+Space",
+            "Shift+a",
+            "ctrl+a",
+            "Ctrl+",
+            "Ctrl+Ctrl+a",
+            "F0",
+            "F13",
+            "Enter ",
+            " ",
+            "ab",
+            "",
+        ] {
+            assert_eq!(Key::parse(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_reserved_keys_are_ctrl_c_and_esc() {
+        assert_eq!(Key::CTRL_C, key(KeyCode::Char('c'), CTRL));
+        assert_eq!(Key::ESC, key(KeyCode::Esc, NONE));
+        assert_eq!(
+            Key::from_event(&press(KeyCode::Char('c'), CTRL)),
+            Some(Key::CTRL_C)
+        );
+        assert_eq!(
+            Key::from_event(&press(KeyCode::Char('['), CTRL)),
+            Some(Key::ESC)
+        );
+        assert_eq!(Key::CTRL_C.describe(), "Ctrl+c");
+        assert_eq!(Key::ESC.describe(), "Esc");
+    }
+
+    #[test]
+    fn detach_set_table() {
+        let mut accepted: Vec<Key> = Vec::new();
+        // D1: Ctrl+letter (not c, h, i, m), Ctrl+Space, Ctrl+\ ] ^ _, with or without Alt.
+        let mut d1: Vec<char> = ('a'..='z')
+            .filter(|c| !matches!(c, 'c' | 'h' | 'i' | 'm'))
+            .collect();
+        d1.extend(['\\', ']', '^', '_', ' ']);
+        for &c in &d1 {
+            accepted.push(key(KeyCode::Char(c), CTRL));
+            accepted.push(key(KeyCode::Char(c), CTRL | ALT));
+        }
+        // D1': Ctrl+Alt+c.
+        accepted.push(key(KeyCode::Char('c'), CTRL | ALT));
+        // D2: Alt+printable ASCII except `[` and `O`, and Alt+Space.
+        for c in '!'..='~' {
+            if !matches!(c, '[' | 'O') {
+                accepted.push(key(KeyCode::Char(c), ALT));
+            }
+        }
+        accepted.push(key(KeyCode::Char(' '), ALT));
+        // D3: F1..F12 with any subset of Ctrl, Alt, Shift.
+        for n in 1..=12 {
+            for modifiers in modifier_subsets() {
+                accepted.push(key(KeyCode::F(n), modifiers));
+            }
+        }
+        for k in &accepted {
+            assert!(k.is_detach_capable(), "{} must be accepted", k.describe());
+        }
+        assert!(Key::parse("Ctrl+]").unwrap().is_detach_capable());
+        assert!(Key::parse("Ctrl+\\").unwrap().is_detach_capable());
+        assert!(Key::parse("Alt+d").unwrap().is_detach_capable());
+        assert!(Key::parse("F5").unwrap().is_detach_capable());
+
+        let mut refused: Vec<Key> = vec![
+            // Reserved: refused earlier by the capture, never in the set.
+            Key::CTRL_C,
+            Key::ESC,
+            // Characters, with or without Shift (Shift is dropped for characters).
+            key(KeyCode::Char('a'), NONE),
+            key(KeyCode::Char('A'), NONE),
+            key(KeyCode::Char('?'), NONE),
+            key(KeyCode::Char(' '), NONE),
+            // Ctrl with a character that has no control byte.
+            key(KeyCode::Char('1'), CTRL),
+            key(KeyCode::Char(';'), CTRL),
+            key(KeyCode::Char(','), CTRL),
+            key(KeyCode::Char('é'), CTRL),
+            // Alt[ and AltO start escape sequences; non-ASCII with Alt.
+            key(KeyCode::Char('['), ALT),
+            key(KeyCode::Char('O'), ALT),
+            key(KeyCode::Char('é'), ALT),
+            key(KeyCode::Char('ç'), ALT),
+            // The letters folded to named keys.
+            key(KeyCode::Char('h'), CTRL),
+            key(KeyCode::Char('i'), CTRL),
+            key(KeyCode::Char('m'), CTRL),
+            // Alt with Shift on a character is not a character key of the set.
+            key(KeyCode::Char('a'), ALT | SHIFT),
+        ];
+        // Named keys with any modifiers.
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Esc,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Insert,
+        ] {
+            for modifiers in modifier_subsets() {
+                refused.push(key(code, modifiers));
+            }
+        }
+        for k in &refused {
+            assert!(!k.is_detach_capable(), "{} must be refused", k.describe());
+        }
+    }
+
+    const ROWS: [(Action, &str, &str, &[&str]); 15] = [
+        (Action::SelectUp, "Move up", "move_up", &["Up", "k"]),
+        (Action::SelectDown, "Move down", "move_down", &["Down", "j"]),
+        (Action::Fold, "Fold", "fold", &["f"]),
+        (Action::AddProject, "Add project", "add_project", &["a"]),
+        (Action::Rename, "Rename", "rename", &["r"]),
+        (Action::NewSession, "New session", "new_session", &["n"]),
+        (Action::QuickPrompt, "Quick prompt", "quick_prompt", &["p"]),
+        (Action::Attach, "Attach", "attach", &["Enter"]),
+        (
+            Action::NextWaiting,
+            "Jump to next Waiting",
+            "next_waiting",
+            &["w"],
+        ),
+        (Action::Stop, "Stop", "stop", &["S"]),
+        (Action::Remove, "Delete", "delete", &["X"]),
+        (Action::Settings, "Settings", "settings", &["s"]),
+        (Action::Help, "Help", "help", &["?"]),
+        (Action::Quit, "Quit", "quit", &["q"]),
+        (Action::Detach, "Detach", "detach", &["Ctrl+]"]),
+    ];
+
+    #[test]
+    fn the_fifteen_actions_are_in_row_order() {
+        assert_eq!(Action::ALL.len(), 15);
+        for (at, (action, row_name, stored_id, _)) in ROWS.iter().enumerate() {
+            assert_eq!(Action::ALL[at], *action, "{at}");
+            assert_eq!(action.index(), at);
+            assert_eq!(action.row_name(), *row_name);
+            assert_eq!(action.stored_id(), *stored_id);
+            assert_eq!(action.is_main_list(), *action != Action::Detach, "{at}");
+        }
+    }
+
+    #[test]
+    fn defaults_are_the_fr009_table() {
+        let bindings = KeyBindings::default();
+        for (action, _, _, texts) in ROWS {
+            let keys = bindings.keys_of(action);
+            let mut found = vec![keys.first.describe()];
+            found.extend(keys.second.map(|key| key.describe()));
+            assert_eq!(found, texts, "{action:?}");
+            assert_eq!(bindings.first_key(action), keys.first);
+        }
+        // Only the two select actions hold two keys.
+        for action in Action::ALL {
+            let two = matches!(action, Action::SelectUp | Action::SelectDown);
+            assert_eq!(bindings.keys_of(action).second.is_some(), two, "{action:?}");
+        }
+        assert_eq!(bindings.validate(), Ok(()));
+    }
+
+    #[test]
+    fn keys_describe_joins_with_a_slash() {
+        let bindings = KeyBindings::default();
+        assert_eq!(bindings.keys_of(Action::SelectUp).describe(), "Up / k");
+        assert_eq!(bindings.keys_of(Action::SelectDown).describe(), "Down / j");
+        assert_eq!(bindings.keys_of(Action::Quit).describe(), "q");
+    }
+
+    #[test]
+    fn validate_refuses_the_four_kinds_of_bad_sets() {
+        let key = |text: &str| Key::parse(text).unwrap();
+        let bindings = KeyBindings::default();
+        // A key on two main-list actions.
+        let mut clash = bindings;
+        clash.keys[Action::Quit.index()] = Keys::one(key("f"));
+        let reason = clash.validate().unwrap_err();
+        assert_eq!(
+            reason,
+            "settings.key_bindings: \"f\" is on both \"fold\" and \"quit\""
+        );
+        // A Detach key in the set, other than the default, is valid.
+        let mut moved = bindings;
+        moved.keys[Action::Detach.index()] = Keys::one(key("Ctrl+x"));
+        assert_eq!(moved.validate(), Ok(()));
+        // A Detach key outside the Detach set, and a second Detach key.
+        for bad in ["a", "Enter", "Up", "Space", "Ctrl+1", "Alt+["] {
+            let mut set = bindings;
+            set.keys[Action::Detach.index()] = Keys::one(key(bad));
+            assert_eq!(
+                set.validate().unwrap_err(),
+                format!("settings.key_bindings.detach \"{bad}\" cannot be Detach"),
+                "{bad}"
+            );
+        }
+        let mut two = bindings;
+        two.keys[Action::Detach.index()] = Keys {
+            first: key("Ctrl+]"),
+            second: Some(key("F5")),
+        };
+        assert!(two.validate().unwrap_err().contains("cannot be Detach"));
+        // The reserved keys.
+        for reserved in [Key::CTRL_C, Key::ESC] {
+            let mut set = bindings;
+            set.keys[Action::Fold.index()] = Keys::one(reserved);
+            assert_eq!(
+                set.validate().unwrap_err(),
+                format!(
+                    "settings.key_bindings.\"fold\" uses the reserved key \"{}\"",
+                    reserved.describe()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn action_for_never_returns_detach_and_matches_through_from_event() {
+        let bindings = KeyBindings::default();
+        for c in [']', '5'] {
+            assert_eq!(
+                bindings.action_for(&press(KeyCode::Char(c), KeyModifiers::CONTROL)),
+                None,
+                "{c}"
+            );
+        }
+        // Another action may hold the Detach key's text only through `with`; it then acts.
+        let moved = bindings.with(Action::Quit, bindings.detach());
+        assert_eq!(moved.keys_of(Action::Quit).first, bindings.detach());
+        assert_eq!(
+            moved.action_for(&press(KeyCode::Char('5'), KeyModifiers::CONTROL)),
+            Some(Action::Quit)
+        );
+        assert_eq!(moved.action_for(&press(KeyCode::Char('q'), NONE)), None);
+    }
+
+    #[test]
+    fn matching_uses_the_same_rule_as_capture() {
+        // The key a capture would store is the key a later press matches, for every encoding.
+        let bindings = KeyBindings::default();
+        let presses = [
+            press(KeyCode::Char('x'), SHIFT),
+            press(KeyCode::Char('X'), SHIFT),
+            press(KeyCode::Char('X'), NONE),
+            press(KeyCode::Char('a'), CTRL),
+            press(KeyCode::Char('A'), CTRL),
+            press(KeyCode::Char('m'), CTRL),
+            press(KeyCode::Char('5'), CTRL),
+            press(KeyCode::BackTab, SHIFT),
+            press(KeyCode::Up, SHIFT),
+            press(KeyCode::F(5), NONE),
+            press(KeyCode::Char('d'), ALT),
+        ];
+        for event in presses {
+            let key = Key::from_event(&event).unwrap();
+            let set = bindings.with(Action::Fold, key);
+            if set.validate().is_err() {
+                continue;
+            }
+            assert_eq!(set.action_for(&event), Some(Action::Fold), "{event:?}");
+            assert_eq!(set.holder_of(key), Some(Action::Fold));
+            // The old key of the action no longer acts.
+            assert_eq!(set.action_for(&press(KeyCode::Char('f'), NONE)), None);
+        }
+    }
+
+    #[test]
+    fn holder_of_with_and_detach() {
+        let bindings = KeyBindings::default();
+        let key = |text: &str| Key::parse(text).unwrap();
+        assert_eq!(bindings.holder_of(key("k")), Some(Action::SelectUp));
+        assert_eq!(bindings.holder_of(key("Down")), Some(Action::SelectDown));
+        assert_eq!(bindings.holder_of(key("X")), Some(Action::Remove));
+        assert_eq!(bindings.holder_of(key("?")), Some(Action::Help));
+        assert_eq!(bindings.holder_of(key("z")), None);
+        // Detach is not a main-list action.
+        assert_eq!(bindings.holder_of(key("Ctrl+]")), None);
+        // `with` leaves the action holding exactly one key and changes nothing else.
+        let next = bindings.with(Action::SelectUp, key("u"));
+        assert_eq!(next.keys_of(Action::SelectUp), Keys::one(key("u")));
+        assert_eq!(next.holder_of(key("Up")), None);
+        for action in Action::ALL {
+            if action != Action::SelectUp {
+                assert_eq!(next.keys_of(action), bindings.keys_of(action), "{action:?}");
+            }
+        }
+        let detach = bindings.with(Action::Detach, key("Ctrl+\\"));
+        assert_eq!(detach.detach(), key("Ctrl+\\"));
+        assert_eq!(bindings.detach(), key("Ctrl+]"));
+    }
+
+    #[test]
+    fn select_pair_is_arrows_only_with_both_defaults() {
+        let key = |text: &str| Key::parse(text).unwrap();
+        let bindings = KeyBindings::default();
+        assert_eq!(bindings.select_label(), "↑↓");
+        let up = bindings.with(Action::SelectUp, key("u"));
+        assert_eq!(up.select_label(), "u/Down");
+        let down = bindings.with(Action::SelectDown, key("d"));
+        assert_eq!(down.select_label(), "Up/d");
+        // `Up` alone is no longer exactly `Up / k`.
+        let both = up.with(Action::SelectDown, key("d"));
+        assert_eq!(both.select_label(), "u/d");
+        let only_arrow = bindings.with(Action::SelectUp, key("Up"));
+        assert_eq!(only_arrow.select_label(), "Up/Down");
+    }
+
+    #[test]
+    fn summaries_follow_remapped_keys() {
+        let key = |text: &str| Key::parse(text).unwrap();
+        let bindings = KeyBindings::default()
+            .with(Action::AddProject, key("A"))
+            .with(Action::NewSession, key("Ctrl+n"))
+            .with(Action::QuickPrompt, key("F2"))
+            .with(Action::SelectUp, key("u"))
+            .with(Action::SelectDown, key("d"))
+            .with(Action::Fold, key("Tab"))
+            .with(Action::Rename, key("R"))
+            .with(Action::Remove, key("D"))
+            .with(Action::Attach, key("Space"))
+            .with(Action::Stop, key("Z"))
+            .with(Action::NextWaiting, key("W"))
+            .with(Action::Settings, key("Alt+s"))
+            .with(Action::Quit, key("Q"))
+            .with(Action::Detach, key("Ctrl+\\"));
+        let expected = [
+            (
+                SummaryState::BrowseEmpty,
+                "A Add project  Alt+s Settings  Q Quit",
+            ),
+            (
+                SummaryState::Browse,
+                "A Add project  Ctrl+n New session  F2 Quick prompt  u/d Select  Tab Fold  R Rename  D Remove  Alt+s Settings  Q Quit",
+            ),
+            (
+                SummaryState::BrowseRunning,
+                "Ctrl+n New session  F2 Quick prompt  Space Attach  Z Stop  D Delete  u/d Select  Tab Fold  Alt+s Settings  Q Quit",
+            ),
+            (
+                SummaryState::BrowseExited,
+                "Ctrl+n New session  Space Attach  D Delete  u/d Select  Tab Fold  Alt+s Settings  Q Quit",
+            ),
+            (
+                SummaryState::BrowseUnassigned,
+                "Space Attach  Z Stop  D Delete  u/d Select  Alt+s Settings  Q Quit",
+            ),
+            (
+                SummaryState::BrowseUnassignedExited,
+                "Space Attach  D Delete  u/d Select  Alt+s Settings  Q Quit",
+            ),
+            (SummaryState::FinalOutput, "Ctrl+\\ Back"),
+            (SummaryState::OutputGone, "D Delete  Ctrl+\\ Back  Esc Back"),
+        ];
+        for (state, summary) in expected {
+            assert_eq!(bindings.summary_for(state, false), summary, "{state:?}");
+        }
+        assert_eq!(
+            bindings.summary_for(SummaryState::BrowseExited, true),
+            "W Next waiting  Ctrl+n New session  Space Attach  D Delete  u/d Select  Tab Fold  Alt+s Settings  Q Quit"
+        );
+        // Help is never written, whatever it holds.
+        let help = bindings.with(Action::Help, key("H"));
+        for state in [SummaryState::Browse, SummaryState::BrowseRunning] {
+            assert_eq!(
+                help.summary_for(state, false),
+                bindings.summary_for(state, false)
+            );
+        }
+        assert_eq!(bindings.key_for(Action::Remove).as_deref(), Some("D"));
+    }
+
+    #[test]
+    fn key_bindings_summaries_are_exact() {
+        let bindings = KeyBindings::default();
+        assert_eq!(
+            bindings.summary_for(SummaryState::KeyBindings, false),
+            "↑↓ Select  Enter/Space Change  Esc Back"
+        );
+        assert_eq!(
+            bindings.summary_for(SummaryState::KeyBindingsCapture, false),
+            "Press the new key  Esc Cancel"
+        );
+        // The jump prefix belongs to the browse states only.
+        assert_eq!(
+            bindings.summary_for(SummaryState::KeyBindings, true),
+            bindings.summary_for(SummaryState::KeyBindings, false)
+        );
+        assert_eq!(
+            bindings.summary_for(SummaryState::KeyBindingsCapture, true),
+            bindings.summary_for(SummaryState::KeyBindingsCapture, false)
+        );
+    }
+
+    #[test]
+    fn to_stored_and_from_stored_round_trip() {
+        let key = |text: &str| Key::parse(text).unwrap();
+        let defaults = KeyBindings::default();
+        let stored = defaults.to_stored();
+        assert_eq!(stored.len(), 15);
+        assert_eq!(stored["move_up"], ["Up", "k"]);
+        assert_eq!(stored["detach"], ["Ctrl+]"]);
+        assert_eq!(stored["delete"], ["X"]);
+        assert_eq!(KeyBindings::from_stored(&stored), Ok(defaults));
+        let remapped = defaults
+            .with(Action::Stop, key("Z"))
+            .with(Action::Detach, key("Alt+d"))
+            .with(Action::SelectUp, key("u"));
+        assert_eq!(
+            KeyBindings::from_stored(&remapped.to_stored()),
+            Ok(remapped)
+        );
+        assert_eq!(remapped.to_stored()["stop"], ["Z"]);
+    }
+
+    #[test]
+    fn from_stored_names_each_damage() {
+        let defaults = KeyBindings::default().to_stored();
+        type Edit<'a> = &'a dyn Fn(&mut BTreeMap<String, Vec<String>>);
+        let damaged = |edit: Edit| {
+            let mut stored = defaults.clone();
+            edit(&mut stored);
+            KeyBindings::from_stored(&stored).unwrap_err()
+        };
+        let one = |text: &str| vec![text.to_string()];
+        assert_eq!(
+            damaged(&|s| {
+                s.insert("jump".into(), one("j"));
+            }),
+            "settings.key_bindings has an unknown action \"jump\""
+        );
+        assert_eq!(
+            damaged(&|s| {
+                s.remove("fold");
+            }),
+            "settings.key_bindings has no keys for \"fold\""
+        );
+        assert_eq!(
+            damaged(&|s| {
+                s.insert("fold".into(), vec![]);
+            }),
+            "settings.key_bindings.\"fold\" must hold 1 or 2 keys"
+        );
+        assert_eq!(
+            damaged(&|s| {
+                s.insert("fold".into(), vec!["a".into(), "b".into(), "c".into()]);
+            }),
+            "settings.key_bindings.\"fold\" must hold 1 or 2 keys"
+        );
+        assert_eq!(
+            damaged(&|s| {
+                s.insert("fold".into(), one("Ctrl+A"));
+            }),
+            "settings.key_bindings.\"fold\" has an unknown key \"Ctrl+A\""
+        );
+        assert_eq!(
+            damaged(&|s| {
+                s.insert("fold".into(), vec!["x".into(), "x".into()]);
+            }),
+            "settings.key_bindings.\"fold\" lists \"x\" twice"
+        );
+        assert_eq!(
+            damaged(&|s| {
+                s.insert("fold".into(), one("q"));
+            }),
+            "settings.key_bindings: \"q\" is on both \"fold\" and \"quit\""
+        );
+        assert_eq!(
+            damaged(&|s| {
+                s.insert("detach".into(), one("a"));
+            }),
+            "settings.key_bindings.detach \"a\" cannot be Detach"
+        );
+        assert_eq!(
+            damaged(&|s| {
+                s.insert("detach".into(), vec!["Ctrl+]".into(), "F5".into()]);
+            }),
+            "settings.key_bindings.detach \"Ctrl+] / F5\" cannot be Detach"
+        );
+        assert_eq!(
+            damaged(&|s| {
+                s.insert("fold".into(), one("Esc"));
+            }),
+            "settings.key_bindings.\"fold\" uses the reserved key \"Esc\""
+        );
+        assert_eq!(
+            damaged(&|s| {
+                s.insert("fold".into(), one("Ctrl+c"));
+            }),
+            "settings.key_bindings.\"fold\" uses the reserved key \"Ctrl+c\""
+        );
     }
 
     #[test]

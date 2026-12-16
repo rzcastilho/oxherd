@@ -12,6 +12,7 @@ use super::{
 use crate::sessions::SessionId;
 use crate::sessions::prompt::PromptText;
 use crate::status::screen::ScreenText;
+use crate::ui::keys::Key;
 
 /// One call the code under test made.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,9 +20,16 @@ pub enum HostCall {
     Liveness,
     Create(CreateRequest),
     Remove(Handle),
-    Attach { handle: Handle, hint: String },
+    Attach {
+        handle: Handle,
+        hint: String,
+        detach: Key,
+    },
     Screens(Vec<Handle>),
-    SendText { handle: Handle, text: String },
+    SendText {
+        handle: Handle,
+        text: String,
+    },
     FinalOutput(Handle),
     Detach(Handle),
 }
@@ -249,6 +257,17 @@ impl ScriptedHost {
         self.script.borrow().calls.clone()
     }
 
+    /// The Detach key of every `attach` so far, in order.
+    pub fn attach_keys(&self) -> Vec<Key> {
+        self.calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                HostCall::Attach { detach, .. } => Some(detach),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The requests of every `create` so far.
     pub fn create_requests(&self) -> Vec<CreateRequest> {
         self.calls()
@@ -331,11 +350,17 @@ impl SessionGateway for ScriptedHost {
         script.detach.pop_front().unwrap_or(Ok(()))
     }
 
-    fn attach(&self, handle: &Handle, hint: &str) -> Result<Box<dyn AttachClient>, HostFailure> {
+    fn attach(
+        &self,
+        handle: &Handle,
+        hint: &str,
+        detach: Key,
+    ) -> Result<Box<dyn AttachClient>, HostFailure> {
         let mut script = self.script.borrow_mut();
         script.calls.push(HostCall::Attach {
             handle: handle.clone(),
             hint: hint.to_string(),
+            detach,
         });
         script
             .attach
@@ -351,6 +376,14 @@ mod tests {
     use crate::session_host::AgentState;
     use std::path::PathBuf;
 
+    fn key(text: &str) -> Key {
+        Key::parse(text).unwrap()
+    }
+
+    fn detach() -> Key {
+        Key::default_detach()
+    }
+
     fn request() -> CreateRequest {
         CreateRequest {
             handle: Handle::of(SessionId(1)),
@@ -358,6 +391,7 @@ mod tests {
             dir: PathBuf::from("/tmp"),
             size: (80, 24),
             hint: "h".to_string(),
+            detach: detach(),
             env_names: Vec::new(),
         }
     }
@@ -468,8 +502,13 @@ mod tests {
         assert_eq!(host.create(&request()), Ok(Created { pid: DEFAULT_PID }));
         assert_eq!(host.remove(&handle(1)), Err(failure.clone()));
         assert_eq!(host.remove(&handle(1)), Ok(()));
-        assert_eq!(host.attach(&handle(1), "h").unwrap_err(), failure);
-        assert!(host.attach(&handle(1), "h").unwrap().try_wait().unwrap());
+        assert_eq!(host.attach(&handle(1), "h", detach()).unwrap_err(), failure);
+        assert!(
+            host.attach(&handle(1), "h", detach())
+                .unwrap()
+                .try_wait()
+                .unwrap()
+        );
     }
 
     #[test]
@@ -494,7 +533,7 @@ mod tests {
         host.liveness();
         host.create(&request()).unwrap();
         host.remove(&handle(2)).unwrap();
-        host.attach(&handle(3), "hint").unwrap();
+        host.attach(&handle(3), "hint", detach()).unwrap();
 
         assert_eq!(
             shared.calls(),
@@ -504,7 +543,8 @@ mod tests {
                 HostCall::Remove(handle(2)),
                 HostCall::Attach {
                     handle: handle(3),
-                    hint: "hint".to_string()
+                    hint: "hint".to_string(),
+                    detach: detach(),
                 },
             ]
         );
@@ -633,5 +673,19 @@ mod tests {
             AgentState::Ended
         );
         assert_eq!(unknown("x").state_of(&handle(1)), AgentState::Unknown);
+    }
+
+    #[test]
+    fn the_detach_key_of_every_create_and_attach_is_recorded() {
+        let host = ScriptedHost::new();
+        let mut asked = request();
+        asked.detach = key("Ctrl+\\");
+
+        host.create(&asked).unwrap();
+        host.attach(&handle(1), "h", key("F5")).unwrap();
+        host.attach(&handle(2), "h", key("Alt+d")).unwrap();
+
+        assert_eq!(host.create_requests()[0].detach, key("Ctrl+\\"));
+        assert_eq!(host.attach_keys(), [key("F5"), key("Alt+d")]);
     }
 }

@@ -581,10 +581,10 @@ pub fn state_json_v2(next_project_id: u64, projects: &[(u64, &str, &str, bool, b
     text
 }
 
-/// A version-10 `state.json` with no sessions and the six default settings, as this build writes
-/// it for projects alone. Each project is `(id, name, path, repository, folded)`.
+/// A version-11 `state.json` with no sessions and the default settings, as this build writes it
+/// for projects alone. Each project is `(id, name, path, repository, folded)`.
 pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
-    state_json_v10(next_project_id, projects, 1, &[], true)
+    state_json_v11(next_project_id, projects, 1, &[], true)
 }
 
 /// The state directory the binary resolves for `env`; the launch environment sets no `XDG_STATE_HOME`.
@@ -1477,7 +1477,7 @@ pub fn seed_sessions_of(
         .iter()
         .map(|&(id, project, name, status)| (id, project, name, status, None, None))
         .collect();
-    let text = state_json_v10(next_project, projects, next_session, &rows, true).replace(
+    let text = state_json_v11(next_project, projects, next_session, &rows, true).replace(
         "\"tool\": \"claude\"",
         &format!("\"tool\": \"{}\"", tool.id),
     );
@@ -1859,8 +1859,46 @@ pub type SessionRowV7<'a> = (
     Option<&'a str>,
 );
 
-/// A version-10 `state.json` of contracts/state-store.md, which is what every write of this build
-/// holds: the fields of [`state_json_v9`], and a `settings` record of the six fields, all default
+/// A version-11 `state.json` of contracts/state-store.md, which is what every write of this build
+/// holds: the fields of [`state_json_v10`], and `key_bindings` with the fifteen default entries.
+pub fn state_json_v11(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[SessionRowV5],
+    bell_enabled: bool,
+) -> String {
+    as_v11(&state_json_v10(
+        next_project_id,
+        projects,
+        next_session_id,
+        sessions,
+        bell_enabled,
+    ))
+}
+
+/// The default `key_bindings` of a version-11 file as a JSON value.
+pub fn default_key_bindings_value() -> serde_json::Value {
+    serde_json::from_str(DEFAULT_KEY_BINDINGS).unwrap()
+}
+
+/// The default `key_bindings` object of a version-11 pretty `settings` record.
+pub const DEFAULT_KEY_BINDINGS: &str = "{\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }";
+
+/// The version-11 form of a version-10 pretty `text`: the version number, and the default
+/// `key_bindings` after `session_limit`.
+pub fn as_v11(text: &str) -> String {
+    let text = text.replacen("\"version\": 10", "\"version\": 11", 1);
+    let old = "\"session_limit\": 10\n  }";
+    assert!(text.contains(old), "no default settings record in {text}");
+    text.replacen(
+        old,
+        &format!("\"session_limit\": 10,\n    \"key_bindings\": {DEFAULT_KEY_BINDINGS}\n  }}"),
+        1,
+    )
+}
+
+/// A version-10 `state.json` of contracts/state-store.md, the previous format: the fields of [`state_json_v9`], and a `settings` record of the six fields, all default
 /// but `bell_enabled`.
 pub fn state_json_v10(
     next_project_id: u64,

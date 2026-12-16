@@ -1,35 +1,40 @@
 //! The private host configuration and the text that reaches tmux arguments (research S-06, S-08,
 //! S-14).
 
-use crate::ui::keys;
+use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+use crate::ui::keys::Key;
+
+/// The word of [`CHAIN`] that stands for the tmux name of the Detach key.
+const DETACH_SLOT: &str = "<detach>";
 
 /// The configuration applied on every create and attach, as argv entries: each element is its own
 /// argument and the commands are separated by the argument `;`. The chain has no trailing
-/// separator; the caller adds one before the next command.
+/// separator; the caller adds one before the next command. [`host_config`] fills the Detach slot.
 ///
 /// Each table is given a binding before it is cleared: a table that was emptied no longer exists,
 /// and `unbind-key -a -T <table>` on a missing table is an error (`-q` makes it stop the whole
 /// chain without an error), so the same chain would fail on a host that already had it (the second
 /// create, every attach).
 ///
-/// After it, the only key binding is `C-]` detach (no prefix, no other root key), the status line
+/// After it, the only key binding is the Detach key (no prefix, no other root key), the status line
 /// shows the per-session hint, and `Esc` is not delayed.
 #[rustfmt::skip]
-pub const HOST_CONFIG: &[&str] = &[
+const CHAIN: &[&str] = &[
     "set-option", "-g", "prefix", "None", ";",
     "set-option", "-g", "prefix2", "None", ";",
-    "bind-key", "-T", "prefix", "C-]", "detach-client", ";",
+    "bind-key", "-T", "prefix", DETACH_SLOT, "detach-client", ";",
     "unbind-key", "-a", "-T", "prefix", ";",
-    "bind-key", "-T", "root", "C-]", "detach-client", ";",
+    "bind-key", "-T", "root", DETACH_SLOT, "detach-client", ";",
     "unbind-key", "-a", "-T", "root", ";",
-    "bind-key", "-T", "copy-mode", "C-]", "detach-client", ";",
+    "bind-key", "-T", "copy-mode", DETACH_SLOT, "detach-client", ";",
     "unbind-key", "-a", "-T", "copy-mode", ";",
-    "bind-key", "-T", "copy-mode-vi", "C-]", "detach-client", ";",
+    "bind-key", "-T", "copy-mode-vi", DETACH_SLOT, "detach-client", ";",
     "unbind-key", "-a", "-T", "copy-mode-vi", ";",
     // tmux 3.8 has a default `move` table (floating panes); older tmux gets it empty here.
-    "bind-key", "-T", "move", "C-]", "detach-client", ";",
+    "bind-key", "-T", "move", DETACH_SLOT, "detach-client", ";",
     "unbind-key", "-a", "-T", "move", ";",
-    "bind-key", "-T", "root", "C-]", "detach-client", ";",
+    "bind-key", "-T", "root", DETACH_SLOT, "detach-client", ";",
     "set-option", "-g", "mouse", "off", ";",
     "set-option", "-g", "remain-on-exit", "on", ";",
     "set-option", "-s", "exit-empty", "off", ";",
@@ -43,6 +48,56 @@ pub const HOST_CONFIG: &[&str] = &[
     "set-option", "-g", "window-status-current-format", "", ";",
     "set-option", "-g", "escape-time", "10",
 ];
+
+/// The chain of every create and attach, with `detach` as the key that leaves a session. A key
+/// outside the Detach set has no tmux name and never reaches here from a valid set of bindings; it
+/// gets the default key, so the host always has a way out.
+pub fn host_config(detach: Key) -> Vec<String> {
+    let name = tmux_key_name(detach)
+        .or_else(|| tmux_key_name(Key::default_detach()))
+        .unwrap_or_default();
+    let name = escape_arg(&name);
+    CHAIN
+        .iter()
+        .map(|word| {
+            if *word == DETACH_SLOT {
+                name.clone()
+            } else {
+                (*word).to_string()
+            }
+        })
+        .collect()
+}
+
+/// The name tmux gives `key` in `bind-key` (contracts/session-host-detach.md §2), or `None` when
+/// the key is not in the Detach set. The only place that writes a tmux key name.
+pub fn tmux_key_name(key: Key) -> Option<String> {
+    if !key.is_detach_capable() {
+        return None;
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let mut name = String::new();
+    if ctrl {
+        name.push_str("C-");
+    }
+    if alt {
+        name.push_str("M-");
+    }
+    match key.code {
+        KeyCode::F(number) => {
+            if shift {
+                name.push_str("S-");
+            }
+            name.push_str(&format!("F{number}"));
+        }
+        KeyCode::Char(' ') => name.push_str("Space"),
+        KeyCode::Char(c) => name.push(c),
+        _ => return None,
+    }
+    Some(name)
+}
 
 /// The argument separator between two commands of a chain.
 pub const SEPARATOR: &str = ";";
@@ -63,20 +118,64 @@ pub fn escape_hint(hint: &str) -> String {
 }
 
 /// What the status line says while attached: how to leave, and where the user is.
-pub fn hint_text(session: &str, project: &str) -> String {
-    format!("{} Detach  {session} · {project}", keys::DETACH_LABEL)
+pub fn hint_text(session: &str, project: &str, detach: Key) -> String {
+    format!("{} Detach  {session} · {project}", detach.describe())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The commands of the chain, each as its words.
-    fn commands() -> Vec<Vec<&'static str>> {
-        HOST_CONFIG
-            .split(|word| *word == SEPARATOR)
-            .map(<[&str]>::to_vec)
+    fn key(text: &str) -> Key {
+        Key::parse(text).unwrap()
+    }
+
+    /// The chain as it was before the Detach key could change: one fixed key, `Ctrl+]`.
+    #[rustfmt::skip]
+    const FORMER_CHAIN: &[&str] = &[
+        "set-option", "-g", "prefix", "None", ";",
+        "set-option", "-g", "prefix2", "None", ";",
+        "bind-key", "-T", "prefix", "C-]", "detach-client", ";",
+        "unbind-key", "-a", "-T", "prefix", ";",
+        "bind-key", "-T", "root", "C-]", "detach-client", ";",
+        "unbind-key", "-a", "-T", "root", ";",
+        "bind-key", "-T", "copy-mode", "C-]", "detach-client", ";",
+        "unbind-key", "-a", "-T", "copy-mode", ";",
+        "bind-key", "-T", "copy-mode-vi", "C-]", "detach-client", ";",
+        "unbind-key", "-a", "-T", "copy-mode-vi", ";",
+        "bind-key", "-T", "move", "C-]", "detach-client", ";",
+        "unbind-key", "-a", "-T", "move", ";",
+        "bind-key", "-T", "root", "C-]", "detach-client", ";",
+        "set-option", "-g", "mouse", "off", ";",
+        "set-option", "-g", "remain-on-exit", "on", ";",
+        "set-option", "-s", "exit-empty", "off", ";",
+        "set-option", "-g", "status", "on", ";",
+        "set-option", "-g", "status-position", "bottom", ";",
+        "set-option", "-g", "status-style", "default", ";",
+        "set-option", "-g", "status-left-length", "1000", ";",
+        "set-option", "-g", "status-left", "#{@oxherd_hint}", ";",
+        "set-option", "-g", "status-right", "", ";",
+        "set-option", "-g", "window-status-format", "", ";",
+        "set-option", "-g", "window-status-current-format", "", ";",
+        "set-option", "-g", "escape-time", "10",
+    ];
+
+    /// The commands of the chain for `detach`, each as its words.
+    fn commands_for(detach: Key) -> Vec<Vec<String>> {
+        host_config(detach)
+            .split(|word| word == SEPARATOR)
+            .map(<[String]>::to_vec)
             .collect()
+    }
+
+    /// The commands of the chain for the default Detach key.
+    fn commands() -> Vec<Vec<String>> {
+        commands_for(Key::default_detach())
+    }
+
+    /// The words of one command, as the chain holds them.
+    fn words(command: &[&str]) -> Vec<String> {
+        command.iter().map(ToString::to_string).collect()
     }
 
     #[test]
@@ -92,7 +191,7 @@ mod tests {
         );
         // Every other binding only makes the table exist, and the next command clears it.
         for &at in &binds[..binds.len() - 1] {
-            let table = commands[at][2];
+            let table = commands[at][2].as_str();
             assert_eq!(commands[at + 1], ["unbind-key", "-a", "-T", table], "{at}");
             assert!(at + 1 < last);
         }
@@ -108,7 +207,9 @@ mod tests {
         for table in ["prefix", "root", "copy-mode", "copy-mode-vi", "move"] {
             let unbind = commands
                 .iter()
-                .position(|command| command[0] == "unbind-key" && command.contains(&table))
+                .position(|command| {
+                    command[0] == "unbind-key" && command.iter().any(|w| w == table)
+                })
                 .unwrap();
             assert!(unbind < last_bind, "{table}");
         }
@@ -121,7 +222,7 @@ mod tests {
             if command[0] != "unbind-key" {
                 continue;
             }
-            let table = command[3];
+            let table = command[3].as_str();
             assert_eq!(
                 commands[at - 1],
                 ["bind-key", "-T", table, "C-]", "detach-client"],
@@ -133,11 +234,11 @@ mod tests {
     #[test]
     fn the_chain_removes_the_prefix_and_makes_escape_immediate() {
         let commands = commands();
-        assert!(commands.contains(&vec!["set-option", "-g", "prefix", "None"]));
-        assert!(commands.contains(&vec!["set-option", "-g", "prefix2", "None"]));
-        assert!(commands.contains(&vec!["set-option", "-g", "escape-time", "10"]));
-        assert!(commands.contains(&vec!["set-option", "-g", "mouse", "off"]));
-        assert!(commands.contains(&vec!["set-option", "-g", "remain-on-exit", "on"]));
+        assert!(commands.contains(&words(&["set-option", "-g", "prefix", "None"])));
+        assert!(commands.contains(&words(&["set-option", "-g", "prefix2", "None"])));
+        assert!(commands.contains(&words(&["set-option", "-g", "escape-time", "10"])));
+        assert!(commands.contains(&words(&["set-option", "-g", "mouse", "off"])));
+        assert!(commands.contains(&words(&["set-option", "-g", "remain-on-exit", "on"])));
     }
 
     #[test]
@@ -156,20 +257,30 @@ mod tests {
     #[test]
     fn the_status_line_shows_the_per_session_hint_and_nothing_else() {
         let commands = commands();
-        assert!(commands.contains(&vec!["set-option", "-g", "status-left", "#{@oxherd_hint}"]));
-        assert!(commands.contains(&vec!["set-option", "-g", "status-right", ""]));
-        assert!(commands.contains(&vec!["set-option", "-g", "window-status-format", ""]));
-        assert!(commands.contains(&vec![
+        assert!(commands.contains(&words(&[
+            "set-option",
+            "-g",
+            "status-left",
+            "#{@oxherd_hint}"
+        ])));
+        assert!(commands.contains(&words(&["set-option", "-g", "status-right", ""])));
+        assert!(commands.contains(&words(&["set-option", "-g", "window-status-format", ""])));
+        assert!(commands.contains(&words(&[
             "set-option",
             "-g",
             "window-status-current-format",
             ""
-        ]));
+        ])));
     }
 
     #[test]
     fn the_chain_has_no_trailing_or_doubled_separator() {
-        assert_ne!(HOST_CONFIG.last(), Some(&SEPARATOR));
+        assert_ne!(
+            host_config(Key::default_detach())
+                .last()
+                .map(String::as_str),
+            Some(SEPARATOR)
+        );
         assert!(commands().iter().all(|command| !command.is_empty()));
     }
 
@@ -194,20 +305,230 @@ mod tests {
     #[test]
     fn remain_on_exit_is_on() {
         let commands = commands();
-        assert!(commands.contains(&vec!["set-option", "-g", "remain-on-exit", "on"]));
-        assert!(!commands.contains(&vec!["set-option", "-g", "remain-on-exit", "off"]));
+        assert!(commands.contains(&words(&["set-option", "-g", "remain-on-exit", "on"])));
+        assert!(!commands.contains(&words(&["set-option", "-g", "remain-on-exit", "off"])));
     }
 
     #[test]
-    fn the_hint_names_the_key_the_session_and_the_project() {
+    fn hint_text_names_the_detach_key() {
+        // The default output is the former text.
         assert_eq!(
-            hint_text("fix-login", "api"),
+            hint_text("fix-login", "api", key("Ctrl+]")),
             "Ctrl+] Detach  fix-login · api"
+        );
+        // A remapped key is named as the screen names it.
+        assert_eq!(
+            hint_text("fix-login", "api", key("Ctrl+\\")),
+            "Ctrl+\\ Detach  fix-login · api"
+        );
+        assert_eq!(hint_text("s", "p", key("F5")), "F5 Detach  s · p");
+        // `#` in a key text reaches tmux as `##`, like one in a name.
+        let hint = hint_text("s", "p", key("Alt+#"));
+        assert_eq!(hint, "Alt+# Detach  s · p");
+        assert_eq!(escape_hint(&hint), "Alt+## Detach  s · p");
+    }
+
+    // ---- the Detach key in the chain (016, contracts/session-host-detach.md §1, §2) ----
+
+    /// One key of each class of the Detach set (contracts/key-identity.md §4) with its tmux name.
+    const SAMPLE: [(&str, &str); 12] = [
+        ("Ctrl+]", "C-]"),
+        ("Ctrl+a", "C-a"),
+        ("Ctrl+Space", "C-Space"),
+        ("Ctrl+\\", "C-\\"),
+        ("Ctrl+^", "C-^"),
+        ("Ctrl+Alt+a", "C-M-a"),
+        ("Ctrl+Alt+c", "C-M-c"),
+        ("Alt+d", "M-d"),
+        ("Alt+Space", "M-Space"),
+        ("F5", "F5"),
+        ("Ctrl+Alt+Shift+F12", "C-M-S-F12"),
+        ("Shift+F1", "S-F1"),
+    ];
+
+    #[test]
+    fn host_config_default_equals_the_former_chain() {
+        assert_eq!(host_config(Key::default_detach()), FORMER_CHAIN);
+        assert_eq!(Key::default_detach(), key("Ctrl+]"));
+    }
+
+    #[test]
+    fn host_config_binds_only_the_given_key() {
+        for (text, name) in SAMPLE {
+            let commands = commands_for(key(text));
+            // Every table is still bound before it is cleared, and the last bind is the mapped key.
+            for (at, command) in commands.iter().enumerate() {
+                if command[0] == "unbind-key" {
+                    let table = command[3].as_str();
+                    assert_eq!(
+                        commands[at - 1],
+                        ["bind-key", "-T", table, name, "detach-client"],
+                        "{text} {table}"
+                    );
+                }
+            }
+            let last = commands
+                .iter()
+                .rposition(|command| command[0] == "bind-key")
+                .unwrap();
+            assert_eq!(
+                commands[last],
+                ["bind-key", "-T", "root", name, "detach-client"],
+                "{text}"
+            );
+            // The former key is nowhere in the chain, unless it is the new one.
+            let former = host_config(key(text)).iter().any(|word| word == "C-]");
+            assert_eq!(former, name == "C-]", "{text}");
+            // Everything else is the former chain.
+            let rest = |chain: &[String]| -> Vec<String> {
+                chain
+                    .iter()
+                    .filter(|word| *word != name && *word != "C-]")
+                    .cloned()
+                    .collect()
+            };
+            assert_eq!(
+                rest(&host_config(key(text))),
+                rest(&host_config(Key::default_detach())),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn tmux_key_name_names_each_class() {
+        for (text, name) in SAMPLE {
+            assert_eq!(tmux_key_name(key(text)).as_deref(), Some(name), "{text}");
+        }
+        // `Ctrl+h`, `Ctrl+i`, and `Ctrl+m` are Backspace, Tab, and Enter: no such key exists.
+        for letter in ('a'..='z').filter(|letter| !matches!(letter, 'h' | 'i' | 'm')) {
+            let expected = match letter {
+                'c' => None,
+                other => Some(format!("C-{other}")),
+            };
+            assert_eq!(
+                tmux_key_name(key(&format!("Ctrl+{letter}"))),
+                expected,
+                "{letter}"
+            );
+        }
+        for number in 1..=12 {
+            assert_eq!(
+                tmux_key_name(key(&format!("F{number}"))),
+                Some(format!("F{number}"))
+            );
+            assert_eq!(
+                tmux_key_name(key(&format!("Ctrl+Alt+Shift+F{number}"))),
+                Some(format!("C-M-S-F{number}"))
+            );
+        }
+    }
+
+    #[test]
+    fn tmux_key_name_is_some_exactly_for_the_detach_set() {
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+        let mut codes: Vec<KeyCode> = (0x20u8..0x7f)
+            .map(|byte| KeyCode::Char(char::from(byte)))
+            .collect();
+        codes.extend((1..=13).map(KeyCode::F));
+        codes.extend([
+            KeyCode::Char('é'),
+            KeyCode::Char('€'),
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Esc,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Insert,
+        ]);
+        let mut in_set = 0;
+        for code in codes {
+            for bits in 0..8u8 {
+                let mut modifiers = KeyModifiers::NONE;
+                for (bit, flag) in [
+                    KeyModifiers::CONTROL,
+                    KeyModifiers::ALT,
+                    KeyModifiers::SHIFT,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if bits & (1 << bit) != 0 {
+                        modifiers |= flag;
+                    }
+                }
+                let candidate = Key { code, modifiers };
+                let named = tmux_key_name(candidate);
+                assert_eq!(
+                    named.is_some(),
+                    candidate.is_detach_capable(),
+                    "{candidate:?}"
+                );
+                in_set += usize::from(named.is_some());
+            }
+        }
+        // 22 Ctrl letters + 5 Ctrl control bytes, each with and without Alt (Ctrl+Alt+c adds one),
+        // 94 + 1 Alt keys less `[` and `O`, and 12 function keys with 8 modifier sets.
+        assert_eq!(in_set, (22 + 5) * 2 + 1 + (94 - 2 + 1) + 12 * 8);
+    }
+
+    #[test]
+    fn the_refused_classes_have_no_tmux_name() {
+        for text in [
+            "Ctrl+c",
+            "x",
+            "X",
+            "Space",
+            "Enter",
+            "Tab",
+            "Backspace",
+            "Esc",
+            "Up",
+            "Shift+Up",
+            "Ctrl+Up",
+            "Alt+Enter",
+            "Del",
+            "Home",
+            "PageDown",
+            "Insert",
+            "Ctrl+1",
+            "Ctrl+;",
+            "Ctrl+,",
+            "Alt+[",
+            "Alt+O",
+            "Alt+é",
+        ] {
+            // Only a key the parser reads can be asked about; `Ctrl+1` etc. are real keys.
+            let key = key(text);
+            assert_eq!(tmux_key_name(key), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn tmux_key_name_escapes_a_trailing_semicolon() {
+        // The name itself is `M-;`; the argument that reaches tmux is `M-\;`.
+        assert_eq!(tmux_key_name(key("Alt+;")).as_deref(), Some("M-;"));
+        let chain = host_config(key("Alt+;"));
+        assert!(chain.iter().any(|word| word == "M-\\;"));
+        assert!(!chain.iter().any(|word| word == "M-;"));
+        // No word of the chain but the separators is a bare `;`.
+        assert_eq!(
+            chain.iter().filter(|word| *word == ";").count(),
+            FORMER_CHAIN.iter().filter(|word| **word == ";").count()
         );
     }
 
     #[test]
-    fn the_hint_label_is_the_detach_key_label() {
-        assert!(hint_text("s", "p").starts_with(&format!("{} Detach  ", keys::DETACH_LABEL)));
+    fn a_key_outside_the_set_falls_back_to_the_default_binding() {
+        assert_eq!(host_config(key("x")), FORMER_CHAIN);
     }
 }

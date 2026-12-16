@@ -255,7 +255,7 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
 }
 
 #[test]
-fn the_state_file_exists_with_version_10_before_quitting() {
+fn the_state_file_exists_with_version_11_before_quitting() {
     let env = env_with_both_tools();
     let server = TmuxTestServer::new(&env);
     start_oxherd(&env, &server, 40, 7);
@@ -267,7 +267,7 @@ fn the_state_file_exists_with_version_10_before_quitting() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 10,
+            "version": 11,
             "next_project_id": 1,
             "projects": [],
             "next_session_id": 1,
@@ -278,10 +278,48 @@ fn the_state_file_exists_with_version_10_before_quitting() {
                 "bell_enabled": true,
                 "default_tool": null,
                 "default_isolation": true,
-                "session_limit": 10
+                "session_limit": 10,
+                "key_bindings": {
+                    "add_project": ["a"],
+                    "attach": ["Enter"],
+                    "delete": ["X"],
+                    "detach": ["Ctrl+]"],
+                    "fold": ["f"],
+                    "help": ["?"],
+                    "move_down": ["Down", "j"],
+                    "move_up": ["Up", "k"],
+                    "new_session": ["n"],
+                    "next_waiting": ["w"],
+                    "quick_prompt": ["p"],
+                    "quit": ["q"],
+                    "rename": ["r"],
+                    "settings": ["s"],
+                    "stop": ["S"]
+                }
             }
         })
     );
+    assert!(!exit_file(&env).exists());
+}
+
+/// A version-10 file is an older file: it loads with the default bindings and is not rewritten
+/// before the first change (contracts/state-store.md §2). A regression guard (SC-008).
+#[test]
+fn a_version_10_state_file_loads_and_is_not_rewritten_before_the_first_change() {
+    let env = env_with_both_tools();
+    let dir = state_dir(&env);
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = common::state_json_v10(1, &[], 1, &[], true);
+    std::fs::write(dir.join("state.json"), &old).unwrap();
+    let server = TmuxTestServer::new(&env);
+    start_oxherd(&env, &server, 40, 7);
+    wait_for_screen(&server, "the 40x7 empty main screen", &SCREEN_40X7);
+
+    assert_eq!(
+        std::fs::read_to_string(dir.join("state.json")).unwrap(),
+        old
+    );
+    assert!(damaged_copies(&env).is_empty());
     assert!(!exit_file(&env).exists());
 }
 
@@ -899,7 +937,7 @@ fn outer_pane_mouse_flags_follow_the_setting() {
     assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
     let state = fs::read(state_dir(&run.env).join("state.json")).unwrap();
     let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
-    assert_eq!(state["version"], 10);
+    assert_eq!(state["version"], 11);
     assert_eq!(state["settings"]["mouse_enabled"], false);
     run.server.tmux(&["kill-session", "-t", SESSION]);
     fs::remove_file(exit_file(&run.env)).unwrap();
@@ -1235,4 +1273,166 @@ fn smoke_run_adds_a_project_and_starts_a_session() {
     run.server.send_keys(SESSION, &["n", "Enter"]);
 
     run.wait_for_text("the new session row", "◌ Starting  session-1");
+}
+
+// ---- remappable key bindings (016) ----
+
+/// Scenario A of specs/016-key-bindings/quickstart.md §3: remap Stop to `x` in Settings, see the
+/// hint line, the old key inert and the new key in force, the saved file, and the key kept after a
+/// restart.
+#[test]
+fn remapping_stop_to_x_is_in_force_saved_and_kept_after_a_restart() {
+    let run = AttachRun::new(&[("api", "api")]);
+    run.agents.fake_agent_sleep();
+    run.start(120, 24, &[]);
+    run.wait_for_text("the project list", "Starting 0");
+    run.create_session("session-1");
+    run.wait_for_text("the Working summary", "S Stop");
+
+    // Settings, Key bindings (Down x6), Enter; Stop (Down x9), Enter; the new key.
+    run.server.send_keys(SESSION, &["s"]);
+    run.wait_for_text("Settings", "Key bindings");
+    run.server.send_keys(SESSION, &["Down"; 6]);
+    run.server.send_keys(SESSION, &["Enter"]);
+    run.wait_for_text("the section", "Reset to defaults");
+    run.server.send_keys(SESSION, &["Down"; 9]);
+    run.server.send_keys(SESSION, &["Enter"]);
+    run.wait_for_text("the capture", "press a key");
+    run.server.send_keys(SESSION, &["x"]);
+    run.wait_for_text("the remapped row", "Stop                  x");
+
+    // Back to the list: the hint line names `x`, not `S`.
+    // One at a time: two Escapes in one burst reach the terminal parser as Alt+Esc.
+    run.server.send_keys(SESSION, &["Escape"]);
+    run.wait_for_text("Settings", "Session limit");
+    run.server.send_keys(SESSION, &["Escape"]);
+    run.wait_for_text("the hint line", "x Stop");
+    assert!(!run.screen().contains("S Stop"), "{}", run.screen());
+
+    // `S` does nothing; `x` asks to confirm. In order: had `S` opened the question, `x` would
+    // have answered it with "no" and nothing would show.
+    run.server.send_keys(SESSION, &["S", "x"]);
+    run.wait_for_text("the stop question", "Stop \"session-1\"?");
+    run.server.send_keys(SESSION, &["n"]);
+    run.wait_for_text("the list again", "x Stop");
+
+    // Saved with the new key.
+    run.server.send_keys(SESSION, &["q"]);
+    assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir(&run.env).join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["version"], 11);
+    assert_eq!(
+        state["settings"]["key_bindings"]["stop"],
+        serde_json::json!(["x"])
+    );
+
+    // A new manager on the same file still has `x` as Stop.
+    run.restart(120, 24);
+    run.wait_for_text("the running session after a relaunch", "session-1");
+    run.server.send_keys(SESSION, &["Down"]);
+    run.wait_for_text("the hint line after a restart", "x Stop");
+    assert!(!run.screen().contains("S Stop"), "{}", run.screen());
+}
+
+/// Replaces the saved state of `run` with a version-11 file of its project `api` that binds each
+/// `(stored action id, key text)` of `edits`, before the binary starts.
+fn rebind_in_state(run: &AttachRun, edits: &[(&str, &str)]) {
+    let project = canonical(&run.env.home().join("api"));
+    let text = common::state_json_v11(
+        2,
+        &[(1, "api", &project.to_string_lossy(), false, false)],
+        1,
+        &[],
+        true,
+    );
+    let mut state: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for (action, key) in edits {
+        state["settings"]["key_bindings"][*action] = serde_json::json!([key]);
+    }
+    let mut text = serde_json::to_string_pretty(&state).unwrap();
+    text.push('\n');
+    common::seed_state(&run.env, &text);
+}
+
+/// What the attached user sees of the list once detached: `session-1` selected.
+const SELECTED_SESSION_1: &str = ">     ◌ Starting  session-1  Claude Code  project dir";
+
+/// Sends the tmux key `key` to the attached pane, and returns how long the list took to come back
+/// with `session-1` selected.
+fn detach_with(run: &AttachRun, key: &str) -> Duration {
+    let started = Instant::now();
+    run.server.send_keys(SESSION, &[key]);
+    wait_until_observed(
+        "the list after detaching with the remapped key",
+        || run.screen(),
+        |screen| screen.contains(SELECTED_SESSION_1),
+    );
+    started.elapsed()
+}
+
+/// Scenario B of specs/016-key-bindings/quickstart.md §3 (US4): the remapped Detach key leaves the
+/// session at its next attach, the old key reaches the agent, and the status line names the new
+/// key. The same for an Alt key and for a function key, and for a key that Stop also holds.
+#[test]
+fn remapped_detach_detaches_and_the_old_key_reaches_the_agent() {
+    // `Ctrl+\`: the old key is passed through to the agent, the new one leaves.
+    let run = AttachRun::new(&[("api", "api")]);
+    let out = run.env.root().join("agent-input");
+    run.agents.fake_agent_record(&out);
+    rebind_in_state(&run, &[("detach", "Ctrl+\\")]);
+    run.start(120, 12, &[]);
+    run.wait_for_text("the project list", "Starting 0");
+    run.create_session("session-1");
+
+    let attach = run.attach("Ctrl+\\ Detach  session-1 · api");
+    assert!(attach <= ATTACH_BUDGET, "attach took {attach:?}");
+    assert!(!run.screen().contains("Ctrl+] Detach"), "{}", run.screen());
+
+    run.server.send_keys(SESSION, &["C-]"]);
+    wait_until("the agent to receive the former Detach key", || {
+        read_bytes(&out) == [0x1d]
+    });
+    // Still attached: the status line shows, not the list.
+    assert!(run.screen().contains("Ctrl+\\ Detach  session-1 · api"));
+
+    let detach = detach_with(&run, "C-\\");
+    assert!(detach <= ATTACH_BUDGET, "detach took {detach:?}");
+    // The new key did not reach the agent either.
+    assert_eq!(read_bytes(&out), [0x1d]);
+    assert!(run.agent_runs(1));
+    assert!(!exit_file(&run.env).exists());
+
+    // An Alt key and a function key, one attach each; the host takes the key the user typed.
+    for (stored, hint, key) in [("Alt+d", "Alt+d", "M-d"), ("F5", "F5", "F5")] {
+        let run = AttachRun::new(&[("api", "api")]);
+        let out = run.env.root().join("agent-input");
+        run.agents.fake_agent_record(&out);
+        rebind_in_state(&run, &[("detach", stored)]);
+        run.start(120, 12, &[]);
+        run.wait_for_text("the project list", "Starting 0");
+        run.create_session("session-1");
+
+        run.attach(&format!("{hint} Detach  session-1 · api"));
+        let detach = detach_with(&run, key);
+        assert!(detach <= ATTACH_BUDGET, "{stored}: detach took {detach:?}");
+        assert!(read_bytes(&out).is_empty(), "{stored}");
+        assert!(run.agent_runs(1), "{stored}");
+    }
+
+    // A key that is also another action's (spec US4 AS4): while attached it detaches, and the
+    // other action does not run.
+    let run = AttachRun::new(&[("api", "api")]);
+    run.agents.fake_agent_sleep();
+    rebind_in_state(&run, &[("stop", "F5"), ("detach", "F5")]);
+    run.start(120, 12, &[]);
+    run.wait_for_text("the project list", "Starting 0");
+    run.create_session("session-1");
+
+    run.attach("F5 Detach  session-1 · api");
+    let detach = detach_with(&run, "F5");
+    assert!(detach <= ATTACH_BUDGET, "detach took {detach:?}");
+    let list = run.screen();
+    assert!(!list.contains("Stop \"session-1\""), "{list}");
+    assert!(run.agent_runs(1));
 }
