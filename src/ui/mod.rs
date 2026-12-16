@@ -1280,6 +1280,10 @@ pub struct App {
     pub drawn: DrawnList,
     /// The first press of a possible double-click; never saved (data-model.md `ClickPair`).
     pub click: Option<ClickPair>,
+    /// Whether the last draw showed the enlarge message instead of the list (window below the
+    /// minimum size, in Browse); written by `render`, never saved (data-model.md `App.too_small`).
+    /// While it is set only Quit and `Ctrl+C` act and the mouse does nothing.
+    pub too_small: bool,
 }
 
 /// The collaborators the main screen acts through, injected so tests can fake each of them
@@ -2118,6 +2122,9 @@ impl App {
             self.click = None;
             return;
         }
+        if self.too_small {
+            return;
+        }
         if !self.settings.mouse_enabled {
             return;
         }
@@ -2204,6 +2211,9 @@ impl App {
                 let action = self.settings.key_bindings.action_for(key);
                 if action == Some(Action::Quit) {
                     self.quit();
+                    return;
+                }
+                if self.too_small {
                     return;
                 }
                 self.dismiss_notices();
@@ -24297,6 +24307,266 @@ mod tests {
             }
             assert_eq!(rig.gateway_calls(), calls);
             assert_eq!(rig.app.notices.len(), 1);
+        }
+    }
+
+    /// Browse below 30×6 shows the enlarge message and nothing acts but Quit (feature 018, US2).
+    mod too_small {
+        use super::bell;
+        use super::new_session::Rig;
+        use super::*;
+
+        use crate::session_host::fake::HostCall;
+        use crate::ui::keys::{Action, Key, KeyBindings};
+        use crate::ui::testing::{services, sessions};
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        /// One draw of `app` at `width`×`height` on a fresh terminal; the screen as text rows.
+        fn draw_at(app: &mut App, services: &Services, width: u16, height: u16) -> Vec<String> {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let _ = render::render(frame, app, services);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..height)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        }
+
+        /// Project `/work/api` with fifteen sessions and the folded project `/work/web`, a
+        /// session far down the list selected.
+        fn long_list() -> App {
+            let mut app = app_over(&["/work/api", "/work/web"]);
+            let names: Vec<String> = (1..=15).map(|id| format!("s{id}")).collect();
+            let rows: Vec<(u64, u64, &str, SessionStatus)> = (1_u64..)
+                .zip(&names)
+                .map(|(id, name)| (id, 1, name.as_str(), SessionStatus::Working))
+                .collect();
+            app.sessions = sessions(&rows);
+            let web = app.projects.projects[1].id;
+            app.projects = app.projects.with_toggled_fold(web);
+            app.selected = Some(Selected::Session(SessionId(12)));
+            app
+        }
+
+        #[test]
+        fn restoring_the_size_keeps_selection_folds_and_offset() {
+            let services = services();
+            let mut app = long_list();
+            let screen = draw_at(&mut app, &services, 80, 10);
+            assert!(!app.too_small);
+            assert!(screen.concat().contains("> "), "{screen:?}");
+            let (selected, projects, offset) =
+                (app.selected.clone(), app.projects.clone(), app.offset);
+            assert!(offset > 0, "the list is scrolled");
+
+            for (width, height) in [(29, 24), (30, 5), (1, 1)] {
+                let screen = draw_at(&mut app, &services, width, height);
+                assert!(app.too_small, "{width}x{height}");
+                assert!(
+                    screen.concat().contains('W'),
+                    "{width}x{height}: {screen:?}"
+                );
+                assert!(!screen.concat().contains("s12"), "{width}x{height}");
+                assert_eq!(app.selected, selected, "{width}x{height}");
+                assert_eq!(app.projects, projects, "{width}x{height}");
+                assert_eq!(
+                    app.offset, offset,
+                    "{width}x{height}: no scroll on the message"
+                );
+                assert_eq!(app.drawn, DrawnList::default(), "{width}x{height}");
+            }
+
+            let screen = draw_at(&mut app, &services, 80, 10);
+            assert!(!app.too_small);
+            assert!(
+                screen
+                    .iter()
+                    .any(|row| row.starts_with(">     ") && row.contains("s12")),
+                "{screen:?}"
+            );
+            assert_eq!(app.selected, selected);
+            assert_eq!(app.projects, projects);
+            assert_eq!(app.offset, offset);
+        }
+
+        /// A rig with sessions in `/work/api`, a notice, and the message drawn at 20×5.
+        fn small_rig() -> Rig {
+            let mut rig = Rig::new();
+            rig.seed(&[
+                (1, "one", SessionStatus::Working),
+                (2, "two", SessionStatus::Waiting),
+                (3, "old", SessionStatus::Exited),
+            ]);
+            rig.app.notices = vec![Notice {
+                kind: NoticeKind::Session,
+                lines: vec!["A notice".to_string()],
+                dismiss: Dismiss::OnNextNonQuitKey,
+            }];
+            draw_at(&mut rig.app, &rig.services, 20, 5);
+            assert!(rig.app.too_small);
+            rig
+        }
+
+        fn press_key(rig: &mut Rig, key: Key) {
+            let event = Event::Key(KeyEvent::new(key.code, key.modifiers));
+            rig.app.handle_event(&event, &mut rig.services);
+        }
+
+        #[test]
+        fn keys_other_than_quit_do_nothing() {
+            let mut rig = small_rig();
+            let before = rig.app.clone();
+            let bindings = KeyBindings::default();
+            let mut keys: Vec<Key> = Action::ALL
+                .into_iter()
+                .filter(|action| *action != Action::Quit)
+                .map(|action| Key::parse(&bindings.key_for(action).unwrap()).unwrap())
+                .collect();
+            keys.extend(
+                [
+                    KeyCode::Down,
+                    KeyCode::Up,
+                    KeyCode::Enter,
+                    KeyCode::Esc,
+                    KeyCode::Tab,
+                    KeyCode::Char('z'),
+                    KeyCode::Char('y'),
+                ]
+                .map(|code| Key {
+                    code,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            );
+            for key in keys {
+                press_key(&mut rig, key);
+                assert_eq!(rig.app, before, "{key:?}");
+                assert!(!rig.app.should_quit, "{key:?}");
+            }
+            assert!(rig.host.calls().is_empty(), "{:?}", rig.host.calls());
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.signals.calls().is_empty());
+        }
+
+        #[test]
+        fn quit_and_ctrl_c_quit() {
+            for event in [
+                key(KeyCode::Char('q'), KeyModifiers::NONE),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ] {
+                let mut rig = small_rig();
+                rig.app.handle_event(&event, &mut rig.services);
+                assert!(rig.app.should_quit, "{event:?}");
+                assert!(rig.host.calls().is_empty(), "no stop call");
+                assert!(rig.signals.calls().is_empty());
+            }
+        }
+
+        #[test]
+        fn mouse_does_nothing() {
+            let mut rig = Rig::new();
+            rig.seed(&[
+                (1, "one", SessionStatus::Working),
+                (2, "two", SessionStatus::Working),
+            ]);
+            // A frame at a usable size gives rows a press could hit.
+            draw_at(&mut rig.app, &rig.services, 80, 20);
+            assert!(rig.app.drawn.height > 0);
+            draw_at(&mut rig.app, &rig.services, 20, 5);
+            let before = rig.app.clone();
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Down(MouseButton::Right),
+                MouseEventKind::ScrollDown,
+                MouseEventKind::ScrollUp,
+                MouseEventKind::Drag(MouseButton::Left),
+                MouseEventKind::Moved,
+            ] {
+                for row in [0, 1, 2, 3] {
+                    let event = Event::Mouse(MouseEvent {
+                        kind,
+                        column: 3,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    });
+                    rig.app.handle_event(&event, &mut rig.services);
+                    assert_eq!(rig.app, before, "{kind:?} on row {row}");
+                }
+            }
+            assert_eq!(rig.app.click, None);
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn ticks_and_the_bell_continue() {
+            let mut rig = bell::Rig::new();
+            rig.settle("working");
+            draw_at(&mut rig.app, &rig.services, 20, 5);
+            assert!(rig.app.too_small);
+            rig.show("waiting");
+            assert_eq!(rig.tick(1500), 0, "first sighting only");
+            draw_at(&mut rig.app, &rig.services, 20, 5);
+            assert_eq!(rig.tick(2000), 1, "the tick that shows the row");
+            assert_eq!(rig.status(), SessionStatus::Waiting);
+            assert_eq!(rig.tick(2500), 0);
+            assert!(
+                draw_at(&mut rig.app, &rig.services, 20, 5)
+                    .concat()
+                    .contains("Window")
+            );
+            assert_eq!(rig.bell.rings(), 1);
+            let screen = draw_at(&mut rig.app, &rig.services, 80, 24);
+            assert!(!rig.app.too_small);
+            assert!(
+                screen.iter().any(|row| row.contains("◆ Waiting")),
+                "{screen:?}"
+            );
+        }
+
+        #[test]
+        fn resizing_to_1x1_and_back_writes_no_state() {
+            let mut rig = Rig::new();
+            rig.seed(&[(1, "one", SessionStatus::Working)]);
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            for (width, height) in [(80, 24), (1, 1), (80, 24)] {
+                terminal.backend_mut().resize(width, height);
+                let (app, services) = (&mut rig.app, &rig.services);
+                terminal
+                    .draw(|frame| {
+                        let _ = render::render(frame, app, services);
+                    })
+                    .unwrap();
+                assert_eq!(rig.app.too_small, width == 1);
+                rig.app
+                    .handle_event(&Event::Resize(width, height), &mut rig.services);
+                let now = rig.services.timer.now();
+                rig.app.tick(now, &mut rig.services);
+            }
+            // The run loop over a terminal that is 1×1, with a resize and a stray key.
+            let mut small = Terminal::new(TestBackend::new(1, 1)).unwrap();
+            let mut events = VecDeque::from([
+                Event::Resize(1, 1),
+                key(KeyCode::Char('x'), KeyModifiers::NONE),
+                key(KeyCode::Char('q'), KeyModifiers::NONE),
+            ]);
+            run(&mut rig.app, &mut rig.services, &mut events, &mut small).unwrap();
+            assert!(rig.sink.saved().is_empty(), "{:?}", rig.sink.saved());
+            assert!(
+                rig.host
+                    .calls()
+                    .iter()
+                    .all(|call| matches!(call, HostCall::Liveness))
+            );
         }
     }
 }

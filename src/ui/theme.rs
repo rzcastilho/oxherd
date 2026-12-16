@@ -104,8 +104,8 @@ pub struct PaintPlan {
     pub selected_row: Option<u16>,
     /// The rows of the notice area.
     pub notice_rows: Range<u16>,
-    /// The key summary row.
-    pub summary_row: u16,
+    /// The key summary row. `None` only for the enlarge message, which paints no summary.
+    pub summary_row: Option<u16>,
 }
 
 /// Paints `area` of `buffer`: `base` on every cell, then `notice`, `selected`, and `summary` on
@@ -118,7 +118,9 @@ pub fn paint(buffer: &mut Buffer, area: Rect, plan: &PaintPlan, palette: Palette
     if let Some(row) = plan.selected_row {
         buffer.set_style(row_of(area, row), palette.selected.style());
     }
-    buffer.set_style(row_of(area, plan.summary_row), palette.summary.style());
+    if let Some(row) = plan.summary_row {
+        buffer.set_style(row_of(area, row), palette.summary.style());
+    }
 }
 
 /// The cells of `area` in row `y`; empty when the row is outside `area`.
@@ -274,7 +276,7 @@ mod tests {
             let plan = PaintPlan {
                 selected_row: Some(1),
                 notice_rows: 2..3,
-                summary_row: 3,
+                summary_row: Some(3),
             };
             paint(&mut buffer, area, &plan, palette);
             assert!(buffer.content().iter().all(|cell| cell.modifier.is_empty()));
@@ -289,7 +291,7 @@ mod tests {
         let plan = PaintPlan {
             selected_row: Some(1),
             notice_rows: 2..4,
-            summary_row: 4,
+            summary_row: Some(4),
         };
         paint(&mut buffer, area, &plan, palette);
         let expected = [
@@ -309,6 +311,23 @@ mod tests {
     }
 
     #[test]
+    fn no_summary_row_paints_no_summary_role() {
+        let palette = Theme::Dark.palette();
+        let area = Rect::new(0, 0, 4, 3);
+        let mut buffer = Buffer::empty(area);
+        let plan = PaintPlan {
+            selected_row: None,
+            notice_rows: 0..0,
+            summary_row: None,
+        };
+        paint(&mut buffer, area, &plan, palette);
+        for cell in buffer.content() {
+            assert_eq!((cell.fg, cell.bg), (palette.base.fg, palette.base.bg));
+            assert_ne!((cell.fg, cell.bg), (palette.summary.fg, palette.summary.bg));
+        }
+    }
+
+    #[test]
     fn paint_ignores_rows_outside_the_area() {
         let palette = Theme::Light.palette();
         let area = Rect::new(0, 0, 3, 2);
@@ -316,7 +335,7 @@ mod tests {
         let plan = PaintPlan {
             selected_row: Some(9),
             notice_rows: 5..8,
-            summary_row: 1,
+            summary_row: Some(1),
         };
         paint(&mut buffer, area, &plan, palette);
         assert_eq!(buffer[(0, 0)].bg, palette.base.bg);

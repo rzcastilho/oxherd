@@ -1115,27 +1115,78 @@ fn resize_while_attached_reaches_the_agent() {
         "trap 'stty size > \"{}\"' WINCH\nwhile :; do sleep 1 & wait $!; done\n",
         size.display()
     ));
-    run.start(120, 12, &[]);
+    run.start(80, 24, &[]);
+    run.wait_for_text("the project list", "Starting 0");
+    run.create_session("session-1");
+    run.attach("Ctrl+] Detach  session-1 · api");
+
+    // The status line takes one row; the agent gets the rest. Each resize reaches it within the
+    // attach budget (SC-005), measured around the wait with no fixed sleep.
+    for (width, height, seen) in [(100, 30, "29 100"), (50, 20, "19 50")] {
+        let started = Instant::now();
+        run.server.tmux(&[
+            "resize-window",
+            "-t",
+            SESSION,
+            "-x",
+            &width.to_string(),
+            "-y",
+            &height.to_string(),
+        ]);
+        wait_until(&format!("the agent to see {seen}"), || {
+            fs::read_to_string(&size).is_ok_and(|text| text.trim() == seen)
+        });
+        let reached = started.elapsed();
+        assert!(reached <= ATTACH_BUDGET, "resize took {reached:?}");
+    }
+
+    // The list is laid out again at the new size: the key summary, clipped to 50 columns, is on
+    // the last of twenty rows; the screen text has no trailing blanks, and column 50 is one.
+    let clipped: String = SUMMARY_WORKING.chars().take(50).collect();
+    let clipped = clipped.trim_end().to_string();
+    run.detach_to(&clipped);
+    let screen = run.screen();
+    let rows: Vec<&str> = screen.lines().collect();
+    assert_eq!(rows.len(), 20, "{screen}");
+    assert_eq!(rows[19].trim_end(), clipped);
+}
+
+/// US4-3, FR-018, FR-019: the window shrinks below the minimum while attached; the agent still
+/// gets its size and no message shows over it; on detach the message replaces the list, and the
+/// list comes back, same row selected, when the window is large enough again.
+#[test]
+fn detach_below_the_minimum_shows_the_enlarge_message() {
+    let run = AttachRun::new(&[("api", "api")]);
+    let size = run.env.root().join("agent-size");
+    run.write_agent(&format!(
+        "trap 'stty size > \"{}\"' WINCH\nwhile :; do sleep 1 & wait $!; done\n",
+        size.display()
+    ));
+    run.start(80, 24, &[]);
     run.wait_for_text("the project list", "Starting 0");
     run.create_session("session-1");
     run.attach("Ctrl+] Detach  session-1 · api");
 
     run.server
-        .tmux(&["resize-window", "-t", SESSION, "-x", "70", "-y", "10"]);
-
-    // The status line takes one row of the ten; the agent gets the rest.
-    wait_until("the agent to see its new size", || {
-        fs::read_to_string(&size).is_ok_and(|text| text.trim() == "9 70")
+        .tmux(&["resize-window", "-t", SESSION, "-x", "25", "-y", "10"]);
+    wait_until("the agent to see 9 25", || {
+        fs::read_to_string(&size).is_ok_and(|text| text.trim() == "9 25")
     });
-    // The list is laid out again at the new size: the key summary, clipped to 70 columns, is on
-    // the last of ten rows; the screen text has no trailing blanks, and column 70 is one.
-    let clipped: String = SUMMARY_WORKING.chars().take(70).collect();
-    let clipped = clipped.trim_end().to_string();
-    run.detach_to(&clipped);
-    let screen = run.screen();
-    let rows: Vec<&str> = screen.lines().collect();
-    assert_eq!(rows.len(), 10, "{screen}");
-    assert_eq!(rows[9].trim_end(), clipped);
+    assert!(!run.screen().contains("Window too small"));
+
+    run.detach_to("Window too small");
+    let small = run.screen();
+    assert!(!small.contains("Quit"), "{small}");
+    assert!(!small.contains("Help"), "{small}");
+
+    run.server
+        .tmux(&["resize-window", "-t", SESSION, "-x", "80", "-y", "24"]);
+    wait_until_observed(
+        "the list with session-1 selected",
+        || run.screen(),
+        |screen| selected_line(screen).is_some_and(|line| line.contains("session-1")),
+    );
+    assert!(!run.screen().contains("Window too small"));
 }
 
 #[test]
@@ -1484,4 +1535,59 @@ fn help_overlay_opens_and_closes_in_the_real_terminal() {
     run.server.send_keys(SESSION, &["q"]);
     assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
     assert_terminal_restored(&run.server);
+}
+
+/// How many tmux clients are attached to the host session of agent `id`.
+fn attached_clients(run: &AttachRun, id: u64) -> String {
+    let target = format!("=oxherd-{id}:");
+    run.guard
+        .tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &target,
+            "#{session_attached}",
+        ])
+        .trim()
+        .to_string()
+}
+
+/// US2, SC-007: below 30×6 the list is replaced by the one message; only Quit acts; the list comes
+/// back with the same row selected and `state.json` is not written by any of it.
+#[test]
+fn enlarge_message_replaces_and_restores_the_list_in_the_real_terminal() {
+    let run = AttachRun::new(&[("api", "api")]);
+    run.agents.fake_agent_sleep();
+    run.start(80, 24, &[]);
+    run.wait_for_text("the project list", "Starting 0");
+    run.create_session("session-1");
+    let state = common::read_state(&run.env);
+    assert_eq!(attached_clients(&run, 1), "0");
+
+    run.server
+        .tmux(&["resize-window", "-t", SESSION, "-x", "25", "-y", "10"]);
+    run.wait_for_text("the enlarge message", "Window too small");
+    let small = run.screen();
+    assert!(!small.contains("Quit"), "{small}");
+    assert!(!small.contains("Help"), "{small}");
+
+    // Neither key acts; the message stays and nothing attaches.
+    run.server.send_keys(SESSION, &["j", "Enter"]);
+    run.server
+        .tmux(&["resize-window", "-t", SESSION, "-x", "26", "-y", "10"]);
+    run.wait_for_text("the message for the new size", "26×10)");
+    run.server
+        .tmux(&["resize-window", "-t", SESSION, "-x", "25", "-y", "10"]);
+    run.wait_for_text("the message for 25×10", "25×10)");
+    assert_eq!(run.screen(), small);
+    assert_eq!(attached_clients(&run, 1), "0");
+
+    run.server
+        .tmux(&["resize-window", "-t", SESSION, "-x", "120", "-y", "12"]);
+    run.wait_for_text(
+        "the list",
+        ">     ◌ Starting  session-1  Claude Code  project dir",
+    );
+    assert!(!run.screen().contains("Window too small"));
+    assert_eq!(common::read_state(&run.env), state);
 }
