@@ -1,0 +1,16 @@
+antigravity-version: unverified (authored reproduction)
+ready: no
+expect: waiting
+confidence: confident
+question: Do you trust the files in this folder?
+---
+╭────────────────────────────────────────────────────╮
+│ Antigravity may read files in this folder.         │
+│                                                    │
+│   /home/dev/sample-app                             │
+╰────────────────────────────────────────────────────╯
+ Do you trust the files in this folder?
+ ❯ 1. Yes, proceed
+   2. No, exit
+
+ Enter to confirm · Esc to cancel

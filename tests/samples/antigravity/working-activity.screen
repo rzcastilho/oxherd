@@ -1,0 +1,12 @@
+antigravity-version: unverified (authored reproduction)
+ready: no
+expect: working
+confidence: confident
+---
+● Reading src/parser.rs
+  ⎿ 214 lines
+
+● Reading tests/parser.rs
+  ⎿ 96 lines
+
+⠋ Working on the change… (esc to interrupt)

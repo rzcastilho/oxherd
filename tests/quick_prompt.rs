@@ -21,8 +21,9 @@ use oxherd::ui::Selected;
 use ratatui::crossterm::event::{Event, KeyCode, KeyModifiers};
 
 use common::{
-    HostGuard, TempEnv, canonical, fake_agent_screens_recording, key, launch_env, paste, press,
-    real_tmux, render_lines, request_exit, seed_sessions, serialized, set_screen, type_text,
+    CLAUDE_CODE, HostGuard, TempEnv, ToolCase, antigravity_sample_body, canonical, choose_tool,
+    fake_agent_screens_recording, key, launch_env, paste, press, real_tmux, render_lines,
+    request_exit, seed_sessions, serialized, set_screen, set_screen_text, type_text,
     wait_until_observed,
 };
 
@@ -49,11 +50,18 @@ struct Rig {
     /// The monotonic time of the first tick; later ticks follow the real clock from there.
     started: Instant,
     origin: Duration,
+    /// The session tool the fake agent stands for, and the form picks.
+    tool: ToolCase,
 }
 
 impl Rig {
     /// A rig whose agent has turned bracketed paste on (`bracketed`) or not.
     fn new(bracketed: bool) -> Self {
+        Self::for_tool(CLAUDE_CODE, bracketed)
+    }
+
+    /// [`Rig::new`] with the fake agent installed as `tool`.
+    fn for_tool(tool: ToolCase, bracketed: bool) -> Self {
         let env = TempEnv::new();
         let guard = HostGuard::new();
         let project = canonical(&{
@@ -67,7 +75,7 @@ impl Rig {
             &[],
         );
         let out = env.root().join("agent-input");
-        let screens = fake_agent_screens_recording(&env, "claude", &out, bracketed);
+        let screens = fake_agent_screens_recording(&env, tool.command, &out, bracketed);
         let launched = launch(&env, &guard);
         let origin = launched.services.timer.now();
         Self {
@@ -78,6 +86,7 @@ impl Rig {
             out,
             started: Instant::now(),
             origin,
+            tool,
         }
     }
 
@@ -111,6 +120,11 @@ impl Rig {
     /// `n`, the name `name` in place of the proposed one, and Enter.
     fn create(&mut self, name: &str) {
         self.press_char('n');
+        choose_tool(
+            &mut self.launched.app,
+            &mut self.launched.services,
+            self.tool,
+        );
         for _ in 0..40 {
             self.press_code(KeyCode::Backspace);
         }
@@ -130,9 +144,9 @@ impl Rig {
             .collect()
     }
 
-    /// Ticks until a row reads `<status>  <name>  Claude Code`.
+    /// Ticks until a row reads `<status>  <name>  <tool>`.
     fn wait_for_status(&mut self, what: &str, status: &str, name: &str) {
-        let wanted = format!("{status}  {name}  Claude Code");
+        let wanted = format!("{status}  {name}  {}", self.tool.display);
         wait_until_observed(
             what,
             || {
@@ -180,6 +194,34 @@ impl Rig {
         );
     }
 
+    /// A session `alpha` that takes a prompt at once: for Claude Code the Waiting screen of
+    /// [`Rig::waiting_session`]; for Antigravity the ready screen, which leaves Starting for Idle
+    /// after two observations.
+    fn live_session(&mut self) {
+        if self.tool.command == CLAUDE_CODE.command {
+            self.waiting_session();
+            return;
+        }
+        set_screen_text(&self.screens, &antigravity_sample_body("ready-empty"));
+        self.create("alpha");
+        self.wait_for_status("the row to show Idle", "Idle", "alpha");
+        assert!(self.out.exists());
+        assert_eq!(
+            self.launched.app.selected,
+            Some(Selected::Session(oxherd::sessions::SessionId(1)))
+        );
+    }
+
+    /// The screen of a session that is still starting: a login menu for Claude Code, a loading
+    /// screen for Antigravity.
+    fn show_starting(&self) {
+        if self.tool.command == CLAUDE_CODE.command {
+            set_screen(&self.screens, "starting-login");
+        } else {
+            set_screen_text(&self.screens, &antigravity_sample_body("starting-loading"));
+        }
+    }
+
     /// `p`, then `lines` typed with `Ctrl+J` between them, then Enter.
     fn send_lines(&mut self, lines: &[&str]) {
         self.press_char('p');
@@ -215,10 +257,9 @@ fn launch(env: &TempEnv, guard: &HostGuard) -> Launched {
 }
 
 /// Quickstart §3 scenario 1.
-#[test]
-fn waiting_session_receives_prompt_and_one_enter() {
-    let mut rig = Rig::new(true);
-    rig.waiting_session();
+fn waiting_session_receives_prompt_and_one_enter(tool: ToolCase) {
+    let mut rig = Rig::for_tool(tool, true);
+    rig.live_session();
 
     rig.send_lines(&["yes, run the tests"]);
 
@@ -229,9 +270,11 @@ fn waiting_session_receives_prompt_and_one_enter() {
         Some(Selected::Session(oxherd::sessions::SessionId(1)))
     );
 
-    // The agent answers: the row follows its next screen.
-    set_screen(&rig.screens, "working-thinking");
-    rig.wait_for_status("the row to show Working", "Working", "alpha");
+    // The agent answers: the row follows its next screen. Antigravity's row is Working already.
+    if tool.command == CLAUDE_CODE.command {
+        set_screen(&rig.screens, "working-thinking");
+        rig.wait_for_status("the row to show Working", "Working", "alpha");
+    }
     // Nothing more was sent meanwhile.
     assert_eq!(
         rig.received(),
@@ -239,10 +282,9 @@ fn waiting_session_receives_prompt_and_one_enter() {
     );
 }
 
-#[test]
-fn multi_line_prompt_arrives_as_one_paste_and_one_enter() {
-    let mut rig = Rig::new(true);
-    rig.waiting_session();
+fn multi_line_prompt_arrives_as_one_paste_and_one_enter(tool: ToolCase) {
+    let mut rig = Rig::for_tool(tool, true);
+    rig.live_session();
 
     rig.send_lines(&["line one", "line two", "line three"]);
 
@@ -252,20 +294,18 @@ fn multi_line_prompt_arrives_as_one_paste_and_one_enter() {
 }
 
 /// Quickstart §3 scenario 2.
-#[test]
-fn plain_agent_receives_text_then_cr() {
-    let mut rig = Rig::new(false);
-    rig.waiting_session();
+fn plain_agent_receives_text_then_cr(tool: ToolCase) {
+    let mut rig = Rig::for_tool(tool, false);
+    rig.live_session();
 
     rig.send_lines(&["line one", "line two"]);
 
     rig.wait_for_received("line one\nline two\r");
 }
 
-#[test]
-fn shell_and_slash_characters_arrive_unchanged() {
-    let mut rig = Rig::new(false);
-    rig.waiting_session();
+fn shell_and_slash_characters_arrive_unchanged(tool: ToolCase) {
+    let mut rig = Rig::for_tool(tool, false);
+    rig.live_session();
 
     let mut expected = String::new();
     for prompt in [
@@ -407,6 +447,7 @@ impl Rig {
             _env,
             screens,
             out,
+            tool,
             ..
         } = self;
         drop(launched);
@@ -420,6 +461,7 @@ impl Rig {
             out,
             started: Instant::now(),
             origin,
+            tool,
         }
     }
 
@@ -516,12 +558,11 @@ fn prompt_text_absent_from_state_after_delivery() {
 
 /// Quickstart §3 scenario 5: the agent ends while the input is open. The confirm is refused, the
 /// text stays in the panel, and nothing reaches the agent's record or the saved state.
-#[test]
-fn agent_exits_while_input_open_keeps_text() {
+fn agent_exits_while_input_open_keeps_text(tool: ToolCase) {
     const TEXT: &str = "SENTINEL-still-wanted";
 
-    let mut rig = Rig::new(true);
-    rig.waiting_session();
+    let mut rig = Rig::for_tool(tool, true);
+    rig.live_session();
     let received = rig.received();
     let state = common::read_state(&rig._env);
 
@@ -555,3 +596,31 @@ fn agent_exits_while_input_open_keeps_text() {
     rig.press_code(KeyCode::Esc);
     assert!(!rig.screen_has(TEXT));
 }
+
+/// FR-007 and the single-prompt rule: a session that already holds a prompt refuses another, and
+/// nothing reaches the agent while it starts, whichever tool it runs.
+fn a_second_prompt_to_a_session_that_holds_one_is_refused(tool: ToolCase) {
+    let mut rig = Rig::for_tool(tool, true);
+    rig.show_starting();
+    rig.create("alpha");
+    rig.wait_for_status("the row to show Starting", "Starting", "alpha");
+    rig.send_lines(&["first"]);
+    assert!(rig.screen_has("Prompt held for \"alpha\"; it will be sent when the agent is ready."));
+
+    rig.send_lines(&["second"]);
+
+    assert!(rig.screen_has(
+        "\"alpha\" already has a held prompt; this one was not sent. Your text is still here; Esc discards it."
+    ));
+    assert_eq!(rig.saved_pending_prompt(0), serde_json::json!("first"));
+    assert_eq!(rig.received(), "");
+}
+
+for_both_tools!(
+    waiting_session_receives_prompt_and_one_enter,
+    multi_line_prompt_arrives_as_one_paste_and_one_enter,
+    plain_agent_receives_text_then_cr,
+    shell_and_slash_characters_arrive_unchanged,
+    agent_exits_while_input_open_keeps_text,
+    a_second_prompt_to_a_session_that_holds_one_is_refused,
+);

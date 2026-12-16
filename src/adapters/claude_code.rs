@@ -1,7 +1,7 @@
 //! Claude Code adapter: launch, and the reading of its screen (contracts/tool-adapter.md "Claude
 //! Code classification"). Every cue about how Claude Code looks lives in this file.
 
-use super::{AgentTool, Classification, Confidence, DetectedStatus, Verdict};
+use super::{AgentTool, Capabilities, Classification, Confidence, DetectedStatus, Verdict};
 use crate::status::screen::{ScreenText, is_blank_row};
 
 /// Anthropic's Claude Code command-line agent.
@@ -62,6 +62,18 @@ impl AgentTool for ClaudeCode {
                 ..
             })
         )
+    }
+
+    /// Claude Code is classified at Idle; its start is not read through a ready cue.
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            readiness: false,
+            idle: true,
+        }
+    }
+
+    fn is_ready(&self, _screen: &ScreenText) -> bool {
+        false
     }
 }
 
@@ -532,5 +544,22 @@ mod tests {
     #[test]
     fn the_adapter_never_answers_none() {
         assert!(ClaudeCode.classify(&ScreenText::from_rows(["x"])).is_some());
+    }
+
+    #[test]
+    fn capabilities_are_idle_without_readiness() {
+        assert_eq!(
+            ClaudeCode.capabilities(),
+            Capabilities {
+                readiness: false,
+                idle: true
+            }
+        );
+        for rows in [&["> "][..], &["│ >  │"][..], &[][..]] {
+            assert!(
+                !ClaudeCode.is_ready(&ScreenText::from_rows(rows)),
+                "{rows:?}"
+            );
+        }
     }
 }

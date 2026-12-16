@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use oxherd::adapters::ToolLookup;
 use oxherd::launch::{FixedTerminalProbe, LaunchDeps, Launched, run_launch};
 use oxherd::process::{
     ChildEnv, ProcessOutput, ProcessRunner, RunError, StdForegroundRunner, StdProcessRunner,
@@ -22,9 +23,9 @@ use oxherd::ui::{Effect, Mode, Notice, NoticeKind, Selected};
 use ratatui::crossterm::event::KeyCode;
 
 use common::{
-    FakeAgentDir, HostGuard, TempEnv, canonical, key, launch_env, press, read_state, real_tmux,
-    render_lines, seed_sessions, serialized, snapshot_dir, state_dir, type_text,
-    wait_for_groups_gone, wait_until, without_time,
+    FakeAgentDir, HostGuard, TempEnv, ToolCase, canonical, choose_tool, key, launch_env, press,
+    read_state, real_tmux, render_lines, seed_sessions_of, serialized, snapshot_dir, state_dir,
+    type_text, wait_for_groups_gone, wait_until, without_time,
 };
 
 /// The locale of the user's terminal. tmux 3.3a prints control characters (the tabs of the listing
@@ -44,45 +45,53 @@ struct Rig {
     env: TempEnv,
     project: PathBuf,
     timing: SessionTiming,
+    tool: ToolCase,
 }
 
 impl Rig {
-    fn new() -> Self {
-        Self::with_home_file(None)
+    /// A rig whose fake agent is `tool`.
+    fn new(tool: ToolCase) -> Self {
+        Self::with_home_file(tool, None)
     }
 
     /// A rig whose stops and polls take `timing`.
-    fn timed(timing: SessionTiming) -> Self {
-        Self::build_timed(None, &[], |_| {}, timing)
+    fn timed(tool: ToolCase, timing: SessionTiming) -> Self {
+        Self::build_timed(tool, None, &[], |_| {}, timing)
     }
 
     /// `home_file` is a file name and content written into `HOME` before the launch.
-    fn with_home_file(home_file: Option<(&str, &str)>) -> Self {
-        Self::build(home_file, &[], |_| {})
+    fn with_home_file(tool: ToolCase, home_file: Option<(&str, &str)>) -> Self {
+        Self::build(tool, home_file, &[], |_| {})
     }
 
     /// Records `sessions` (`(id, project id, name, status)`) before the launch; `prepare` runs
     /// after the state is written and before the launch, to put agents into the host.
-    fn seeded(sessions: &[(u64, u64, &str, &str)], prepare: impl FnOnce(&HostGuard)) -> Self {
-        Self::build(None, sessions, prepare)
+    fn seeded(
+        tool: ToolCase,
+        sessions: &[(u64, u64, &str, &str)],
+        prepare: impl FnOnce(&HostGuard),
+    ) -> Self {
+        Self::build(tool, None, sessions, prepare)
     }
 
     fn build(
+        tool: ToolCase,
         home_file: Option<(&str, &str)>,
         sessions: &[(u64, u64, &str, &str)],
         prepare: impl FnOnce(&HostGuard),
     ) -> Self {
-        Self::build_timed(home_file, sessions, prepare, SessionTiming::default())
+        Self::build_timed(tool, home_file, sessions, prepare, SessionTiming::default())
     }
 
     fn build_timed(
+        tool: ToolCase,
         home_file: Option<(&str, &str)>,
         sessions: &[(u64, u64, &str, &str)],
         prepare: impl FnOnce(&HostGuard),
         timing: SessionTiming,
     ) -> Self {
         let env = TempEnv::new();
-        let agents = FakeAgentDir::new();
+        let agents = FakeAgentDir::for_tool(tool);
         let guard = HostGuard::new();
         let project = canonical(&{
             let dir = env.home().join("api");
@@ -92,8 +101,9 @@ impl Rig {
         if let Some((name, content)) = home_file {
             fs::write(env.home().join(name), content).unwrap();
         }
-        seed_sessions(
+        seed_sessions_of(
             &env,
+            tool,
             &[(1, "api", project.to_str().unwrap(), false, false)],
             sessions,
         );
@@ -106,6 +116,7 @@ impl Rig {
             env,
             project,
             timing,
+            tool,
         }
     }
 
@@ -118,6 +129,7 @@ impl Rig {
             env,
             project,
             timing,
+            tool,
         } = self;
         drop(launched);
         let launched = launch(&env, &guard, &agents, timing);
@@ -128,6 +140,7 @@ impl Rig {
             env,
             project,
             timing,
+            tool,
         }
     }
 
@@ -149,9 +162,19 @@ impl Rig {
         serialized(|| self.press_code(KeyCode::Enter));
     }
 
+    /// `n`: the form, with the tool of this rig picked.
+    fn open_form(&mut self) {
+        self.press_char('n');
+        choose_tool(
+            &mut self.launched.app,
+            &mut self.launched.services,
+            self.tool,
+        );
+    }
+
     /// `n`, then Enter: a session with the proposed name.
     fn create_default(&mut self) {
-        self.press_char('n');
+        self.open_form();
         self.confirm();
     }
 
@@ -254,18 +277,20 @@ fn read_text(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_default()
 }
 
-#[test]
-fn form_opens_with_tool_proposed_name_and_disabled_switch() {
-    let mut rig = Rig::new();
+fn form_opens_with_tool_proposed_name_and_disabled_switch(tool: ToolCase) {
+    let mut rig = Rig::new(tool);
     rig.agents.fake_agent_sleep();
 
-    rig.press_char('n');
+    rig.open_form();
 
     // Wide enough for the reason row with the long temp path of macOS (`/private/var/folders/…`).
     let rows = rig.screen(200, 10);
     let form: Vec<&str> = rows.iter().map(|row| row.trim_end()).collect();
     assert!(form.contains(&"New session in \"api\""), "{form:?}");
-    assert!(form.contains(&"  Tool: Claude Code"), "{form:?}");
+    assert!(
+        form.contains(&format!("  Tool: {}", tool.display).as_str()),
+        "{form:?}"
+    );
     assert!(form.contains(&"> Name: session-1"), "{form:?}");
     // The project is a plain directory: the switch is off and disabled, with its reason.
     assert!(form.contains(&"  Isolated workspace: off"), "{form:?}");
@@ -309,9 +334,8 @@ impl Rig {
     }
 }
 
-#[test]
-fn confirm_starts_the_agent_in_the_project_dir_and_selects_the_row() {
-    let mut rig = Rig::new();
+fn confirm_starts_the_agent_in_the_project_dir_and_selects_the_row(tool: ToolCase) {
+    let mut rig = Rig::new(tool);
     let out = rig.out_file("pwd.txt");
     rig.agents.fake_agent_pwd(&out);
 
@@ -325,7 +349,7 @@ fn confirm_starts_the_agent_in_the_project_dir_and_selects_the_row() {
     let rows = rig.screen(110, 6);
     assert_eq!(
         without_time(rows[1].trim_end()),
-        ">     ◌ Starting  session-1  Claude Code  project dir",
+        format!(">     ◌ Starting  session-1  {}  project dir", tool.display),
         "{rows:?}"
     );
     wait_until("the fake agent wrote its directory", || {
@@ -334,28 +358,27 @@ fn confirm_starts_the_agent_in_the_project_dir_and_selects_the_row() {
     assert_eq!(read_text(&out).trim_end(), rig.project.to_str().unwrap());
 
     let state = rig.state();
-    assert_eq!(state["version"], 7);
+    assert_eq!(state["version"], 8);
     assert_eq!(state["next_session_id"], 2);
     let session = &state["sessions"][0];
     assert_eq!(session["handle"], "oxherd-1");
     assert_eq!(session["name"], "session-1");
-    assert_eq!(session["tool"], "claude");
+    assert_eq!(session["tool"], tool.id);
     assert_eq!(session["status"], "starting");
     assert_eq!(session["isolated"], false);
     assert_eq!(rig.host_sessions(), ["oxherd-1"]);
 }
 
-#[test]
 #[allow(non_snake_case)]
-fn fix_login_collides_with_Fix_Login() {
-    let mut rig = Rig::new();
+fn fix_login_collides_with_Fix_Login(tool: ToolCase) {
+    let mut rig = Rig::new(tool);
     rig.agents.fake_agent_sleep();
-    rig.press_char('n');
+    rig.open_form();
     rig.clear_name_and_type("Fix-Login");
     rig.confirm();
     assert_eq!(rig.launched.app.sessions.sessions[0].name, "Fix-Login");
 
-    rig.press_char('n');
+    rig.open_form();
     rig.clear_name_and_type("fix-login");
     rig.confirm();
 
@@ -459,9 +482,8 @@ fn agent_env_of(rig: &Rig) -> Vec<(OsString, OsString)> {
     ]
 }
 
-#[test]
-fn agent_gets_the_sentinel_and_no_argv_or_file_holds_it() {
-    let mut rig = Rig::new();
+fn agent_gets_the_sentinel_and_no_argv_or_file_holds_it(tool: ToolCase) {
+    let mut rig = Rig::new(tool);
     let out = rig.out_file("env.txt");
     rig.agents.fake_agent_env(&out);
     let env = agent_env_of(&rig);
@@ -501,9 +523,8 @@ fn agent_gets_the_sentinel_and_no_argv_or_file_holds_it() {
     }
 }
 
-#[test]
-fn stale_global_is_not_inherited() {
-    let mut rig = Rig::new();
+fn stale_global_is_not_inherited(tool: ToolCase) {
+    let mut rig = Rig::new(tool);
     let out = rig.out_file("env.txt");
     rig.agents.fake_agent_env(&out);
     // A server that an earlier client started, holding a global that this manager never sets.
@@ -528,9 +549,8 @@ fn stale_global_is_not_inherited() {
     assert_eq!(rig.host_sessions(), ["keeper", "oxherd-1"]);
 }
 
-#[test]
-fn session_1_and_session_10_are_independent() {
-    let mut rig = Rig::new();
+fn session_1_and_session_10_are_independent(tool: ToolCase) {
+    let mut rig = Rig::new(tool);
     rig.agents.fake_agent_sleep();
     rig.create_default();
     rig.launched.app.sessions.next_id = 10;
@@ -563,9 +583,8 @@ fn session_1_and_session_10_are_independent() {
     assert_eq!(rig.host_sessions(), ["oxherd-10"]);
 }
 
-#[test]
-fn a_present_handle_is_skipped_and_left_running() {
-    let mut rig = Rig::new();
+fn a_present_handle_is_skipped_and_left_running(tool: ToolCase) {
+    let mut rig = Rig::new(tool);
     rig.agents.fake_agent_sleep();
     rig.guard
         .tmux(&["new-session", "-d", "-s", "oxherd-1", "sleep", "300"]);
@@ -584,12 +603,14 @@ fn a_present_handle_is_skipped_and_left_running() {
     );
 }
 
-#[test]
-fn private_host_has_only_the_detach_binding() {
-    let mut rig = Rig::with_home_file(Some((
-        ".tmux.conf",
-        "unbind-key -a\nbind-key -n C-a display-message hi\nset-option -g prefix C-b\n",
-    )));
+fn private_host_has_only_the_detach_binding(tool: ToolCase) {
+    let mut rig = Rig::with_home_file(
+        tool,
+        Some((
+            ".tmux.conf",
+            "unbind-key -a\nbind-key -n C-a display-message hi\nset-option -g prefix C-b\n",
+        )),
+    );
     rig.agents.fake_agent_sleep();
 
     rig.create_default();
@@ -607,9 +628,8 @@ fn private_host_has_only_the_detach_binding() {
     );
 }
 
-#[test]
-fn an_agent_that_exits_at_once_ends_in_the_host_listing() {
-    let mut rig = Rig::new();
+fn an_agent_that_exits_at_once_ends_in_the_host_listing(tool: ToolCase) {
+    let mut rig = Rig::new(tool);
     rig.agents.fake_agent_exit();
 
     rig.create_default();
@@ -622,9 +642,8 @@ fn an_agent_that_exits_at_once_ends_in_the_host_listing() {
     });
 }
 
-#[test]
-fn an_agent_that_exits_at_once_becomes_exited() {
-    let mut rig = Rig::new();
+fn an_agent_that_exits_at_once_becomes_exited(tool: ToolCase) {
+    let mut rig = Rig::new(tool);
     rig.agents.fake_agent_exit();
 
     rig.create_default();
@@ -671,9 +690,8 @@ fn tick_until_exited(rig: &mut Rig, within: Duration) -> Duration {
     }
 }
 
-#[test]
-fn ended_agent_shows_exited_within_two_seconds() {
-    let mut rig = Rig::new();
+fn ended_agent_shows_exited_within_two_seconds(tool: ToolCase) {
+    let mut rig = Rig::new(tool);
     rig.agents.fake_agent_sleep();
     rig.create_default();
     // The first tick only schedules the first poll.
@@ -688,7 +706,7 @@ fn ended_agent_shows_exited_within_two_seconds() {
     let rows = rig.screen(110, 6);
     assert_eq!(
         without_time(rows[1].trim_end()),
-        ">     ○ Exited  session-1  Claude Code  project dir",
+        format!(">     ○ Exited  session-1  {}  project dir", tool.display),
         "{rows:?}"
     );
     assert!(
@@ -699,9 +717,8 @@ fn ended_agent_shows_exited_within_two_seconds() {
     assert_eq!(rig.state()["sessions"][0]["status"], "exited");
 }
 
-#[test]
-fn relaunch_shows_live_and_exited() {
-    let mut rig = Rig::new();
+fn relaunch_shows_live_and_exited(tool: ToolCase) {
+    let mut rig = Rig::new(tool);
     rig.agents.fake_agent_sleep();
     rig.create_default();
     rig.create_default();
@@ -729,12 +746,12 @@ fn relaunch_shows_live_and_exited() {
     let rows = rig.screen(110, 6);
     assert_eq!(
         without_time(rows[1].trim_end()),
-        "      ◌ Starting  session-1  Claude Code  project dir",
+        format!("      ◌ Starting  session-1  {}  project dir", tool.display),
         "{rows:?}"
     );
     assert_eq!(
         without_time(rows[2].trim_end()),
-        "      ○ Exited  session-2  Claude Code  project dir",
+        format!("      ○ Exited  session-2  {}  project dir", tool.display),
         "{rows:?}"
     );
     let state = rig.state();
@@ -754,9 +771,8 @@ fn relaunch_shows_live_and_exited() {
     assert!(rig.session_notices().is_empty());
 }
 
-#[test]
-fn unrecorded_running_agent_is_not_listed_or_touched() {
-    let mut rig = Rig::seeded(&[(1, 1, "session-1", "working")], |guard| {
+fn unrecorded_running_agent_is_not_listed_or_touched(tool: ToolCase) {
+    let mut rig = Rig::seeded(tool, &[(1, 1, "session-1", "working")], |guard| {
         guard.tmux(&["new-session", "-d", "-s", "oxherd-1", "sleep", "300"]);
         guard.tmux(&["new-session", "-d", "-s", "oxherd-7", "sleep", "300"]);
     });
@@ -768,7 +784,7 @@ fn unrecorded_running_agent_is_not_listed_or_touched() {
     let rows = rig.screen(110, 6);
     assert_eq!(
         without_time(rows[1].trim_end()),
-        "      ● Working  session-1  Claude Code  project dir",
+        format!("      ● Working  session-1  {}  project dir", tool.display),
         "{rows:?}"
     );
     assert!(rows.iter().all(|row| !row.contains("oxherd-7")), "{rows:?}");
@@ -825,9 +841,8 @@ fn stop_selected(rig: &mut Rig) {
     serialized(|| rig.press_char('y'));
 }
 
-#[test]
-fn stop_ends_a_cooperating_agent() {
-    let mut rig = Rig::new();
+fn stop_ends_a_cooperating_agent(tool: ToolCase) {
+    let mut rig = Rig::new(tool);
     rig.agents.fake_agent_sleep();
     let before = snapshot_dir(&rig.project);
     rig.create_default();
@@ -842,7 +857,10 @@ fn stop_ends_a_cooperating_agent() {
     let rows = rig.screen(110, 6);
     assert_eq!(
         without_time(rows[1].trim_end()),
-        ">     ◌ Starting  session-1  Claude Code  project dir  stopping…",
+        format!(
+            ">     ◌ Starting  session-1  {}  project dir  stopping…",
+            tool.display
+        ),
         "{rows:?}"
     );
 
@@ -852,7 +870,7 @@ fn stop_ends_a_cooperating_agent() {
     let rows = rig.screen(110, 6);
     assert_eq!(
         without_time(rows[1].trim_end()),
-        ">     ○ Exited  session-1  Claude Code  project dir",
+        format!(">     ○ Exited  session-1  {}  project dir", tool.display),
         "{rows:?}"
     );
     assert!(rig.session_notices().is_empty());
@@ -862,15 +880,17 @@ fn stop_ends_a_cooperating_agent() {
     assert_eq!(snapshot_dir(&rig.project), before);
 }
 
-#[test]
-fn stop_escalates_for_an_agent_ignoring_hangup() {
+fn stop_escalates_for_an_agent_ignoring_hangup(tool: ToolCase) {
     let grace = Duration::from_millis(500);
-    let mut rig = Rig::timed(SessionTiming {
-        poll: Duration::from_millis(50),
-        grace,
-        kill_wait: Duration::from_secs(5),
-        ..SessionTiming::default()
-    });
+    let mut rig = Rig::timed(
+        tool,
+        SessionTiming {
+            poll: Duration::from_millis(50),
+            grace,
+            kill_wait: Duration::from_secs(5),
+            ..SessionTiming::default()
+        },
+    );
     let ready = rig.out_file("ignoring-hangup");
     rig.agents.fake_agent_ignore_hup_ready(&ready);
     let before = snapshot_dir(&rig.project);
@@ -895,9 +915,8 @@ fn stop_escalates_for_an_agent_ignoring_hangup() {
     assert_eq!(snapshot_dir(&rig.project), before);
 }
 
-#[test]
-fn stop_leaves_other_sessions_running() {
-    let mut rig = Rig::new();
+fn stop_leaves_other_sessions_running(tool: ToolCase) {
+    let mut rig = Rig::new(tool);
     rig.agents.fake_agent_sleep();
     rig.create_default();
     rig.create_default();
@@ -958,9 +977,8 @@ fn recorded_ids(rig: &Rig) -> Vec<u64> {
         .collect()
 }
 
-#[test]
-fn delete_running_and_exited() {
-    let mut rig = Rig::new();
+fn delete_running_and_exited(tool: ToolCase) {
+    let mut rig = Rig::new(tool);
     rig.agents.fake_agent_sleep();
     let before = snapshot_dir(&rig.project);
     rig.create_default();
@@ -1016,9 +1034,8 @@ fn delete_running_and_exited() {
 /// FR-035: when the guard drops, the socket is gone and so is every process group it recorded,
 /// including the one of an agent that ignores hang-up. Checked here after the rig is gone, on this
 /// test's own pids only.
-#[test]
-fn dropping_the_host_guard_leaves_no_socket_and_no_process_group() {
-    let mut rig = Rig::new();
+fn dropping_the_host_guard_leaves_no_socket_and_no_process_group(tool: ToolCase) {
+    let mut rig = Rig::new(tool);
     rig.agents.fake_agent_ignore_hup();
     rig.create_default();
     rig.create_default();
@@ -1031,4 +1048,142 @@ fn dropping_the_host_guard_leaves_no_socket_and_no_process_group() {
 
     assert!(!socket.exists(), "{socket:?}");
     wait_for_groups_gone(&pids);
+}
+
+/// US1-6: a Claude Code session and an Antigravity session of one project run side by side, and
+/// stopping one leaves the other as it was.
+#[test]
+fn a_claude_code_and_an_antigravity_session_in_one_project_are_independent() {
+    let mut rig = Rig::new(common::CLAUDE_CODE);
+    rig.agents.fake_agent_sleep();
+    rig.agents.fake_agent_sleep_as(common::ANTIGRAVITY);
+    rig.create_default();
+    rig.tool = common::ANTIGRAVITY;
+    rig.create_default();
+    assert_eq!(rig.host_sessions(), ["oxherd-1", "oxherd-2"]);
+
+    let rows = rig.screen(110, 8);
+    assert_eq!(
+        without_time(rows[1].trim_end()),
+        "      ◌ Starting  session-1  Claude Code  project dir",
+        "{rows:?}"
+    );
+    assert_eq!(
+        without_time(rows[2].trim_end()),
+        ">     ◌ Starting  session-2  Antigravity  project dir",
+        "{rows:?}"
+    );
+    let state = rig.state();
+    assert_eq!(state["sessions"][0]["tool"], "claude");
+    assert_eq!(state["sessions"][1]["tool"], "antigravity");
+
+    // Stop the Antigravity session: the Claude Code one keeps running, and the reverse.
+    stop_selected(&mut rig);
+    tick_until(&mut rig, Duration::from_secs(4), |rig| {
+        rig.launched.app.sessions.sessions[1].status == SessionStatus::Exited
+    });
+    assert_eq!(rig.host_panes(), ["oxherd-1 0", "oxherd-2 1"]);
+    assert_eq!(
+        rig.launched.app.sessions.sessions[0].status,
+        SessionStatus::Starting
+    );
+}
+
+/// FR-006: the limit counts the live sessions of both tools together.
+#[test]
+fn the_session_limit_counts_both_tools_together() {
+    let mut rig = Rig::new(common::CLAUDE_CODE);
+    rig.agents.fake_agent_sleep();
+    rig.agents.fake_agent_sleep_as(common::ANTIGRAVITY);
+    for count in 0..10 {
+        rig.tool = if count % 2 == 0 {
+            common::CLAUDE_CODE
+        } else {
+            common::ANTIGRAVITY
+        };
+        rig.create_default();
+    }
+    assert_eq!(rig.launched.app.sessions.sessions.len(), 10);
+
+    rig.press_char('n');
+
+    assert_eq!(rig.launched.app.mode, Mode::Browse);
+    let limit = rig
+        .session_notices()
+        .iter()
+        .flat_map(|notice| notice.lines.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        limit.starts_with("Cannot create a session: 10 of 10 sessions are not Exited (limit 10)."),
+        "{limit}"
+    );
+    assert_eq!(rig.launched.app.sessions.sessions.len(), 10);
+}
+
+for_both_tools!(
+    form_opens_with_tool_proposed_name_and_disabled_switch,
+    confirm_starts_the_agent_in_the_project_dir_and_selects_the_row,
+    fix_login_collides_with_Fix_Login,
+    agent_gets_the_sentinel_and_no_argv_or_file_holds_it,
+    stale_global_is_not_inherited,
+    session_1_and_session_10_are_independent,
+    a_present_handle_is_skipped_and_left_running,
+    private_host_has_only_the_detach_binding,
+    an_agent_that_exits_at_once_ends_in_the_host_listing,
+    an_agent_that_exits_at_once_becomes_exited,
+    ended_agent_shows_exited_within_two_seconds,
+    relaunch_shows_live_and_exited,
+    unrecorded_running_agent_is_not_listed_or_touched,
+    stop_ends_a_cooperating_agent,
+    stop_escalates_for_an_agent_ignoring_hangup,
+    stop_leaves_other_sessions_running,
+    delete_running_and_exited,
+    dropping_the_host_guard_leaves_no_socket_and_no_process_group,
+);
+
+/// FR-001, FR-002: the form offers exactly the tools that are on `PATH` when `n` is pressed.
+#[test]
+fn form_offers_installed_tools_for_each_combination() {
+    let cases: [(bool, bool, &[&str]); 4] = [
+        (false, false, &[]),
+        (true, false, &["Claude Code"]),
+        (false, true, &["Antigravity"]),
+        (true, true, &["Claude Code", "Antigravity"]),
+    ];
+    for (claude, antigravity, expected) in cases {
+        let mut rig = Rig::new(common::CLAUDE_CODE);
+        // A directory of its own: the machine running the test may have a real `claude` on `PATH`.
+        let installed = FakeAgentDir::new();
+        if claude {
+            installed.fake_agent_sleep_as(common::CLAUDE_CODE);
+        }
+        if antigravity {
+            installed.fake_agent_sleep_as(common::ANTIGRAVITY);
+        }
+        rig.launched.services.tools = ToolLookup::for_sessions(Some(installed.path_value()));
+        rig.press_char('n');
+        let offered: Vec<&str> = match &rig.launched.app.mode {
+            Mode::NewSession(form) => form.tools.iter().map(|tool| tool.display_name).collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(
+            offered, expected,
+            "claude {claude}, antigravity {antigravity}"
+        );
+        if expected.is_empty() {
+            assert!(
+                rig.launched
+                    .app
+                    .notices
+                    .iter()
+                    .flat_map(|notice| notice.lines.iter())
+                    .any(
+                        |line| line.starts_with("Cannot create a session: no supported agent tool")
+                    ),
+                "{:?}",
+                rig.launched.app.notices
+            );
+        }
+    }
 }

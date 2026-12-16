@@ -520,7 +520,7 @@ mod tests {
     }
 
     fn both_tools() -> Machine {
-        Machine::new(&["claude", "antigravity"])
+        Machine::new(&["claude", "agy"])
     }
 
     #[test]
@@ -842,7 +842,7 @@ mod tests {
             found,
             [
                 ("claude", Some(bin.join("claude"))),
-                ("antigravity", Some(bin.join("antigravity")))
+                ("agy", Some(bin.join("agy")))
             ]
         );
     }
@@ -854,7 +854,7 @@ mod tests {
         let notices = &launched.app.notices;
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].kind, NoticeKind::MissingTools);
-        assert!(notices[0].lines[0].starts_with("Antigravity (antigravity) not found"));
+        assert!(notices[0].lines[0].starts_with("Antigravity (agy) not found"));
     }
 
     #[test]
@@ -1166,7 +1166,7 @@ mod tests {
         let state = fs::read_to_string(launched.location.state_file).unwrap();
         assert_eq!(
             state,
-            "{\n  \"version\": 7,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"bell_enabled\": true\n  }\n}\n"
+            "{\n  \"version\": 8,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"bell_enabled\": true\n  }\n}\n"
         );
     }
 
@@ -1193,7 +1193,7 @@ mod tests {
     #[test]
     fn a_state_from_a_newer_version_stops_launch_at_step_5() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":8}");
+        write_state(&machine, b"{\"version\":9}");
 
         let err = run_launch(&machine.env, &interactive()).unwrap_err();
 
@@ -1201,8 +1201,8 @@ mod tests {
             matches!(
                 err,
                 LaunchError::StateFromNewerVersion {
-                    found: 8,
-                    supported: 7,
+                    found: 9,
+                    supported: 8,
                     ..
                 }
             ),
@@ -1295,8 +1295,8 @@ mod tests {
             row(""),
             row(""),
             row(""),
-            row("Antigravity (antigravity) not found: sessions using"),
-            row("Antigravity cannot be created; install it and restart oxherd"),
+            row("Antigravity (agy) not found: sessions using Antigravity"),
+            row("cannot be created; install it and restart oxherd"),
             row("a Add project  q Quit"),
         ]);
         // A relaunch after the guard is released sees the replacement state: no notice.
@@ -1609,18 +1609,18 @@ mod tests {
     #[test]
     fn newer_state_lists_no_unassigned() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":8}");
+        write_state(&machine, b"{\"version\":9}");
         let (deps, host) = reconcile_deps([listing_named(&[("scratch", 8, false, None)])], None);
 
         let err = run_launch(&machine.env, &deps).unwrap_err();
 
         assert!(
-            matches!(err, LaunchError::StateFromNewerVersion { found: 8, .. }),
+            matches!(err, LaunchError::StateFromNewerVersion { found: 9, .. }),
             "{err:?}"
         );
         // The launch stopped before it asked the host, and the file is as it was.
         assert!(host.calls().is_empty());
-        assert_untouched(&machine, b"{\"version\":8}");
+        assert_untouched(&machine, b"{\"version\":9}");
     }
 
     #[test]

@@ -1,0 +1,12 @@
+antigravity-version: unverified (authored reproduction)
+ready: yes
+expect: idle
+confidence: confident
+---
+╭────────────────────────────────────────────────────╮
+│ ✻ Welcome to Antigravity!                          │
+╰────────────────────────────────────────────────────╯
+
+╭────────────────────────────────────────────────────╮
+│ > fix the tests                                    │
+╰────────────────────────────────────────────────────╯

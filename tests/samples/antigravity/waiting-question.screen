@@ -1,0 +1,14 @@
+antigravity-version: unverified (authored reproduction)
+ready: no
+expect: waiting
+confidence: confident
+question: Which test framework should the new tests use?
+---
+● I need one detail before I continue.
+
+ Which test framework should the new tests use?
+ ❯ 1. The existing harness
+   2. A new property-based harness
+   3. Type something else
+
+ Enter to confirm · Esc to cancel

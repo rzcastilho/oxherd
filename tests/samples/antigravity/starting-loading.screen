@@ -1,0 +1,12 @@
+antigravity-version: unverified (authored reproduction)
+ready: no
+expect: undecidable
+confidence: low
+---
+╭────────────────────────────────────────────────────╮
+│ ✻ Welcome to Antigravity!                          │
+│                                                    │
+│   cwd: /home/dev/sample-app                        │
+╰────────────────────────────────────────────────────╯
+
+  Loading workspace…

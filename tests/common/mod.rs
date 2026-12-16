@@ -210,6 +210,58 @@ impl TempEnv {
         self.write_script(name, &body, 0o755)
     }
 
+    /// The file whose existence releases [`Self::fake_antigravity_waiting_for_ready`].
+    pub fn antigravity_ready_trigger(&self) -> PathBuf {
+        self.root().join("ready")
+    }
+
+    /// The file [`Self::fake_antigravity_waiting_for_ready`] copies its standard input to.
+    pub fn antigravity_input_path(&self) -> PathBuf {
+        self.root().join("input")
+    }
+
+    /// The file [`Self::fake_antigravity_recording_launch`] writes.
+    pub fn antigravity_launch_record_path(&self) -> PathBuf {
+        self.root().join("launch-record")
+    }
+
+    /// Fake `antigravity`: prints a `Loading workspace…` screen and waits until the file
+    /// [`Self::antigravity_ready_trigger`] exists (the test decides when, not a timer), prints a
+    /// bordered input box with `│ > │`, then copies standard input to
+    /// [`Self::antigravity_input_path`]. `PATH` is the temp `bin/` only, so it uses `/bin/sleep`
+    /// and `/bin/cat`.
+    pub fn fake_antigravity_waiting_for_ready(&self) -> PathBuf {
+        let body = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' 'Loading workspace…'\n\
+             while [ ! -e {trigger} ]; do /bin/sleep 0.05; done\n\
+             printf '%s\\n' '╭──────────╮' '│ >        │' '╰──────────╯'\n\
+             exec /bin/cat > {input}\n",
+            trigger = sh_quote(&self.antigravity_ready_trigger().to_string_lossy()),
+            input = sh_quote(&self.antigravity_input_path().to_string_lossy()),
+        );
+        self.write_script("agy", &body, 0o755)
+    }
+
+    /// Fake `antigravity` that records how it was started to
+    /// [`Self::antigravity_launch_record_path`] as three lines (`args=<$#>`, `pwd=<directory>`,
+    /// `marker=set|unset` for the environment variable `marker`), prints a ready input box, and
+    /// sleeps until it is killed.
+    pub fn fake_antigravity_recording_launch(&self, marker: &str) -> PathBuf {
+        let body = format!(
+            "#!/bin/sh\n\
+             {{\n\
+             printf 'args=%s\\n' \"$#\"\n\
+             printf 'pwd=%s\\n' \"$(pwd)\"\n\
+             if [ -n \"${{{marker}+x}}\" ]; then echo marker=set; else echo marker=unset; fi\n\
+             }} > {record}\n\
+             printf '%s\\n' '╭──────────╮' '│ >        │' '╰──────────╯'\n\
+             while :; do /bin/sleep 1; done\n",
+            record = sh_quote(&self.antigravity_launch_record_path().to_string_lossy()),
+        );
+        self.write_script("agy", &body, 0o755)
+    }
+
     /// Symlink `bin/tmux` to the real tmux found on the test process `PATH`.
     pub fn symlink_real_tmux(&self) -> PathBuf {
         let link = self.bin().join("tmux");
@@ -529,10 +581,10 @@ pub fn state_json_v2(next_project_id: u64, projects: &[(u64, &str, &str, bool, b
     text
 }
 
-/// A version-7 `state.json` with no sessions and the bell on, as this build writes it for
+/// A version-8 `state.json` with no sessions and the bell on, as this build writes it for
 /// projects alone. Each project is `(id, name, path, repository, folded)`.
 pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
-    state_json_v7(next_project_id, projects, 1, &[], true)
+    state_json_v8(next_project_id, projects, 1, &[], true)
 }
 
 /// The state directory the binary resolves for `env`; the launch environment sets no `XDG_STATE_HOME`.
@@ -597,7 +649,7 @@ pub fn env_with_both_tools() -> TempEnv {
     let env = TempEnv::new();
     env.symlink_real_tmux();
     env.fake_tool("claude");
-    env.fake_tool("antigravity");
+    env.fake_tool("agy");
     env
 }
 
@@ -690,8 +742,8 @@ pub fn launch_in_process(env: &TempEnv, launch_dir: &Path) -> Launched {
     ensure_script(env, "claude", || {
         env.fake_tool("claude");
     });
-    ensure_script(env, "antigravity", || {
-        env.fake_tool("antigravity");
+    ensure_script(env, "agy", || {
+        env.fake_tool("agy");
     });
     let deps = LaunchDeps {
         terminal: Box::new(FixedTerminalProbe::INTERACTIVE),
@@ -759,6 +811,25 @@ pub fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
 }
 
 /// Types `text` one character at a time.
+/// With the new-session form open, picks `tool` the way a user does: Shift+Tab to the tool field,
+/// Right until it shows `tool`, Tab back to the name. A machine may have a real `claude` on the
+/// system `PATH`, so the form can offer both tools whichever fake the rig installed.
+pub fn choose_tool(app: &mut App, services: &mut Services, tool: ToolCase) {
+    for _ in 0..4 {
+        let shown = match &app.mode {
+            oxherd::ui::Mode::NewSession(form) => form.chosen_tool().map(|c| c.display_name),
+            other => panic!("not the form: {other:?}"),
+        };
+        if shown == Some(tool.display) {
+            return;
+        }
+        app.handle_event(&press(KeyCode::BackTab, KeyModifiers::SHIFT), services);
+        app.handle_event(&press(KeyCode::Right, KeyModifiers::NONE), services);
+        app.handle_event(&press(KeyCode::Tab, KeyModifiers::NONE), services);
+    }
+    panic!("the form does not offer {}", tool.display);
+}
+
 pub fn type_text(app: &mut App, services: &mut Services, text: &str) {
     for c in text.chars() {
         app.handle_event(&key(c), services);
@@ -1021,10 +1092,55 @@ impl Drop for HostGuard {
     }
 }
 
-/// A temp `PATH` directory named `oxherd-fake-agent-*` holding a fake `claude`, so the
-/// residue check (`pgrep -f oxherd-fake-agent`) sees every shell running one.
+/// A session tool the parity tests of 012 run against: the id the state file stores, the
+/// executable name on `PATH`, and the name a session row and the form show for it.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolCase {
+    pub id: &'static str,
+    pub command: &'static str,
+    pub display: &'static str,
+}
+
+pub const CLAUDE_CODE: ToolCase = ToolCase {
+    id: "claude",
+    command: "claude",
+    display: "Claude Code",
+};
+
+pub const ANTIGRAVITY: ToolCase = ToolCase {
+    id: "antigravity",
+    command: "agy",
+    display: "Antigravity",
+};
+
+/// Runs each named `fn(ToolCase)` once per session tool, as the tests `<name>::claude_code` and
+/// `<name>::antigravity`, so a scenario that holds for both tools is written once (SC-004).
+#[macro_export]
+macro_rules! for_both_tools {
+    ($($name:ident),+ $(,)?) => {
+        $(
+            #[allow(non_snake_case)]
+            mod $name {
+                #[test]
+                fn claude_code() {
+                    super::$name($crate::common::CLAUDE_CODE);
+                }
+
+                #[test]
+                fn antigravity() {
+                    super::$name($crate::common::ANTIGRAVITY);
+                }
+            }
+        )+
+    };
+}
+
+/// A temp `PATH` directory named `oxherd-fake-agent-*` holding a fake agent tool (`claude` unless
+/// built for another tool), so the residue check (`pgrep -f oxherd-fake-agent`) sees every shell
+/// running one.
 pub struct FakeAgentDir {
     dir: TempDir,
+    command: &'static str,
 }
 
 /// Keeps the script shell alive until it is signalled, whatever the signal disposition.
@@ -1032,11 +1148,19 @@ const SLEEP_LOOP: &str = "while :; do sleep 1; done\n";
 
 impl FakeAgentDir {
     pub fn new() -> Self {
+        Self::for_tool(CLAUDE_CODE)
+    }
+
+    /// A directory whose fake agent is named after `tool`.
+    pub fn for_tool(tool: ToolCase) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("oxherd-fake-agent-")
             .tempdir()
             .unwrap();
-        Self { dir }
+        Self {
+            dir,
+            command: tool.command,
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -1048,8 +1172,9 @@ impl FakeAgentDir {
         self.path().as_os_str().to_owned()
     }
 
+    /// The fake agent of this directory: `claude`, or the command of the tool it was built for.
     pub fn claude(&self) -> PathBuf {
-        self.path().join("claude")
+        self.path().join(self.command)
     }
 
     fn write_claude(&self, body: &str) -> PathBuf {
@@ -1061,6 +1186,14 @@ impl FakeAgentDir {
     /// Runs until it is killed; ends on hang-up.
     pub fn fake_agent_sleep(&self) -> PathBuf {
         self.write_claude(SLEEP_LOOP)
+    }
+
+    /// Like [`FakeAgentDir::fake_agent_sleep`], installed as `tool`: a directory can hold the fake
+    /// agent of both session tools.
+    pub fn fake_agent_sleep_as(&self, tool: ToolCase) -> PathBuf {
+        let path = self.path().join(tool.command);
+        write_executable(&path, format!("#!/bin/sh\n{SLEEP_LOOP}"), 0o755);
+        path
     }
 
     /// Exits at once with status 0.
@@ -1206,6 +1339,18 @@ pub fn sample_body(sample: &str) -> String {
     body.to_string()
 }
 
+/// The rows of `tests/samples/antigravity/<sample>.screen` below its `---` line.
+pub fn antigravity_sample_body(sample: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/samples/antigravity")
+        .join(format!("{sample}.screen"));
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("sample {path:?}: {e}"));
+    let (_, body) = text
+        .split_once("\n---\n")
+        .unwrap_or_else(|| panic!("sample {path:?} has no `---` line"));
+    body.to_string()
+}
+
 /// Switches the agent drawing in `dir` to the body of `sample` (a file name without extension in
 /// `tests/samples/claude_code/`), by atomic rename so the agent never reads half a screen.
 pub fn set_screen(dir: &Path, sample: &str) {
@@ -1308,6 +1453,31 @@ pub fn seed_sessions(
         env,
         &state_json_v3(next_project, projects, next_session, sessions),
     );
+}
+
+/// Like [`seed_sessions`], with every session recorded as running `tool`. Antigravity needs a
+/// version-8 file (contracts/state-store.md §1), so that case writes one.
+pub fn seed_sessions_of(
+    env: &TempEnv,
+    tool: ToolCase,
+    projects: &[(u64, &str, &str, bool, bool)],
+    sessions: &[(u64, u64, &str, &str)],
+) {
+    if tool.command == CLAUDE_CODE.command {
+        seed_sessions(env, projects, sessions);
+        return;
+    }
+    let next_project = projects.iter().map(|row| row.0).max().unwrap_or(0) + 1;
+    let next_session = sessions.iter().map(|row| row.0).max().unwrap_or(0) + 1;
+    let rows: Vec<SessionRowV5> = sessions
+        .iter()
+        .map(|&(id, project, name, status)| (id, project, name, status, None, None))
+        .collect();
+    let text = state_json_v8(next_project, projects, next_session, &rows, true).replace(
+        "\"tool\": \"claude\"",
+        &format!("\"tool\": \"{}\"", tool.id),
+    );
+    seed_state(env, &text);
 }
 
 // ---- isolated-workspace helpers (004): real git repositories, the recording git shim, saved state v4 ----
@@ -1685,8 +1855,45 @@ pub type SessionRowV7<'a> = (
     Option<&'a str>,
 );
 
-/// A version-7 `state.json` of contracts/state-store.md, which is what every write of this build
-/// holds: as [`state_json_v6`], with `"pending_prompt": null` last in every session.
+/// A version-8 `state.json` of contracts/state-store.md, which is what every write of this build
+/// holds: the fields of [`state_json_v7`], and the `tool` of every session is `claude`.
+pub fn state_json_v8(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[SessionRowV5],
+    bell_enabled: bool,
+) -> String {
+    state_json_v7(
+        next_project_id,
+        projects,
+        next_session_id,
+        sessions,
+        bell_enabled,
+    )
+    .replacen("\"version\": 7", "\"version\": 8", 1)
+}
+
+/// Like [`state_json_v8`], with the `pending_prompt` of each session given.
+pub fn state_json_v8_with_prompts(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[SessionRowV7],
+    bell_enabled: bool,
+) -> String {
+    state_json_v7_with_prompts(
+        next_project_id,
+        projects,
+        next_session_id,
+        sessions,
+        bell_enabled,
+    )
+    .replacen("\"version\": 7", "\"version\": 8", 1)
+}
+
+/// A version-7 `state.json` of contracts/state-store.md, the previous format: as
+/// [`state_json_v6`], with `"pending_prompt": null` last in every session.
 pub fn state_json_v7(
     next_project_id: u64,
     projects: &[(u64, &str, &str, bool, bool)],
@@ -1901,12 +2108,24 @@ pub struct IsolatedRig {
     pub parent: TempDir,
     pub project: PathBuf,
     pub git_log: PathBuf,
+    /// The session tool the rig's fake agent stands for, and the form picks.
+    pub tool: ToolCase,
 }
 
 impl IsolatedRig {
     /// A repository with one commit and the default timing.
     pub fn new() -> Self {
-        Self::build(&[], &[], oxherd::sessions::stop::SessionTiming::default())
+        Self::new_for(CLAUDE_CODE)
+    }
+
+    /// [`IsolatedRig::new`] with `tool` as the session tool.
+    pub fn new_for(tool: ToolCase) -> Self {
+        Self::build_for(
+            tool,
+            &[],
+            &[],
+            oxherd::sessions::stop::SessionTiming::default(),
+        )
     }
 
     /// `extra_files` are committed too (`(relative path, content)`); `agent_env` is added to the
@@ -1917,7 +2136,18 @@ impl IsolatedRig {
         agent_env: &[(OsString, OsString)],
         timing: oxherd::sessions::stop::SessionTiming,
     ) -> Self {
+        Self::build_for(CLAUDE_CODE, extra_files, agent_env, timing)
+    }
+
+    /// [`IsolatedRig::build`] with `tool` as the session tool.
+    pub fn build_for(
+        tool: ToolCase,
+        extra_files: &[(&str, &str)],
+        agent_env: &[(OsString, OsString)],
+        timing: oxherd::sessions::stop::SessionTiming,
+    ) -> Self {
         Self::assemble(
+            tool,
             ProjectKind::Repository,
             GitOnPath::Yes,
             extra_files,
@@ -1928,7 +2158,13 @@ impl IsolatedRig {
 
     /// A project of `kind`, with git on the launch `PATH` or not, and the default timing.
     pub fn with_project(kind: ProjectKind, on_path: GitOnPath) -> Self {
+        Self::with_project_for(CLAUDE_CODE, kind, on_path)
+    }
+
+    /// [`IsolatedRig::with_project`] with `tool` as the session tool.
+    pub fn with_project_for(tool: ToolCase, kind: ProjectKind, on_path: GitOnPath) -> Self {
         Self::assemble(
+            tool,
             kind,
             on_path,
             &[],
@@ -1938,6 +2174,7 @@ impl IsolatedRig {
     }
 
     fn assemble(
+        tool: ToolCase,
         kind: ProjectKind,
         on_path: GitOnPath,
         extra_files: &[(&str, &str)],
@@ -1945,9 +2182,9 @@ impl IsolatedRig {
         timing: oxherd::sessions::stop::SessionTiming,
     ) -> Self {
         let env = TempEnv::new();
-        let agents = FakeAgentDir::new();
-        // A `claude` must be installed, or `n` refuses with "no supported agent tool". A test that
-        // needs another fake agent overwrites this one.
+        let agents = FakeAgentDir::for_tool(tool);
+        // A fake agent must be installed, or `n` refuses with "no supported agent tool". A test
+        // that needs another fake agent overwrites this one.
         agents.fake_agent_sleep();
         let guard = HostGuard::new();
         // In the canonical `/tmp`: oxherd shows canonical paths, and on macOS the default temp
@@ -2008,6 +2245,7 @@ impl IsolatedRig {
             parent,
             project,
             git_log,
+            tool,
         }
     }
 
@@ -2079,9 +2317,21 @@ impl IsolatedRig {
         self.press_code(KeyCode::Enter);
     }
 
+    /// `n`, with the form's tool picked as this rig's.
+    pub fn open_form(&mut self) {
+        self.press_char('n');
+        serialized(|| {
+            choose_tool(
+                &mut self.launched.app,
+                &mut self.launched.services,
+                self.tool,
+            );
+        });
+    }
+
     /// `n`, then Enter: a session with the proposed name and the switch as the form offers it.
     pub fn create_default(&mut self) {
-        self.press_char('n');
+        self.open_form();
         self.confirm();
     }
 
@@ -2181,4 +2431,156 @@ pub fn without_time(row: &str) -> String {
         "no time column in {row:?}"
     );
     rest.to_string()
+}
+
+// ---- Antigravity sessions (012): one project, a real throwaway tmux host, fake `antigravity` ----
+
+/// One plain-directory project `api` in a temp home, a real private tmux host on its own socket, a
+/// launched main screen, and only a fake `antigravity` (from the [`TempEnv`] helpers) installed.
+/// `marker` is exported to every agent, so a test can tell what an agent inherited. Fields drop in
+/// order: the launch first, then the host guard (which kills every agent), then the directories.
+pub struct AntigravityRig {
+    pub launched: Launched,
+    pub guard: HostGuard,
+    pub env: TempEnv,
+    pub project: PathBuf,
+    marker_value: String,
+}
+
+/// The variable [`AntigravityRig`] exports to its agents.
+pub const AGENT_MARKER: &str = "OXHERD_TEST_SECRET";
+
+impl AntigravityRig {
+    /// Launches the main screen. Write the fake `antigravity` into `env.bin()` first with
+    /// `install`, which runs after the directories exist and before the launch looks for tools.
+    pub fn new(install: impl FnOnce(&TempEnv), marker_value: &str) -> Self {
+        let env = TempEnv::new();
+        let guard = HostGuard::new();
+        let project = canonical(&{
+            let dir = env.home().join("api");
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        });
+        seed_state(
+            &env,
+            &state_json(2, &[(1, "api", project.to_str().unwrap(), false, false)]),
+        );
+        env.symlink_real_tmux();
+        install(&env);
+        let launched = Self::launch(&env, &guard, marker_value);
+        Self {
+            launched,
+            guard,
+            env,
+            project,
+            marker_value: marker_value.to_string(),
+        }
+    }
+
+    /// Runs the launch on the rig's tmux socket, as starting oxherd does.
+    fn launch(env: &TempEnv, guard: &HostGuard, marker_value: &str) -> Launched {
+        // The temp `bin/` only, so a `claude` of the machine running the test is never found.
+        let path = env.path_value();
+        let mut launch = launch_env(env, &env.home());
+        launch.path = Some(path.clone());
+        launch.agent_env = vec![
+            (OsString::from("PATH"), path),
+            (OsString::from("HOME"), env.home_value()),
+            // tmux prints the tabs of its listing as `_` to a client with no UTF-8 locale.
+            (OsString::from("LANG"), OsString::from("C.UTF-8")),
+            (OsString::from(AGENT_MARKER), OsString::from(marker_value)),
+        ];
+        let deps = LaunchDeps {
+            terminal: Box::new(FixedTerminalProbe::INTERACTIVE),
+            socket_name: guard.socket().to_string(),
+            ..LaunchDeps::default()
+        };
+        serialized(|| run_launch(&launch, &deps)).unwrap()
+    }
+
+    /// Quits and starts oxherd again on the same state, tmux server, and agents.
+    pub fn restart(self) -> Self {
+        let Self {
+            launched,
+            guard,
+            env,
+            project,
+            marker_value,
+        } = self;
+        drop(launched);
+        let launched = Self::launch(&env, &guard, &marker_value);
+        Self {
+            launched,
+            guard,
+            env,
+            project,
+            marker_value,
+        }
+    }
+
+    /// A key press, with process spawns serialized against script writes in other test threads.
+    pub fn press_char(&mut self, c: char) {
+        serialized(|| {
+            self.launched
+                .app
+                .handle_event(&key(c), &mut self.launched.services);
+        });
+    }
+
+    pub fn confirm(&mut self) {
+        serialized(|| {
+            self.launched.app.handle_event(
+                &press(KeyCode::Enter, KeyModifiers::NONE),
+                &mut self.launched.services,
+            );
+        });
+    }
+
+    /// `n`, then Enter: the first installed tool, the proposed name.
+    pub fn create_default(&mut self) {
+        self.press_char('n');
+        self.confirm();
+    }
+
+    /// `p` on the project header, `prompt` typed into the form's initial prompt field, and Enter:
+    /// a session with the proposed name and the first installed tool, holding `prompt`.
+    pub fn create_with_prompt(&mut self, prompt: &str) {
+        self.press_char('p');
+        serialized(|| {
+            type_text(&mut self.launched.app, &mut self.launched.services, prompt);
+        });
+        self.confirm();
+    }
+
+    /// One observation tick on the real timer.
+    pub fn tick(&mut self) {
+        let now = self.launched.services.timer.now();
+        serialized(|| self.launched.app.tick(now, &mut self.launched.services));
+    }
+
+    /// The main screen at 110×14.
+    pub fn rows(&mut self) -> Vec<String> {
+        render_lines(&mut self.launched.app, &self.launched.services, 110, 14)
+    }
+
+    /// The first row that holds `text`, if any.
+    pub fn row_with(&mut self, text: &str) -> Option<String> {
+        self.rows().into_iter().find(|row| row.contains(text))
+    }
+
+    /// Ticks until a row holds `text`, and returns that row.
+    pub fn tick_until_row(&mut self, what: &str, text: &str) -> String {
+        let mut found = None;
+        wait_until(what, || {
+            self.tick();
+            found = self.row_with(text);
+            found.is_some()
+        });
+        found.unwrap()
+    }
+
+    /// The saved state as JSON.
+    pub fn state(&self) -> serde_json::Value {
+        serde_json::from_slice(&read_state(&self.env)).unwrap()
+    }
 }

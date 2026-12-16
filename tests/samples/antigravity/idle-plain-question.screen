@@ -1,0 +1,12 @@
+antigravity-version: unverified (authored reproduction)
+ready: yes
+expect: idle
+confidence: confident
+---
+● I found two parsers in the repository. Which one should I change?
+  The old one lives in src/legacy and the new one in src/parser.
+
+╭────────────────────────────────────────────────────╮
+│ >                                                  │
+╰────────────────────────────────────────────────────╯
+  ? for shortcuts

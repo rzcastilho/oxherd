@@ -1,0 +1,13 @@
+antigravity-version: unverified (authored reproduction)
+ready: yes
+expect: idle
+confidence: confident
+---
+╭────────────────────────────────────────────────────╮
+│ ✻ Welcome to Antigravity!                          │
+│   cwd: /home/dev/sample-app                        │
+╰────────────────────────────────────────────────────╯
+
+╭────────────────────────────────────────────────────╮
+│ >                                                  │
+╰────────────────────────────────────────────────────╯

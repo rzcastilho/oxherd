@@ -108,7 +108,7 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
         render_hint(frame, list);
     } else {
         scroll_to_selection(app, usize::from(list.height));
-        render_rows(frame, list, app, wall_seconds(services));
+        render_rows(frame, list, app, services, wall_seconds(services));
     }
     frame.render_widget(
         Paragraph::new(notice_lines.into_iter().map(Line::from).collect::<Vec<_>>()),
@@ -533,9 +533,9 @@ fn scroll_to_selection(app: &mut App, height: usize) {
 }
 
 /// One row per drawn row from `app.offset`, as many as the list area has rows. `now` is the wall
-/// second the time in status counts up to. The preview of the selected session goes right under
-/// its row and pushes the rows after it down.
-fn render_rows(frame: &mut Frame, list: Rect, app: &App, now: u64) {
+/// second the time in status counts up to, and `services` give the adapter of each session's tool.
+/// The preview of the selected session goes right under its row and pushes the rows after it down.
+fn render_rows(frame: &mut Frame, list: Rect, app: &App, services: &Services, now: u64) {
     let display = app.display_rows();
     let free = usize::from(list.height).saturating_sub(display.len());
     let rows = display.into_iter().skip(app.offset);
@@ -586,6 +586,7 @@ fn render_rows(frame: &mut Frame, list: Rect, app: &App, now: u64) {
                     Flags {
                         low_confidence,
                         slow_start: slow,
+                        reduced: crate::status::reduced_status((services.adapter)(session.tool)),
                     },
                     &time,
                     width,
@@ -645,6 +646,8 @@ fn preview_lines(app: &App, id: SessionId, free: usize, width: usize) -> Vec<Str
 struct Flags {
     low_confidence: bool,
     slow_start: bool,
+    /// The session's adapter cannot recognize Idle, so a Working row says so.
+    reduced: bool,
 }
 
 /// The row of a session (contracts/main-screen.md "Session row") for a list area `width` columns
@@ -655,8 +658,9 @@ struct Flags {
 /// the name is cut to a prefix and `…`. What is still too wide is clipped by the paragraph.
 ///
 /// `time` is the time in status, the last column; a row that is too wide drops it first.
-/// `flags` put ` ?` (low confidence, FR-010) or ` slow start` (FR-011) after the label; they are
-/// part of the head, so no narrowing drops them.
+/// `flags` put ` reduced status` (the adapter has no Idle, FR-008), ` ?` (low confidence, FR-010),
+/// or ` slow start` (FR-011) after the label, the first that applies; they are part of the head,
+/// so no narrowing drops them.
 fn session_line(
     session: &Session,
     selected: bool,
@@ -673,7 +677,9 @@ fn session_line(
         SessionStatus::Idle => ('◇', "Idle"),
         SessionStatus::Exited => ('○', "Exited"),
     };
-    let flag = if flags.low_confidence && session.status == SessionStatus::Working {
+    let flag = if flags.reduced && session.status == SessionStatus::Working {
+        " reduced status"
+    } else if flags.low_confidence && session.status == SessionStatus::Working {
         " ?"
     } else if flags.slow_start && session.status == SessionStatus::Starting {
         " slow start"
@@ -917,7 +923,8 @@ mod tests {
     use crate::sessions::{SessionId, SessionStatus};
     use crate::store::DamagedCopy;
     use crate::ui::testing::{
-        NOW_SECONDS, select_index, selected_index, services, sessions, unassigned_rows,
+        NOW_SECONDS, select_index, selected_index, services, services_with_readiness, sessions,
+        unassigned_rows,
     };
     use crate::ui::{CreateFailure, DeleteDecision, Selected};
     use crate::ui::{Dismiss, name_error_lines};
@@ -1043,14 +1050,19 @@ mod tests {
 
     /// Claude Code then Antigravity; `true` means the tool was found.
     fn app_with_tools(claude: bool, antigravity: bool) -> App {
-        let presence = |display_name, command, installed: bool| ToolPresence {
+        let presence = |display_name, command: &'static str, installed: bool| ToolPresence {
+            id: if command == "agy" {
+                "antigravity"
+            } else {
+                command
+            },
             display_name,
             command,
             found: installed.then(|| std::path::PathBuf::from("/usr/bin").join(command)),
         };
         let tools = [
             presence("Claude Code", "claude", claude),
-            presence("Antigravity", "antigravity", antigravity),
+            presence("Antigravity", "agy", antigravity),
         ];
         App::new(Notice::missing_tools(&tools).into_iter().collect())
     }
@@ -1067,8 +1079,8 @@ mod tests {
                 "                   Add a project to begin",
                 "",
                 "",
-                "Antigravity (antigravity) not found: sessions using",
-                "Antigravity cannot be created; install it and restart oxherd",
+                "Antigravity (agy) not found: sessions using Antigravity",
+                "cannot be created; install it and restart oxherd",
                 "a Add project  q Quit",
             ],
         ));
@@ -1105,8 +1117,8 @@ mod tests {
                 "",
                 "",
                 "No supported agent tool found (Claude Code: claude,",
-                "Antigravity: antigravity): no sessions can be created;",
-                "install Claude Code or Antigravity and restart oxherd",
+                "Antigravity: agy): no sessions can be created; install",
+                "Claude Code or Antigravity and restart oxherd",
                 "a Add project  q Quit",
             ],
         ));
@@ -1154,8 +1166,8 @@ mod tests {
                 "agents with no record are listed under Unassigned; add your",
                 "projects again with a.",
                 "expected value at line 1 column 1",
-                "Antigravity (antigravity) not found: sessions using",
-                "Antigravity cannot be created; install it and restart oxherd",
+                "Antigravity (agy) not found: sessions using Antigravity",
+                "cannot be created; install it and restart oxherd",
                 "a Add project  q Quit",
             ],
         ));
@@ -2828,7 +2840,7 @@ mod tests {
         app.notices = vec![
             Notice::remove_refused(&app.projects.projects[0], 1),
             Notice::session_limit(10, 10),
-            Notice::no_tool(&["claude"]),
+            Notice::no_tool(&["claude"], &["Claude Code"]),
         ];
         app.notices.push(Notice {
             kind: NoticeKind::StateWrite,
@@ -3703,7 +3715,12 @@ mod tests {
 
     /// The rows of the list that show a session, trimmed of trailing blanks, at 110 columns.
     fn session_rows(app: &App) -> Vec<String> {
-        let terminal = draw(app, 110, 12);
+        session_rows_with(app, &services())
+    }
+
+    /// [`session_rows`] drawn with `services`.
+    fn session_rows_with(app: &App, services: &Services) -> Vec<String> {
+        let terminal = draw_with(app, services, 110, 12);
         let buffer = terminal.backend().buffer();
         (0..buffer.area.height)
             .map(|y| {
@@ -3789,6 +3806,80 @@ mod tests {
     }
 
     #[test]
+    fn reduced_status_note_on_working_row_without_idle() {
+        // The readiness fake declares `idle: false`.
+        let mut app = app_with_statuses(&[SessionStatus::Working, SessionStatus::Working]);
+        app.observations.insert(
+            SessionId(1),
+            crate::status::Observation {
+                low_confidence: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            session_rows_with(&app, &services_with_readiness()),
+            [
+                "      ● Working reduced status  s  Claude Code  project dir  0s",
+                "      ● Working reduced status  s  Claude Code  project dir  0s",
+            ]
+        );
+    }
+
+    #[test]
+    fn no_reduced_note_with_idle() {
+        // The scripted fake declares `idle: true`.
+        let mut app = app_with_statuses(&[SessionStatus::Working, SessionStatus::Working]);
+        app.observations.insert(
+            SessionId(1),
+            crate::status::Observation {
+                low_confidence: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            session_rows(&app),
+            [
+                "      ● Working ?  s  Claude Code  project dir  0s",
+                "      ● Working  s  Claude Code  project dir  0s",
+            ]
+        );
+    }
+
+    #[test]
+    fn reduced_note_only_on_working() {
+        for status in [
+            SessionStatus::Starting,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+            SessionStatus::Exited,
+        ] {
+            let app = app_with_statuses(&[status]);
+            let rows = session_rows_with(&app, &services_with_readiness());
+            assert!(!rows[0].contains("reduced status"), "{status:?}: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn reduced_note_survives_narrowing() {
+        let app = app_with_statuses(&[SessionStatus::Working]);
+        let session = &app.sessions.sessions[0];
+        for width in [60, 40, 24, 18, 14] {
+            let row = session_line(
+                session,
+                false,
+                false,
+                Flags {
+                    reduced: true,
+                    ..Default::default()
+                },
+                "0s",
+                width,
+            );
+            assert!(row.contains("Working reduced status"), "{row:?} at {width}");
+        }
+    }
+
+    #[test]
     fn marker_absent_unless_working() {
         for status in [
             SessionStatus::Starting,
@@ -3867,6 +3958,89 @@ mod tests {
                 width,
             );
             assert!(row.contains("Starting slow start"), "{row:?} at {width}");
+        }
+    }
+
+    /// The row of an Antigravity session next to a Claude Code one of the same project, at `width`.
+    fn antigravity_row(status: SessionStatus, flags: Flags, width: usize) -> (String, String) {
+        let mut app = app_with_statuses(&[status, status]);
+        app.sessions.sessions[0].name = "agy".to_string();
+        app.sessions.sessions[0].tool = crate::sessions::ToolId::Antigravity;
+        let line = |index: usize| {
+            session_line(
+                &app.sessions.sessions[index],
+                false,
+                false,
+                flags,
+                "0s",
+                width,
+            )
+        };
+        (line(0), line(1))
+    }
+
+    #[test]
+    fn antigravity_rows_snapshot() {
+        let marked = Flags {
+            low_confidence: true,
+            ..Default::default()
+        };
+        let slow = Flags {
+            slow_start: true,
+            ..Default::default()
+        };
+        let reduced = Flags {
+            reduced: true,
+            ..Default::default()
+        };
+        let none = Flags::default();
+        let wide = [
+            (
+                SessionStatus::Starting,
+                none,
+                "      ◌ Starting  agy  Antigravity  project dir  0s",
+            ),
+            (
+                SessionStatus::Starting,
+                slow,
+                "      ◌ Starting slow start  agy  Antigravity  project dir  0s",
+            ),
+            (
+                SessionStatus::Working,
+                marked,
+                "      ● Working ?  agy  Antigravity  project dir  0s",
+            ),
+            (
+                SessionStatus::Working,
+                reduced,
+                "      ● Working reduced status  agy  Antigravity  project dir  0s",
+            ),
+            (
+                SessionStatus::Exited,
+                none,
+                "      ○ Exited  agy  Antigravity  project dir  0s",
+            ),
+        ];
+        for (status, flags, expected) in wide {
+            let (agy, claude) = antigravity_row(status, flags, 110);
+            assert_eq!(agy, expected);
+            assert!(claude.contains("  s  Claude Code  project dir"), "{claude}");
+        }
+        let narrow = [
+            (SessionStatus::Starting, none, "◌ Starting  agy"),
+            (SessionStatus::Starting, slow, "◌ Starting slow start  agy"),
+            (SessionStatus::Working, marked, "● Working ?  agy"),
+            (SessionStatus::Working, reduced, "● Working reduced status"),
+            (SessionStatus::Exited, none, "○ Exited  agy"),
+        ];
+        for (status, flags, expected) in narrow {
+            let (agy, claude) = antigravity_row(status, flags, 34);
+            assert!(agy.trim_start().starts_with(expected), "{agy:?}");
+            assert!(
+                !agy.contains("Antigravity"),
+                "the tool column goes first: {agy:?}"
+            );
+            assert!(!claude.contains("Claude Code"), "{claude:?}");
         }
     }
 

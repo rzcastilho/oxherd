@@ -30,6 +30,21 @@ pub trait AgentTool: Debug {
     /// Whether `screen` asks the user to pick one of several options rather than to type text.
     /// Pure: reads only `screen`, never sends input, never reads files or the environment.
     fn is_selection_dialog(&self, screen: &ScreenText) -> bool;
+    /// What this adapter can recognize. Constant for a given adapter.
+    fn capabilities(&self) -> Capabilities;
+    /// Whether `screen` shows the tool ready for typed input. Pure: reads only `screen`, never
+    /// sends input, never reads files, the environment, or the clock. `false` whenever
+    /// `capabilities().readiness` is `false`.
+    fn is_ready(&self, screen: &ScreenText) -> bool;
+}
+
+/// What an adapter can recognize. The status and prompt code read only this, never the tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    /// `is_ready` can answer `true`: a Starting session leaves Starting through readiness.
+    pub readiness: bool,
+    /// `classify` can answer `Detected(Idle)`: a held prompt is delivered at Idle.
+    pub idle: bool,
 }
 
 /// The status a screen shows (Starting is a lifecycle state and Exited comes from liveness, so an
@@ -115,14 +130,16 @@ impl Classification {
 }
 
 /// Every tool oxherd supports, in the order notices name them.
-pub const SUPPORTED_TOOLS: &[&dyn AgentTool] = &[&ClaudeCode, &Antigravity];
+pub const SUPPORTED_TOOLS: &[&dyn AgentTool] = &[&ClaudeCode, &Antigravity::SHIPPED];
 
-/// The tools a session can be started with in this version.
-pub const SESSION_TOOLS: &[&dyn AgentTool] = &[&ClaudeCode];
+/// The tools a session can be started with.
+pub const SESSION_TOOLS: &[&dyn AgentTool] = SUPPORTED_TOOLS;
 
 /// Whether one tool is installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPresence {
+    /// The tool's stored id ([`AgentTool::id`]), which need not match its command.
+    pub id: &'static str,
     pub display_name: &'static str,
     pub command: &'static str,
     /// The executable that was found; `None` means the tool is missing.
@@ -134,6 +151,7 @@ pub fn detect(tools: &[&dyn AgentTool], path: Option<&OsStr>) -> Vec<ToolPresenc
     tools
         .iter()
         .map(|tool| ToolPresence {
+            id: tool.id(),
             display_name: tool.display_name(),
             command: tool.command(),
             found: find_executable(tool.command(), path),
@@ -176,6 +194,16 @@ impl ToolLookup {
     pub fn commands(&self) -> Vec<&'static str> {
         self.tools.iter().map(|tool| tool.command()).collect()
     }
+
+    /// The stored id of every tool, in the same order as [`ToolLookup::commands`].
+    pub fn ids(&self) -> Vec<&'static str> {
+        self.tools.iter().map(|tool| tool.id()).collect()
+    }
+
+    /// The display name of every tool, in the same order as [`ToolLookup::commands`].
+    pub fn display_names(&self) -> Vec<&'static str> {
+        self.tools.iter().map(|tool| tool.display_name()).collect()
+    }
 }
 
 /// A tool with caller-chosen names, for tests.
@@ -217,16 +245,30 @@ impl AgentTool for FakeTool {
     fn is_selection_dialog(&self, _screen: &ScreenText) -> bool {
         false
     }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            readiness: false,
+            idle: false,
+        }
+    }
+
+    fn is_ready(&self, _screen: &ScreenText) -> bool {
+        false
+    }
 }
 
 /// A tool whose answers are scripted by the first row of the screen, for tests: the answer of the
 /// first entry of `answers` whose text equals the first row; an unknown first row (or an empty
-/// screen) gets `unknown`. A `static` of this type is handed out as `&'static dyn AgentTool`.
+/// screen) gets `unknown`. It is ready when its capabilities say so and the first row is in `ready`.
+/// A `static` of this type is handed out as `&'static dyn AgentTool`.
 #[derive(Debug)]
 pub struct FakeDetection {
     answers: &'static [(&'static str, Option<Classification>)],
     unknown: Option<Classification>,
     selections: &'static [&'static str],
+    ready: &'static [&'static str],
+    capabilities: Capabilities,
 }
 
 impl FakeDetection {
@@ -236,6 +278,33 @@ impl FakeDetection {
             answers,
             unknown: Some(Classification::undecidable()),
             selections: &[],
+            ready: &[],
+            capabilities: Capabilities {
+                readiness: false,
+                idle: true,
+            },
+        }
+    }
+
+    /// A tool with readiness and no detection: ready when the first row of the screen is in `rows`.
+    pub const fn ready_on(rows: &'static [&'static str]) -> Self {
+        Self {
+            answers: &[],
+            unknown: None,
+            selections: &[],
+            ready: rows,
+            capabilities: Capabilities {
+                readiness: true,
+                idle: false,
+            },
+        }
+    }
+
+    /// The same tool with other capabilities.
+    pub const fn with_capabilities(self, capabilities: Capabilities) -> Self {
+        Self {
+            capabilities,
+            ..self
         }
     }
 
@@ -249,6 +318,11 @@ impl FakeDetection {
         answers: &[],
         unknown: None,
         selections: &[],
+        ready: &[],
+        capabilities: Capabilities {
+            readiness: false,
+            idle: false,
+        },
     };
 }
 
@@ -278,6 +352,18 @@ impl AgentTool for FakeDetection {
             .first()
             .is_some_and(|row| self.selections.contains(&row.as_str()))
     }
+
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities
+    }
+
+    fn is_ready(&self, screen: &ScreenText) -> bool {
+        self.capabilities.readiness
+            && screen
+                .rows
+                .first()
+                .is_some_and(|row| self.ready.contains(&row.as_str()))
+    }
 }
 
 /// The scripted tool of the unit tests.
@@ -286,6 +372,7 @@ pub type ScriptedTool = FakeDetection;
 
 #[cfg(test)]
 mod tests {
+    use super::antigravity::StatusMode;
     use super::*;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -297,7 +384,7 @@ mod tests {
     };
     const ANTIGRAVITY: FakeTool = FakeTool {
         display_name: "Antigravity",
-        command: "antigravity",
+        command: "agy",
     };
 
     fn install(dir: &Path, name: &str, mode: u32) {
@@ -317,7 +404,7 @@ mod tests {
     fn both_executable() {
         let tmp = tempfile::tempdir().unwrap();
         install(tmp.path(), "claude", 0o755);
-        install(tmp.path(), "antigravity", 0o755);
+        install(tmp.path(), "agy", 0o755);
         assert_eq!(found_in(tmp.path()), [true, true]);
     }
 
@@ -331,7 +418,7 @@ mod tests {
     #[test]
     fn claude_missing() {
         let tmp = tempfile::tempdir().unwrap();
-        install(tmp.path(), "antigravity", 0o755);
+        install(tmp.path(), "agy", 0o755);
         assert_eq!(found_in(tmp.path()), [false, true]);
     }
 
@@ -345,7 +432,7 @@ mod tests {
     fn a_file_that_is_not_executable_is_not_installed() {
         let tmp = tempfile::tempdir().unwrap();
         install(tmp.path(), "claude", 0o644);
-        install(tmp.path(), "antigravity", 0o755);
+        install(tmp.path(), "agy", 0o755);
         assert_eq!(found_in(tmp.path()), [false, true]);
     }
 
@@ -354,7 +441,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         install(tmp.path(), "real-claude", 0o755);
         symlink(tmp.path().join("real-claude"), tmp.path().join("claude")).unwrap();
-        install(tmp.path(), "antigravity", 0o755);
+        install(tmp.path(), "agy", 0o755);
         assert_eq!(found_in(tmp.path()), [true, true]);
     }
 
@@ -368,13 +455,15 @@ mod tests {
             presence,
             [
                 ToolPresence {
+                    id: "claude",
                     display_name: "Claude Code",
                     command: "claude",
                     found: Some(tmp.path().join("claude")),
                 },
                 ToolPresence {
+                    id: "agy",
                     display_name: "Antigravity",
-                    command: "antigravity",
+                    command: "agy",
                     found: None,
                 },
             ]
@@ -396,13 +485,13 @@ mod tests {
     #[test]
     fn ids_are_the_stored_tool_values() {
         assert_eq!(ClaudeCode.id(), "claude");
-        assert_eq!(Antigravity.id(), "antigravity");
+        assert_eq!(Antigravity::SHIPPED.id(), "antigravity");
     }
 
     #[test]
-    fn session_tools_are_claude_code_only() {
+    fn session_tools_are_claude_code_then_antigravity() {
         let ids: Vec<_> = SESSION_TOOLS.iter().map(|tool| tool.id()).collect();
-        assert_eq!(ids, ["claude"]);
+        assert_eq!(ids, ["claude", "antigravity"]);
     }
 
     #[test]
@@ -499,7 +588,7 @@ mod tests {
         static NONE: ScriptedTool = ScriptedTool::WITHOUT_DETECTION;
         let tool: &'static dyn AgentTool = &NONE;
         assert!(!tool.is_selection_dialog(&screen(&["asking"])));
-        assert!(!Antigravity.is_selection_dialog(&screen(&["asking"])));
+        assert!(!Antigravity::SHIPPED.is_selection_dialog(&screen(&["asking"])));
     }
 
     #[test]
@@ -564,8 +653,106 @@ mod tests {
 
     #[test]
     fn antigravity_has_no_detection() {
-        assert_eq!(Antigravity.classify(&screen(&["anything"])), None);
-        assert_eq!(Antigravity.classify(&screen(&[])), None);
+        let reduced = Antigravity::new(StatusMode::Reduced);
+        assert_eq!(reduced.classify(&screen(&["anything"])), None);
+        assert_eq!(reduced.classify(&screen(&[])), None);
+        assert!(!reduced.is_selection_dialog(&screen(&["❯ 1. Yes"])));
+        assert!(reduced.capabilities().readiness);
+        assert!(!reduced.capabilities().idle);
+        assert!(reduced.is_ready(&screen(&["│ > │"])));
+        assert!(!reduced.is_ready(&screen(&["anything"])));
+    }
+
+    #[test]
+    fn antigravity_full_mode_classifies_every_screen() {
+        let full = Antigravity::SHIPPED;
+        assert_eq!(full.mode(), StatusMode::Full);
+        assert_eq!(
+            full.classify(&screen(&["anything"])),
+            Some(Classification::undecidable())
+        );
+        assert_eq!(
+            full.classify(&screen(&["│ > │"])),
+            Some(Classification::idle())
+        );
+        assert!(full.is_selection_dialog(&screen(&["Allow?", "❯ 1. Yes", "  2. No"])));
+        assert!(full.capabilities().readiness);
+        assert!(full.capabilities().idle);
+        assert!(full.is_ready(&screen(&["│ > │"])));
+        assert!(!full.is_ready(&screen(&["anything"])));
+    }
+
+    #[test]
+    fn fake_detection_answers_per_constructor() {
+        static NEW: ScriptedTool = ScriptedTool::new(&[("ready", Some(Classification::idle()))]);
+        static NONE: ScriptedTool = ScriptedTool::WITHOUT_DETECTION;
+        static READY: ScriptedTool = ScriptedTool::ready_on(&["ready"]);
+        static CUSTOM: ScriptedTool =
+            ScriptedTool::ready_on(&["ready"]).with_capabilities(Capabilities {
+                readiness: false,
+                idle: true,
+            });
+        static CUSTOM_READY: ScriptedTool =
+            ScriptedTool::new(&[]).with_capabilities(Capabilities {
+                readiness: true,
+                idle: true,
+            });
+
+        let tool: &'static dyn AgentTool = &NEW;
+        assert_eq!(
+            tool.capabilities(),
+            Capabilities {
+                readiness: false,
+                idle: true
+            }
+        );
+        assert!(!tool.is_ready(&screen(&["ready"])));
+
+        let tool: &'static dyn AgentTool = &NONE;
+        assert_eq!(
+            tool.capabilities(),
+            Capabilities {
+                readiness: false,
+                idle: false
+            }
+        );
+        assert!(!tool.is_ready(&screen(&["ready"])));
+
+        let tool: &'static dyn AgentTool = &READY;
+        assert_eq!(
+            tool.capabilities(),
+            Capabilities {
+                readiness: true,
+                idle: false
+            }
+        );
+        assert_eq!(tool.classify(&screen(&["ready"])), None);
+        assert!(!tool.is_selection_dialog(&screen(&["ready"])));
+        assert!(tool.is_ready(&screen(&["ready", "more"])));
+        // Only the first row counts, and only a listed one.
+        assert!(!tool.is_ready(&screen(&["x", "ready"])));
+        assert!(!tool.is_ready(&screen(&["other"])));
+        assert!(!tool.is_ready(&screen(&[])));
+
+        // The builder replaces the capabilities; readiness is still needed to be ready.
+        let tool: &'static dyn AgentTool = &CUSTOM;
+        assert!(tool.capabilities().idle && !tool.capabilities().readiness);
+        assert!(!tool.is_ready(&screen(&["ready"])));
+        let tool: &'static dyn AgentTool = &CUSTOM_READY;
+        assert!(tool.capabilities().readiness && tool.capabilities().idle);
+        assert!(!tool.is_ready(&screen(&["ready"])));
+    }
+
+    #[test]
+    fn display_names_follow_the_order_of_commands() {
+        const BOTH: &[&dyn AgentTool] = &[&CLAUDE, &ANTIGRAVITY];
+        let lookup = ToolLookup::new(BOTH, None);
+        assert_eq!(lookup.commands(), ["claude", "agy"]);
+        assert_eq!(lookup.display_names(), ["Claude Code", "Antigravity"]);
+        assert_eq!(
+            lookup_in(Path::new("/nonexistent")).display_names(),
+            ["Claude Code"]
+        );
     }
 
     #[test]
@@ -574,9 +761,6 @@ mod tests {
             .iter()
             .map(|tool| (tool.display_name(), tool.command()))
             .collect();
-        assert_eq!(
-            names,
-            [("Claude Code", "claude"), ("Antigravity", "antigravity")]
-        );
+        assert_eq!(names, [("Claude Code", "claude"), ("Antigravity", "agy")]);
     }
 }

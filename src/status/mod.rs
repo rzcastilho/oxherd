@@ -11,7 +11,7 @@ pub mod wake;
 
 use std::time::Duration;
 
-use crate::adapters::{Classification, DetectedStatus};
+use crate::adapters::{AgentTool, Capabilities, Classification, DetectedStatus, Verdict};
 use crate::sessions::SessionStatus;
 
 pub use preview::Preview;
@@ -24,8 +24,41 @@ pub const HOLD: u8 = 2;
 pub enum Observed {
     Detected(DetectedStatus),
     Undecidable,
-    /// The session's tool has no detection.
+    /// The session's tool has no detection, but it recognizes readiness, and this screen is ready.
+    Ready,
+    /// The same kind of tool, and this screen is not ready.
+    NotReady,
+    /// The session's tool has no detection and no readiness.
     NoDetection,
+}
+
+/// What one screen says, from the displayed `status` of the session, the `capabilities` of its
+/// adapter, the adapter's `classification` of the screen, and whether the screen is `ready`
+/// (`data-model.md` "Observed mapping"). A tool with readiness leaves Starting only through
+/// `ready`; after that, and for a tool without readiness, the classification alone decides.
+pub fn observe(
+    status: SessionStatus,
+    capabilities: Capabilities,
+    classification: Option<Classification>,
+    ready: bool,
+) -> Observed {
+    let verdict = |classification: Classification| match classification.verdict {
+        Verdict::Detected(detected) => Observed::Detected(detected),
+        Verdict::Undecidable => Observed::Undecidable,
+    };
+    if !capabilities.readiness {
+        return classification.map_or(Observed::NoDetection, verdict);
+    }
+    match (status == SessionStatus::Starting, ready, classification) {
+        (true, false, _) => Observed::NotReady,
+        (true, true, Some(classification)) => match verdict(classification) {
+            Observed::Undecidable => Observed::Ready,
+            detected => detected,
+        },
+        (_, true, None) => Observed::Ready,
+        (_, false, None) => Observed::NotReady,
+        (false, _, Some(classification)) => verdict(classification),
+    }
 }
 
 /// A verdict that differs from the displayed status and has not held long enough yet.
@@ -48,6 +81,9 @@ pub struct Observation {
     /// Whether that screen asks the user to pick an option (`AgentTool::is_selection_dialog`).
     /// Never saved; `false` while there is no screen.
     pub selection: bool,
+    /// Whether that screen shows the tool ready for typed input (`AgentTool::is_ready`). Never
+    /// saved; `false` until a screen is seen. Read only in a tick that has a screen.
+    pub ready: bool,
     /// A verdict not displayed yet.
     pub pending: Option<Pending>,
     /// The displayed `?` marker; only with Working.
@@ -112,7 +148,9 @@ pub struct Step {
 
 /// The status an observation shows when it holds (`data-model.md` "Per-observation transition"
 /// step 2). An undecidable screen keeps a Starting session Starting and shows every other one as
-/// Working with the `?` marker; a tool without detection is Working with the marker.
+/// Working with the `?` marker; a tool without detection is Working with the marker. A tool with
+/// readiness keeps a Starting session Starting until its screen is ready, and shows every other
+/// session as Working with the marker.
 fn target(displayed: Displayed, observed: Observed) -> Displayed {
     match observed {
         Observed::Detected(detected) => Displayed {
@@ -127,17 +165,23 @@ fn target(displayed: Displayed, observed: Observed) -> Displayed {
             status: SessionStatus::Starting,
             low_confidence: false,
         },
-        Observed::Undecidable | Observed::NoDetection => Displayed {
-            status: SessionStatus::Working,
-            low_confidence: true,
+        Observed::NotReady if displayed.status == SessionStatus::Starting => Displayed {
+            status: SessionStatus::Starting,
+            low_confidence: false,
         },
+        Observed::Undecidable | Observed::Ready | Observed::NotReady | Observed::NoDetection => {
+            Displayed {
+                status: SessionStatus::Working,
+                low_confidence: true,
+            }
+        }
     }
 }
 
 /// One observation against what is displayed (`data-model.md` "Per-observation transition"): a
 /// verdict that differs from the displayed one is displayed when it is seen `HOLD` times in a
 /// row; a different verdict starts the count again. A tool without detection is displayed at
-/// once, with no hold. Exited is terminal and nothing returns to Starting. `now` is the wall
+/// once, with no hold, and so is a readiness observation of a session that left Starting. Exited is terminal and nothing returns to Starting. `now` is the wall
 /// second of this observation.
 pub fn step(displayed: Displayed, pending: Option<Pending>, observed: Observed, now: u64) -> Step {
     if displayed.status == SessionStatus::Exited {
@@ -164,7 +208,12 @@ pub fn step(displayed: Displayed, pending: Option<Pending>, observed: Observed, 
             first_seen: now,
         },
     };
-    if seen.count < HOLD && observed != Observed::NoDetection {
+    let at_once = match observed {
+        Observed::NoDetection => true,
+        Observed::Ready | Observed::NotReady => displayed.status != SessionStatus::Starting,
+        Observed::Detected(_) | Observed::Undecidable => false,
+    };
+    if seen.count < HOLD && !at_once {
         return Step {
             pending: Some(seen),
             change: None,
@@ -177,6 +226,22 @@ pub fn step(displayed: Displayed, pending: Option<Pending>, observed: Observed, 
             since: (target.status != displayed.status).then_some(seen.first_seen),
         }),
     }
+}
+
+/// The status a session must display before a held prompt is delivered to it: Idle for a tool
+/// that recognizes Idle, otherwise Working (a ready Starting session is shown as Working `?`).
+pub fn delivery_status(capabilities: Capabilities) -> SessionStatus {
+    if capabilities.idle {
+        SessionStatus::Idle
+    } else {
+        SessionStatus::Working
+    }
+}
+
+/// Whether the tool's adapter cannot recognize Idle (`idle: false`), so a Working row says
+/// `reduced status` (`data-model.md` "Session row flags"). It reads the declared capability only.
+pub fn reduced_status(tool: &dyn AgentTool) -> bool {
+    !tool.capabilities().idle
 }
 
 /// The wall second a row's time in status counts from (FR-025, `data-model.md` "Time in status"):
@@ -698,5 +763,313 @@ mod tests {
         let (displayed, since, _) = run(marked, &[WORKING, WORKING], 5);
         assert_eq!(displayed, shown(SessionStatus::Working));
         assert_eq!(since, None);
+    }
+
+    const READY: Observed = Observed::Ready;
+    const NOT_READY: Observed = Observed::NotReady;
+
+    #[test]
+    fn starting_ready_once_stays_starting() {
+        let (displayed, since, pending) = run(shown(SessionStatus::Starting), &[READY], 5);
+        assert_eq!(displayed, shown(SessionStatus::Starting));
+        assert_eq!(since, None);
+        assert_eq!(pending.map(|held| held.count), Some(1));
+    }
+
+    #[test]
+    fn starting_ready_twice_is_working_marked() {
+        let (displayed, since, pending) = run(shown(SessionStatus::Starting), &[READY, READY], 5);
+        assert_eq!(displayed, marked());
+        assert_eq!(since, Some(5), "the time starts at the first Ready");
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn starting_ready_startup_ready_stays_starting() {
+        let (displayed, _, pending) = run(
+            shown(SessionStatus::Starting),
+            &[READY, NOT_READY, READY],
+            5,
+        );
+        assert_eq!(displayed, shown(SessionStatus::Starting));
+        assert_eq!(
+            pending.map(|held| (held.count, held.first_seen)),
+            Some((1, 7))
+        );
+    }
+
+    #[test]
+    fn starting_not_ready_forever_stays_starting() {
+        let (displayed, since, pending) = run(shown(SessionStatus::Starting), &[NOT_READY; 50], 1);
+        assert_eq!(displayed, shown(SessionStatus::Starting));
+        assert_eq!(since, None);
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn after_starting_readiness_observations_are_working_marked_at_once() {
+        for from in [
+            SessionStatus::Working,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+        ] {
+            for observed in [READY, NOT_READY] {
+                let outcome = step(shown(from), None, observed, 9);
+                let change = outcome.change.expect("shown at once");
+                assert_eq!(change.shown, marked(), "{from:?} {observed:?}");
+                assert_eq!(outcome.pending, None);
+                let since = (from != SessionStatus::Working).then_some(9);
+                assert_eq!(change.since, since, "{from:?} {observed:?}");
+            }
+        }
+        for observed in [READY, NOT_READY] {
+            assert_eq!(step(marked(), None, observed, 10).change, None);
+        }
+    }
+
+    #[test]
+    fn delivery_status_is_idle_with_idle_and_working_without() {
+        for (idle, readiness) in [(true, true), (true, false), (false, true), (false, false)] {
+            let expected = if idle {
+                SessionStatus::Idle
+            } else {
+                SessionStatus::Working
+            };
+            assert_eq!(
+                delivery_status(Capabilities { readiness, idle }),
+                expected,
+                "idle {idle}, readiness {readiness}"
+            );
+        }
+    }
+
+    // ---- observe (contracts/status-pipeline.md §1, data-model.md "Observed mapping") ----
+
+    const ALL_STATUSES: [SessionStatus; 5] = [
+        SessionStatus::Starting,
+        SessionStatus::Working,
+        SessionStatus::Waiting,
+        SessionStatus::Idle,
+        SessionStatus::Exited,
+    ];
+
+    fn caps(readiness: bool) -> Capabilities {
+        Capabilities {
+            readiness,
+            idle: true,
+        }
+    }
+
+    const ANSWERS: [Option<Classification>; 5] = [
+        None,
+        Some(Classification::working()),
+        Some(Classification::waiting(None)),
+        Some(Classification::idle()),
+        Some(Classification::undecidable()),
+    ];
+
+    fn detected_of(answer: Classification) -> Observed {
+        match answer.verdict {
+            Verdict::Detected(status) => Observed::Detected(status),
+            Verdict::Undecidable => Observed::Undecidable,
+        }
+    }
+
+    /// P1: without readiness the result is the mapping before feature 013.
+    #[test]
+    fn observe_p1_without_readiness_equals_the_old_mapping() {
+        for status in ALL_STATUSES {
+            for ready in [false, true] {
+                for answer in ANSWERS {
+                    let expected = answer.map_or(Observed::NoDetection, detected_of);
+                    assert_eq!(
+                        observe(status, caps(false), answer, ready),
+                        expected,
+                        "{status:?} ready={ready} {answer:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// P2: with readiness and no classification the result is `Ready` or `NotReady`.
+    #[test]
+    fn observe_p2_readiness_without_classification_equals_the_old_mapping() {
+        for status in ALL_STATUSES {
+            assert_eq!(
+                observe(status, caps(true), None, true),
+                Observed::Ready,
+                "{status:?}"
+            );
+            assert_eq!(
+                observe(status, caps(true), None, false),
+                Observed::NotReady,
+                "{status:?}"
+            );
+        }
+    }
+
+    /// P3: Starting and not ready is `NotReady`, whatever the classification.
+    #[test]
+    fn observe_p3_starting_not_ready_is_not_ready_for_any_answer() {
+        for answer in ANSWERS.into_iter().flatten() {
+            assert_eq!(
+                observe(SessionStatus::Starting, caps(true), Some(answer), false),
+                Observed::NotReady,
+                "{answer:?}"
+            );
+        }
+    }
+
+    /// P4: Starting and ready takes a detected verdict as it is.
+    #[test]
+    fn observe_p4_starting_ready_detected_is_detected() {
+        for status in [
+            DetectedStatus::Working,
+            DetectedStatus::Waiting,
+            DetectedStatus::Idle,
+        ] {
+            let answer = match status {
+                DetectedStatus::Working => Classification::working(),
+                DetectedStatus::Waiting => Classification::waiting(None),
+                DetectedStatus::Idle => Classification::idle(),
+            };
+            assert_eq!(
+                observe(SessionStatus::Starting, caps(true), Some(answer), true),
+                Observed::Detected(status)
+            );
+        }
+    }
+
+    /// P5: Starting and ready with an undecidable screen is `Ready`.
+    #[test]
+    fn observe_p5_starting_ready_undecidable_is_ready() {
+        assert_eq!(
+            observe(
+                SessionStatus::Starting,
+                caps(true),
+                Some(Classification::undecidable()),
+                true
+            ),
+            Observed::Ready
+        );
+    }
+
+    /// P6: after Starting, the classification alone decides and `ready` is ignored.
+    #[test]
+    fn observe_p6_after_starting_only_the_classification_counts() {
+        for status in ALL_STATUSES
+            .into_iter()
+            .filter(|status| *status != SessionStatus::Starting)
+        {
+            for ready in [false, true] {
+                for answer in ANSWERS.into_iter().flatten() {
+                    assert_eq!(
+                        observe(status, caps(true), Some(answer), ready),
+                        detected_of(answer),
+                        "{status:?} ready={ready} {answer:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The 8 rows of the table, one by one.
+    #[test]
+    fn observe_maps_the_eight_rows_of_the_table() {
+        let some = |answer| Some(answer);
+        let rows: [(bool, SessionStatus, bool, Option<Classification>, Observed); 8] = [
+            (
+                true,
+                SessionStatus::Starting,
+                false,
+                some(Classification::idle()),
+                Observed::NotReady,
+            ),
+            (
+                true,
+                SessionStatus::Starting,
+                true,
+                some(Classification::waiting(None)),
+                WAITING,
+            ),
+            (
+                true,
+                SessionStatus::Starting,
+                true,
+                some(Classification::undecidable()),
+                Observed::Ready,
+            ),
+            (
+                true,
+                SessionStatus::Working,
+                true,
+                some(Classification::idle()),
+                IDLE,
+            ),
+            (
+                false,
+                SessionStatus::Working,
+                false,
+                some(Classification::undecidable()),
+                Observed::Undecidable,
+            ),
+            (true, SessionStatus::Idle, true, None, Observed::Ready),
+            (true, SessionStatus::Idle, false, None, Observed::NotReady),
+            (
+                false,
+                SessionStatus::Starting,
+                true,
+                None,
+                Observed::NoDetection,
+            ),
+        ];
+        for (readiness, status, ready, answer, expected) in rows {
+            assert_eq!(
+                observe(status, caps(readiness), answer, ready),
+                expected,
+                "{readiness} {status:?} {ready} {answer:?}"
+            );
+        }
+    }
+
+    // ---- reduced_status (data-model.md "Session row flags", research.md R-04) ----
+
+    #[test]
+    fn reduced_status_is_true_iff_the_adapter_declares_no_idle() {
+        use crate::adapters::antigravity::{Antigravity, StatusMode};
+        use crate::adapters::claude_code::ClaudeCode;
+        use crate::adapters::{AgentTool, FakeDetection, FakeTool};
+
+        static READINESS_ONLY: FakeDetection = FakeDetection::ready_on(&[]);
+        static SCRIPTED: FakeDetection = FakeDetection::new(&[]);
+        static NO_DETECTION: FakeDetection = FakeDetection::WITHOUT_DETECTION;
+        static READINESS_AND_IDLE: FakeDetection =
+            FakeDetection::ready_on(&[]).with_capabilities(Capabilities {
+                readiness: true,
+                idle: true,
+            });
+        let cases: [(&str, &dyn AgentTool, bool); 8] = [
+            ("readiness fake", &READINESS_ONLY, true),
+            ("scripted fake", &SCRIPTED, false),
+            ("fake without detection", &NO_DETECTION, true),
+            ("readiness and idle fake", &READINESS_AND_IDLE, false),
+            ("named fake tool", &FakeTool::new("Fake", "fake"), true),
+            ("Claude Code", &ClaudeCode, false),
+            (
+                "Antigravity full",
+                &Antigravity::new(StatusMode::Full),
+                false,
+            ),
+            (
+                "Antigravity reduced",
+                &Antigravity::new(StatusMode::Reduced),
+                true,
+            ),
+        ];
+        for (name, tool, expected) in cases {
+            assert_eq!(reduced_status(tool), expected, "{name}");
+            assert_eq!(reduced_status(tool), !tool.capabilities().idle, "{name}");
+        }
     }
 }

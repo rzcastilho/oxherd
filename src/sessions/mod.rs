@@ -6,6 +6,7 @@ pub mod stop;
 pub mod unassigned;
 
 use crate::adapters::AgentTool;
+use crate::adapters::antigravity::Antigravity;
 use crate::adapters::claude_code::ClaudeCode;
 use crate::projects::ProjectId;
 use crate::session_counts::{SessionCounts, StatusCounts};
@@ -23,6 +24,7 @@ pub struct SessionId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolId {
     ClaudeCode,
+    Antigravity,
 }
 
 impl ToolId {
@@ -30,13 +32,23 @@ impl ToolId {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude",
+            Self::Antigravity => "antigravity",
         }
     }
 
     pub fn parse(stored: &str) -> Option<Self> {
         match stored {
             "claude" => Some(Self::ClaudeCode),
+            "antigravity" => Some(Self::Antigravity),
             _ => None,
+        }
+    }
+
+    /// The first saved-state format that can hold this tool (contracts/state-store.md §2).
+    pub fn first_format_version(self) -> u32 {
+        match self {
+            Self::ClaudeCode => 1,
+            Self::Antigravity => 8,
         }
     }
 
@@ -44,6 +56,7 @@ impl ToolId {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::ClaudeCode => "Claude Code",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -52,6 +65,7 @@ impl ToolId {
     pub fn adapter(self) -> &'static dyn AgentTool {
         match self {
             Self::ClaudeCode => &ClaudeCode,
+            Self::Antigravity => &Antigravity::SHIPPED,
         }
     }
 }
@@ -361,8 +375,18 @@ mod tests {
     fn stored_values() {
         assert_eq!(ToolId::ClaudeCode.as_str(), "claude");
         assert_eq!(ToolId::parse("claude"), Some(ToolId::ClaudeCode));
-        assert_eq!(ToolId::parse("antigravity"), None);
+        assert_eq!(ToolId::Antigravity.as_str(), "antigravity");
+        assert_eq!(ToolId::parse("antigravity"), Some(ToolId::Antigravity));
+        assert_eq!(ToolId::parse("codex"), None);
+        assert_eq!(ToolId::parse(""), None);
         assert_eq!(ToolId::ClaudeCode.display_name(), "Claude Code");
+        assert_eq!(ToolId::Antigravity.display_name(), "Antigravity");
+        for tool in [ToolId::ClaudeCode, ToolId::Antigravity] {
+            assert_eq!(ToolId::parse(tool.as_str()), Some(tool));
+            assert_eq!(tool.adapter().id(), tool.as_str());
+            assert!(tool.first_format_version() <= crate::store::CURRENT_VERSION);
+            assert_eq!(tool.adapter().display_name(), tool.display_name());
+        }
         assert_eq!(SessionStatus::Working.as_str(), "working");
         assert_eq!(SessionStatus::Exited.as_str(), "exited");
         assert_eq!(

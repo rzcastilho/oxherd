@@ -60,8 +60,8 @@ const SCREEN_60X8_ANTIGRAVITY_MISSING: [&str; 8] = [
     "                   Add a project to begin",
     "",
     "",
-    "Antigravity (antigravity) not found: sessions using",
-    "Antigravity cannot be created; install it and restart oxherd",
+    "Antigravity (agy) not found: sessions using Antigravity",
+    "cannot be created; install it and restart oxherd",
     "a Add project  q Quit",
 ];
 
@@ -223,7 +223,7 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
 }
 
 #[test]
-fn the_state_file_exists_with_version_7_before_quitting() {
+fn the_state_file_exists_with_version_8_before_quitting() {
     let env = env_with_both_tools();
     let server = TmuxTestServer::new(&env);
     start_oxherd(&env, &server, 40, 7);
@@ -235,7 +235,7 @@ fn the_state_file_exists_with_version_7_before_quitting() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 7,
+            "version": 8,
             "next_project_id": 1,
             "projects": [],
             "next_session_id": 1,
@@ -435,7 +435,7 @@ impl AttachRun {
         let agents = FakeAgentDir::new();
         symlink(real_tmux(), agents.path().join("tmux")).unwrap();
         // A second tool that is installed, so no missing-tool notice takes rows of the screen.
-        let antigravity = agents.path().join("antigravity");
+        let antigravity = agents.path().join("agy");
         common::write_executable(&antigravity, "#!/bin/sh\nexit 0\n", 0o755);
         let rows: Vec<(u64, String, String)> = projects
             .iter()

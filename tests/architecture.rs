@@ -264,6 +264,23 @@ fn adapters_named_only_where_allowed() {
     }
 }
 
+/// The status mode is an adapter concern (FR-016): production code outside `src/adapters/` never
+/// names it. Test modules may, so this scans production sources only.
+#[test]
+fn status_mode_named_only_in_adapters() {
+    for (rel, code) in production_sources() {
+        if is_under(&rel, "adapters") {
+            continue;
+        }
+        for word in ["StatusMode", "SHIPPED_MODE"] {
+            assert!(
+                !contains_word(&code, word),
+                "`{word}` may appear in production code only under src/adapters/, found in src/{rel}"
+            );
+        }
+    }
+}
+
 /// The bell byte is written in one place (FR-020, B-11): production code spells BEL only in
 /// `ui/terminal.rs`. `status/sanitize.rs` also names it, but to recognise it as the end of a
 /// terminal string while cleaning captured screens; it writes nothing.
@@ -306,4 +323,25 @@ fn scanner_helpers_behave() {
     assert!(!is_under("session_host.rs", "session_host"));
     assert!(!is_under("ui/session_host/x.rs", "session_host"));
     assert!(!is_under("launch.rs", "session_host"));
+}
+
+/// Readiness and capabilities are read in three places (contracts/tool-adapter.md §5): the
+/// adapters that answer them, `App::observe` and the status mapping in `src/status/mod.rs`, and
+/// the prompt delivery in `src/ui/mod.rs`. No other production code asks what a tool can do.
+#[test]
+fn capabilities_read_only_by_observe_and_delivery() {
+    for needle in ["capabilities(", "is_ready("] {
+        let found: Vec<String> = production_sources()
+            .into_iter()
+            .filter(|(_, code)| code.contains(needle))
+            .map(|(rel, _)| rel)
+            .filter(|rel| {
+                !is_under(rel, "adapters") && rel != "status/mod.rs" && rel != "ui/mod.rs"
+            })
+            .collect();
+        assert!(
+            found.is_empty(),
+            "`{needle}` may appear in production code only under src/adapters/, in src/status/mod.rs, and in src/ui/mod.rs, found in: {found:?}"
+        );
+    }
 }

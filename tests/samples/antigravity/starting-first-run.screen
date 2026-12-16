@@ -1,0 +1,17 @@
+antigravity-version: unverified (authored reproduction)
+ready: no
+expect: waiting
+confidence: confident
+question: Which color theme do you want to use?
+---
+╭────────────────────────────────────────────────────╮
+│ ✻ Welcome to Antigravity!                          │
+╰────────────────────────────────────────────────────╯
+
+ Which color theme do you want to use?
+
+ ❯ 1. Dark
+   2. Light
+   3. High contrast
+
+ Use ↑/↓ to move, Enter to confirm

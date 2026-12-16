@@ -167,7 +167,7 @@ fn launch_on(env: &TempEnv, guard: &HostGuard) -> Launched {
     if !env.bin().join("tmux").exists() {
         env.symlink_real_tmux();
         env.fake_tool("claude");
-        env.fake_tool("antigravity");
+        env.fake_tool("agy");
     }
     let mut launch = launch_env(env, &env.home());
     launch.agent_env = vec![
@@ -493,7 +493,7 @@ fn killed_manager_leaves_agents_running() {
     let guard = HostGuard::for_binary();
     let server = TmuxTestServer::new(&env);
     env.symlink_real_tmux();
-    env.fake_tool("antigravity");
+    env.fake_tool("agy");
     let project = canonical(&{
         let dir = env.home().join("api");
         fs::create_dir_all(&dir).unwrap();
