@@ -23,10 +23,9 @@ use common::{
     snapshot_dir, state_json, state_json_v2, type_text, working_sessions,
 };
 
-const SUMMARY_BROWSE: &str =
-    "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  q Quit";
+const SUMMARY_BROWSE: &str = "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit";
 const SUMMARY_INPUT: &str = "Enter Confirm  Esc Cancel";
-const SUMMARY_EMPTY: &str = "a Add project  q Quit";
+const SUMMARY_EMPTY: &str = "a Add project  s Settings  q Quit";
 const SUMMARY_CONFIRM: &str = "y Remove  any other key Cancel";
 const NO_SESSIONS: &str = "Starting 0  Working 0  Waiting 0  Idle 0  Exited 0";
 

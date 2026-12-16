@@ -25,7 +25,32 @@ use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::store::{SaveError, SavedState, StateLocation, StateSink};
 
 use super::terminal::{RecordingBell, Screen};
+use super::theme::{Brightness, ThemeSignal};
 use super::{App, EventSource, Selected, Services};
+
+/// A terminal signal that answers what the test sets and counts its reads. Clones share one
+/// answer and one count, so a test keeps a handle after boxing a clone into `Services`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ScriptedSignal {
+    pub(crate) answer: Rc<Cell<Option<Brightness>>>,
+    pub(crate) reads: Rc<Cell<usize>>,
+}
+
+impl ScriptedSignal {
+    /// A signal that answers `answer` until it is set again.
+    pub(crate) fn answering(answer: Option<Brightness>) -> Self {
+        let signal = Self::default();
+        signal.answer.set(answer);
+        signal
+    }
+}
+
+impl ThemeSignal for ScriptedSignal {
+    fn read(&self) -> Option<Brightness> {
+        self.reads.set(self.reads.get() + 1);
+        self.answer.get()
+    }
+}
 
 #[derive(Debug, Default)]
 struct SinkState {
@@ -420,11 +445,11 @@ pub(crate) fn services_full(
         timer: Box::new(timer),
         clock: Box::new(FixedClock(UNIX_EPOCH + Duration::from_secs(NOW_SECONDS))),
         timing: SessionTiming::default(),
-        limit: 10,
         agent_env_names: Vec::new(),
         terminal_size: || (80, 24),
         adapter: scripted_adapter,
         bell: Box::<RecordingBell>::default(),
+        theme_signal: Box::<ScriptedSignal>::default(),
     }
 }
 
@@ -482,6 +507,17 @@ pub(crate) fn services_with(sink: MemorySink) -> Services {
 /// Services over a fresh in-memory sink.
 pub(crate) fn services() -> Services {
     services_with(MemorySink::default())
+}
+
+/// [`services`] with a [`ScriptedSignal`] whose clone the test keeps to script and count the
+/// reads.
+pub(crate) fn services_with_signal(answer: Option<Brightness>) -> (Services, ScriptedSignal) {
+    let signal = ScriptedSignal::answering(answer);
+    let services = Services {
+        theme_signal: Box::new(signal.clone()),
+        ..services()
+    };
+    (services, signal)
 }
 
 /// [`services`] with a [`RecordingBell`] whose clone the test keeps to read the rings.

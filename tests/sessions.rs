@@ -18,7 +18,7 @@ use oxherd::process::{
 };
 use oxherd::session_host::{AgentState, Handle, TmuxGateway};
 use oxherd::sessions::stop::{SessionTiming, StopPhase};
-use oxherd::sessions::{SessionId, SessionStatus};
+use oxherd::sessions::{SessionId, SessionStatus, ToolId};
 use oxherd::ui::{Effect, Mode, Notice, NoticeKind, Selected};
 use ratatui::crossterm::event::KeyCode;
 
@@ -358,7 +358,7 @@ fn confirm_starts_the_agent_in_the_project_dir_and_selects_the_row(tool: ToolCas
     assert_eq!(read_text(&out).trim_end(), rig.project.to_str().unwrap());
 
     let state = rig.state();
-    assert_eq!(state["version"], 8);
+    assert_eq!(state["version"], 9);
     assert_eq!(state["next_session_id"], 2);
     let session = &state["sessions"][0];
     assert_eq!(session["handle"], "oxherd-1");
@@ -787,7 +787,11 @@ fn unrecorded_running_agent_is_not_listed_or_touched(tool: ToolCase) {
         format!("      ● Working  session-1  {}  project dir", tool.display),
         "{rows:?}"
     );
-    assert!(rows.iter().all(|row| !row.contains("oxherd-7")), "{rows:?}");
+    // The unrecorded agent shows only under Unassigned, never as a session of the project.
+    let unassigned = rows.iter().position(|row| row.contains("Unassigned"));
+    let foreign = rows.iter().position(|row| row.contains("oxherd-7"));
+    assert!(unassigned < foreign, "{rows:?}");
+    assert!(foreign.is_some(), "{rows:?}");
 
     // A poll sees both agents and still touches nothing.
     let origin = rig.launched.services.timer.now();
@@ -1184,6 +1188,23 @@ fn form_offers_installed_tools_for_each_combination() {
                 "{:?}",
                 rig.launched.app.notices
             );
+        }
+        if expected.len() == 2 {
+            // FR-011, FR-012: a saved default tool is preselected, and the form edits no setting.
+            rig.press_code(KeyCode::Esc);
+            rig.launched.app.settings.default_tool = Some(ToolId::Antigravity);
+            rig.launched.app.settings.default_isolation = false;
+            let saved = rig.launched.app.settings;
+            rig.press_char('n');
+            let Mode::NewSession(form) = &rig.launched.app.mode else {
+                panic!("the form is not open: {:?}", rig.launched.app.mode);
+            };
+            assert_eq!(
+                form.chosen_tool().map(|tool| tool.id),
+                Some(ToolId::Antigravity)
+            );
+            assert!(!form.isolated);
+            assert_eq!(rig.launched.app.settings, saved);
         }
     }
 }
