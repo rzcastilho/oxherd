@@ -1174,7 +1174,7 @@ mod tests {
         let state = fs::read_to_string(launched.location.state_file).unwrap();
         assert_eq!(
             state,
-            "{\n  \"version\": 9,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10\n  }\n}\n"
+            "{\n  \"version\": 10,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10\n  }\n}\n"
         );
     }
 
@@ -1201,7 +1201,7 @@ mod tests {
     #[test]
     fn a_state_from_a_newer_version_stops_launch_at_step_5() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":10}");
+        write_state(&machine, b"{\"version\":11}");
 
         let err = run_launch(&machine.env, &interactive()).unwrap_err();
 
@@ -1209,8 +1209,8 @@ mod tests {
             matches!(
                 err,
                 LaunchError::StateFromNewerVersion {
-                    found: 10,
-                    supported: 9,
+                    found: 11,
+                    supported: 10,
                     ..
                 }
             ),
@@ -1336,7 +1336,7 @@ mod tests {
     /// A version-9 state file holding only the theme `theme`.
     fn state_with_theme(theme: &str) -> String {
         format!(
-            "{{\n  \"version\": 9,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {{\n    \"theme\": \"{theme}\",\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10\n  }}\n}}\n"
+            "{{\n  \"version\": 10,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {{\n    \"theme\": \"{theme}\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10\n  }}\n}}\n"
         )
     }
 
@@ -1704,18 +1704,18 @@ mod tests {
     #[test]
     fn newer_state_lists_no_unassigned() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":10}");
+        write_state(&machine, b"{\"version\":11}");
         let (deps, host) = reconcile_deps([listing_named(&[("scratch", 8, false, None)])], None);
 
         let err = run_launch(&machine.env, &deps).unwrap_err();
 
         assert!(
-            matches!(err, LaunchError::StateFromNewerVersion { found: 10, .. }),
+            matches!(err, LaunchError::StateFromNewerVersion { found: 11, .. }),
             "{err:?}"
         );
         // The launch stopped before it asked the host, and the file is as it was.
         assert!(host.calls().is_empty());
-        assert_untouched(&machine, b"{\"version\":10}");
+        assert_untouched(&machine, b"{\"version\":11}");
     }
 
     #[test]

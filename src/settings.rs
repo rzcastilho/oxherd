@@ -12,6 +12,8 @@ const LIMIT_MAX: u16 = 9999;
 pub struct Settings {
     /// Which theme the manager draws with.
     pub theme: ThemeChoice,
+    /// Whether the manager asks the terminal for mouse reports while it shows the list.
+    pub mouse_enabled: bool,
     /// Whether the attention bell may ring.
     pub bell_enabled: bool,
     /// The tool the new-session form preselects; `None` while the user has not chosen one.
@@ -26,6 +28,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::System,
+            mouse_enabled: true,
             bell_enabled: true,
             default_tool: None,
             default_isolation: true,
@@ -115,9 +118,10 @@ mod tests {
     use crate::sessions::ToolId;
 
     #[test]
-    fn defaults_are_system_bell_on_no_tool_isolation_on_limit_10() {
+    fn defaults_are_system_mouse_on_bell_on_no_tool_isolation_on_limit_10() {
         let settings = Settings::default();
         assert_eq!(settings.theme, ThemeChoice::System);
+        assert!(settings.mouse_enabled);
         assert!(settings.bell_enabled);
         assert_eq!(settings.default_tool, None::<ToolId>);
         assert!(settings.default_isolation);

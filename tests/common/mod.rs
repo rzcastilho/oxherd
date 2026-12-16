@@ -581,10 +581,10 @@ pub fn state_json_v2(next_project_id: u64, projects: &[(u64, &str, &str, bool, b
     text
 }
 
-/// A version-9 `state.json` with no sessions and the five default settings, as this build writes
+/// A version-10 `state.json` with no sessions and the six default settings, as this build writes
 /// it for projects alone. Each project is `(id, name, path, repository, folded)`.
 pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
-    state_json_v9(next_project_id, projects, 1, &[], true)
+    state_json_v10(next_project_id, projects, 1, &[], true)
 }
 
 /// The state directory the binary resolves for `env`; the launch environment sets no `XDG_STATE_HOME`.
@@ -1477,7 +1477,7 @@ pub fn seed_sessions_of(
         .iter()
         .map(|&(id, project, name, status)| (id, project, name, status, None, None))
         .collect();
-    let text = state_json_v9(next_project, projects, next_session, &rows, true).replace(
+    let text = state_json_v10(next_project, projects, next_session, &rows, true).replace(
         "\"tool\": \"claude\"",
         &format!("\"tool\": \"{}\"", tool.id),
     );
@@ -1859,9 +1859,40 @@ pub type SessionRowV7<'a> = (
     Option<&'a str>,
 );
 
-/// A version-9 `state.json` of contracts/state-store.md, which is what every write of this build
-/// holds: the fields of [`state_json_v8`], and a `settings` record of the five fields, all default
+/// A version-10 `state.json` of contracts/state-store.md, which is what every write of this build
+/// holds: the fields of [`state_json_v9`], and a `settings` record of the six fields, all default
 /// but `bell_enabled`.
+pub fn state_json_v10(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[SessionRowV5],
+    bell_enabled: bool,
+) -> String {
+    as_v10(&state_json_v9(
+        next_project_id,
+        projects,
+        next_session_id,
+        sessions,
+        bell_enabled,
+    ))
+}
+
+/// The version-10 form of a version-9 pretty `text`: the version number, and `mouse_enabled`
+/// (default on) after `theme`.
+pub fn as_v10(text: &str) -> String {
+    let text = text.replacen("\"version\": 9", "\"version\": 10", 1);
+    let old = "\"theme\": \"system\",\n    \"bell_enabled\"";
+    assert!(text.contains(old), "no default settings record in {text}");
+    text.replacen(
+        old,
+        "\"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\"",
+        1,
+    )
+}
+
+/// A version-9 `state.json` of contracts/state-store.md, the previous format: the fields of
+/// [`state_json_v8`], and a `settings` record of the five fields, all default but `bell_enabled`.
 pub fn state_json_v9(
     next_project_id: u64,
     projects: &[(u64, &str, &str, bool, bool)],

@@ -12,6 +12,7 @@ use crate::settings::{LimitError, SessionLimit, Settings};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsItem {
     Theme,
+    Mouse,
     Bell,
     DefaultTool,
     DefaultIsolation,
@@ -20,8 +21,9 @@ pub enum SettingsItem {
 
 impl SettingsItem {
     /// Every item, top to bottom.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Theme,
+        Self::Mouse,
         Self::Bell,
         Self::DefaultTool,
         Self::DefaultIsolation,
@@ -32,6 +34,7 @@ impl SettingsItem {
     pub fn label(self) -> &'static str {
         match self {
             Self::Theme => "Theme",
+            Self::Mouse => "Mouse",
             Self::Bell => "Bell",
             Self::DefaultTool => "Default tool",
             Self::DefaultIsolation => "Default isolation",
@@ -43,6 +46,7 @@ impl SettingsItem {
     pub fn saved_name(self) -> &'static str {
         match self {
             Self::Theme => "theme",
+            Self::Mouse => "mouse",
             Self::Bell => "bell",
             Self::DefaultTool => "default tool",
             Self::DefaultIsolation => "default isolation",
@@ -135,6 +139,7 @@ impl SettingsView {
         let mut next = *settings;
         match self.selected {
             SettingsItem::Theme => next.theme = settings.theme.next(),
+            SettingsItem::Mouse => next.mouse_enabled = !settings.mouse_enabled,
             SettingsItem::Bell => next.bell_enabled = !settings.bell_enabled,
             SettingsItem::DefaultIsolation => next.default_isolation = !settings.default_isolation,
             SettingsItem::DefaultTool => match self.next_tool(settings.default_tool) {
@@ -205,6 +210,7 @@ impl SettingsView {
     pub fn value_text(&self, item: SettingsItem, settings: &Settings) -> String {
         match item {
             SettingsItem::Theme => settings.theme.as_str().to_string(),
+            SettingsItem::Mouse => on_off(settings.mouse_enabled).to_string(),
             SettingsItem::Bell => on_off(settings.bell_enabled).to_string(),
             SettingsItem::DefaultTool => self.tool_text(settings.default_tool),
             SettingsItem::DefaultIsolation => on_off(settings.default_isolation).to_string(),
@@ -291,6 +297,58 @@ mod tests {
         assert_eq!(view.selected, SettingsItem::DefaultIsolation);
         view.key(&press(KeyCode::Char('k')), &settings);
         assert_eq!(view.selected, SettingsItem::DefaultTool);
+    }
+
+    #[test]
+    fn all_has_six_items_with_mouse_second() {
+        assert_eq!(
+            SettingsItem::ALL,
+            [
+                SettingsItem::Theme,
+                SettingsItem::Mouse,
+                SettingsItem::Bell,
+                SettingsItem::DefaultTool,
+                SettingsItem::DefaultIsolation,
+                SettingsItem::SessionLimit,
+            ]
+        );
+        assert_eq!(SettingsItem::Mouse.index(), 1);
+        let settings = Settings::default();
+        let mut view = both_installed();
+        view.key(&press(KeyCode::Down), &settings);
+        assert_eq!(view.selected, SettingsItem::Mouse);
+        view.key(&press(KeyCode::Down), &settings);
+        assert_eq!(view.selected, SettingsItem::Bell);
+    }
+
+    #[test]
+    fn mouse_label_saved_name_and_value_text() {
+        assert_eq!(SettingsItem::Mouse.label(), "Mouse");
+        assert_eq!(SettingsItem::Mouse.saved_name(), "mouse");
+        let view = both_installed();
+        let on = Settings::default();
+        let off = Settings {
+            mouse_enabled: false,
+            ..on
+        };
+        assert_eq!(view.value_text(SettingsItem::Mouse, &on), "on");
+        assert_eq!(view.value_text(SettingsItem::Mouse, &off), "off");
+    }
+
+    #[test]
+    fn enter_and_space_toggle_mouse() {
+        for key in [KeyCode::Enter, KeyCode::Char(' ')] {
+            let mut view = both_installed();
+            let settings = Settings::default();
+            select(&mut view, SettingsItem::Mouse);
+            let off = Settings {
+                mouse_enabled: false,
+                ..settings
+            };
+            assert_eq!(view.key(&press(key), &settings), SettingsKey::Change(off));
+            assert_eq!(view.key(&press(key), &off), SettingsKey::Change(settings));
+            assert_eq!(view.selected, SettingsItem::Mouse);
+        }
     }
 
     #[test]
@@ -695,6 +753,7 @@ mod tests {
         let view = both_installed();
         let settings = Settings {
             theme: ThemeChoice::Dark,
+            mouse_enabled: false,
             bell_enabled: false,
             default_isolation: false,
             session_limit: SessionLimit::parse("42").unwrap(),
@@ -706,7 +765,7 @@ mod tests {
             .collect();
         assert_eq!(
             shown,
-            ["dark", "off", "Claude Code (automatic)", "off", "42"]
+            ["dark", "off", "off", "Claude Code (automatic)", "off", "42"]
         );
         let defaults: Vec<_> = SettingsItem::ALL
             .iter()
@@ -714,7 +773,7 @@ mod tests {
             .collect();
         assert_eq!(
             defaults,
-            ["system", "on", "Claude Code (automatic)", "on", "10"]
+            ["system", "on", "on", "Claude Code (automatic)", "on", "10"]
         );
     }
 
@@ -761,12 +820,13 @@ mod tests {
     }
 
     #[test]
-    fn labels_are_the_five_items_in_order() {
+    fn labels_are_the_six_items_in_order() {
         let labels: Vec<_> = SettingsItem::ALL.iter().map(|item| item.label()).collect();
         assert_eq!(
             labels,
             [
                 "Theme",
+                "Mouse",
                 "Bell",
                 "Default tool",
                 "Default isolation",

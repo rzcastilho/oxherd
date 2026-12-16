@@ -14,7 +14,9 @@ use oxherd::launch::{FixedTerminalProbe, LaunchDeps, Launched, run_launch};
 use oxherd::sessions::stop::SessionTiming;
 use oxherd::sessions::{SessionId, SessionStatus};
 use oxherd::ui::{Mode, NoticeKind, Selected};
-use ratatui::crossterm::event::{Event, KeyCode, KeyModifiers};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use common::{
     CLAUDE_CODE, FakeAgentDir, HostGuard, TempEnv, canonical, choose_tool, launch_env,
@@ -47,7 +49,7 @@ fn screen(launched: &mut Launched) -> Vec<String> {
 /// The `settings` record of `state.json`.
 fn saved_settings(env: &TempEnv) -> serde_json::Value {
     let state: serde_json::Value = serde_json::from_slice(&read_state(env)).unwrap();
-    assert_eq!(state["version"], 9);
+    assert_eq!(state["version"], 10);
     state["settings"].clone()
 }
 
@@ -58,11 +60,14 @@ fn values_survive_restart() {
     let env = TempEnv::new();
     let mut launched = launch_in_process(&env, &env.home());
 
-    // `s`, Down, Enter (bell off), Down×3 to Session limit, Enter, Backspace×2, `7`, Enter, Up,
+    // `s`, Down×2, Enter (bell off), Down×3 to Session limit, Enter, Backspace×2, `7`, Enter, Up,
     // Enter (default isolation off), Esc, `q`.
     character(&mut launched, 's');
     assert!(matches!(launched.app.mode, Mode::Settings(_)));
-    keys(&mut launched, &[KeyCode::Down, KeyCode::Enter]);
+    keys(
+        &mut launched,
+        &[KeyCode::Down, KeyCode::Down, KeyCode::Enter],
+    );
     keys(&mut launched, &[KeyCode::Down; 3]);
     keys(
         &mut launched,
@@ -90,10 +95,71 @@ fn values_survive_restart() {
     let rows = screen(&mut again);
     assert_eq!(rows[0], "Settings");
     assert_eq!(rows[2], "> Theme             system");
-    assert_eq!(rows[3], "  Bell              off");
-    assert_eq!(rows[5], "  Default isolation off");
-    assert_eq!(rows[6], "  Session limit     7");
+    assert_eq!(rows[3], "  Mouse             on");
+    assert_eq!(rows[4], "  Bell              off");
+    assert_eq!(rows[6], "  Default isolation off");
+    assert_eq!(rows[7], "  Session limit     7");
     assert_eq!(rows[23], "↑↓ Select  Enter/Space Change  Esc Back");
+}
+
+/// A left press at frame row `row`, column 3.
+fn click(launched: &mut Launched, row: u16) {
+    let event = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 3,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    send(launched, Event::Mouse(event));
+}
+
+/// Mouse off survives a restart (US3-6, SC-007): turn it off in Settings, quit, start again on the
+/// same state directory, and see `Mouse off` in Settings and a press that does nothing.
+#[test]
+fn mouse_off_survives_restart() {
+    let env = TempEnv::new();
+    let project = canonical(&{
+        let dir = env.home().join("api");
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    });
+    seed_sessions(
+        &env,
+        &[(1, "api", project.to_str().unwrap(), false, false)],
+        &[],
+    );
+    let mut launched = launch_in_process(&env, &env.home());
+    assert!(launched.app.settings.mouse_enabled);
+
+    // `s`, Down (Mouse), Enter (off), Esc, `q`.
+    character(&mut launched, 's');
+    keys(
+        &mut launched,
+        &[KeyCode::Down, KeyCode::Enter, KeyCode::Esc],
+    );
+    assert!(!launched.app.settings.mouse_enabled);
+    character(&mut launched, 'q');
+    assert!(launched.app.should_quit);
+    assert_eq!(saved_settings(&env)["mouse_enabled"], false);
+
+    let mut again = restart(&env, launched);
+    assert!(!again.app.settings.mouse_enabled);
+    assert!(!again.app.wants_mouse());
+    // The list is drawn so the press has a row to hit; with mouse on, a press on the project
+    // header would fold it.
+    let before = (again.app.selected.clone(), again.app.projects.clone());
+    screen(&mut again);
+    click(&mut again, 0);
+    click(&mut again, 0);
+    assert_eq!(
+        (again.app.selected.clone(), again.app.projects.clone()),
+        before
+    );
+
+    character(&mut again, 's');
+    let rows = screen(&mut again);
+    assert_eq!(rows[2], "> Theme             system");
+    assert_eq!(rows[3], "  Mouse             off");
 }
 
 /// One project `api` in a temp home, a real private tmux host, a launched main screen, and a
@@ -152,7 +218,7 @@ impl HostRig {
     /// Settings, Session limit, the entry replaced by `digits`, Enter, Esc.
     fn set_limit(&mut self, digits: &str) {
         character(&mut self.launched, 's');
-        keys(&mut self.launched, &[KeyCode::Down; 4]);
+        keys(&mut self.launched, &[KeyCode::Down; 5]);
         keys(&mut self.launched, &[KeyCode::Enter]);
         keys(&mut self.launched, &[KeyCode::Backspace; 5]);
         for c in digits.chars() {
@@ -297,9 +363,10 @@ fn older_file_untouched_and_defaults_shown() {
     character(&mut launched, 's');
     let rows = screen(&mut launched);
     assert_eq!(rows[2], "> Theme             system");
-    assert_eq!(rows[3], "  Bell              off");
-    assert_eq!(rows[5], "  Default isolation on");
-    assert_eq!(rows[6], "  Session limit     10");
+    assert_eq!(rows[3], "  Mouse             on");
+    assert_eq!(rows[4], "  Bell              off");
+    assert_eq!(rows[6], "  Default isolation on");
+    assert_eq!(rows[7], "  Session limit     10");
     keys(&mut launched, &[KeyCode::Esc]);
     character(&mut launched, 'q');
     assert!(launched.app.should_quit);
@@ -318,7 +385,10 @@ fn a_failing_save_keeps_the_old_value_on_screen() {
     std::fs::create_dir(&state_file).unwrap();
 
     character(&mut launched, 's');
-    keys(&mut launched, &[KeyCode::Down, KeyCode::Enter]);
+    keys(
+        &mut launched,
+        &[KeyCode::Down, KeyCode::Down, KeyCode::Enter],
+    );
 
     assert!(launched.app.settings.bell_enabled);
     assert!(matches!(launched.app.mode, Mode::Settings(_)));
@@ -329,5 +399,5 @@ fn a_failing_save_keeps_the_old_value_on_screen() {
         launched.app.notices[0].lines
     );
     let rows = screen(&mut launched);
-    assert_eq!(rows[3], "> Bell              on");
+    assert_eq!(rows[4], "> Bell              on");
 }

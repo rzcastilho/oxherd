@@ -309,6 +309,43 @@ fn bell_byte_written_only_in_ui_terminal() {
     );
 }
 
+/// The mouse-reporting modes are written in one place (FR-010, contracts/terminal-mouse.md §1):
+/// production code spells `?1000` and `?1006` only in `ui/terminal.rs`, and no other mouse mode
+/// (`?1002`, `?1003`, `?1005`, `?1015`) appears anywhere in `src/`.
+#[test]
+fn mouse_sequences_written_only_in_ui_terminal() {
+    let written = ["?1000", "?1006"];
+    let never = ["?1002", "?1003", "?1005", "?1015"];
+    for (rel, code) in production_sources() {
+        for mode in never {
+            assert!(
+                !code.contains(mode),
+                "the mouse mode `{mode}` is never requested, found in src/{rel}"
+            );
+        }
+        if rel == "ui/terminal.rs" {
+            continue;
+        }
+        for mode in written {
+            assert!(
+                !code.contains(mode),
+                "the mouse mode `{mode}` may be written only in src/ui/terminal.rs, found in src/{rel}"
+            );
+        }
+    }
+    let terminal = production_sources()
+        .into_iter()
+        .find(|(rel, _)| rel == "ui/terminal.rs")
+        .unwrap()
+        .1;
+    for mode in written {
+        assert!(
+            terminal.contains(mode),
+            "src/ui/terminal.rs no longer writes the mouse mode `{mode}`"
+        );
+    }
+}
+
 #[test]
 fn scanner_helpers_behave() {
     assert_eq!(strip_line_comments("a // b\nc"), "a \nc");
