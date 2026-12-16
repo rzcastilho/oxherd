@@ -1,5 +1,6 @@
 //! Main screen state and event loop.
 
+pub mod bindings_screen;
 pub mod editor;
 pub mod form;
 pub mod input;
@@ -59,7 +60,7 @@ use crate::workspace::{
 use self::editor::{PromptEditor, TooLong};
 use self::form::{FormFocus, FormIsolation, SessionForm, ToolChoice};
 use self::input::TextInput;
-use self::keys::{Action, KeyBindings, is_detach, is_force_quit};
+use self::keys::{Action, Key, KeyBindings, is_force_quit};
 use self::mouse::{ClickPair, DOUBLE_CLICK, DrawnLine, DrawnList, MouseIntent};
 use self::settings_screen::{SettingsItem, SettingsKey, SettingsView};
 use self::terminal::{BellOutput, CrosstermControl, NoScreen, Screen, TerminalSession};
@@ -214,6 +215,16 @@ impl Notice {
         Self::state_write(with_os_lines(summary, source))
     }
 
+    /// M-KB-SAVE: a key-bindings change was not saved, so the previous bindings stay in force.
+    pub fn key_bindings_save_failed(location: &StateLocation, source: &io::Error) -> Self {
+        let summary = format!(
+            "Could not save the key bindings to {}. Nothing was changed: the previous key bindings stay in force. Free disk space or fix permissions on {}, then try again.",
+            location.state_file.display(),
+            location.dir.display(),
+        );
+        Self::state_write(with_os_lines(summary, source))
+    }
+
     /// M-SAVE-UNCONFIRMED: the file was replaced but the directory flush failed.
     pub fn save_unconfirmed(location: &StateLocation, source: &io::Error) -> Self {
         let summary = format!(
@@ -250,15 +261,16 @@ impl Notice {
     }
 
     /// M-S-LIMIT: no session can be created while the limit is reached.
-    pub fn session_limit(count: usize, limit: usize) -> Self {
-        Self::session(vec![limit_line(count, limit)])
+    pub fn session_limit(count: usize, limit: usize, bindings: &KeyBindings) -> Self {
+        Self::session(vec![limit_line(count, limit, bindings)])
     }
 
     /// M-S-NO-TOOL: none of the tools a session can use is installed. `commands` are the names
     /// that were looked for and `names` the display names, in the same order.
-    pub fn no_tool(commands: &[&str], names: &[&str]) -> Self {
+    pub fn no_tool(commands: &[&str], names: &[&str], bindings: &KeyBindings) -> Self {
+        let new_session = bindings.key_for(Action::NewSession).unwrap_or_default();
         Self::session(vec![format!(
-            "Cannot create a session: no supported agent tool is installed (looked for: {}). Nothing was created. Install {}, then press n again.",
+            "Cannot create a session: no supported agent tool is installed (looked for: {}). Nothing was created. Install {}, then press {new_session} again.",
             commands.join(", "),
             names.join(" or ")
         )])
@@ -275,9 +287,10 @@ impl Notice {
     }
 
     /// M-S-ENDED: the agent ended while the user was attached to it.
-    pub fn session_ended(name: &str) -> Self {
+    pub fn session_ended(name: &str, bindings: &KeyBindings) -> Self {
+        let remove = bindings.key_for(Action::Remove).unwrap_or_default();
         Self::session(vec![format!(
-            "The agent in \"{name}\" ended. The session is now Exited; press X to delete it."
+            "The agent in \"{name}\" ended. The session is now Exited; press {remove} to delete it."
         )])
     }
 
@@ -299,9 +312,15 @@ impl Notice {
     }
 
     /// M-S-SAVE-DELETE: the record could not be removed from saved state, so it was kept.
-    pub fn delete_failed(name: &str, location: &StateLocation, source: &io::Error) -> Self {
+    pub fn delete_failed(
+        name: &str,
+        location: &StateLocation,
+        source: &io::Error,
+        bindings: &KeyBindings,
+    ) -> Self {
+        let remove = bindings.key_for(Action::Remove).unwrap_or_default();
         let summary = format!(
-            "Could not delete \"{name}\": saved state could not be written to {}. The session was kept and saved state was left unchanged. Free disk space or fix permissions on {}, then press X again.",
+            "Could not delete \"{name}\": saved state could not be written to {}. The session was kept and saved state was left unchanged. Free disk space or fix permissions on {}, then press {remove} again.",
             location.state_file.display(),
             location.dir.display(),
         );
@@ -310,9 +329,14 @@ impl Notice {
 
     /// M-W-AUTO-REMAINS: the agent ended before it changed anything, but removing its workspace
     /// failed in part. `report` holds what is still on disk and git's or the OS's text for each.
-    pub fn workspace_auto_remains(name: &str, report: &RemovalReport) -> Self {
+    pub fn workspace_auto_remains(
+        name: &str,
+        report: &RemovalReport,
+        bindings: &KeyBindings,
+    ) -> Self {
+        let remove = bindings.key_for(Action::Remove).unwrap_or_default();
         let summary = format!(
-            "The agent in \"{name}\" ended before it changed anything, but its workspace could not be removed. Still on disk: {}. The session is Exited; press X to delete it.",
+            "The agent in \"{name}\" ended before it changed anything, but its workspace could not be removed. Still on disk: {}. The session is Exited; press {remove} to delete it.",
             remaining_items(&report.remaining),
         );
         let mut lines = vec![summary];
@@ -505,9 +529,10 @@ fn with_detail_lines(summary: String, detail: &str) -> Vec<String> {
 }
 
 /// M-S-LIMIT.
-fn limit_line(count: usize, limit: usize) -> String {
+fn limit_line(count: usize, limit: usize, bindings: &KeyBindings) -> String {
+    let settings = bindings.key_for(Action::Settings).unwrap_or_default();
     format!(
-        "Cannot create a session: {count} of {limit} sessions are not Exited (limit {limit}). Nothing was created. Stop or delete a session, or raise the limit in Settings (press s)."
+        "Cannot create a session: {count} of {limit} sessions are not Exited (limit {limit}). Nothing was created. Stop or delete a session, or raise the limit in Settings (press {settings})."
     )
 }
 
@@ -1181,7 +1206,6 @@ pub struct HostWatch {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct App {
     pub notices: Vec<Notice>,
-    pub bindings: KeyBindings,
     pub should_quit: bool,
     pub projects: ProjectList,
     /// The recorded sessions; loaded from saved state and written with every change.
@@ -1447,11 +1471,26 @@ impl App {
     ///
     /// The availability pass wakes the loop too, also with nothing live (feature 010, research
     /// R-06): the earlier of the two wake times wins.
+    ///
+    /// An open key capture wakes it too, at its deadline (research KB-07).
     pub fn next_wake(&self, now: Duration) -> Option<Duration> {
-        match (self.next_poll_wake(now), self.next_check_wake(now)) {
+        let wake = match (self.next_poll_wake(now), self.next_check_wake(now)) {
             (Some(poll), Some(check)) => Some(poll.min(check)),
             (poll, check) => poll.or(check),
+        };
+        match (wake, self.next_capture_wake(now)) {
+            (Some(wake), Some(capture)) => Some(wake.min(capture)),
+            (wake, capture) => wake.or(capture),
         }
+    }
+
+    /// The time left to the deadline of an open key capture; `None` with no capture open.
+    fn next_capture_wake(&self, now: Duration) -> Option<Duration> {
+        let Mode::Settings(view) = &self.mode else {
+            return None;
+        };
+        let deadline = view.bindings.as_ref()?.deadline()?;
+        Some(deadline.saturating_sub(now))
     }
 
     /// The time left until the next availability pass: at once when none is scheduled yet;
@@ -1485,6 +1524,12 @@ impl App {
     /// due, and is dropped when there is none. A due poll asks the host once which agents run
     /// (research S-09, S-12).
     pub fn tick(&mut self, now: Duration, services: &mut Services) {
+        // A capture that waited too long ends with its message, whatever else is live (KB-07).
+        if let Mode::Settings(view) = &mut self.mode
+            && let Some(section) = &mut view.bindings
+        {
+            section.expire(now, &self.settings);
+        }
         if !self.has_live_work() {
             self.next_poll = None;
             self.last_tick_wall = None;
@@ -1888,8 +1933,11 @@ impl App {
             if report.remaining.is_empty() {
                 removed.push(*id);
             } else {
-                self.notices
-                    .push(Notice::workspace_auto_remains(&session.name, &report));
+                self.notices.push(Notice::workspace_auto_remains(
+                    &session.name,
+                    &report,
+                    &self.settings.key_bindings,
+                ));
             }
         }
         removed
@@ -2135,15 +2183,21 @@ impl App {
     /// that go on the next key, then acts.
     fn handle_key(&mut self, key: &KeyEvent, services: &mut Services) {
         if is_force_quit(key) {
-            // No key of Settings quits the manager (A-ST3): Esc, then `q`.
-            if !matches!(self.mode, Mode::Settings(_)) {
-                self.quit();
+            // No key of Settings quits the manager (A-ST3): Esc, then `q`. In the Key bindings
+            // section the press reaches it: during a capture `Ctrl+C` is the reserved key
+            // (KB-08); outside one it does nothing.
+            match &self.mode {
+                Mode::Settings(view) if view.bindings.is_some() => {
+                    self.handle_settings_key(key, services);
+                }
+                Mode::Settings(_) => {}
+                _ => self.quit(),
             }
             return;
         }
         match &self.mode {
             Mode::Browse => {
-                let action = self.bindings.action_for(key);
+                let action = self.settings.key_bindings.action_for(key);
                 if action == Some(Action::Quit) {
                     self.quit();
                     return;
@@ -2229,10 +2283,13 @@ impl App {
             Mode::FinalOutput(view) => {
                 let gone = view.content == OutputContent::Gone;
                 let target = view.target.clone();
-                if is_detach(key) || (gone && key.code == KeyCode::Esc && key.modifiers.is_empty())
+                let bindings = self.settings.key_bindings;
+                // Detach is checked first, so a key that is both Detach and Delete leaves.
+                if Key::from_event(key) == Some(bindings.detach())
+                    || (gone && key.code == KeyCode::Esc && key.modifiers.is_empty())
                 {
                     self.mode = Mode::Browse;
-                } else if gone && self.bindings.action_for(key) == Some(Action::Remove) {
+                } else if gone && bindings.action_for(key) == Some(Action::Remove) {
                     self.dismiss_notices();
                     match target {
                         OutputTarget::Session(id) => self.request_delete(id, services),
@@ -2265,10 +2322,11 @@ impl App {
     /// One key in Settings: the view says what it asks for. A change is saved first and shown
     /// only if the save committed; a failed save leaves the old value on screen and in force.
     fn handle_settings_key(&mut self, key: &KeyEvent, services: &mut Services) {
+        let now = services.timer.now();
         let Mode::Settings(view) = &mut self.mode else {
             return;
         };
-        match view.key(key, &self.settings) {
+        match view.key(key, now, &self.settings) {
             SettingsKey::Nothing => {}
             SettingsKey::Close => self.mode = Mode::Browse,
             SettingsKey::Change(next) => {
@@ -2279,6 +2337,13 @@ impl App {
                     CommitOutcome::AppliedUnconfirmed(notice) => {
                         self.notices.push(notice);
                         true
+                    }
+                    CommitOutcome::NotApplied(error) if item == SettingsItem::KeyBindings => {
+                        self.notices.push(Notice::key_bindings_save_failed(
+                            &services.location,
+                            &error.source,
+                        ));
+                        false
                     }
                     CommitOutcome::NotApplied(error) => {
                         self.notices.push(Notice::setting_save_failed(
@@ -2727,6 +2792,7 @@ impl App {
             self.notices.push(Notice::no_tool(
                 &services.tools.commands(),
                 &services.tools.display_names(),
+                &self.settings.key_bindings,
             ));
             return;
         }
@@ -2735,6 +2801,7 @@ impl App {
             self.notices.push(Notice::session_limit(
                 live,
                 self.settings.session_limit.get(),
+                &self.settings.key_bindings,
             ));
             return;
         }
@@ -2785,8 +2852,10 @@ impl App {
             return;
         };
         if !session.status.is_live() {
-            self.notices
-                .push(Notice::session_exited(&session.name, &self.bindings));
+            self.notices.push(Notice::session_exited(
+                &session.name,
+                &self.settings.key_bindings,
+            ));
             return;
         }
         if self.is_being_stopped(id) {
@@ -2975,6 +3044,7 @@ impl App {
             self.notices.push(Notice::session_limit(
                 live,
                 self.settings.session_limit.get(),
+                &self.settings.key_bindings,
             ));
             return;
         }
@@ -3121,7 +3191,8 @@ impl App {
             program,
             dir: workspace.map_or_else(|| PathBuf::from(&project.path), |w| w.path.clone()),
             size: (services.terminal_size)(),
-            hint: hint_text(name, &project.name),
+            hint: hint_text(name, &project.name, self.settings.key_bindings.detach()),
+            detach: self.settings.key_bindings.detach(),
             env_names: services.agent_env_names.clone(),
         };
         let created = services
@@ -3298,9 +3369,10 @@ impl App {
         };
         match session.status {
             status if status.is_live() => self.mode = Mode::ConfirmStop(id),
-            _ => self
-                .notices
-                .push(Notice::session_exited(&session.name, &self.bindings)),
+            _ => self.notices.push(Notice::session_exited(
+                &session.name,
+                &self.settings.key_bindings,
+            )),
         }
     }
 
@@ -3326,7 +3398,7 @@ impl App {
             act(self, handle.clone());
         } else {
             self.notices
-                .push(Notice::session_exited(&name, &self.bindings));
+                .push(Notice::session_exited(&name, &self.settings.key_bindings));
         }
     }
 
@@ -3546,6 +3618,7 @@ impl App {
                 &name,
                 &services.location,
                 &error.source,
+                &self.settings.key_bindings,
             ));
             return;
         }
@@ -3593,7 +3666,7 @@ impl App {
         let name = session.name.clone();
         if !session.status.is_live() {
             self.notices
-                .push(Notice::session_exited(&name, &self.bindings));
+                .push(Notice::session_exited(&name, &self.settings.key_bindings));
             return;
         }
         if self.stopping.contains_key(&id) {
@@ -3605,7 +3678,7 @@ impl App {
             AgentState::Ended => {
                 self.mark_exited(&[id], services);
                 self.notices
-                    .push(Notice::session_exited(&name, &self.bindings));
+                    .push(Notice::session_exited(&name, &self.settings.key_bindings));
             }
             AgentState::Unknown => {
                 if let Liveness::Unknown(failure) = &liveness {
@@ -3655,7 +3728,10 @@ impl App {
         self.next_poll = Some(services.timer.now());
         if !session.status.is_live() {
             if live_before {
-                self.notices.push(Notice::session_ended(&session.name));
+                self.notices.push(Notice::session_ended(
+                    &session.name,
+                    &self.settings.key_bindings,
+                ));
             }
             return;
         }
@@ -3667,7 +3743,7 @@ impl App {
                 }
             }
             AgentState::Ended => {
-                let ended = Notice::session_ended(&session.name);
+                let ended = Notice::session_ended(&session.name, &self.settings.key_bindings);
                 self.mark_exited(&[id], services);
                 self.notices.push(ended);
             }
@@ -3717,8 +3793,10 @@ impl App {
         };
         if row.status != SessionStatus::Working {
             if live_before {
-                self.notices
-                    .push(Notice::session_ended(&display_host_name(handle.as_str())));
+                self.notices.push(Notice::session_ended(
+                    &display_host_name(handle.as_str()),
+                    &self.settings.key_bindings,
+                ));
             }
             return;
         }
@@ -3731,8 +3809,10 @@ impl App {
             }
             AgentState::Ended => {
                 self.unassigned = self.unassigned.with_exited(handle, wall_seconds(services));
-                self.notices
-                    .push(Notice::session_ended(&display_host_name(handle.as_str())));
+                self.notices.push(Notice::session_ended(
+                    &display_host_name(handle.as_str()),
+                    &self.settings.key_bindings,
+                ));
             }
         }
     }
@@ -4191,12 +4271,19 @@ where
         .projects
         .index_of(session.project)
         .map_or("", |index| app.projects.projects[index].name.as_str());
-    let hint = hint_text(&session.name, project_name);
+    let hint = hint_text(
+        &session.name,
+        project_name,
+        app.settings.key_bindings.detach(),
+    );
     app.bell.attach_started(id);
     screen.suspend()?;
     // A client that could not even start leaves the user on the list; the question to the host
     // below says whether the agent still runs.
-    if let Ok(mut client) = services.host.attach(&handle, &hint) {
+    if let Ok(mut client) = services
+        .host
+        .attach(&handle, &hint, app.settings.key_bindings.detach())
+    {
         wait_for_client(client.as_mut(), app, services, &handle);
     }
     screen.resume()?;
@@ -4222,13 +4309,20 @@ where
     B: Backend,
     B::Error: Send + Sync + 'static,
 {
-    let hint = hint_text(&display_host_name(handle.as_str()), "Unassigned");
+    let hint = hint_text(
+        &display_host_name(handle.as_str()),
+        "Unassigned",
+        app.settings.key_bindings.detach(),
+    );
     let live_before = app
         .unassigned
         .get(handle)
         .is_some_and(|row| row.status == SessionStatus::Working);
     screen.suspend()?;
-    if let Ok(mut client) = services.host.attach(handle, &hint) {
+    if let Ok(mut client) = services
+        .host
+        .attach(handle, &hint, app.settings.key_bindings.detach())
+    {
         wait_for_client(client.as_mut(), app, services, handle);
     }
     screen.resume()?;
@@ -9364,6 +9458,7 @@ mod tests {
                     HostCall::Attach {
                         handle: Handle::of(SessionId(1)),
                         hint: "Ctrl+] Detach  session-1 · api".to_string(),
+                        detach: Key::default_detach(),
                     },
                     HostCall::Liveness,
                 ]
@@ -10555,7 +10650,9 @@ mod tests {
         #[test]
         fn notices_go_on_the_next_key_that_is_not_quit() {
             let mut rig = Rig::new();
-            rig.app.notices.push(Notice::session_ended("one"));
+            rig.app
+                .notices
+                .push(Notice::session_ended("one", &KeyBindings::default()));
             rig.app.notices.push(Notice::host_query(&HostFailure {
                 what: "x".to_string(),
                 detail: "y".to_string(),
@@ -10638,8 +10735,9 @@ mod tests {
                 &self,
                 handle: &Handle,
                 hint: &str,
+                detach: Key,
             ) -> Result<Box<dyn AttachClient>, HostFailure> {
-                self.inner.attach(handle, hint)
+                self.inner.attach(handle, hint, detach)
             }
 
             fn screens(&self, handles: &[Handle]) -> Screens {
@@ -15563,13 +15661,13 @@ mod tests {
         fn limit_message_points_to_settings() {
             for (count, limit) in [(5, 3), (10, 10), (1, 1)] {
                 assert_eq!(
-                    Notice::session_limit(count, limit).lines,
+                    Notice::session_limit(count, limit, &KeyBindings::default()).lines,
                     [format!(
                         "Cannot create a session: {count} of {limit} sessions are not Exited (limit {limit}). Nothing was created. Stop or delete a session, or raise the limit in Settings (press s)."
                     )]
                 );
             }
-            let notice = Notice::session_limit(5, 3);
+            let notice = Notice::session_limit(5, 3, &KeyBindings::default());
             assert_eq!(notice.kind, NoticeKind::Session);
         }
 
@@ -15630,7 +15728,7 @@ mod tests {
                 // The message is drawn under the items.
                 let rows = drawn(&app, &services, 80, 24);
                 assert!(
-                    rows[9].starts_with("Session limit must be a whole number"),
+                    rows[10].starts_with("Session limit must be a whole number"),
                     "{rows:?}"
                 );
                 press(&mut app, &mut services, &[KeyCode::Esc, KeyCode::Esc]);
@@ -15894,6 +15992,578 @@ mod tests {
             assert!(!app.settings.bell_enabled);
             assert_eq!(app.theme, Theme::Dark);
             assert_eq!(signal.reads.get(), 0);
+        }
+
+        // ---- the Key bindings section (016, US1) ----
+
+        use super::stop::Rig as StopRig;
+        use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+
+        const SAVE_FAILED: &str = "Could not save the key bindings to /s/oxherd/state.json. Nothing was changed: the previous key bindings stay in force. Free disk space or fix permissions on /s/oxherd, then try again.";
+
+        /// Settings, Key bindings, the row of `action`, Enter: a capture is open on it.
+        fn start_capture(rig: &mut StopRig, action: Action) {
+            rig.press(KeyCode::Char('s'));
+            for _ in 0..6 {
+                rig.press(DOWN);
+            }
+            rig.press(ENTER);
+            for _ in 0..action.index() {
+                rig.press(DOWN);
+            }
+            rig.press(ENTER);
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            let capture = view.bindings.as_ref().and_then(|section| section.capture);
+            assert_eq!(capture.map(|capture| capture.action), Some(action));
+        }
+
+        fn last_row(rig: &StopRig, width: u16) -> String {
+            drawn(&rig.app, &rig.services, width, 14)
+                .pop()
+                .unwrap_or_default()
+        }
+
+        #[test]
+        fn remap_stop_to_x_is_saved_and_in_force() {
+            let mut rig = StopRig::new();
+            start_capture(&mut rig, Action::Stop);
+            rig.press(KeyCode::Char('x'));
+
+            let rows = drawn(&rig.app, &rig.services, 100, 24);
+            assert_eq!(rows[11], "> Stop                  x");
+            assert_eq!(rig.sink.saved().len(), 1);
+            let saved = rig.sink.saved()[0].settings.key_bindings.clone();
+            assert_eq!(saved["stop"], ["x"]);
+            assert_eq!(saved["delete"], ["X"]);
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+
+            let hint = last_row(&rig, 120);
+            assert!(hint.contains("x Stop"), "{hint}");
+            assert!(!hint.contains("S Stop"), "{hint}");
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::Browse, "the old key does nothing");
+            rig.press(KeyCode::Char('x'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+            assert_eq!(rig.sink.saved().len(), 1, "nothing else was saved");
+        }
+
+        #[test]
+        fn remap_save_failure_keeps_old_binding_and_shows_message() {
+            let mut rig = StopRig::over(MemorySink::failing(
+                false,
+                "No space left on device (os error 28)",
+            ));
+            start_capture(&mut rig, Action::Stop);
+            rig.press(KeyCode::Char('x'));
+
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.settings, Settings::default());
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::StateWrite);
+            assert_eq!(
+                rig.app.notices[0].lines,
+                [SAVE_FAILED, "No space left on device (os error 28)"]
+            );
+            // The row still shows the old key; the capture has ended.
+            let rows = drawn(&rig.app, &rig.services, 100, 24);
+            assert_eq!(rows[11], "> Stop                  S");
+            // The hint line and the keys in force are the old ones.
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Esc);
+            let hint = last_row(&rig, 120);
+            assert!(
+                hint.contains("S Stop") && !hint.contains("x Stop"),
+                "{hint}"
+            );
+            rig.press(KeyCode::Char('x'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+        }
+
+        #[test]
+        fn a_committed_but_unconfirmed_remap_is_in_force_with_a_notice() {
+            let mut rig = StopRig::over(MemorySink::failing(true, "sync failed"));
+            start_capture(&mut rig, Action::Stop);
+            rig.press(KeyCode::Char('x'));
+            assert_eq!(
+                rig.app
+                    .settings
+                    .key_bindings
+                    .first_key(Action::Stop)
+                    .describe(),
+                "x"
+            );
+            assert_eq!(rig.app.notices.len(), 1);
+        }
+
+        // ---- Reset to defaults (016, US3) ----
+
+        /// A set that differs from the defaults on Stop, Fold, and Detach.
+        fn customized_bindings() -> KeyBindings {
+            let key = |text: &str| Key::parse(text).unwrap();
+            KeyBindings::default()
+                .with(Action::Stop, key("x"))
+                .with(Action::Fold, key("o"))
+                .with(Action::Detach, key("F5"))
+        }
+
+        /// Settings, Key bindings, the Reset row, Enter.
+        fn press_reset(rig: &mut StopRig) {
+            rig.press(KeyCode::Char('s'));
+            for _ in 0..6 {
+                rig.press(DOWN);
+            }
+            rig.press(ENTER);
+            for _ in 0..Action::ALL.len() {
+                rig.press(DOWN);
+            }
+            rig.press(ENTER);
+        }
+
+        #[test]
+        fn reset_restores_every_default_and_the_first_run_hint_line() {
+            let first_run = StopRig::new();
+            let first_run_hint = last_row(&first_run, 120);
+
+            let mut rig = StopRig::new();
+            rig.app.settings.key_bindings = customized_bindings();
+            let remapped_hint = last_row(&rig, 120);
+            assert_ne!(remapped_hint, first_run_hint, "the fixture must differ");
+            press_reset(&mut rig);
+
+            assert_eq!(rig.app.settings, Settings::default());
+            for action in Action::ALL {
+                assert_eq!(
+                    rig.app.settings.key_bindings.keys_of(action),
+                    first_run.app.settings.key_bindings.keys_of(action),
+                    "{action:?}"
+                );
+            }
+            assert!(rig.app.notices.is_empty());
+            // The section stays open on the Reset row, with the defaults drawn.
+            let rows = drawn(&rig.app, &rig.services, 100, 24);
+            assert_eq!(rows[11], "  Stop                  S");
+            assert_eq!(rows[17], "> Reset to defaults");
+            // One write, holding the defaults.
+            assert_eq!(rig.sink.saved().len(), 1);
+            let saved = rig.sink.saved()[0].settings.key_bindings.clone();
+            assert_eq!(saved["stop"], ["S"]);
+            assert_eq!(saved["fold"], ["f"]);
+            assert_eq!(saved["detach"], ["Ctrl+]"]);
+
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(last_row(&rig, 120), first_run_hint);
+            // The old keys do nothing and the default keys act.
+            rig.press(KeyCode::Char('x'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+        }
+
+        #[test]
+        fn reset_on_defaults_writes_nothing() {
+            let mut rig = StopRig::new();
+            press_reset(&mut rig);
+            press_reset_again(&mut rig);
+            assert!(rig.sink.saved().is_empty(), "{:?}", rig.sink.saved());
+            assert!(rig.app.notices.is_empty());
+            assert_eq!(rig.app.settings, Settings::default());
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            let section = view.bindings.as_ref().expect("the section stays open");
+            assert_eq!((section.capture, section.message.as_deref()), (None, None));
+        }
+
+        /// Space on the Reset row of the open section.
+        fn press_reset_again(rig: &mut StopRig) {
+            rig.press(KeyCode::Char(' '));
+        }
+
+        #[test]
+        fn reset_save_failure_keeps_bindings() {
+            let mut rig = StopRig::over(MemorySink::failing(
+                false,
+                "No space left on device (os error 28)",
+            ));
+            let custom = customized_bindings();
+            rig.app.settings.key_bindings = custom;
+            press_reset(&mut rig);
+
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.settings.key_bindings, custom);
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::StateWrite);
+            assert_eq!(
+                rig.app.notices[0].lines,
+                [SAVE_FAILED, "No space left on device (os error 28)"]
+            );
+            // The rows still show the previous keys, and they stay in force.
+            let rows = drawn(&rig.app, &rig.services, 100, 24);
+            assert_eq!(rows[11], "  Stop                  x");
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Esc);
+            let hint = last_row(&rig, 120);
+            assert!(
+                hint.contains("x Stop") && !hint.contains("S Stop"),
+                "{hint}"
+            );
+            rig.press(KeyCode::Char('x'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+        }
+
+        #[test]
+        fn mouse_and_paste_do_nothing_in_key_bindings() {
+            let mut rig = StopRig::new();
+            rig.press(KeyCode::Char('s'));
+            for _ in 0..6 {
+                rig.press(DOWN);
+            }
+            rig.press(ENTER);
+            let click = Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+                column: 3,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            });
+            let events = [
+                click,
+                Event::Paste("x".to_string()),
+                Event::Resize(50, 10),
+                Event::FocusGained,
+            ];
+            // In the section, then again during a capture, which they leave open.
+            for capturing in [false, true] {
+                if capturing {
+                    rig.press(ENTER);
+                }
+                let before = rig.app.clone();
+                for event in &events {
+                    rig.app.handle_event(event, &mut rig.services);
+                    assert_eq!(rig.app, before, "{event:?} capturing {capturing}");
+                }
+            }
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn statuses_update_and_bell_rings_during_capture() {
+            let mut rig = BellRig::new();
+            rig.settle("working");
+            let mut keys = services();
+            press(
+                &mut rig.app,
+                &mut keys,
+                &[
+                    KeyCode::Char('s'),
+                    DOWN,
+                    DOWN,
+                    DOWN,
+                    DOWN,
+                    DOWN,
+                    DOWN,
+                    ENTER,
+                ],
+            );
+            press(&mut rig.app, &mut keys, &[DOWN; 9]);
+            press(&mut rig.app, &mut keys, &[ENTER]);
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            assert!(view.bindings.as_ref().unwrap().capture.is_some());
+
+            rig.show("idle");
+            assert_eq!(rig.tick(1500), 0, "first sighting only");
+            assert_eq!(rig.tick(2000), 1, "the status changes and the bell rings");
+            assert_eq!(rig.status(), SessionStatus::Idle);
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            assert!(
+                view.bindings.as_ref().unwrap().capture.is_some(),
+                "the capture is still open"
+            );
+        }
+
+        #[test]
+        fn section_never_calls_the_host_or_workspace() {
+            let host = ScriptedHost::new();
+            let workspaces = ScriptedWorkspaces::new();
+            let sink = MemorySink::default();
+            let mut services = services_full(
+                sink.clone(),
+                ScriptedProbe::ok("/work/api"),
+                host.clone(),
+                RecordingSignals::new(),
+                FakeTimer::default(),
+            );
+            services.workspaces = Box::new(workspaces.clone());
+            let mut app = browsing_app();
+            app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            let host_before = host.calls();
+
+            press(&mut app, &mut services, &[KeyCode::Char('s')]);
+            press(&mut app, &mut services, &[DOWN; 6]);
+            press(&mut app, &mut services, &[ENTER]);
+            // Every row: a capture that binds a free key, a capture that is cancelled, Reset.
+            for code in [
+                ENTER,
+                KeyCode::Char('u'),
+                DOWN,
+                ENTER,
+                KeyCode::Esc,
+                DOWN,
+                KeyCode::Char('n'),
+                KeyCode::Char('S'),
+                KeyCode::Char('X'),
+                KeyCode::Backspace,
+                KeyCode::Esc,
+                KeyCode::Esc,
+            ] {
+                press(&mut app, &mut services, &[code]);
+            }
+
+            assert_eq!(host.calls(), host_before);
+            assert!(workspaces.calls().is_empty());
+            assert_eq!(app.sessions.sessions.len(), 1);
+            assert_eq!(app.projects.projects.len(), 2);
+        }
+
+        // ---- refusals and the capture timeout (016, US2) ----
+
+        fn section_message(rig: &StopRig) -> Option<String> {
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            let section = view.bindings.as_ref().expect("the section is open");
+            section.message.clone()
+        }
+
+        fn capture_open(rig: &StopRig) -> bool {
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            view.bindings
+                .as_ref()
+                .is_some_and(|section| section.capture.is_some())
+        }
+
+        /// A rig with no live work and the availability pass far off, so that only a capture
+        /// can make `next_wake` answer.
+        fn quiet_rig() -> StopRig {
+            let mut rig = StopRig::new();
+            rig.app.sessions = sessions(&[(3, 1, "old", SessionStatus::Exited)]);
+            rig.app.next_check = Some(Duration::from_secs(3600));
+            rig
+        }
+
+        #[test]
+        fn conflict_writes_nothing() {
+            let mut rig = StopRig::new();
+            start_capture(&mut rig, Action::Stop);
+            rig.press(KeyCode::Char('X'));
+
+            assert_eq!(
+                section_message(&rig).as_deref(),
+                Some(
+                    "X is used by Delete. Stop keeps S. Choose another key, or give Delete a different key first."
+                )
+            );
+            assert!(!capture_open(&rig));
+            assert!(rig.sink.saved().is_empty(), "nothing was written");
+            assert_eq!(rig.app.settings, Settings::default());
+            // The rows and the hint line still show the old key, and `S` still stops.
+            let rows = drawn(&rig.app, &rig.services, 100, 24);
+            assert_eq!(rows[11], "> Stop                  S");
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Esc);
+            let hint = last_row(&rig, 120);
+            assert!(hint.contains("S Stop"), "{hint}");
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+        }
+
+        #[test]
+        fn a_refused_key_writes_nothing_even_when_the_sink_would_fail() {
+            let mut rig = StopRig::over(MemorySink::failing(false, "No space left on device"));
+            start_capture(&mut rig, Action::Stop);
+            rig.press(KeyCode::Char('X'));
+            assert!(rig.app.notices.is_empty(), "no save was tried");
+            assert!(section_message(&rig).is_some());
+        }
+
+        #[test]
+        fn ctrl_c_in_capture_does_not_quit() {
+            let mut rig = StopRig::new();
+            start_capture(&mut rig, Action::Stop);
+            rig.press_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+            assert!(!rig.app.should_quit);
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
+            assert!(!capture_open(&rig));
+            assert_eq!(
+                section_message(&rig).as_deref(),
+                Some(
+                    "Ctrl+C is reserved: it always quits the manager from the main screen. Stop keeps S. Press Enter to choose another key."
+                )
+            );
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn ctrl_c_outside_capture_does_nothing_in_section() {
+            let mut rig = StopRig::new();
+            rig.press(KeyCode::Char('s'));
+            for _ in 0..6 {
+                rig.press(DOWN);
+            }
+            rig.press(ENTER);
+            let before = rig.app.clone();
+            rig.press_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(!rig.app.should_quit);
+            assert_eq!(rig.app, before);
+            // Nor in Settings itself, as before.
+            rig.press(KeyCode::Esc);
+            let before = rig.app.clone();
+            rig.press_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(!rig.app.should_quit);
+            assert_eq!(rig.app, before);
+        }
+
+        #[test]
+        fn ctrl_c_still_quits_from_the_main_screen() {
+            let mut rig = StopRig::new();
+            rig.press_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(rig.app.should_quit);
+        }
+
+        #[test]
+        fn capture_times_out_at_five_seconds() {
+            let mut rig = StopRig::new();
+            start_capture(&mut rig, Action::Stop);
+            rig.timer.advance(Duration::from_secs(5));
+            rig.tick(rig.timer.now());
+
+            assert!(!capture_open(&rig));
+            assert_eq!(
+                section_message(&rig).as_deref(),
+                Some(
+                    "No key arrived within 5 seconds. Your terminal may not send that key; some modifier combinations are kept by the macOS terminal or system. Stop keeps S. Press Enter to try again, or choose a different key."
+                )
+            );
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.settings, Settings::default());
+            // A new capture starts normally.
+            rig.press(ENTER);
+            assert!(capture_open(&rig));
+        }
+
+        #[test]
+        fn capture_times_out_with_no_live_work() {
+            let mut rig = quiet_rig();
+            start_capture(&mut rig, Action::Stop);
+            rig.timer.advance(Duration::from_secs(5));
+            rig.tick(rig.timer.now());
+            assert!(!capture_open(&rig));
+            assert!(section_message(&rig).is_some());
+        }
+
+        #[test]
+        fn capture_open_at_4999_ms() {
+            for mut rig in [StopRig::new(), quiet_rig()] {
+                start_capture(&mut rig, Action::Stop);
+                rig.timer.advance(Duration::from_millis(4_999));
+                rig.tick(rig.timer.now());
+                assert!(capture_open(&rig));
+                assert_eq!(section_message(&rig), None);
+                // The key that arrives now is still taken.
+                rig.press(KeyCode::Char('x'));
+                assert_eq!(
+                    rig.app
+                        .settings
+                        .key_bindings
+                        .first_key(Action::Stop)
+                        .describe(),
+                    "x"
+                );
+            }
+        }
+
+        #[test]
+        fn ignored_events_do_not_extend_the_deadline() {
+            let mut rig = StopRig::new();
+            start_capture(&mut rig, Action::Stop);
+            let ignored = [
+                key(
+                    KeyCode::Modifier(ratatui::crossterm::event::ModifierKeyCode::LeftShift),
+                    KeyModifiers::SHIFT,
+                ),
+                key(KeyCode::F(13), KeyModifiers::NONE),
+                Event::Paste("x".to_string()),
+                Event::Resize(60, 12),
+                Event::FocusLost,
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: 1,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            ];
+            for step in 1..=3 {
+                rig.timer.advance(Duration::from_secs(1));
+                for event in &ignored {
+                    rig.app.handle_event(event, &mut rig.services);
+                }
+                rig.tick(rig.timer.now());
+                assert!(capture_open(&rig), "{step} s");
+            }
+            rig.timer.advance(Duration::from_secs(2));
+            rig.tick(rig.timer.now());
+            assert!(
+                !capture_open(&rig),
+                "5 s after the start, not 5 s after the last event"
+            );
+        }
+
+        #[test]
+        fn next_wake_includes_the_capture_deadline() {
+            let mut rig = quiet_rig();
+            let hour = Some(Duration::from_secs(3600));
+            assert_eq!(rig.app.next_wake(Duration::ZERO), hour);
+            start_capture(&mut rig, Action::Stop);
+            assert_eq!(
+                rig.app.next_wake(Duration::ZERO),
+                Some(Duration::from_secs(5))
+            );
+            assert_eq!(
+                rig.app.next_wake(Duration::from_secs(3)),
+                Some(Duration::from_secs(2))
+            );
+            // A passed deadline asks for no wait at all.
+            assert_eq!(
+                rig.app.next_wake(Duration::from_secs(9)),
+                Some(Duration::ZERO)
+            );
+            // The earlier wake wins: a poll due sooner than the deadline.
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            rig.app.next_poll = Some(Duration::from_secs(2));
+            assert_eq!(
+                rig.app.next_wake(Duration::ZERO),
+                Some(Duration::from_secs(2))
+            );
+            // Once the capture has ended only the other wakes are left.
+            rig.press(KeyCode::Esc);
+            rig.app.sessions = sessions(&[(3, 1, "old", SessionStatus::Exited)]);
+            assert_eq!(rig.app.next_wake(Duration::ZERO), hour);
         }
     }
 
@@ -16737,7 +17407,8 @@ mod tests {
             rig.press(KeyCode::Char('X'));
             assert_eq!(
                 rig.app
-                    .bindings
+                    .settings
+                    .key_bindings
                     .summary_for(render::summary_state(&rig.app), false),
                 "y Delete  any other key Cancel"
             );
@@ -17386,7 +18057,8 @@ mod tests {
                 rig.press(KeyCode::Char('X'));
                 assert_eq!(
                     rig.app
-                        .bindings
+                        .settings
+                        .key_bindings
                         .summary_for(render::summary_state(&rig.app), false),
                     expected
                 );
@@ -17822,7 +18494,8 @@ mod tests {
                 rig.press(KeyCode::Char('X'));
                 assert_eq!(
                     rig.app
-                        .bindings
+                        .settings
+                        .key_bindings
                         .summary_for(render::summary_state(&rig.app), false),
                     "k Remove session, keep workspace  any other key Cancel"
                 );
@@ -18233,6 +18906,89 @@ mod tests {
                 // The detach key is the manager's own: it asks the host for nothing (SC-004).
                 rig.only_the_read_happened(Handle::of(SessionId(2)));
             }
+        }
+
+        #[test]
+        fn final_output_delete_and_detach_follow_bindings() {
+            let bindings = KeyBindings::default()
+                .with(Action::Remove, Key::parse("D").unwrap())
+                .with(Action::Detach, Key::parse("Ctrl+\\").unwrap());
+
+            // The lines view: the new Detach key leaves in both encodings, the old one does not.
+            for (code, modifiers) in [
+                (KeyCode::Char('\\'), KeyModifiers::CONTROL),
+                (KeyCode::Char('4'), KeyModifiers::CONTROL),
+            ] {
+                let mut rig = Rig::new();
+                rig.app.settings.key_bindings = bindings;
+                rig.open_old(&["Error: not logged in"]);
+                let opened = rig.app.mode.clone();
+                rig.press_with(KeyCode::Char(']'), KeyModifiers::CONTROL);
+                rig.press_with(KeyCode::Char('5'), KeyModifiers::CONTROL);
+                assert_eq!(rig.app.mode, opened, "the former Detach key does nothing");
+
+                rig.press_with(code, modifiers);
+
+                assert_eq!(rig.app.mode, Mode::Browse, "{code:?}");
+                assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+                rig.only_the_read_happened(Handle::of(SessionId(2)));
+            }
+
+            // The "no longer available" view: the new Delete key opens the question, the old
+            // one (`X`) does nothing, Esc and the new Detach key leave.
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = bindings;
+            rig.open_old_gone();
+            rig.press_with(KeyCode::Char('X'), KeyModifiers::NONE);
+            rig.press_with(KeyCode::Char('X'), KeyModifiers::SHIFT);
+            assert_eq!(
+                rig.app.mode,
+                gone_view(),
+                "the former Delete key does nothing"
+            );
+            rig.press_with(KeyCode::Char('D'), KeyModifiers::NONE);
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(2) })
+            );
+
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = bindings;
+            rig.open_old_gone();
+            rig.press_with(KeyCode::Char('D'), KeyModifiers::SHIFT);
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(2) }),
+                "Shift+d is the key D"
+            );
+
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = bindings;
+            rig.open_old_gone();
+            rig.press_with(KeyCode::Char('\\'), KeyModifiers::CONTROL);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = bindings;
+            rig.open_old_gone();
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+        }
+
+        #[test]
+        fn shared_delete_and_detach_key_leaves_output_gone() {
+            // Delete and Detach may hold the same key; Detach is checked first (KB-13).
+            let shared = Key::parse("Ctrl+t").unwrap();
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = KeyBindings::default()
+                .with(Action::Remove, shared)
+                .with(Action::Detach, shared);
+            rig.open_old_gone();
+
+            rig.press_with(KeyCode::Char('t'), KeyModifiers::CONTROL);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+            rig.only_the_read_happened(Handle::of(SessionId(2)));
         }
 
         #[test]
@@ -19068,6 +19824,7 @@ mod tests {
                     HostCall::Attach {
                         handle: scratch(),
                         hint: "Ctrl+] Detach  scratch · Unassigned".to_string(),
+                        detach: Key::default_detach(),
                     },
                     HostCall::Liveness,
                 ]
@@ -21923,6 +22680,583 @@ mod tests {
             assert!(mouse.iter().all(|step| step == "mouse off"), "{mouse:?}");
             assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
             assert_eq!(rig.app.offset, 0);
+        }
+    }
+
+    /// The binding set decides every main-list key (FR-002, FR-017, SC-005): a remapped action acts
+    /// on its new key and not on its old one. The default rows guard SC-008.
+    mod rebinding {
+        use super::new_session::Rig;
+        use super::*;
+
+        use crate::projects::ProjectId;
+        use crate::session_host::fake::{HostCall, listing_named};
+        use crate::sessions::SessionStatus;
+        use crate::ui::testing::{
+            FakeTimer, ScriptedEvents, Step, char_key, key_with, unassigned_rows,
+        };
+        use ratatui::backend::TestBackend;
+
+        /// The key the remapped action moves to: free in the defaults.
+        fn moved_key() -> Key {
+            Key::parse("F6").unwrap()
+        }
+
+        fn press_key(rig: &mut Rig, key_pressed: Key) {
+            let event = Event::Key(key_with(key_pressed.code, key_pressed.modifiers));
+            rig.app.handle_event(&event, &mut rig.services);
+        }
+
+        /// A rig over `bindings` with three sessions of project 1 (`one`, `two` Working and
+        /// `three` Waiting), and the row that makes `action` observable selected.
+        fn prepared(action: Action, bindings: KeyBindings) -> Rig {
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = bindings;
+            rig.seed(&[
+                (1, "one", SessionStatus::Working),
+                (2, "two", SessionStatus::Working),
+                (3, "three", SessionStatus::Waiting),
+            ]);
+            rig.app.selected = Some(match action {
+                Action::SelectUp => Selected::Session(SessionId(2)),
+                Action::Fold | Action::AddProject | Action::Rename => {
+                    Selected::Project(ProjectId(1))
+                }
+                _ => Selected::Session(SessionId(1)),
+            });
+            rig
+        }
+
+        /// Whether the manager did what `action` does.
+        fn acted(action: Action, rig: &Rig) -> bool {
+            match action {
+                Action::SelectUp => rig.app.selected == Some(Selected::Session(SessionId(1))),
+                Action::SelectDown => rig.app.selected == Some(Selected::Session(SessionId(2))),
+                Action::NextWaiting => rig.app.selected == Some(Selected::Session(SessionId(3))),
+                Action::Fold => rig.sink.saved().len() == 1,
+                Action::AddProject | Action::Rename => matches!(rig.app.mode, Mode::Input(_)),
+                Action::NewSession => matches!(rig.app.mode, Mode::NewSession(_)),
+                Action::QuickPrompt => matches!(rig.app.mode, Mode::QuickPrompt(_)),
+                Action::Attach => rig.app.effect.is_some(),
+                Action::Stop => matches!(rig.app.mode, Mode::ConfirmStop(_)),
+                Action::Remove => matches!(rig.app.mode, Mode::ConfirmDelete(_)),
+                Action::Settings => matches!(rig.app.mode, Mode::Settings(_)),
+                Action::Quit => rig.app.should_quit,
+                Action::Help | Action::Detach => false,
+            }
+        }
+
+        #[test]
+        fn every_rebound_action_acts_on_new_key_not_old() {
+            let defaults = KeyBindings::default();
+            for action in Action::ALL {
+                if !action.is_main_list() || action == Action::Help {
+                    continue;
+                }
+                // The default keys act (SC-008).
+                for held in defaults.keys_of(action).iter() {
+                    let mut rig = prepared(action, defaults);
+                    press_key(&mut rig, held);
+                    assert!(acted(action, &rig), "{action:?} on its default {held:?}");
+                }
+                // After the remap, the new key acts and no old key does.
+                let remapped = defaults.with(action, moved_key());
+                let mut rig = prepared(action, remapped);
+                press_key(&mut rig, moved_key());
+                assert!(acted(action, &rig), "{action:?} on its new key");
+                for held in defaults.keys_of(action).iter() {
+                    let mut rig = prepared(action, remapped);
+                    press_key(&mut rig, held);
+                    assert!(!acted(action, &rig), "{action:?} on its old key {held:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_remapped_key_matches_in_every_encoding_the_capture_accepts() {
+            // `Shift+x` arrives as `x` with Shift on a kitty terminal and as `X` on another.
+            let remapped = KeyBindings::default().with(Action::Stop, Key::parse("Z").unwrap());
+            for event in [
+                key(KeyCode::Char('Z'), KeyModifiers::NONE),
+                key(KeyCode::Char('Z'), KeyModifiers::SHIFT),
+                key(KeyCode::Char('z'), KeyModifiers::SHIFT),
+            ] {
+                let mut rig = prepared(Action::Stop, remapped);
+                rig.app.handle_event(&event, &mut rig.services);
+                assert!(acted(Action::Stop, &rig), "{event:?}");
+            }
+            let mut rig = prepared(Action::Stop, remapped);
+            rig.app
+                .handle_event(&Event::Key(char_key('z')), &mut rig.services);
+            assert!(!acted(Action::Stop, &rig));
+        }
+
+        /// Enter, then `q`: the loop attaches to the selected row and quits when it is back.
+        fn attach_selected(rig: &mut Rig) {
+            let mut events = ScriptedEvents::new(
+                &FakeTimer::default(),
+                vec![
+                    Step::Event(key(KeyCode::Enter, KeyModifiers::NONE)),
+                    Step::Event(key(KeyCode::Char('q'), KeyModifiers::NONE)),
+                ],
+            );
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &crate::ui::terminal::NoScreen,
+            )
+            .unwrap();
+            rig.app.should_quit = false;
+        }
+
+        /// The Detach key of every `Attach` call the host recorded, in order.
+        fn attached_with(rig: &Rig) -> Vec<Key> {
+            rig.host
+                .calls()
+                .into_iter()
+                .filter_map(|call| match call {
+                    HostCall::Attach { detach, .. } => Some(detach),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn attach_and_create_pass_the_current_detach_key() {
+            let first = Key::parse("Ctrl+\\").unwrap();
+            let second = Key::parse("F5").unwrap();
+            let mut rig = Rig::new();
+
+            // Defaults: the default Detach key.
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.host.create_requests()[0].detach, Key::default_detach());
+
+            // A remapped Detach key is the one of the next create.
+            rig.app.settings.key_bindings = KeyBindings::default().with(Action::Detach, first);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.host.create_requests()[1].detach, first);
+            assert!(
+                rig.host.create_requests()[1]
+                    .hint
+                    .starts_with("Ctrl+\\ Detach")
+            );
+
+            // The host lists every agent as running, so an attach ends with no notice to dismiss.
+            rig.host.script_liveness([listing_named(&[
+                ("oxherd-1", 7, false, None),
+                ("oxherd-2", 8, false, None),
+                ("scratch", 501, false, None),
+            ])]);
+
+            // The next attach to a session, an older one included, carries the current key; a
+            // later remap is the key of the attach after it.
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            attach_selected(&mut rig);
+            rig.app.settings.key_bindings = KeyBindings::default().with(Action::Detach, second);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            attach_selected(&mut rig);
+
+            // An Unassigned row is attached to with the current key too.
+            rig.app.unassigned = unassigned_rows(&[("scratch", 501, false)]);
+            rig.app.selected = Some(Selected::Unassigned(Handle::listed("scratch")));
+            attach_selected(&mut rig);
+
+            assert_eq!(attached_with(&rig), [first, second, second]);
+        }
+
+        #[test]
+        fn help_key_does_nothing() {
+            // Help is bindable and has no effect: the press only dismisses the notices that go on
+            // the next key (KB-18).
+            let defaults = KeyBindings::default();
+            for (bindings, pressed) in [
+                (defaults, Key::parse("?").unwrap()),
+                (
+                    defaults.with(Action::Help, Key::parse("H").unwrap()),
+                    Key::parse("H").unwrap(),
+                ),
+            ] {
+                let mut rig = prepared(Action::Help, bindings);
+                let before = (rig.app.selected.clone(), rig.app.mode.clone());
+                rig.app.notices.push(damaged_notice());
+
+                press_key(&mut rig, pressed);
+
+                assert!(rig.app.notices.is_empty(), "{pressed:?}");
+                assert_eq!((rig.app.selected.clone(), rig.app.mode.clone()), before);
+                assert!(!rig.app.should_quit);
+                assert!(rig.app.effect.is_none());
+                assert!(rig.sink.saved().is_empty());
+                assert!(rig.host.calls().is_empty());
+            }
+        }
+    }
+
+    /// Every message and state that names a remappable key names the key in force, and the keys of
+    /// forms, text inputs, confirmations, and Settings stay fixed (FR-012, SC-009). With the
+    /// default bindings each text is the one of today (SC-008), which the exact-text tests above
+    /// guard.
+    mod key_texts {
+        use super::new_session::Rig;
+        use super::*;
+
+        use crate::settings::SessionLimit;
+        use crate::ui::keys::SummaryState;
+        use crate::ui::testing::key_with;
+        use crate::ui::{OutputContent, OutputTarget, OutputView};
+        use ratatui::backend::TestBackend;
+
+        fn key_of(text: &str) -> Key {
+            Key::parse(text).unwrap()
+        }
+
+        /// Settings, New session, Attach, Delete, and Detach moved off their defaults.
+        fn remapped() -> KeyBindings {
+            KeyBindings::default()
+                .with(Action::Settings, key_of("F6"))
+                .with(Action::NewSession, key_of("F7"))
+                .with(Action::Attach, key_of("F8"))
+                .with(Action::Remove, key_of("F9"))
+                .with(Action::Detach, key_of("F5"))
+        }
+
+        /// The former keys of the five remapped actions, as the texts write them.
+        const OLD_KEYS: [&str; 5] = ["s", "n", "Enter", "X", "Ctrl+]"];
+
+        fn location() -> StateLocation {
+            StateLocation {
+                dir: PathBuf::from("/s/oxherd"),
+                state_file: PathBuf::from("/s/oxherd/state.json"),
+                temp_file: PathBuf::from("/s/oxherd/state.json.tmp"),
+                lock_file: PathBuf::from("/s/oxherd/lock"),
+            }
+        }
+
+        fn remains() -> RemovalReport {
+            RemovalReport {
+                remaining: vec![Remaining::Folder {
+                    path: PathBuf::from("/work/api-oxherd/fix"),
+                    detail: "fatal: cannot remove".to_string(),
+                }],
+                ..RemovalReport::default()
+            }
+        }
+
+        /// Whether `text` writes `key` as a word of its own, the way a message names a key.
+        fn names_key(text: &str, key: &str) -> bool {
+            text.split_whitespace()
+                .map(|word| word.trim_matches(|c: char| ".,;:()\"".contains(c)))
+                .any(|word| word == key)
+        }
+
+        fn drawn_text(app: &App, services: &Services) -> String {
+            let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
+            let mut app = app.clone();
+            terminal
+                .draw(|frame| {
+                    let _ = render::render(frame, &mut app, services);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..12)
+                .map(|y| {
+                    (0..120)
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        fn press_key(rig: &mut Rig, code: KeyCode, modifiers: KeyModifiers) {
+            let event = Event::Key(key_with(code, modifiers));
+            rig.app.handle_event(&event, &mut rig.services);
+        }
+
+        #[test]
+        fn limit_message_names_the_settings_key() {
+            let bindings = KeyBindings::default().with(Action::Settings, key_of("F6"));
+            assert_eq!(
+                Notice::session_limit(5, 3, &bindings).lines,
+                [
+                    "Cannot create a session: 5 of 3 sessions are not Exited (limit 3). Nothing was created. Stop or delete a session, or raise the limit in Settings (press F6)."
+                ]
+            );
+            assert_eq!(
+                Notice::session_limit(5, 3, &KeyBindings::default()).lines,
+                [
+                    "Cannot create a session: 5 of 3 sessions are not Exited (limit 3). Nothing was created. Stop or delete a session, or raise the limit in Settings (press s)."
+                ]
+            );
+
+            // The refusal of the New session key reads the set in force.
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = KeyBindings::default()
+                .with(Action::Settings, key_of("F6"))
+                .with(Action::NewSession, key_of("F7"));
+            rig.app.settings.session_limit = SessionLimit::parse("1").unwrap();
+            rig.seed(&[(1, "one", SessionStatus::Working)]);
+            press_key(&mut rig, KeyCode::F(7), KeyModifiers::NONE);
+            assert!(
+                rig.notice_text().ends_with("Settings (press F6)."),
+                "{}",
+                rig.notice_text()
+            );
+        }
+
+        #[test]
+        fn no_tool_message_names_the_new_session_key() {
+            let bindings = KeyBindings::default().with(Action::NewSession, key_of("F7"));
+            assert_eq!(
+                Notice::no_tool(
+                    &["claude", "agy"],
+                    &["Claude Code", "Antigravity"],
+                    &bindings
+                )
+                .lines,
+                [
+                    "Cannot create a session: no supported agent tool is installed (looked for: claude, agy). Nothing was created. Install Claude Code or Antigravity, then press F7 again."
+                ]
+            );
+
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = bindings;
+            std::fs::remove_file(rig.claude()).unwrap();
+            press_key(&mut rig, KeyCode::F(7), KeyModifiers::NONE);
+            assert!(
+                rig.notice_text().ends_with("then press F7 again."),
+                "{}",
+                rig.notice_text()
+            );
+        }
+
+        #[test]
+        fn ended_and_delete_failed_messages_name_the_delete_key() {
+            let bindings = KeyBindings::default().with(Action::Remove, key_of("F9"));
+            assert_eq!(
+                Notice::session_ended("fix", &bindings).lines,
+                ["The agent in \"fix\" ended. The session is now Exited; press F9 to delete it."]
+            );
+            assert_eq!(
+                Notice::session_ended("fix", &KeyBindings::default()).lines,
+                ["The agent in \"fix\" ended. The session is now Exited; press X to delete it."]
+            );
+
+            let failure = io::Error::other("No space left on device");
+            let failed = Notice::delete_failed("old", &location(), &failure, &bindings);
+            assert!(
+                failed.lines[0].ends_with("/s/oxherd, then press F9 again."),
+                "{:?}",
+                failed.lines
+            );
+            let default_failed =
+                Notice::delete_failed("old", &location(), &failure, &KeyBindings::default());
+            assert!(
+                default_failed.lines[0].ends_with("/s/oxherd, then press X again."),
+                "{:?}",
+                default_failed.lines
+            );
+        }
+
+        #[test]
+        fn workspace_auto_remains_names_the_delete_key() {
+            let bindings = KeyBindings::default().with(Action::Remove, key_of("F9"));
+            let notice = Notice::workspace_auto_remains("fix", &remains(), &bindings);
+            assert_eq!(
+                notice.lines,
+                [
+                    "The agent in \"fix\" ended before it changed anything, but its workspace could not be removed. Still on disk: folder /work/api-oxherd/fix. The session is Exited; press F9 to delete it.",
+                    "fatal: cannot remove",
+                ]
+            );
+            let default =
+                Notice::workspace_auto_remains("fix", &remains(), &KeyBindings::default());
+            assert!(default.lines[0].ends_with("press X to delete it."));
+        }
+
+        #[test]
+        fn exited_message_names_attach_and_delete_keys() {
+            let bindings = KeyBindings::default()
+                .with(Action::Attach, key_of("F8"))
+                .with(Action::Remove, key_of("F9"));
+            assert_eq!(
+                Notice::session_exited("fix", &bindings).lines,
+                ["\"fix\" has exited; press F8 to view its last output, or F9 to delete it."]
+            );
+        }
+
+        /// A rig whose app is in the mode opened by `open` under the default keys, then given
+        /// `bindings`.
+        fn rig_in(select: Selected, open: char, bindings: KeyBindings) -> Rig {
+            let mut rig = Rig::new();
+            // A project can be removed only while it has no session.
+            if !matches!((&select, open), (Selected::Project(_), 'X')) {
+                rig.seed(&[(1, "one", SessionStatus::Working)]);
+            }
+            rig.app.selected = Some(select);
+            press_key(&mut rig, KeyCode::Char(open), KeyModifiers::NONE);
+            rig.app.settings.key_bindings = bindings;
+            rig
+        }
+
+        /// What a key press changed, apart from the bindings themselves.
+        fn outcome(rig: &Rig) -> String {
+            format!(
+                "{:?}",
+                (
+                    &rig.app.mode,
+                    // The texts of notices name the keys in force; what must match is that the
+                    // same notices arose.
+                    rig.app
+                        .notices
+                        .iter()
+                        .map(|notice| (notice.kind, notice.lines.len()))
+                        .collect::<Vec<_>>(),
+                    &rig.app.sessions,
+                    &rig.app.effect,
+                    rig.app.should_quit,
+                )
+            )
+        }
+
+        #[test]
+        fn remapped_keys_do_nothing_in_forms_inputs_confirmations() {
+            // Every fixed key of those screens is bound to some action in `moved`; none of the
+            // bindings may reach the screen (FR-012).
+            let moved = KeyBindings::default()
+                .with(Action::Remove, key_of("y"))
+                .with(Action::Stop, key_of("n"))
+                .with(Action::QuickPrompt, key_of("p"))
+                .with(Action::Fold, key_of("k"))
+                .with(Action::Rename, key_of("d"))
+                .with(Action::Attach, key_of("Tab"))
+                .with(Action::NewSession, key_of("Space"))
+                .with(Action::AddProject, key_of("F10"))
+                .with(Action::Quit, key_of("F11"))
+                .with(Action::Settings, key_of("F6"))
+                .with(Action::Detach, key_of("F5"));
+            let fixed = [
+                (KeyCode::Char('y'), KeyModifiers::NONE),
+                (KeyCode::Char('n'), KeyModifiers::NONE),
+                (KeyCode::Char('p'), KeyModifiers::NONE),
+                (KeyCode::Char('k'), KeyModifiers::NONE),
+                (KeyCode::Char('d'), KeyModifiers::NONE),
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Tab, KeyModifiers::NONE),
+                (KeyCode::Char(' '), KeyModifiers::NONE),
+                (KeyCode::Esc, KeyModifiers::NONE),
+                (KeyCode::Char('j'), KeyModifiers::CONTROL),
+            ];
+            let screens = [
+                ("add input", Selected::Project(ProjectId(1)), 'a'),
+                ("rename input", Selected::Project(ProjectId(1)), 'r'),
+                ("new-session form", Selected::Project(ProjectId(1)), 'n'),
+                ("quick prompt", Selected::Session(SessionId(1)), 'p'),
+                ("stop confirmation", Selected::Session(SessionId(1)), 'S'),
+                ("delete confirmation", Selected::Session(SessionId(1)), 'X'),
+                ("remove confirmation", Selected::Project(ProjectId(1)), 'X'),
+                ("settings", Selected::Project(ProjectId(1)), 's'),
+            ];
+            for (screen, select, open) in screens {
+                for (code, modifiers) in fixed {
+                    let mut defaults = rig_in(select.clone(), open, KeyBindings::default());
+                    let mut remapped = rig_in(select.clone(), open, moved);
+                    assert_ne!(defaults.app.mode, Mode::Browse, "{screen} is open");
+                    assert_eq!(
+                        outcome(&defaults),
+                        outcome(&remapped),
+                        "{screen} opens the same"
+                    );
+                    press_key(&mut defaults, code, modifiers);
+                    press_key(&mut remapped, code, modifiers);
+                    assert_eq!(
+                        outcome(&defaults),
+                        outcome(&remapped),
+                        "{screen}: {code:?} {modifiers:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn no_visible_text_names_a_removed_key() {
+            let bindings = remapped();
+            let mut texts: Vec<(String, String)> = Vec::new();
+
+            // The hint line of every state that names a remappable key (contract §3).
+            for state in [
+                SummaryState::BrowseEmpty,
+                SummaryState::Browse,
+                SummaryState::BrowseRunning,
+                SummaryState::BrowseExited,
+                SummaryState::BrowseUnassigned,
+                SummaryState::BrowseUnassignedExited,
+                SummaryState::FinalOutput,
+                SummaryState::OutputGone,
+            ] {
+                for waiting in [false, true] {
+                    texts.push((
+                        format!("summary {state:?} {waiting}"),
+                        bindings.summary_for(state, waiting),
+                    ));
+                }
+            }
+
+            // The messages that name a key (contract §4).
+            let failure = io::Error::other("No space left on device");
+            let notices = [
+                Notice::session_limit(5, 3, &bindings),
+                Notice::no_tool(&["claude"], &["Claude Code"], &bindings),
+                Notice::session_exited("fix", &bindings),
+                Notice::session_ended("fix", &bindings),
+                Notice::delete_failed("old", &location(), &failure, &bindings),
+                Notice::workspace_auto_remains("fix", &remains(), &bindings),
+            ];
+            for notice in notices {
+                texts.push(("notice".to_string(), notice.lines.join("\n")));
+            }
+            texts.push((
+                "host hint".to_string(),
+                crate::session_host::config::hint_text("fix", "api", bindings.detach()),
+            ));
+
+            // The screens: a project with no sessions (its New session hint), and both
+            // final-output messages.
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = bindings;
+            texts.push((
+                "project row".to_string(),
+                drawn_text(&rig.app, &rig.services),
+            ));
+            for content in [OutputContent::Empty, OutputContent::Gone] {
+                let mut app = rig.app.clone();
+                app.mode = Mode::FinalOutput(OutputView {
+                    target: OutputTarget::Session(SessionId(1)),
+                    name: "session-1".to_string(),
+                    content: content.clone(),
+                });
+                texts.push((format!("{content:?}"), drawn_text(&app, &rig.services)));
+            }
+
+            for (what, text) in &texts {
+                for old in OLD_KEYS {
+                    assert!(!names_key(text, old), "{what} names {old}: {text}");
+                }
+            }
+            // The new keys are named where the contract says.
+            let all: String = texts
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for new in ["F6", "F7", "F8", "F9", "F5"] {
+                assert!(names_key(&all, new), "{new} is not named: {all}");
+            }
         }
     }
 

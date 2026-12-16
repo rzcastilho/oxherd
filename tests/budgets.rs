@@ -745,6 +745,56 @@ fn settings_keys_within_100_milliseconds_with_10_sessions() {
     assert_key_budget(slowest, "the slowest Settings key");
 }
 
+/// SC-001, SC-010: with ten sessions whose screens keep changing, opening the Key bindings
+/// section, moving to Stop, starting the capture, and the key that remaps it (with its fsynced
+/// write) each take under 100 ms, handled and drawn. Observation ticks run between the keys.
+#[test]
+fn remapped_key_feedback_within_100_milliseconds_with_10_sessions() {
+    let rig = SessionRig::with_screens(TEN);
+    let (mut launched, _) = rig.launch();
+    set_screen(rig.screens(), "idle-empty");
+    tick_until_rows("ten Idle sessions", &mut launched, 24, |rows| {
+        rows[0].contains("Idle 10")
+    });
+    let plain = |code| press(code, KeyModifiers::NONE);
+    let mut events = vec![key('s')];
+    events.extend(vec![plain(KeyCode::Down); 6]);
+    events.push(plain(KeyCode::Enter));
+    events.extend(vec![plain(KeyCode::Down); 9]);
+    events.extend([plain(KeyCode::Enter), key('x'), plain(KeyCode::Esc)]);
+    events.push(plain(KeyCode::Esc));
+    let samples = ["working-thinking", "waiting-permission-bash", "idle-empty"];
+
+    let mut slowest = Duration::ZERO;
+    for (index, event) in events.iter().enumerate() {
+        for id in 1..=TEN {
+            set_screen_of(
+                rig.screens(),
+                id,
+                samples[(index + id as usize) % samples.len()],
+            );
+        }
+        launched
+            .app
+            .tick(launched.services.timer.now(), &mut launched.services);
+        let started = Instant::now();
+        launched.app.handle_event(event, &mut launched.services);
+        render_lines(&mut launched.app, &launched.services, 80, 24);
+        slowest = slowest.max(started.elapsed());
+        thread::sleep(Duration::from_millis(120));
+    }
+
+    assert_eq!(launched.app.mode, oxherd::ui::Mode::Browse);
+    let bindings = launched.app.settings.key_bindings;
+    assert_eq!(
+        bindings
+            .first_key(oxherd::ui::keys::Action::Stop)
+            .describe(),
+        "x"
+    );
+    assert_key_budget(slowest, "the slowest key-bindings key");
+}
+
 /// SC-001, FR-004, SC-010 (constitution Technology Stack budget clause): from replacing the screen
 /// of a real throwaway tmux agent to the row showing the new status takes at most 2 s, for Idle,
 /// Working, and Waiting, and a Working → Idle or Waiting change has sounded its one bell by the

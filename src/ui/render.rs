@@ -8,9 +8,10 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 
 use std::path::Path;
 
+use super::bindings_screen::{BindingsRow, BindingsView};
 use super::editor::{FORM_PROMPT_LINES, INPUT_LINES};
 use super::form::{FormFocus, FormIsolation, SessionForm};
-use super::keys::{Action, DETACH_LABEL, KeyBindings, SummaryState};
+use super::keys::{Action, KeyBindings, SummaryState};
 use super::mouse::{DrawnLine, DrawnList};
 use super::settings_screen::{SettingsItem, SettingsView};
 use super::theme::PaintPlan;
@@ -113,9 +114,12 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPla
     // Only the list shown in this draw is hit by a press (data-model.md `DrawnList`).
     app.drawn = DrawnList::default();
     if let Mode::FinalOutput(view) = &app.mode {
-        render_final_output(frame, list, view);
+        render_final_output(frame, list, view, &app.settings.key_bindings);
     } else if let Mode::Settings(view) = &app.mode {
-        selected_row = render_settings(frame, list, view, &app.settings);
+        selected_row = match &view.bindings {
+            Some(section) => render_bindings(frame, list, section, &app.settings),
+            None => render_settings(frame, list, view, &app.settings),
+        };
     } else if app.projects.projects.is_empty() && app.unassigned.rows().is_empty() {
         render_hint(frame, list);
     } else {
@@ -159,7 +163,11 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPla
         .iter()
         .any(|session| session.status == SessionStatus::Waiting);
     frame.render_widget(
-        Paragraph::new(app.bindings.summary_for(summary_state(app), any_waiting)),
+        Paragraph::new(
+            app.settings
+                .key_bindings
+                .summary_for(summary_state(app), any_waiting),
+        ),
         summary,
     );
     PaintPlan {
@@ -498,7 +506,11 @@ pub(super) fn summary_state(app: &App) -> SummaryState {
         Mode::FinalOutput(view) if view.content == OutputContent::Gone => SummaryState::OutputGone,
         Mode::FinalOutput(_) => SummaryState::FinalOutput,
         Mode::Settings(view) if view.entry.is_some() => SummaryState::SettingsEntry,
-        Mode::Settings(_) => SummaryState::Settings,
+        Mode::Settings(view) => match &view.bindings {
+            Some(section) if section.capture.is_some() => SummaryState::KeyBindingsCapture,
+            Some(_) => SummaryState::KeyBindings,
+            None => SummaryState::Settings,
+        },
     }
 }
 
@@ -559,6 +571,74 @@ fn render_settings(
     Some(row)
 }
 
+/// The columns the name of a key-bindings row is padded to (the longest name is 20).
+const BINDINGS_NAME_WIDTH: usize = 22;
+
+/// The Key bindings section in place of the list: the header, a blank line, the sixteen rows,
+/// and the message under them when there is one (a blank line, then the message wrapped). Each
+/// row is clipped to the width and never wrapped (contracts/key-bindings-screen.md §2). The
+/// message keeps its place and the rows scroll with the rule of [`render_settings`] in what is
+/// left, so that the selected one stays visible; where even the message does not fit, its first
+/// lines are drawn without the blank line. Returns the row of the selected row, absolute in the
+/// frame.
+fn render_bindings(
+    frame: &mut Frame,
+    area: Rect,
+    view: &BindingsView,
+    settings: &Settings,
+) -> Option<u16> {
+    let height = usize::from(area.height);
+    let mut message = view
+        .message
+        .as_deref()
+        .map(|text| wrap(text, usize::from(area.width)))
+        .unwrap_or_default();
+    // At least one row is kept for the rows, so the message gives way to it.
+    let separator = usize::from(!message.is_empty() && message.len() < height);
+    message.truncate(height.saturating_sub(1 + separator));
+    let message_height = separator + message.len();
+    let header = if height >= message_height + 3 { 2 } else { 0 };
+    let room = height - header - message_height;
+    let selected = view.selected.index();
+    let first = (selected + 1).saturating_sub(room);
+    let mut lines: Vec<String> = Vec::new();
+    if header > 0 {
+        lines.push("Key bindings".to_string());
+        lines.push(String::new());
+    }
+    for row in BindingsRow::ALL.iter().skip(first).take(room) {
+        lines.push(bindings_line(view, *row, settings));
+    }
+    if separator > 0 {
+        lines.push(String::new());
+    }
+    lines.extend(message);
+    frame.render_widget(
+        Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>()),
+        area,
+    );
+    // With no room for a row, `first` passes the selected index and nothing is selected.
+    let row = header + selected.checked_sub(first)?;
+    (row < header + room).then(|| area.y + u16::try_from(row).unwrap_or(u16::MAX))
+}
+
+/// One row: the marker, the name padded to [`BINDINGS_NAME_WIDTH`], and the keys, or
+/// `press a key…` on the selected row during a capture. Reset to defaults has no keys.
+fn bindings_line(view: &BindingsView, row: BindingsRow, settings: &Settings) -> String {
+    let marker = if row == view.selected { "> " } else { "  " };
+    match row {
+        BindingsRow::Reset => format!("{marker}Reset to defaults"),
+        BindingsRow::Action(action) => {
+            let keys = if row == view.selected && view.capture.is_some() {
+                "press a key\u{2026}".to_string()
+            } else {
+                settings.key_bindings.keys_of(action).describe()
+            };
+            format!("{marker}{:<BINDINGS_NAME_WIDTH$}{keys}", action.row_name())
+        }
+    }
+}
+
 /// The marker and the label padded to [`SETTINGS_LABEL_WIDTH`]: what comes before the value.
 fn settings_label(view: &SettingsView, item: SettingsItem) -> String {
     let marker = if item == view.selected { "> " } else { "  " };
@@ -578,7 +658,9 @@ fn settings_line(view: &SettingsView, item: SettingsItem, settings: &Settings) -
 /// clipped to the width and never wrapped (FR-017), or the message for an output of no rows or
 /// of none held, wrapped from row 0 (contracts/main-screen.md §2 to §4). Plain text, no style from the agent
 /// (FR-014).
-fn render_final_output(frame: &mut Frame, area: Rect, view: &OutputView) {
+fn render_final_output(frame: &mut Frame, area: Rect, view: &OutputView, bindings: &KeyBindings) {
+    let delete = bindings.first_key(Action::Remove).describe();
+    let detach = bindings.detach().describe();
     let lines = match &view.content {
         OutputContent::Lines(rows) => {
             let room = usize::from(area.height).saturating_sub(1);
@@ -592,14 +674,14 @@ fn render_final_output(frame: &mut Frame, area: Rect, view: &OutputView) {
         }
         OutputContent::Empty => wrap(
             &format!(
-                "\"{}\": the agent ended without any output. Press {DETACH_LABEL} to go back.",
+                "\"{}\": the agent ended without any output. Press {detach} to go back.",
                 view.name
             ),
             usize::from(area.width),
         ),
         OutputContent::Gone => wrap(
             &format!(
-                "\"{}\": final output no longer available. Press X to delete it, or {DETACH_LABEL} to go back.",
+                "\"{}\": final output no longer available. Press {delete} to delete it, or {detach} to go back.",
                 view.name
             ),
             usize::from(area.width),
@@ -665,7 +747,7 @@ fn render_rows(
                     selected,
                     app.sessions.counts(project.id),
                     app.missing.contains(&project.id),
-                    &app.bindings,
+                    &app.settings.key_bindings,
                     width,
                 )
             }),
@@ -1042,6 +1124,7 @@ mod tests {
     use crate::sessions::{SessionId, SessionStatus};
     use crate::settings::{SessionLimit, ThemeChoice};
     use crate::store::DamagedCopy;
+    use crate::ui::keys::Key;
     use crate::ui::mouse::{DrawnLine, DrawnList};
     use crate::ui::settings_screen::{SettingsItem, SettingsView, session_tool_ids};
     use crate::ui::testing::{
@@ -2535,7 +2618,7 @@ mod tests {
     const SETTINGS_SUMMARY: &str = "↑↓ Select  Enter/Space Change  Esc Back";
 
     #[test]
-    fn settings_lists_exactly_six_items_snapshot() {
+    fn settings_lists_exactly_seven_items_snapshot() {
         let terminal = draw(&settings_app(SettingsItem::Theme), 80, 24);
 
         let mut lines = vec![
@@ -2547,6 +2630,7 @@ mod tests {
             "  Default tool      Claude Code (automatic)",
             "  Default isolation on",
             "  Session limit     10",
+            "  Key bindings",
         ];
         lines.resize(23, "");
         lines.push(SETTINGS_SUMMARY);
@@ -2574,27 +2658,31 @@ mod tests {
                 "  Default tool      Claude Code (automatic)",
                 "> Default isolation off",
                 "  Session limit     7",
-                "",
+                "  Key bindings",
                 SETTINGS_SUMMARY,
             ],
         ));
     }
 
     #[test]
-    fn settings_lists_six_items_with_mouse_second_and_no_key_binding_item() {
+    fn settings_lists_seven_items_with_mouse_second_and_key_bindings_last() {
         let mut app = app_with_projects(&[("/a/api", true, false)], 0);
         app.mode = Mode::Settings(SettingsView::new(session_tool_ids()));
         let terminal = draw(&app, 80, 24);
         let text = buffer_text(&terminal);
         assert!(!text.contains("api"), "{text}");
-        assert!(!text.to_lowercase().contains("key binding"), "{text}");
         let items: Vec<&str> = text
             .lines()
             .filter(|line| line.starts_with("> ") || line.starts_with("  "))
             .filter(|line| !line.trim().is_empty())
             .collect();
-        assert_eq!(items.len(), 6, "{text}");
+        assert_eq!(items.len(), 7, "{text}");
         assert!(items[1].trim_start_matches(['>', ' ']).starts_with("Mouse"));
+        assert!(
+            items[6]
+                .trim_start_matches(['>', ' '])
+                .starts_with("Key bindings")
+        );
     }
 
     fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
@@ -2626,6 +2714,7 @@ mod tests {
         assert_eq!(rows[3].trim_end(), "  Mouse             on");
         assert_eq!(rows[4].trim_end(), "> Bell              on");
         assert_eq!(rows[7].trim_end(), "  Session limit     10");
+        assert_eq!(rows[8].trim_end(), "  Key bindings");
         assert_eq!(rows[22].trim_end(), "Cannot create a session: no.");
         assert_eq!(rows[23].trim_end(), SETTINGS_SUMMARY);
     }
@@ -2644,7 +2733,7 @@ mod tests {
                 "  Default tool      Claude Code (automat",
                 "  Default isolation on",
                 "  Session limit     10",
-                "",
+                "  Key bindings",
                 "↑↓ Select  Enter/Space Change  Esc Back",
             ],
         ));
@@ -2680,6 +2769,10 @@ mod tests {
                 SettingsItem::SessionLimit,
                 ["  Default tool", "  Default isolation", "> Session limit"],
             ),
+            (
+                SettingsItem::KeyBindings,
+                ["  Default isolation", "  Session limit", "> Key bindings"],
+            ),
         ] {
             let terminal = draw(&settings_app(selected), 20, 6);
             let text = buffer_text(&terminal);
@@ -2712,7 +2805,7 @@ mod tests {
         let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
         assert_eq!(rows[6], "  Default isolation on");
         assert_eq!(rows[7], "> Session limit     42");
-        assert_eq!(rows[8], "");
+        assert_eq!(rows[8], "  Key bindings");
         assert_eq!(rows[9], "");
         assert_eq!(rows[23], SETTINGS_ENTRY_SUMMARY);
         // `> ` and the label take 20 columns; the cursor is after the two characters.
@@ -2760,11 +2853,12 @@ mod tests {
             let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
 
             assert_eq!(rows[7], "> Session limit     abc");
-            assert_eq!(rows[8], "", "a blank line under the items");
+            assert_eq!(rows[8], "  Key bindings");
+            assert_eq!(rows[9], "", "a blank line under the items");
             let expected = wrap(message, usize::from(width));
             assert!(expected.len() > 1, "the message wraps at {width}");
-            assert_eq!(rows[9..9 + expected.len()], expected[..], "width {width}");
-            assert_eq!(rows[9 + expected.len()], "");
+            assert_eq!(rows[10..10 + expected.len()], expected[..], "width {width}");
+            assert_eq!(rows[10 + expected.len()], "");
             assert_eq!(rows[23], SETTINGS_ENTRY_SUMMARY);
         }
     }
@@ -2831,6 +2925,309 @@ mod tests {
         assert_eq!(view.selected, SettingsItem::SessionLimit);
         let entry = view.entry.as_ref().unwrap();
         assert_eq!((entry.text.as_str(), entry.cursor), ("123456789012345", 15));
+    }
+
+    use crate::ui::bindings_screen::{BindingsRow, BindingsView, Capture};
+    use crate::ui::keys::Action;
+
+    const BINDINGS_SUMMARY: &str = "↑↓ Select  Enter/Space Change  Esc Back";
+    const CAPTURE_SUMMARY: &str = "Press the new key  Esc Cancel";
+
+    /// Settings with the Key bindings section open on `selected`, a capture open on it when
+    /// `capturing`.
+    fn bindings_app(selected: BindingsRow, capturing: bool) -> App {
+        let mut view = SettingsView::new(session_tool_ids());
+        view.selected = SettingsItem::KeyBindings;
+        let mut section = BindingsView::new();
+        section.selected = selected;
+        if let (true, BindingsRow::Action(action)) = (capturing, selected) {
+            section.capture = Some(Capture {
+                action,
+                deadline: Duration::from_secs(5),
+            });
+        }
+        view.bindings = Some(section);
+        App {
+            mode: Mode::Settings(view),
+            ..App::default()
+        }
+    }
+
+    #[test]
+    fn key_bindings_section_snapshot_80x24() {
+        let terminal = draw(
+            &bindings_app(BindingsRow::Action(Action::SelectUp), false),
+            80,
+            24,
+        );
+
+        let mut lines = vec![
+            "Key bindings",
+            "",
+            "> Move up               Up / k",
+            "  Move down             Down / j",
+            "  Fold                  f",
+            "  Add project           a",
+            "  Rename                r",
+            "  New session           n",
+            "  Quick prompt          p",
+            "  Attach                Enter",
+            "  Jump to next Waiting  w",
+            "  Stop                  S",
+            "  Delete                X",
+            "  Settings              s",
+            "  Help                  ?",
+            "  Quit                  q",
+            "  Detach                Ctrl+]",
+            "  Reset to defaults",
+        ];
+        lines.resize(23, "");
+        lines.push(BINDINGS_SUMMARY);
+        terminal.backend().assert_buffer_lines(screen(80, &lines));
+    }
+
+    #[test]
+    fn key_bindings_rows_show_the_keys_in_force() {
+        let mut app = bindings_app(BindingsRow::Reset, false);
+        app.settings.key_bindings = app
+            .settings
+            .key_bindings
+            .with(Action::Stop, crate::ui::keys::Key::parse("x").unwrap());
+        let text = buffer_text(&draw(&app, 80, 24));
+        let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+        assert_eq!(rows[11], "  Stop                  x");
+        assert_eq!(rows[17], "> Reset to defaults");
+    }
+
+    #[test]
+    fn capture_shows_press_a_key() {
+        let app = bindings_app(BindingsRow::Action(Action::Stop), true);
+        let terminal = draw(&app, 80, 24);
+        let text = buffer_text(&terminal);
+        let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+        assert_eq!(rows[11], "> Stop                  press a key\u{2026}");
+        // Only the selected row changes.
+        assert_eq!(rows[12], "  Delete                X");
+        assert_eq!(rows[10], "  Jump to next Waiting  w");
+        assert_eq!(rows[23], CAPTURE_SUMMARY);
+    }
+
+    #[test]
+    fn key_bindings_scrolls_with_selection_in_view() {
+        // 80x10: nine rows for the list, two of them the header, so seven rows hold the rows.
+        for (selected, first) in [
+            (BindingsRow::Action(Action::SelectUp), 0),
+            (BindingsRow::Action(Action::Fold), 0),
+            (BindingsRow::Action(Action::Attach), 1),
+            (BindingsRow::Action(Action::Stop), 3),
+            (BindingsRow::Action(Action::Detach), 8),
+            (BindingsRow::Reset, 9),
+        ] {
+            let app = bindings_app(selected, false);
+            let text = buffer_text(&draw(&app, 80, 10));
+            let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+            assert_eq!(rows[0], "Key bindings", "{selected:?}");
+            assert_eq!(rows[1], "", "{selected:?}");
+            assert_eq!(rows[9], BINDINGS_SUMMARY, "{selected:?}");
+            let expected: Vec<String> = bindings_rows_at_80()
+                .into_iter()
+                .enumerate()
+                .skip(first)
+                .take(7)
+                .map(|(index, row)| {
+                    if BindingsRow::ALL[index] == selected {
+                        format!("> {}", &row[2..])
+                    } else {
+                        row
+                    }
+                })
+                .collect();
+            assert_eq!(rows[2..9], expected[..], "{selected:?}");
+        }
+        // 80x24 holds everything at once.
+        let app = bindings_app(BindingsRow::Reset, false);
+        let text = buffer_text(&draw(&app, 80, 24));
+        let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+        assert_eq!(rows[2], "  Move up               Up / k");
+        assert_eq!(rows[17], "> Reset to defaults");
+    }
+
+    /// The sixteen rows as drawn with the default keys and nothing selected.
+    fn bindings_rows_at_80() -> Vec<String> {
+        [
+            "  Move up               Up / k",
+            "  Move down             Down / j",
+            "  Fold                  f",
+            "  Add project           a",
+            "  Rename                r",
+            "  New session           n",
+            "  Quick prompt          p",
+            "  Attach                Enter",
+            "  Jump to next Waiting  w",
+            "  Stop                  S",
+            "  Delete                X",
+            "  Settings              s",
+            "  Help                  ?",
+            "  Quit                  q",
+            "  Detach                Ctrl+]",
+            "  Reset to defaults",
+        ]
+        .iter()
+        .map(|row| row.to_string())
+        .collect()
+    }
+
+    #[test]
+    fn resize_keeps_selection_and_capture() {
+        let mut app = bindings_app(BindingsRow::Action(Action::Stop), true);
+        let before = app.mode.clone();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let draw_now = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+            terminal
+                .draw(|frame| {
+                    let _ = render(frame, app, &services());
+                })
+                .unwrap();
+        };
+        draw_now(&mut terminal, &mut app);
+        assert_eq!(
+            buffer_text(&terminal).lines().nth(11).unwrap().trim_end(),
+            "> Stop                  press a key\u{2026}"
+        );
+
+        terminal.backend_mut().resize(40, 8);
+        terminal
+            .resize(ratatui::layout::Rect::new(0, 0, 40, 8))
+            .unwrap();
+        draw_now(&mut terminal, &mut app);
+        let text = buffer_text(&terminal);
+        let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with("> Stop") && row.contains("press a key")),
+            "{text}"
+        );
+        assert_eq!(rows[7], "Press the new key  Esc Cancel");
+
+        terminal.backend_mut().resize(80, 24);
+        terminal
+            .resize(ratatui::layout::Rect::new(0, 0, 80, 24))
+            .unwrap();
+        draw_now(&mut terminal, &mut app);
+        assert_eq!(
+            buffer_text(&terminal).lines().nth(11).unwrap().trim_end(),
+            "> Stop                  press a key\u{2026}"
+        );
+        // Drawing never changes the state it draws from.
+        assert_eq!(app.mode, before);
+    }
+
+    const CONFLICT: &str = "X is used by Delete. Stop keeps S. Choose another key, or give Delete a different key first.";
+
+    /// [`bindings_app`] with a message shown.
+    fn bindings_app_with_message(selected: BindingsRow, message: &str) -> App {
+        let mut app = bindings_app(selected, false);
+        let Mode::Settings(view) = &mut app.mode else {
+            panic!("Settings is open");
+        };
+        view.bindings.as_mut().unwrap().message = Some(message.to_string());
+        app
+    }
+
+    #[test]
+    fn section_message_is_drawn_wrapped_under_the_rows() {
+        let app = bindings_app_with_message(BindingsRow::Action(Action::Stop), CONFLICT);
+        let text = buffer_text(&draw(&app, 80, 24));
+        let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+        assert_eq!(rows[0], "Key bindings");
+        assert_eq!(rows[11], "> Stop                  S");
+        assert_eq!(rows[17], "  Reset to defaults");
+        // A blank line, then the message wrapped to the width.
+        assert_eq!(rows[18], "");
+        assert_eq!(
+            rows[19],
+            "X is used by Delete. Stop keeps S. Choose another key, or give Delete a"
+        );
+        assert_eq!(rows[20], "different key first.");
+        assert_eq!(rows[21], "");
+        assert_eq!(rows[23], BINDINGS_SUMMARY);
+
+        // Narrower: more lines, all under the rows.
+        let text = buffer_text(&draw(&app, 40, 24));
+        let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+        assert_eq!(rows[18], "");
+        assert_eq!(rows[19], "X is used by Delete. Stop keeps S.");
+        assert_eq!(rows[20], "Choose another key, or give Delete a");
+        assert_eq!(rows[21], "different key first.");
+    }
+
+    #[test]
+    fn section_message_at_80x10_keeps_the_selected_row_in_view() {
+        for selected in BindingsRow::ALL {
+            let app = bindings_app_with_message(selected, CONFLICT);
+            let text = buffer_text(&draw(&app, 80, 10));
+            let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+            assert_eq!(rows.len(), 10, "{selected:?}");
+            assert_eq!(rows[0], "Key bindings", "{selected:?}");
+            assert_eq!(rows[1], "", "{selected:?}");
+            assert_eq!(rows[6], "", "{selected:?}");
+            assert_eq!(
+                rows[7], "X is used by Delete. Stop keeps S. Choose another key, or give Delete a",
+                "{selected:?}"
+            );
+            assert_eq!(rows[8], "different key first.", "{selected:?}");
+            assert_eq!(rows[9], BINDINGS_SUMMARY, "{selected:?}");
+            let marked: Vec<&&str> = rows[2..6]
+                .iter()
+                .filter(|row| row.starts_with("> "))
+                .collect();
+            assert_eq!(marked.len(), 1, "{selected:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn section_message_stays_inside_the_area_when_it_is_small() {
+        let long = "No key arrived within 5 seconds. Your terminal may not send that key; some modifier combinations are kept by the macOS terminal or system. Move up keeps Up / k. Press Enter to try again, or choose a different key.";
+        for (width, height) in [
+            (80, 8),
+            (80, 5),
+            (40, 6),
+            (30, 4),
+            (80, 3),
+            (80, 2),
+            (80, 1),
+        ] {
+            for selected in [
+                BindingsRow::Action(Action::SelectUp),
+                BindingsRow::Action(Action::Detach),
+                BindingsRow::Reset,
+            ] {
+                let app = bindings_app_with_message(selected, long);
+                let text = buffer_text(&draw(&app, width, height));
+                let rows: Vec<&str> = text.lines().collect();
+                assert_eq!(rows.len(), usize::from(height), "{width}x{height}");
+                if height >= 2 {
+                    assert_eq!(
+                        rows[usize::from(height) - 1].trim_end(),
+                        BINDINGS_SUMMARY
+                            .chars()
+                            .take(usize::from(width))
+                            .collect::<String>()
+                            .trim_end(),
+                        "{width}x{height}"
+                    );
+                }
+                // The selected row is drawn whenever the list has a row at all.
+                if height >= 2 {
+                    assert!(
+                        rows[..usize::from(height) - 1]
+                            .iter()
+                            .any(|row| row.starts_with("> ")),
+                        "{width}x{height} {selected:?}: {text}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -3327,8 +3724,8 @@ mod tests {
         let mut app = api_app();
         app.notices = vec![
             Notice::remove_refused(&app.projects.projects[0], 1),
-            Notice::session_limit(10, 10),
-            Notice::no_tool(&["claude"], &["Claude Code"]),
+            Notice::session_limit(10, 10, &KeyBindings::default()),
+            Notice::no_tool(&["claude"], &["Claude Code"], &KeyBindings::default()),
         ];
         app.notices.push(Notice {
             kind: NoticeKind::StateWrite,
@@ -5664,6 +6061,36 @@ mod tests {
         terminal.backend().assert_buffer_lines(screen(
             100,
             &[GONE, "", "", "X Delete  Ctrl+] Back  Esc Back"],
+        ));
+    }
+
+    #[test]
+    fn final_output_texts_name_current_delete_and_detach() {
+        let bindings = KeyBindings::default()
+            .with(Action::Remove, Key::parse("D").unwrap())
+            .with(Action::Detach, Key::parse("Ctrl+\\").unwrap());
+        // The default texts are the ones above; a remapped set names the keys in force.
+        let mut empty = output_app(OutputContent::Empty);
+        empty.settings.key_bindings = bindings;
+        draw(&empty, 100, 4).backend().assert_buffer_lines(screen(
+            100,
+            &[
+                "\"session-1\": the agent ended without any output. Press Ctrl+\\ to go back.",
+                "",
+                "",
+                "Ctrl+\\ Back",
+            ],
+        ));
+        let mut gone = output_app(OutputContent::Gone);
+        gone.settings.key_bindings = bindings;
+        draw(&gone, 100, 4).backend().assert_buffer_lines(screen(
+            100,
+            &[
+                "\"session-1\": final output no longer available. Press D to delete it, or Ctrl+\\ to go back.",
+                "",
+                "",
+                "D Delete  Ctrl+\\ Back  Esc Back",
+            ],
         ));
     }
 

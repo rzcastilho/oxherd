@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::sessions::ToolId;
+use crate::ui::keys::KeyBindings;
 
 /// The most sessions the limit can be set to.
 const LIMIT_MAX: u16 = 9999;
@@ -22,6 +23,8 @@ pub struct Settings {
     pub default_isolation: bool,
     /// The most sessions that may be live at once.
     pub session_limit: SessionLimit,
+    /// The keys of the fifteen actions (data-model.md `Settings.key_bindings`).
+    pub key_bindings: KeyBindings,
 }
 
 impl Default for Settings {
@@ -33,6 +36,7 @@ impl Default for Settings {
             default_tool: None,
             default_isolation: true,
             session_limit: SessionLimit::default(),
+            key_bindings: KeyBindings::default(),
         }
     }
 }
@@ -126,6 +130,18 @@ mod tests {
         assert_eq!(settings.default_tool, None::<ToolId>);
         assert!(settings.default_isolation);
         assert_eq!(settings.session_limit, SessionLimit::default());
+        assert_eq!(settings.session_limit.get(), 10);
+    }
+
+    #[test]
+    fn default_settings_hold_the_default_key_bindings_and_the_other_defaults() {
+        let settings = Settings::default();
+        assert_eq!(settings.key_bindings, KeyBindings::default());
+        assert_eq!(settings.theme, ThemeChoice::System);
+        assert!(settings.mouse_enabled);
+        assert!(settings.bell_enabled);
+        assert_eq!(settings.default_tool, None);
+        assert!(settings.default_isolation);
         assert_eq!(settings.session_limit.get(), 10);
     }
 

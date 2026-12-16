@@ -13,9 +13,10 @@ use std::time::Duration;
 use oxherd::launch::{FixedTerminalProbe, LaunchDeps, Launched, run_launch};
 use oxherd::sessions::stop::SessionTiming;
 use oxherd::sessions::{SessionId, SessionStatus};
+use oxherd::ui::keys::Action;
 use oxherd::ui::{Mode, NoticeKind, Selected};
 use ratatui::crossterm::event::{
-    Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 
 use common::{
@@ -49,7 +50,7 @@ fn screen(launched: &mut Launched) -> Vec<String> {
 /// The `settings` record of `state.json`.
 fn saved_settings(env: &TempEnv) -> serde_json::Value {
     let state: serde_json::Value = serde_json::from_slice(&read_state(env)).unwrap();
-    assert_eq!(state["version"], 10);
+    assert_eq!(state["version"], 11);
     state["settings"].clone()
 }
 
@@ -99,7 +100,61 @@ fn values_survive_restart() {
     assert_eq!(rows[4], "  Bell              off");
     assert_eq!(rows[6], "  Default isolation off");
     assert_eq!(rows[7], "  Session limit     7");
+    assert_eq!(rows[8], "  Key bindings");
     assert_eq!(rows[23], "↑↓ Select  Enter/Space Change  Esc Back");
+}
+
+/// Settings, Key bindings, the row of `action` (Move up is the first), Enter: a capture is open.
+fn start_capture(launched: &mut Launched, action: Action) {
+    character(launched, 's');
+    keys(launched, &[KeyCode::Down; 6]);
+    keys(launched, &[KeyCode::Enter]);
+    for _ in 0..action.index() {
+        keys(launched, &[KeyCode::Down]);
+    }
+    keys(launched, &[KeyCode::Enter]);
+}
+
+/// FR-014 and SC-006: remap Stop to `x`, quit, start a new manager on the same
+/// file, and see `x` still be Stop, in the keys, the saved file and the Key bindings rows.
+#[test]
+fn remapped_stop_survives_restart() {
+    let env = TempEnv::new();
+    let mut launched = launch_in_process(&env, &env.home());
+
+    start_capture(&mut launched, Action::Stop);
+    character(&mut launched, 'x');
+    assert_eq!(
+        launched
+            .app
+            .settings
+            .key_bindings
+            .first_key(Action::Stop)
+            .describe(),
+        "x"
+    );
+    keys(&mut launched, &[KeyCode::Esc, KeyCode::Esc]);
+    assert_eq!(launched.app.mode, Mode::Browse);
+    character(&mut launched, 'q');
+    assert!(launched.app.should_quit);
+
+    let settings = saved_settings(&env);
+    assert_eq!(settings["key_bindings"]["stop"], serde_json::json!(["x"]));
+    assert_eq!(settings["key_bindings"]["delete"], serde_json::json!(["X"]));
+
+    let mut again = restart(&env, launched);
+    let bindings = again.app.settings.key_bindings;
+    let x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+    let upper = KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT);
+    assert_eq!(bindings.action_for(&x), Some(Action::Stop));
+    assert_eq!(bindings.action_for(&upper), None);
+
+    character(&mut again, 's');
+    keys(&mut again, &[KeyCode::Down; 6]);
+    keys(&mut again, &[KeyCode::Enter]);
+    let rows = screen(&mut again);
+    assert_eq!(rows[0], "Key bindings");
+    assert_eq!(rows[11], "  Stop                  x");
 }
 
 /// A left press at frame row `row`, column 3.
@@ -367,6 +422,7 @@ fn older_file_untouched_and_defaults_shown() {
     assert_eq!(rows[4], "  Bell              off");
     assert_eq!(rows[6], "  Default isolation on");
     assert_eq!(rows[7], "  Session limit     10");
+    assert_eq!(rows[8], "  Key bindings");
     keys(&mut launched, &[KeyCode::Esc]);
     character(&mut launched, 'q');
     assert!(launched.app.should_quit);
