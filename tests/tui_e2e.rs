@@ -94,7 +94,7 @@ const SCREEN_60X8_ANTIGRAVITY_MISSING: [&str; 8] = [
     "",
     "Antigravity (agy) not found: sessions using Antigravity",
     "cannot be created; install it and restart oxherd",
-    "a Add project  s Settings  q Quit",
+    "? Help  a Add project  s Settings  q Quit",
 ];
 
 #[test]
@@ -211,7 +211,7 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
     );
     assert_eq!(
         screen.last().map(String::as_str),
-        Some("a Add project  s Settings  q Quit")
+        Some("? Help  a Add project  s Settings  q Quit")
     );
 
     // An ordinary key removes the notice; the rest of the screen stays.
@@ -418,10 +418,11 @@ const SCREEN_110X8_EMPTY: [&str; 8] = [
     "",
     "",
     "",
-    "a Add project  s Settings  q Quit",
+    "? Help  a Add project  s Settings  q Quit",
 ];
 
-const SUMMARY_BROWSE: &str = "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit";
+/// The Browse summary on a 110-column screen: the full line is 113 cells wide.
+const SUMMARY_BROWSE: &str = "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Qui";
 
 const API_HEADER: &str =
     "▾ api  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session";
@@ -490,7 +491,7 @@ use common::{FakeAgentDir, HostGuard, canonical, real_tmux, seed_sessions};
 const LOCALE: &str = "C.UTF-8";
 
 /// The key summary while a Working session is selected.
-const SUMMARY_WORKING: &str = "n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit";
+const SUMMARY_WORKING: &str = "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit";
 
 /// A binary run for attach tests: its own private session host (per-test `TMUX_TMPDIR`), a
 /// directory of fake agents plus the real `tmux` on `PATH`, and projects seeded into saved state.
@@ -1127,8 +1128,9 @@ fn resize_while_attached_reaches_the_agent() {
         fs::read_to_string(&size).is_ok_and(|text| text.trim() == "9 70")
     });
     // The list is laid out again at the new size: the key summary, clipped to 70 columns, is on
-    // the last of ten rows.
+    // the last of ten rows; the screen text has no trailing blanks, and column 70 is one.
     let clipped: String = SUMMARY_WORKING.chars().take(70).collect();
+    let clipped = clipped.trim_end().to_string();
     run.detach_to(&clipped);
     let screen = run.screen();
     let rows: Vec<&str> = screen.lines().collect();
@@ -1435,4 +1437,51 @@ fn remapped_detach_detaches_and_the_old_key_reaches_the_agent() {
     let list = run.screen();
     assert!(!list.contains("Stop \"session-1\""), "{list}");
     assert!(run.agent_runs(1));
+}
+
+// ---- help overlay (017) ----
+
+/// Quickstart §3 of specs/017-help-overlay: `?` opens the overlay at 80×24, `End` reaches the last
+/// line, keys that act in the list do nothing (not even `q`), `Esc` returns to the list with the
+/// same row selected, and `q` then quits with status 0 and a restored terminal.
+#[test]
+fn help_overlay_opens_and_closes_in_the_real_terminal() {
+    let run = AttachRun::new(&[("api", "api")]);
+    run.agents.fake_agent_sleep();
+    run.start(80, 24, &[]);
+    run.wait_for_text("the browse summary", "? Help  a Add project  n New session");
+    let before = run.screen();
+    let selected = selected_line(&before).expect("a selected row").to_string();
+    assert!(selected.contains("▾"), "{before}");
+
+    run.server.send_keys(SESSION, &["?"]);
+    run.wait_for_text("the overlay hint", "↑↓ Scroll  ?/Esc Close");
+    let screen = run.screen();
+    let lines: Vec<&str> = screen.lines().collect();
+    assert!(lines[0].contains("Help"), "{screen}");
+    assert!(lines[1].contains("List"), "{screen}");
+
+    run.server.send_keys(SESSION, &["End"]);
+    run.wait_for_text(
+        "the last line of the overlay",
+        "configuration before they reach oxherd.",
+    );
+
+    run.server.send_keys(SESSION, &["X", "q"]);
+    // A key that the overlay ignores leaves no trace; wait for a later effect, then look.
+    run.server.send_keys(SESSION, &["Home"]);
+    run.wait_for_text("the top of the overlay", "List");
+    let screen = run.screen();
+    assert!(screen.contains("↑↓ Scroll  ?/Esc Close"), "{screen}");
+    assert!(!screen.contains("Remove"), "{screen}");
+    assert!(!exit_file(&run.env).exists(), "the process quit on `q`");
+
+    run.server.send_keys(SESSION, &["Escape"]);
+    run.wait_for_text("the browse summary", "? Help  a Add project  n New session");
+    let screen = run.screen();
+    assert_eq!(selected_line(&screen), Some(selected.as_str()), "{screen}");
+
+    run.server.send_keys(SESSION, &["q"]);
+    assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
+    assert_terminal_restored(&run.server);
 }

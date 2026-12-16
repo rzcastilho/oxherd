@@ -184,6 +184,8 @@ pub enum SummaryState {
     KeyBindings,
     /// The Key bindings section is waiting for the new key of an action.
     KeyBindingsCapture,
+    /// The help overlay is open.
+    Help,
 }
 
 /// One key as the user would name it, after normalization (research KB-03).
@@ -660,9 +662,19 @@ impl KeyBindings {
         Ok(set)
     }
 
-    /// The key summary of a state: `<key> <label>` pairs separated by two spaces. While a session
-    /// is Waiting (`any_waiting`), the five browse summaries start with the pair of the jump key.
+    /// The key summary of a state: `<key> <label>` pairs separated by two spaces. The six browse
+    /// summaries start with the pair of the Help key; while a session is Waiting (`any_waiting`),
+    /// the five non-empty ones follow it with the pair of the jump key.
     pub fn summary_for(&self, state: SummaryState, any_waiting: bool) -> String {
+        let help = match state {
+            SummaryState::BrowseEmpty
+            | SummaryState::Browse
+            | SummaryState::BrowseRunning
+            | SummaryState::BrowseExited
+            | SummaryState::BrowseUnassigned
+            | SummaryState::BrowseUnassignedExited => format!("{}  ", self.pair(Action::Help)),
+            _ => String::new(),
+        };
         let jump = match state {
             SummaryState::Browse
             | SummaryState::BrowseRunning
@@ -757,8 +769,12 @@ impl KeyBindings {
             }
             SummaryState::SettingsEntry => "Enter Confirm  Esc Cancel".to_string(),
             SummaryState::KeyBindingsCapture => "Press the new key  Esc Cancel".to_string(),
+            SummaryState::Help => format!(
+                "↑↓ Scroll  {}/Esc Close",
+                self.first_key(Action::Help).describe()
+            ),
         };
-        format!("{jump}{summary}")
+        format!("{help}{jump}{summary}")
     }
 
     /// `<key> <label>` of one action.
@@ -944,32 +960,112 @@ mod tests {
     }
 
     #[test]
+    fn help_summary_names_the_current_help_key() {
+        let bindings = KeyBindings::default();
+        assert_eq!(
+            bindings.summary_for(SummaryState::Help, false),
+            "↑↓ Scroll  ?/Esc Close"
+        );
+        // The jump prefix belongs to the browse states only.
+        assert_eq!(
+            bindings.summary_for(SummaryState::Help, true),
+            bindings.summary_for(SummaryState::Help, false)
+        );
+        // A remapped Help key is the one the summary names.
+        let remapped = bindings.with(Action::Help, Key::parse("H").unwrap());
+        assert_eq!(
+            remapped.summary_for(SummaryState::Help, false),
+            "↑↓ Scroll  H/Esc Close"
+        );
+    }
+
+    #[test]
+    fn every_browse_summary_starts_with_the_help_pair() {
+        let bindings = KeyBindings::default();
+        let expected = [
+            (
+                SummaryState::BrowseEmpty,
+                "? Help  a Add project  s Settings  q Quit",
+            ),
+            (
+                SummaryState::Browse,
+                "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit",
+            ),
+            (
+                SummaryState::BrowseRunning,
+                "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit",
+            ),
+            (
+                SummaryState::BrowseExited,
+                "? Help  n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s Settings  q Quit",
+            ),
+            (
+                SummaryState::BrowseUnassigned,
+                "? Help  Enter Attach  S Stop  X Delete  ↑↓ Select  s Settings  q Quit",
+            ),
+            (
+                SummaryState::BrowseUnassignedExited,
+                "? Help  Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit",
+            ),
+        ];
+        for (state, summary) in expected {
+            assert_eq!(bindings.summary_for(state, false), summary, "{state:?}");
+        }
+        // The Waiting variant: the Help pair comes before the jump pair.
+        assert_eq!(
+            bindings.summary_for(SummaryState::Browse, true),
+            "? Help  w Next waiting  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit"
+        );
+        // The empty list has no session to wait on, so it never shows the jump pair.
+        assert_eq!(
+            bindings.summary_for(SummaryState::BrowseEmpty, true),
+            bindings.summary_for(SummaryState::BrowseEmpty, false)
+        );
+        // With Help on `H`, every browse summary starts with that key.
+        let remapped = bindings.with(Action::Help, Key::parse("H").unwrap());
+        for state in [
+            SummaryState::BrowseEmpty,
+            SummaryState::Browse,
+            SummaryState::BrowseRunning,
+            SummaryState::BrowseExited,
+            SummaryState::BrowseUnassigned,
+            SummaryState::BrowseUnassignedExited,
+        ] {
+            for waiting in [false, true] {
+                let summary = remapped.summary_for(state, waiting);
+                assert!(summary.starts_with("H Help  "), "{state:?}: {summary}");
+                assert!(!summary.contains("? Help"), "{state:?}: {summary}");
+            }
+        }
+    }
+
+    #[test]
     fn the_six_browse_summaries_list_settings_before_quit() {
         let bindings = KeyBindings::default();
         let expected = [
             (
                 SummaryState::BrowseEmpty,
-                "a Add project  s Settings  q Quit",
+                "? Help  a Add project  s Settings  q Quit",
             ),
             (
                 SummaryState::Browse,
-                "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit",
+                "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit",
             ),
             (
                 SummaryState::BrowseRunning,
-                "n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit",
+                "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit",
             ),
             (
                 SummaryState::BrowseExited,
-                "n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s Settings  q Quit",
+                "? Help  n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s Settings  q Quit",
             ),
             (
                 SummaryState::BrowseUnassigned,
-                "Enter Attach  S Stop  X Delete  ↑↓ Select  s Settings  q Quit",
+                "? Help  Enter Attach  S Stop  X Delete  ↑↓ Select  s Settings  q Quit",
             ),
             (
                 SummaryState::BrowseUnassignedExited,
-                "Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit",
+                "? Help  Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit",
             ),
         ];
         for (state, summary) in expected {
@@ -1007,19 +1103,19 @@ mod tests {
         let bindings = KeyBindings::default();
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseEmpty, false),
-            "a Add project  s Settings  q Quit"
+            "? Help  a Add project  s Settings  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::Browse, false),
-            "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit"
+            "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseRunning, false),
-            "n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit"
+            "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseExited, false),
-            "n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s Settings  q Quit"
+            "? Help  n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s Settings  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::NewSession, false),
@@ -1056,11 +1152,11 @@ mod tests {
         let bindings = KeyBindings::default();
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseUnassigned, false),
-            "Enter Attach  S Stop  X Delete  ↑↓ Select  s Settings  q Quit"
+            "? Help  Enter Attach  S Stop  X Delete  ↑↓ Select  s Settings  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseUnassignedExited, false),
-            "Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit"
+            "? Help  Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit"
         );
         for state in [
             SummaryState::BrowseUnassigned,
@@ -1069,7 +1165,7 @@ mod tests {
             let plain = bindings.summary_for(state, false);
             assert_eq!(
                 bindings.summary_for(state, true),
-                format!("w Next waiting  {plain}"),
+                plain.replacen("? Help  ", "? Help  w Next waiting  ", 1),
                 "{state:?}"
             );
         }
@@ -1158,13 +1254,13 @@ mod tests {
             assert!(!plain.contains("Next waiting"), "{state:?}");
             assert_eq!(
                 bindings.summary_for(state, true),
-                format!("w Next waiting  {plain}"),
+                plain.replacen("? Help  ", "? Help  w Next waiting  ", 1),
                 "{state:?}"
             );
         }
         assert_eq!(
             bindings.summary_for(SummaryState::Browse, true),
-            "w Next waiting  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit"
+            "? Help  w Next waiting  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit"
         );
         // Every other state is the same whatever waits.
         for state in [
@@ -1910,27 +2006,27 @@ mod tests {
         let expected = [
             (
                 SummaryState::BrowseEmpty,
-                "A Add project  Alt+s Settings  Q Quit",
+                "? Help  A Add project  Alt+s Settings  Q Quit",
             ),
             (
                 SummaryState::Browse,
-                "A Add project  Ctrl+n New session  F2 Quick prompt  u/d Select  Tab Fold  R Rename  D Remove  Alt+s Settings  Q Quit",
+                "? Help  A Add project  Ctrl+n New session  F2 Quick prompt  u/d Select  Tab Fold  R Rename  D Remove  Alt+s Settings  Q Quit",
             ),
             (
                 SummaryState::BrowseRunning,
-                "Ctrl+n New session  F2 Quick prompt  Space Attach  Z Stop  D Delete  u/d Select  Tab Fold  Alt+s Settings  Q Quit",
+                "? Help  Ctrl+n New session  F2 Quick prompt  Space Attach  Z Stop  D Delete  u/d Select  Tab Fold  Alt+s Settings  Q Quit",
             ),
             (
                 SummaryState::BrowseExited,
-                "Ctrl+n New session  Space Attach  D Delete  u/d Select  Tab Fold  Alt+s Settings  Q Quit",
+                "? Help  Ctrl+n New session  Space Attach  D Delete  u/d Select  Tab Fold  Alt+s Settings  Q Quit",
             ),
             (
                 SummaryState::BrowseUnassigned,
-                "Space Attach  Z Stop  D Delete  u/d Select  Alt+s Settings  Q Quit",
+                "? Help  Space Attach  Z Stop  D Delete  u/d Select  Alt+s Settings  Q Quit",
             ),
             (
                 SummaryState::BrowseUnassignedExited,
-                "Space Attach  D Delete  u/d Select  Alt+s Settings  Q Quit",
+                "? Help  Space Attach  D Delete  u/d Select  Alt+s Settings  Q Quit",
             ),
             (SummaryState::FinalOutput, "Ctrl+\\ Back"),
             (SummaryState::OutputGone, "D Delete  Ctrl+\\ Back  Esc Back"),
@@ -1940,14 +2036,16 @@ mod tests {
         }
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseExited, true),
-            "W Next waiting  Ctrl+n New session  Space Attach  D Delete  u/d Select  Tab Fold  Alt+s Settings  Q Quit"
+            "? Help  W Next waiting  Ctrl+n New session  Space Attach  D Delete  u/d Select  Tab Fold  Alt+s Settings  Q Quit"
         );
-        // Help is never written, whatever it holds.
+        // Help is the first pair of every browse summary, with the key it holds.
         let help = bindings.with(Action::Help, key("H"));
         for state in [SummaryState::Browse, SummaryState::BrowseRunning] {
             assert_eq!(
                 help.summary_for(state, false),
-                bindings.summary_for(state, false)
+                bindings
+                    .summary_for(state, false)
+                    .replacen("? Help", "H Help", 1)
             );
         }
         assert_eq!(bindings.key_for(Action::Remove).as_deref(), Some("D"));

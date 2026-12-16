@@ -23,9 +23,12 @@ use common::{
     snapshot_dir, state_json, state_json_v2, type_text, working_sessions,
 };
 
-const SUMMARY_BROWSE: &str = "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit";
+const SUMMARY_BROWSE: &str = "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit";
+
+/// [`SUMMARY_BROWSE`] on a 110-column screen: the full line is 113 cells wide.
+const SUMMARY_BROWSE_110: &str = "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Qui";
 const SUMMARY_INPUT: &str = "Enter Confirm  Esc Cancel";
-const SUMMARY_EMPTY: &str = "a Add project  s Settings  q Quit";
+const SUMMARY_EMPTY: &str = "? Help  a Add project  s Settings  q Quit";
 const SUMMARY_CONFIRM: &str = "y Remove  any other key Cancel";
 const NO_SESSIONS: &str = "Starting 0  Working 0  Waiting 0  Idle 0  Exited 0";
 
@@ -215,7 +218,7 @@ fn adding_tilde_code_api_adds_an_unfolded_project_at_the_bottom() {
                 "",
                 "",
                 "",
-                SUMMARY_BROWSE,
+                SUMMARY_BROWSE_110,
             ]
         )
     );
@@ -1371,7 +1374,7 @@ fn three_sessions_refuse_without_a_confirmation() {
     assert_eq!(rig.state(), state_before);
     let rows = rig.screen(110, 8);
     assert_eq!(rows[6], screen(110, &[&refused("api", "3 sessions")])[0]);
-    assert_eq!(rows[7], screen(110, &[SUMMARY_BROWSE])[0]);
+    assert_eq!(rows[7], screen(110, &[SUMMARY_BROWSE_110])[0]);
 }
 
 #[test]

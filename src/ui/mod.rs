@@ -3,6 +3,7 @@
 pub mod bindings_screen;
 pub mod editor;
 pub mod form;
+pub mod help_screen;
 pub mod input;
 pub mod keys;
 pub mod mouse;
@@ -59,6 +60,7 @@ use crate::workspace::{
 
 use self::editor::{PromptEditor, TooLong};
 use self::form::{FormFocus, FormIsolation, SessionForm, ToolChoice};
+use self::help_screen::{HelpKey, HelpView};
 use self::input::TextInput;
 use self::keys::{Action, Key, KeyBindings, is_force_quit};
 use self::mouse::{ClickPair, DOUBLE_CLICK, DrawnLine, DrawnList, MouseIntent};
@@ -979,6 +981,8 @@ pub enum Mode {
     FinalOutput(OutputView),
     /// The Settings screen is open in place of the list.
     Settings(SettingsView),
+    /// The help overlay is open above the list.
+    Help(HelpView),
 }
 
 /// The row a final output view belongs to.
@@ -2216,12 +2220,21 @@ impl App {
                     Some(Action::Fold) => self.toggle_fold(services),
                     Some(Action::NextWaiting) => self.select_next_waiting(services),
                     Some(Action::Settings) => self.open_settings(services),
+                    Some(Action::Help) => self.mode = Mode::Help(HelpView::new()),
                     _ => {}
                 }
             }
             Mode::Settings(_) => {
                 self.dismiss_notices();
                 self.handle_settings_key(key, services);
+            }
+            Mode::Help(_) => {
+                self.dismiss_notices();
+                if let Mode::Help(view) = &mut self.mode
+                    && view.key(key, &self.settings.key_bindings) == HelpKey::Close
+                {
+                    self.mode = Mode::Browse;
+                }
             }
             Mode::Input(_) => {
                 self.dismiss_notices();
@@ -4817,7 +4830,7 @@ mod tests {
                 " ".repeat(40),
                 " ".repeat(40),
                 " ".repeat(40),
-                format!("{:<40}", "a Add project  s Settings  q Quit"),
+                format!("{:<40}", "? Help  a Add project  s Settings  q Qui"),
             ]
         );
         // Every style is a pair of the palette the screen is drawn with (P1).
@@ -6762,7 +6775,7 @@ mod tests {
             pub(super) services: Services,
             pub(super) sink: MemorySink,
             pub(super) host: ScriptedHost,
-            signals: RecordingSignals,
+            pub(super) signals: RecordingSignals,
             bin: tempfile::TempDir,
         }
 
@@ -9581,6 +9594,7 @@ mod tests {
                 Mode::ConfirmStop(SessionId(1)),
                 Mode::ConfirmStopUnassigned(Handle::listed("scratch")),
                 Mode::ConfirmDeleteUnassigned(Handle::listed("scratch")),
+                Mode::Help(HelpView::new()),
             ];
             for enabled in [true, false] {
                 let mut app = rig.app.clone();
@@ -13977,6 +13991,21 @@ mod tests {
                 assert_eq!(fleet.app.mode, mode);
                 assert_eq!(fleet.app.selected, Some(Selected::Session(SessionId(3))));
             }
+        }
+
+        #[test]
+        fn status_and_bell_update_while_the_overlay_is_open() {
+            let mut fleet = Fleet::new(4, ms(500));
+            fleet.app.selected = Some(Selected::Session(SessionId(3)));
+            fleet.app.mode = Mode::Help(HelpView::new());
+            fleet.show(1, "idle");
+            fleet.show(2, "idle");
+            assert_eq!(fleet.tick(3), 0);
+            assert_eq!(fleet.tick(4), 1, "the bell rings under the overlay");
+            assert_eq!(fleet.status(1), SessionStatus::Idle);
+            assert_eq!(fleet.status(2), SessionStatus::Idle);
+            assert_eq!(fleet.app.mode, Mode::Help(HelpView::new()));
+            assert_eq!(fleet.app.selected, Some(Selected::Session(SessionId(3))));
         }
 
         #[test]
@@ -22742,7 +22771,8 @@ mod tests {
                 Action::Remove => matches!(rig.app.mode, Mode::ConfirmDelete(_)),
                 Action::Settings => matches!(rig.app.mode, Mode::Settings(_)),
                 Action::Quit => rig.app.should_quit,
-                Action::Help | Action::Detach => false,
+                Action::Help => matches!(rig.app.mode, Mode::Help(_)),
+                Action::Detach => false,
             }
         }
 
@@ -22750,7 +22780,7 @@ mod tests {
         fn every_rebound_action_acts_on_new_key_not_old() {
             let defaults = KeyBindings::default();
             for action in Action::ALL {
-                if !action.is_main_list() || action == Action::Help {
+                if !action.is_main_list() {
                     continue;
                 }
                 // The default keys act (SC-008).
@@ -22869,26 +22899,98 @@ mod tests {
             assert_eq!(attached_with(&rig), [first, second, second]);
         }
 
+        /// The overlay of `rig` drawn at 120 columns by 40 rows: every line of the content.
+        fn overlay_rows(rig: &mut Rig) -> Vec<String> {
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let _ = render::render(frame, &mut rig.app, &rig.services);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..40)
+                .map(|y| {
+                    (0..120)
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect()
+        }
+
+        /// The keys the overlay shows for `action`: the text before its name column.
+        fn keys_shown(rows: &[String], action: Action) -> String {
+            let marker = format!("  {}  ", action.row_name());
+            rows.iter()
+                .find_map(|row| {
+                    let row = row.trim_start_matches('│');
+                    row.find(&marker).map(|at| row[..at].trim().to_string())
+                })
+                .unwrap_or_else(|| panic!("no entry for {action:?}: {rows:#?}"))
+        }
+
         #[test]
-        fn help_key_does_nothing() {
-            // Help is bindable and has no effect: the press only dismisses the notices that go on
-            // the next key (KB-18).
+        fn every_help_entry_key_triggers_its_action() {
+            // SC-002: for the defaults and for a remapped set, each key the overlay shows for a
+            // main-list action does that action once the overlay is closed.
             let defaults = KeyBindings::default();
-            for (bindings, pressed) in [
-                (defaults, Key::parse("?").unwrap()),
-                (
-                    defaults.with(Action::Help, Key::parse("H").unwrap()),
-                    Key::parse("H").unwrap(),
-                ),
+            let remapped = defaults
+                .with(Action::Stop, Key::parse("x").unwrap())
+                .with(Action::Attach, Key::parse("F6").unwrap())
+                .with(Action::Fold, Key::parse("F8").unwrap())
+                .with(Action::SelectUp, Key::parse("i").unwrap())
+                .with(Action::Quit, Key::parse("Q").unwrap())
+                .with(Action::Help, Key::parse("H").unwrap())
+                .with(Action::Detach, Key::parse("Ctrl+\\").unwrap());
+            for bindings in [defaults, remapped] {
+                for action in Action::ALL {
+                    let mut rig = prepared(action, bindings);
+                    press_key(&mut rig, bindings.first_key(Action::Help));
+                    assert!(matches!(rig.app.mode, Mode::Help(_)), "{action:?}");
+                    let shown = keys_shown(&overlay_rows(&mut rig), action);
+                    if !action.is_main_list() {
+                        assert_eq!(shown, bindings.detach().describe());
+                        continue;
+                    }
+                    assert_eq!(shown, bindings.keys_of(action).describe(), "{action:?}");
+                    if action == Action::Help {
+                        continue;
+                    }
+                    for text in shown.split(" / ") {
+                        let held = Key::parse(text).unwrap();
+                        let mut rig = prepared(action, bindings);
+                        press_key(&mut rig, bindings.first_key(Action::Help));
+                        rig.app.handle_event(
+                            &Event::Key(key_with(KeyCode::Esc, KeyModifiers::NONE)),
+                            &mut rig.services,
+                        );
+                        assert_eq!(rig.app.mode, Mode::Browse, "{action:?}");
+                        press_key(&mut rig, held);
+                        assert!(acted(action, &rig), "{action:?} on {text}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn help_key_opens_the_overlay_on_the_new_key_only() {
+            // Help is bindable: the key in force opens the overlay and the press dismisses the
+            // notices that go on the next key (KB-18); the old key does nothing.
+            let defaults = KeyBindings::default();
+            let remapped = defaults.with(Action::Help, Key::parse("H").unwrap());
+            for (bindings, pressed, opens) in [
+                (defaults, Key::parse("?").unwrap(), true),
+                (remapped, Key::parse("H").unwrap(), true),
+                (remapped, Key::parse("?").unwrap(), false),
             ] {
                 let mut rig = prepared(Action::Help, bindings);
-                let before = (rig.app.selected.clone(), rig.app.mode.clone());
+                let selected = rig.app.selected.clone();
                 rig.app.notices.push(damaged_notice());
 
                 press_key(&mut rig, pressed);
 
                 assert!(rig.app.notices.is_empty(), "{pressed:?}");
-                assert_eq!((rig.app.selected.clone(), rig.app.mode.clone()), before);
+                assert_eq!(matches!(rig.app.mode, Mode::Help(_)), opens, "{pressed:?}");
+                assert_eq!(rig.app.selected, selected);
                 assert!(!rig.app.should_quit);
                 assert!(rig.app.effect.is_none());
                 assert!(rig.sink.saved().is_empty());
@@ -23257,6 +23359,576 @@ mod tests {
             for new in ["F6", "F7", "F8", "F9", "F5"] {
                 assert!(names_key(&all, new), "{new} is not named: {all}");
             }
+        }
+    }
+
+    /// The help overlay opens from the main list and from nowhere else (FR-001), leaves the list
+    /// state alone (FR-006), and writes nothing (FR-014).
+    mod help_overlay {
+        use super::new_session::Rig;
+        use super::*;
+
+        use super::stop::Rig as StopRig;
+        use crate::session_host::Handle;
+        use crate::ui::settings_screen::{SettingsView, session_tool_ids};
+        use crate::ui::testing::{char_key, unassigned_rows};
+        use ratatui::backend::TestBackend;
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        fn help_key() -> Event {
+            Event::Key(char_key('?'))
+        }
+
+        fn is_help(app: &App) -> bool {
+            matches!(app.mode, Mode::Help(_))
+        }
+
+        /// Draws `app` once at 60 columns by 8 rows, as the run loop does after every event.
+        fn draw(app: &mut App, services: &Services) {
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let _ = render::render(frame, app, services);
+                })
+                .unwrap();
+        }
+
+        #[test]
+        fn help_key_opens_the_overlay_in_every_browse_state() {
+            // The empty list.
+            let mut services = services();
+            let mut app = App::default();
+            app.handle_event(&help_key(), &mut services);
+            assert_eq!(app.mode, Mode::Help(HelpView::new()));
+
+            let sessions = [
+                (1, "one", SessionStatus::Working),
+                (2, "two", SessionStatus::Exited),
+                (3, "three", SessionStatus::Waiting),
+            ];
+            let cases = [
+                ("header", Some(Selected::Project(ProjectId(1)))),
+                ("running", Some(Selected::Session(SessionId(1)))),
+                ("exited", Some(Selected::Session(SessionId(2)))),
+                ("waiting", Some(Selected::Session(SessionId(3)))),
+                (
+                    "unassigned",
+                    Some(Selected::Unassigned(Handle::listed("scratch"))),
+                ),
+                (
+                    "unassigned exited",
+                    Some(Selected::Unassigned(Handle::listed("old"))),
+                ),
+            ];
+            for (name, selected) in cases {
+                let mut rig = Rig::new();
+                rig.seed(&sessions);
+                rig.app.unassigned =
+                    unassigned_rows(&[("scratch", 501, false), ("old", 502, true)]);
+                rig.app.selected = selected.clone();
+                rig.app.handle_event(&help_key(), &mut rig.services);
+                assert_eq!(rig.app.mode, Mode::Help(HelpView::new()), "{name}");
+                assert_eq!(rig.app.selected, selected, "{name}");
+            }
+            // With no session Waiting at all.
+            let mut rig = Rig::new();
+            rig.seed(&[(1, "one", SessionStatus::Working)]);
+            rig.press(KeyCode::Char('?'));
+            assert!(is_help(&rig.app));
+        }
+
+        #[test]
+        fn help_key_keeps_its_old_meaning_outside_the_list() {
+            // A text input and the Quick prompt take the character.
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('a'));
+            rig.press(KeyCode::Char('?'));
+            match &rig.app.mode {
+                Mode::Input(prompt) => assert_eq!(prompt.input.text, "?"),
+                other => panic!("not the input: {other:?}"),
+            }
+            let mut rig = Rig::new();
+            rig.seed(&[(1, "one", SessionStatus::Working)]);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            rig.press(KeyCode::Char('p'));
+            assert!(matches!(rig.app.mode, Mode::QuickPrompt(_)));
+            rig.press(KeyCode::Char('?'));
+            assert!(matches!(rig.app.mode, Mode::QuickPrompt(_)));
+            // The New session form takes it too.
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.press(KeyCode::Char('?'));
+            assert!(matches!(rig.app.mode, Mode::NewSession(_)));
+            // A confirmation is cancelled by any other key.
+            for mode in [
+                Mode::ConfirmRemove(ProjectId(1)),
+                Mode::ConfirmStop(SessionId(1)),
+                Mode::ConfirmStopUnassigned(Handle::listed("scratch")),
+                Mode::ConfirmDeleteUnassigned(Handle::listed("scratch")),
+            ] {
+                let mut rig = Rig::new();
+                rig.app.mode = mode;
+                rig.press(KeyCode::Char('?'));
+                assert_eq!(rig.app.mode, Mode::Browse);
+            }
+            // Settings, its key section, and the final output do nothing with it.
+            let mut rig = Rig::new();
+            rig.app.mode = Mode::Settings(SettingsView::new(session_tool_ids()));
+            rig.press(KeyCode::Char('?'));
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
+            let mut view = SettingsView::new(session_tool_ids());
+            view.bindings = Some(crate::ui::bindings_screen::BindingsView::new());
+            rig.app.mode = Mode::Settings(view);
+            rig.press(KeyCode::Char('?'));
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
+            rig.app.mode = Mode::FinalOutput(OutputView {
+                target: OutputTarget::Session(SessionId(1)),
+                name: "session-1".to_string(),
+                content: OutputContent::Empty,
+            });
+            rig.press(KeyCode::Char('?'));
+            assert!(matches!(rig.app.mode, Mode::FinalOutput(_)));
+        }
+
+        #[test]
+        fn closing_keeps_selection_folds_and_list_offset() {
+            let mut services = services();
+            let mut app = app_over(&["/a/one", "/a/two"]);
+            let rows: Vec<(u64, u64, String, SessionStatus)> = (1..=12)
+                .map(|id| (id, 1, format!("s{id}"), SessionStatus::Working))
+                .collect();
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(id, project, name, status)| (*id, *project, name.as_str(), *status))
+                .collect();
+            app.sessions = crate::ui::testing::sessions(&rows);
+            app.projects = app.projects.with_toggled_fold(ProjectId(2));
+            app.selected = Some(Selected::Session(SessionId(10)));
+            draw(&mut app, &services);
+            assert!(app.offset > 0, "the list must be scrolled for this test");
+            let before = (app.selected.clone(), app.projects.clone(), app.offset);
+
+            app.handle_event(&help_key(), &mut services);
+            assert!(is_help(&app));
+            // The overlay is drawn at several sizes while open.
+            draw(&mut app, &services);
+            draw(&mut app, &services);
+            app.handle_event(&help_key(), &mut services);
+
+            assert_eq!(app.mode, Mode::Browse);
+            assert_eq!(
+                (app.selected.clone(), app.projects.clone(), app.offset),
+                before
+            );
+            draw(&mut app, &services);
+            assert_eq!((app.selected, app.projects, app.offset), before);
+        }
+
+        #[test]
+        fn a_selected_session_that_goes_away_is_repaired_under_the_overlay() {
+            let run = |overlay: bool| {
+                let mut services = services();
+                let mut app = app_with_sessions();
+                app.selected = Some(Selected::Session(SessionId(3)));
+                if overlay {
+                    app.handle_event(&help_key(), &mut services);
+                }
+                let rows = app.visible_rows();
+                app.sessions = app.sessions.without(SessionId(3));
+                app.reselect_after_removal(&rows, &Selected::Session(SessionId(3)));
+                draw(&mut app, &services);
+                if overlay {
+                    assert!(is_help(&app));
+                    app.handle_event(&help_key(), &mut services);
+                }
+                (app.selected.clone(), app.visible_rows())
+            };
+            let (with, rows_with) = run(true);
+            let (without, rows_without) = run(false);
+            assert_eq!(with, without);
+            assert_eq!(rows_with, rows_without);
+            assert_ne!(with, Some(Selected::Session(SessionId(3))));
+        }
+
+        #[test]
+        fn the_overlay_writes_nothing() {
+            let mut rig = Rig::new();
+            rig.seed(&[(1, "one", SessionStatus::Working)]);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            rig.press(KeyCode::Char('?'));
+            assert!(is_help(&rig.app));
+            let (app, services) = (&mut rig.app, &rig.services);
+            draw(app, services);
+            rig.press(KeyCode::Char('?'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.app.notices.is_empty());
+        }
+
+        /// A rig with a running session selected and one Unassigned row, the overlay open and
+        /// drawn once.
+        fn open_over_a_running_session() -> Rig {
+            let mut rig = Rig::new();
+            rig.seed(&[
+                (1, "one", SessionStatus::Working),
+                (2, "two", SessionStatus::Exited),
+            ]);
+            rig.app.unassigned = unassigned_rows(&[("scratch", 501, false)]);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            rig.press(KeyCode::Char('?'));
+            assert!(is_help(&rig.app));
+            let (app, services) = (&mut rig.app, &rig.services);
+            draw(app, services);
+            rig
+        }
+
+        /// How many calls reached any gateway so far.
+        fn gateway_calls(rig: &Rig) -> usize {
+            rig.host.calls().len() + rig.sink.saved().len() + rig.signals.calls().len()
+        }
+
+        #[test]
+        fn action_keys_do_nothing_while_the_overlay_is_open() {
+            let mut rig = open_over_a_running_session();
+            let bindings = rig.app.settings.key_bindings;
+            let before = rig.app.clone();
+            let calls = gateway_calls(&rig);
+
+            let mut presses = Vec::new();
+            // The default keys of the 14 actions other than Help. An unmodified `Up` or `Down`
+            // scrolls and is covered by `scroll_keys_drive_the_view_after_a_draw`.
+            for action in Action::ALL.into_iter().filter(|a| *a != Action::Help) {
+                for key in bindings.keys_of(action).iter() {
+                    let scrolls =
+                        key.modifiers.is_empty() && matches!(key.code, KeyCode::Up | KeyCode::Down);
+                    if !scrolls {
+                        presses.push((key.code, key.modifiers));
+                    }
+                }
+            }
+            assert!(presses.len() >= 13, "{presses:?}");
+            presses.extend(
+                ['a', 'x', 'y', 'N', 'Z', '1']
+                    .into_iter()
+                    .map(|c| (KeyCode::Char(c), KeyModifiers::NONE)),
+            );
+            presses.extend([
+                (KeyCode::Tab, KeyModifiers::NONE),
+                (KeyCode::BackTab, KeyModifiers::SHIFT),
+                (KeyCode::F(5), KeyModifiers::NONE),
+                (KeyCode::Up, KeyModifiers::SHIFT),
+                (KeyCode::Down, KeyModifiers::CONTROL),
+            ]);
+            for (code, modifiers) in presses {
+                rig.app
+                    .handle_event(&key(code, modifiers), &mut rig.services);
+                // A draw follows every event, as in the run loop.
+                let (app, services) = (&mut rig.app, &rig.services);
+                draw(app, services);
+                assert_eq!(rig.app, before, "{code:?} {modifiers:?}");
+                assert_eq!(gateway_calls(&rig), calls, "{code:?} {modifiers:?}");
+                assert!(rig.app.notices.is_empty(), "{code:?} {modifiers:?}");
+            }
+            assert!(!rig.app.should_quit);
+        }
+
+        #[test]
+        fn mouse_and_paste_do_nothing_while_the_overlay_is_open() {
+            let mouse = |kind: MouseEventKind, row: u16| {
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 3,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                })
+            };
+            let events = [
+                mouse(MouseEventKind::Down(MouseButton::Left), 1),
+                // A second press on the same row is a double click on the list.
+                mouse(MouseEventKind::Down(MouseButton::Left), 1),
+                mouse(MouseEventKind::Down(MouseButton::Right), 2),
+                mouse(MouseEventKind::ScrollDown, 2),
+                mouse(MouseEventKind::ScrollUp, 2),
+                Event::Paste("some pasted text".to_string()),
+            ];
+            for enabled in [true, false] {
+                let mut rig = open_over_a_running_session();
+                rig.app.settings.mouse_enabled = enabled;
+                let before = rig.app.clone();
+                let calls = gateway_calls(&rig);
+                for event in &events {
+                    rig.app.handle_event(event, &mut rig.services);
+                    assert_eq!(rig.app, before, "enabled {enabled}, {event:?}");
+                    assert_eq!(gateway_calls(&rig), calls, "enabled {enabled}, {event:?}");
+                }
+                assert!(rig.app.notices.is_empty());
+                // The overlay still closes, with the list as it was.
+                rig.press(KeyCode::Esc);
+                assert_eq!(rig.app.mode, Mode::Browse);
+                assert_eq!(rig.app.selected, before.selected);
+            }
+        }
+
+        #[test]
+        fn ctrl_c_quits_from_the_overlay() {
+            let mut rig = open_over_a_running_session();
+            rig.app.handle_event(
+                &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut rig.services,
+            );
+            assert!(rig.app.should_quit);
+            // Sessions keep running: nothing was stopped or deleted.
+            assert!(rig.signals.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn keys_in_the_overlay_dismiss_next_key_notices() {
+            let notice = || Notice::project_missing("api", "/work/api");
+            assert_eq!(notice().dismiss, Dismiss::OnNextNonQuitKey);
+            // A closing key, a scrolling key, and an inert key each remove the notice.
+            for code in [
+                KeyCode::Esc,
+                KeyCode::Char('?'),
+                KeyCode::Down,
+                KeyCode::Char('x'),
+            ] {
+                let mut rig = open_over_a_running_session();
+                rig.app.notices.push(notice());
+                rig.press(code);
+                assert!(rig.app.notices.is_empty(), "{code:?}");
+            }
+            // The overlay adds no notice of its own on an inert key.
+            let mut rig = open_over_a_running_session();
+            rig.press(KeyCode::Char('S'));
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn help_press_that_opens_dismisses_next_key_notices() {
+            let mut rig = Rig::new();
+            rig.seed(&[(1, "one", SessionStatus::Working)]);
+            rig.app
+                .notices
+                .push(Notice::project_missing("api", "/work/api"));
+            rig.press(KeyCode::Char('?'));
+            assert!(is_help(&rig.app));
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn an_action_key_runs_after_the_overlay_closes() {
+            let mut rig = open_over_a_running_session();
+            // Inert while open.
+            rig.press(KeyCode::Char('S'));
+            assert!(is_help(&rig.app));
+            rig.press(KeyCode::Char('a'));
+            assert!(is_help(&rig.app));
+            // Closed, the same keys act.
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Char('a'));
+            assert!(matches!(rig.app.mode, Mode::Input(_)), "{:?}", rig.app.mode);
+        }
+
+        /// Settings, Key bindings, the row of `action`, Enter, then `pressed`, and back to the
+        /// list: the remap is saved and in force.
+        fn remap(rig: &mut StopRig, action: Action, pressed: KeyCode) {
+            rig.press(KeyCode::Char('s'));
+            for _ in 0..6 {
+                rig.press(KeyCode::Down);
+            }
+            rig.press(KeyCode::Enter);
+            for _ in 0..action.index() {
+                rig.press(KeyCode::Down);
+            }
+            rig.press(KeyCode::Enter);
+            rig.press(pressed);
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+        }
+
+        /// The text of the overlay drawn at 100 columns by 36 rows.
+        fn overlay_text(rig: &mut StopRig) -> String {
+            let mut terminal = Terminal::new(TestBackend::new(100, 36)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let _ = render::render(frame, &mut rig.app, &rig.services);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..36)
+                .map(|y| {
+                    (0..100)
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        #[test]
+        fn overlay_shows_bindings_changed_in_settings_without_restart() {
+            let mut rig = StopRig::new();
+            // Before the change the overlay shows the defaults.
+            rig.press(KeyCode::Char('?'));
+            let before = overlay_text(&mut rig);
+            assert!(before.contains("Enter     Attach"), "{before}");
+            assert!(before.contains("Ctrl+]    Detach"), "{before}");
+            rig.press(KeyCode::Esc);
+
+            remap(&mut rig, Action::Attach, KeyCode::F(6));
+            remap(&mut rig, Action::Detach, KeyCode::F(7));
+            // The same app, with no restart: the next open reads the bindings in force.
+            rig.press(KeyCode::Char('?'));
+            let after = overlay_text(&mut rig);
+            assert!(after.contains("F6        Attach"), "{after}");
+            assert!(after.contains("F7        Detach"), "{after}");
+            assert!(!after.contains("Enter     Attach"), "{after}");
+            assert!(!after.contains("Ctrl+]"), "{after}");
+            // The summary row follows too.
+            assert!(
+                after
+                    .lines()
+                    .last()
+                    .unwrap_or_default()
+                    .contains("↑↓ Scroll  ?/Esc Close"),
+                "{after}"
+            );
+        }
+
+        #[test]
+        fn a_remapped_help_key_opens_and_closes_the_overlay_and_the_old_one_does_nothing() {
+            let mut rig = StopRig::new();
+            remap(&mut rig, Action::Help, KeyCode::Char('H'));
+            // The old key does nothing on the list.
+            rig.press(KeyCode::Char('?'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            // The new key opens, and the summary row names it.
+            rig.press(KeyCode::Char('H'));
+            assert!(is_help(&rig.app));
+            let text = overlay_text(&mut rig);
+            assert!(
+                text.lines()
+                    .last()
+                    .unwrap_or_default()
+                    .contains("↑↓ Scroll  H/Esc Close"),
+                "{text}"
+            );
+            assert!(text.contains("H         Help"), "{text}");
+            // The old key does nothing in the overlay; the new one closes it.
+            rig.press(KeyCode::Char('?'));
+            assert!(is_help(&rig.app));
+            rig.press(KeyCode::Char('H'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+        }
+
+        #[test]
+        fn key_repeat_does_not_close_the_overlay() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('?'));
+            assert!(is_help(&rig.app));
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                let event = key_of_kind(KeyCode::Char('?'), KeyModifiers::NONE, kind);
+                rig.app.handle_event(&event, &mut rig.services);
+                assert!(is_help(&rig.app), "{kind:?}");
+            }
+        }
+
+        /// One scroll key through `handle_event`, then the draw that follows every event.
+        fn scroll(app: &mut App, services: &mut Services, code: KeyCode) {
+            app.handle_event(
+                &Event::Key(crate::ui::testing::key_with(code, KeyModifiers::NONE)),
+                services,
+            );
+            draw(app, services);
+        }
+
+        fn view_of(app: &App) -> HelpView {
+            match &app.mode {
+                Mode::Help(view) => view.clone(),
+                other => panic!("not the help overlay: {other:?}"),
+            }
+        }
+
+        #[test]
+        fn reopening_starts_at_the_top() {
+            let mut services = services();
+            let mut app = App::default();
+            app.handle_event(&help_key(), &mut services);
+            draw(&mut app, &services);
+            scroll(&mut app, &mut services, KeyCode::End);
+            let view = view_of(&app);
+            assert!(view.last > 0 && view.top == view.last, "{view:?}");
+            // Close, then open again: the view is new and the top is 0.
+            app.handle_event(&help_key(), &mut services);
+            assert_eq!(app.mode, Mode::Browse);
+            app.handle_event(&help_key(), &mut services);
+            assert_eq!(app.mode, Mode::Help(HelpView::new()));
+            draw(&mut app, &services);
+            assert_eq!(view_of(&app).top, 0);
+            // Esc closes a scrolled overlay the same way.
+            scroll(&mut app, &mut services, KeyCode::PageDown);
+            assert!(view_of(&app).top > 0);
+            scroll(&mut app, &mut services, KeyCode::Esc);
+            assert_eq!(app.mode, Mode::Browse);
+            app.handle_event(&help_key(), &mut services);
+            assert_eq!(app.mode, Mode::Help(HelpView::new()));
+        }
+
+        #[test]
+        fn scroll_keys_drive_the_view_after_a_draw() {
+            let mut services = services();
+            let mut app = App::default();
+            app.handle_event(&help_key(), &mut services);
+            draw(&mut app, &services);
+            let first = view_of(&app);
+            assert!(first.page > 0 && first.last > first.page, "{first:?}");
+
+            scroll(&mut app, &mut services, KeyCode::Down);
+            assert_eq!(view_of(&app).top, 1);
+            scroll(&mut app, &mut services, KeyCode::PageDown);
+            assert_eq!(view_of(&app).top, 1 + first.page);
+            scroll(&mut app, &mut services, KeyCode::PageUp);
+            assert_eq!(view_of(&app).top, 1);
+            scroll(&mut app, &mut services, KeyCode::Up);
+            assert_eq!(view_of(&app).top, 0);
+            scroll(&mut app, &mut services, KeyCode::Up);
+            assert_eq!(view_of(&app).top, 0);
+            scroll(&mut app, &mut services, KeyCode::End);
+            assert_eq!(view_of(&app).top, first.last);
+            scroll(&mut app, &mut services, KeyCode::Down);
+            scroll(&mut app, &mut services, KeyCode::PageDown);
+            assert_eq!(view_of(&app).top, first.last);
+            scroll(&mut app, &mut services, KeyCode::Home);
+            assert_eq!(view_of(&app).top, 0);
+            // Scrolling never leaves the overlay, and the list state stays as it was.
+            assert!(is_help(&app));
+            assert_eq!(app.selected, None);
+        }
+
+        #[test]
+        fn scroll_before_the_first_draw_scrolls_nothing() {
+            let mut services = services();
+            let mut app = App::default();
+            app.handle_event(&help_key(), &mut services);
+            for code in [KeyCode::End, KeyCode::PageDown, KeyCode::Down] {
+                app.handle_event(
+                    &Event::Key(crate::ui::testing::key_with(code, KeyModifiers::NONE)),
+                    &mut services,
+                );
+                assert_eq!(app.mode, Mode::Help(HelpView::new()), "{code:?}");
+            }
+            // The first draw then shows the top.
+            draw(&mut app, &services);
+            assert_eq!(view_of(&app).top, 0);
         }
     }
 

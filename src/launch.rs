@@ -1311,7 +1311,7 @@ mod tests {
                 row(""),
                 row("Antigravity (agy) not found: sessions using Antigravity"),
                 row("cannot be created; install it and restart oxherd"),
-                row("a Add project  s Settings  q Quit"),
+                row("? Help  a Add project  s Settings  q Quit"),
             ]
         );
         // Every style is a pair of the palette of the resolved theme (no COLORFGBG here: dark).
