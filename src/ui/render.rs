@@ -11,6 +11,7 @@ use std::path::Path;
 use super::bindings_screen::{BindingsRow, BindingsView};
 use super::editor::{FORM_PROMPT_LINES, INPUT_LINES};
 use super::form::{FormFocus, FormIsolation, SessionForm};
+use super::help_screen::{HelpView, help_lines};
 use super::keys::{Action, KeyBindings, SummaryState};
 use super::mouse::{DrawnLine, DrawnList};
 use super::settings_screen::{SettingsItem, SettingsView};
@@ -85,9 +86,11 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPla
             form_cursor = cursor;
             lines
         }
-        Mode::QuickPrompt(_) | Mode::Browse | Mode::FinalOutput(_) | Mode::Settings(_) => {
-            Vec::new()
-        }
+        Mode::QuickPrompt(_)
+        | Mode::Browse
+        | Mode::FinalOutput(_)
+        | Mode::Settings(_)
+        | Mode::Help(_) => Vec::new(),
     };
     let input_height = match &app.mode {
         Mode::Input(_) => u16::try_from(input_lines.len() + 1).unwrap_or(u16::MAX),
@@ -99,7 +102,7 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPla
         | Mode::CreateFailed(_)
         | Mode::NewSession(_) => u16::try_from(input_lines.len()).unwrap_or(u16::MAX),
         Mode::QuickPrompt(_) => panel.as_ref().map_or(0, |panel| panel.height),
-        Mode::Browse | Mode::FinalOutput(_) | Mode::Settings(_) => 0,
+        Mode::Browse | Mode::FinalOutput(_) | Mode::Settings(_) | Mode::Help(_) => 0,
     };
 
     let [list, notices, input, summary] = Layout::vertical([
@@ -120,6 +123,8 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPla
             Some(section) => render_bindings(frame, list, section, &app.settings),
             None => render_settings(frame, list, view, &app.settings),
         };
+    } else if let Mode::Help(view) = &mut app.mode {
+        render_help(frame, list, view, &app.settings.key_bindings);
     } else if app.projects.projects.is_empty() && app.unassigned.rows().is_empty() {
         render_hint(frame, list);
     } else {
@@ -155,7 +160,7 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPla
                 render_quick_prompt(frame, input, quick, panel);
             }
         }
-        Mode::Browse | Mode::FinalOutput(_) | Mode::Settings(_) => {}
+        Mode::Browse | Mode::FinalOutput(_) | Mode::Settings(_) | Mode::Help(_) => {}
     }
     let any_waiting = app
         .sessions
@@ -511,7 +516,30 @@ pub(super) fn summary_state(app: &App) -> SummaryState {
             Some(_) => SummaryState::KeyBindings,
             None => SummaryState::Settings,
         },
+        Mode::Help(_) => SummaryState::Help,
     }
+}
+
+/// The help overlay in place of the list: a bordered box titled `Help` holding the visible slice
+/// of the content, built afresh for the inside width on every draw so that a remapped key or a
+/// resize shows at once. The view records the geometry here, which is where a resize clamps its
+/// scroll position. Nothing is selected and the list state is not touched (contracts/help-overlay.md §4).
+///
+/// Every size is safe, down to an area with no cells: `Block::inner` saturates, so the inside is
+/// empty when the border takes everything, and the slice is bounded by the content.
+fn render_help(frame: &mut Frame, area: Rect, view: &mut HelpView, bindings: &KeyBindings) {
+    let block = Block::default().borders(Borders::ALL).title("Help");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let lines = help_lines(bindings, usize::from(inner.width));
+    view.fit(usize::from(inner.height), lines.len());
+    let shown: Vec<Line> = lines
+        .into_iter()
+        .skip(view.top)
+        .take(view.page)
+        .map(Line::from)
+        .collect();
+    frame.render_widget(Paragraph::new(shown), inner);
 }
 
 /// The columns the label of a Settings item is padded to.
@@ -1066,7 +1094,7 @@ fn wrapped_notice_lines(app: &App, width: u16) -> Vec<String> {
 
 /// Greedy word wrap: a line breaks at the last space that fits. A word wider than `width`
 /// is split at the width. An empty line stays one empty line.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     if width == 0 {
         return Vec::new();
     }
@@ -1128,13 +1156,14 @@ mod tests {
     use crate::ui::mouse::{DrawnLine, DrawnList};
     use crate::ui::settings_screen::{SettingsItem, SettingsView, session_tool_ids};
     use crate::ui::testing::{
-        NOW_SECONDS, select_index, selected_index, services, services_with_readiness, sessions,
-        unassigned_rows,
+        NOW_SECONDS, key_with, select_index, selected_index, services, services_with_readiness,
+        sessions, unassigned_rows,
     };
     use crate::ui::{CreateFailure, DeleteDecision, Selected};
     use crate::ui::{Dismiss, name_error_lines};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyModifiers};
     use std::time::Duration;
 
     /// Pads each expected line with blanks to the screen width, as the buffer holds them.
@@ -1184,7 +1213,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "a Add project  s Settings  q Quit",
+                "? Help  a Add project  s Settings  q Qui",
             ],
         ));
     }
@@ -1208,7 +1237,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "a Add project  s Settings  q Quit",
+                "? Help  a Add project  s Settings  q Quit",
             ],
         ));
     }
@@ -1229,7 +1258,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "a Add project  s Settings  q Q",
+                "? Help  a Add project  s Setti",
             ],
         ));
     }
@@ -1252,7 +1281,7 @@ mod tests {
                 "",
                 "",
                 "Something is missing",
-                "a Add project  s Settings  q Quit",
+                "? Help  a Add project  s Settings  q Qui",
             ],
         ));
     }
@@ -1290,7 +1319,7 @@ mod tests {
                 "",
                 "Antigravity (agy) not found: sessions using Antigravity",
                 "cannot be created; install it and restart oxherd",
-                "a Add project  s Settings  q Quit",
+                "? Help  a Add project  s Settings  q Quit",
             ],
         ));
     }
@@ -1308,7 +1337,7 @@ mod tests {
                 "",
                 "Claude Code (claude) not found: sessions using Claude Code",
                 "cannot be created; install it and restart oxherd",
-                "a Add project  s Settings  q Quit",
+                "? Help  a Add project  s Settings  q Quit",
             ],
         ));
     }
@@ -1328,7 +1357,7 @@ mod tests {
                 "No supported agent tool found (Claude Code: claude,",
                 "Antigravity: agy): no sessions can be created; install",
                 "Claude Code or Antigravity and restart oxherd",
-                "a Add project  s Settings  q Quit",
+                "? Help  a Add project  s Settings  q Quit",
             ],
         ));
     }
@@ -1345,7 +1374,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "a Add project  s Settings  q Quit",
+                "? Help  a Add project  s Settings  q Qui",
             ],
         ));
     }
@@ -1377,7 +1406,7 @@ mod tests {
                 "expected value at line 1 column 1",
                 "Antigravity (agy) not found: sessions using Antigravity",
                 "cannot be created; install it and restart oxherd",
-                "a Add project  s Settings  q Quit",
+                "? Help  a Add project  s Settings  q Quit",
             ],
         ));
     }
@@ -1404,7 +1433,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "a Add project  s Settings  q Quit",
+                "? Help  a Add project  s Settings  q Qui",
             ],
         ));
     }
@@ -1469,7 +1498,7 @@ mod tests {
                     "write",
                     "project",
                     "tools",
-                    "a Add project  s Settings  q Quit",
+                    "? Help  a Add project  s Settings  q Quit",
                 ],
             ));
         }
@@ -1507,10 +1536,12 @@ mod tests {
 
     // ---- group headers ----
 
-    const SUMMARY_BROWSE: &str = "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit";
-    const SUMMARY_WORKING: &str = "n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit";
+    /// The Browse summary as the 110-column screens of these tests show it: the full line is 113
+    /// cells wide, so it ends at `q Qui`.
+    const SUMMARY_BROWSE: &str = "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Qui";
+    const SUMMARY_WORKING: &str = "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit";
     const SUMMARY_EXITED: &str =
-        "n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s Settings  q Quit";
+        "? Help  n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s Settings  q Quit";
     const SUMMARY_FORM: &str = "Enter Create  Tab Next field  Esc Cancel";
 
     #[test]
@@ -1586,7 +1617,7 @@ mod tests {
             &[
                 "> ▸ web  Starting 0  Working 0  Waiting 0  Idle 0  Exited 2",
                 "",
-                "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Rem",
+                "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Renam",
             ],
         ));
     }
@@ -1641,7 +1672,7 @@ mod tests {
                 "> ▾ …  Starting 0  Working 0",
                 "  ▾ …  Starting 0  Working 0",
                 "",
-                "a Add project  n New session",
+                "? Help  a Add project  n New s",
             ],
         ));
     }
@@ -1847,7 +1878,7 @@ mod tests {
             80,
             &[
                 "> ▾ …  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New s",
-                "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Rem",
+                "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Renam",
             ],
         ));
     }
@@ -1863,7 +1894,7 @@ mod tests {
             88,
             &[
                 "> ▾ web  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session",
-                "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s S",
+                "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Rem",
             ],
         ));
     }
@@ -2274,11 +2305,11 @@ mod tests {
         for (name, summary) in [
             (
                 "scratch",
-                "Enter Attach  S Stop  X Delete  ↑↓ Select  s Settings  q Quit",
+                "? Help  Enter Attach  S Stop  X Delete  ↑↓ Select  s Settings  q Quit",
             ),
             (
                 "old-run",
-                "Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit",
+                "? Help  Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit",
             ),
         ] {
             let app = app_with_unassigned_selected(name);
@@ -2289,7 +2320,7 @@ mod tests {
         app.sessions = sessions(&[(1, 1, "w", SessionStatus::Waiting)]);
         assert_eq!(
             top_rows(&draw(&app, 80, 8), 8)[7],
-            "w Next waiting  Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit"
+            "? Help  w Next waiting  Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit"
         );
     }
 
@@ -2602,7 +2633,7 @@ mod tests {
         assert_eq!(summary(&app), format!("{SUMMARY_BROWSE:<110}"));
         assert_eq!(
             summary(&App::default()),
-            format!("{:<110}", "a Add project  s Settings  q Quit")
+            format!("{:<110}", "? Help  a Add project  s Settings  q Quit")
         );
     }
 
@@ -2717,6 +2748,260 @@ mod tests {
         assert_eq!(rows[8].trim_end(), "  Key bindings");
         assert_eq!(rows[22].trim_end(), "Cannot create a session: no.");
         assert_eq!(rows[23].trim_end(), SETTINGS_SUMMARY);
+    }
+
+    fn help_app() -> App {
+        App {
+            mode: Mode::Help(HelpView::new()),
+            ..App::default()
+        }
+    }
+
+    #[test]
+    fn help_overlay_at_80x24_top() {
+        let terminal = draw(&help_app(), 80, 24);
+        let text = buffer_text(&terminal);
+        let rows: Vec<&str> = text.lines().collect();
+        assert_eq!(rows.len(), 24);
+        assert_eq!(rows[0], format!("┌Help{}┐", "─".repeat(74)));
+        let lines = help_lines(&KeyBindings::default(), 78);
+        // The first 21 content lines, inside the border.
+        for (row, line) in rows[1..22].iter().zip(&lines) {
+            assert_eq!(*row, format!("│{line:<78}│"));
+        }
+        assert_eq!(rows[22], format!("└{}┘", "─".repeat(78)));
+        assert_eq!(rows[23].trim_end(), "↑↓ Scroll  ?/Esc Close");
+        assert!(rows[1].starts_with("│List "), "{}", rows[1]);
+        assert!(rows[2].starts_with("│Up / k    Move up"), "{}", rows[2]);
+    }
+
+    /// The text of the screen after drawing `app` in place, so that the overlay records its size.
+    fn draw_text(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                let _ = render(frame, app, &services());
+            })
+            .unwrap();
+        buffer_text(&terminal)
+    }
+
+    fn help_view(app: &App) -> &HelpView {
+        match &app.mode {
+            Mode::Help(view) => view,
+            other => panic!("not the help overlay: {other:?}"),
+        }
+    }
+
+    fn press_in(app: &mut App, code: KeyCode) {
+        app.handle_event(
+            &Event::Key(key_with(code, KeyModifiers::NONE)),
+            &mut services(),
+        );
+    }
+
+    /// The content of the rows inside the border of an 80-column screen, blanks trimmed.
+    fn inner_rows(text: &str, first: usize, last: usize) -> Vec<String> {
+        text.lines()
+            .skip(first)
+            .take(last - first)
+            .map(|row| row.chars().skip(1).take(78).collect::<String>())
+            .map(|row| row.trim_end().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn help_overlay_80x24_scrolls_to_every_line() {
+        let mut app = help_app();
+        let all: Vec<String> = help_lines(&KeyBindings::default(), 78)
+            .iter()
+            .map(|line| line.trim_end().to_string())
+            .collect();
+        assert_eq!(all.len(), 30);
+        let mut seen: Vec<String> = Vec::new();
+        for step in 0..=9 {
+            let text = draw_text(&mut app, 80, 24);
+            let view = help_view(&app);
+            assert_eq!((view.page, view.last, view.top), (21, 9, step));
+            let rows = inner_rows(&text, 1, 22);
+            // Each position shows the next window of the content.
+            assert_eq!(rows, all[step..step + 21], "top {step}");
+            seen.extend(rows);
+            press_in(&mut app, KeyCode::Down);
+        }
+        // One more press at the end changes nothing.
+        draw_text(&mut app, 80, 24);
+        assert_eq!(help_view(&app).top, 9);
+        for line in &all {
+            assert!(seen.contains(line), "never shown: {line:?}");
+        }
+        // The jumps reach the same ends.
+        press_in(&mut app, KeyCode::Home);
+        draw_text(&mut app, 80, 24);
+        assert_eq!(help_view(&app).top, 0);
+        press_in(&mut app, KeyCode::PageDown);
+        draw_text(&mut app, 80, 24);
+        assert_eq!(help_view(&app).top, 9);
+    }
+
+    #[test]
+    fn help_overlay_at_80x24_end() {
+        let mut app = help_app();
+        draw_text(&mut app, 80, 24);
+        press_in(&mut app, KeyCode::End);
+        let text = draw_text(&mut app, 80, 24);
+        let rows: Vec<&str> = text.lines().collect();
+        assert_eq!(rows.len(), 24);
+        assert_eq!(rows[0], format!("┌Help{}┐", "─".repeat(74)));
+        let lines = help_lines(&KeyBindings::default(), 78);
+        for (row, line) in rows[1..22].iter().zip(&lines[9..]) {
+            assert_eq!(*row, format!("│{line:<78}│"));
+        }
+        assert_eq!(
+            rows[20],
+            format!(
+                "│{:<78}│",
+                "On macOS, some modifier keys (for example Option as Alt) need terminal"
+            )
+        );
+        assert_eq!(
+            rows[21],
+            format!("│{:<78}│", "configuration before they reach oxherd.")
+        );
+        assert_eq!(rows[22], format!("└{}┘", "─".repeat(78)));
+        assert_eq!(rows[23].trim_end(), "↑↓ Scroll  ?/Esc Close");
+    }
+
+    #[test]
+    fn help_overlay_at_120x50_shows_everything_and_scroll_keys_do_nothing() {
+        let mut app = help_app();
+        let lines = help_lines(&KeyBindings::default(), 118);
+        let first = draw_text(&mut app, 120, 50);
+        let view = help_view(&app);
+        assert_eq!((view.page, view.last), (47, 0));
+        let rows: Vec<&str> = first.lines().collect();
+        for (row, line) in rows[1..].iter().zip(&lines) {
+            assert_eq!(*row, format!("│{line:<118}│"));
+        }
+        assert!(
+            rows[1 + lines.len()..48]
+                .iter()
+                .all(|row| row.starts_with("│ "))
+        );
+        for code in [
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Home,
+            KeyCode::End,
+        ] {
+            press_in(&mut app, code);
+            let again = draw_text(&mut app, 120, 50);
+            assert_eq!(help_view(&app).top, 0, "{code:?}");
+            assert_eq!(again, first, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn help_overlay_draws_at_small_sizes_without_panic() {
+        for (width, height) in [
+            (40, 10),
+            (20, 5),
+            (10, 3),
+            (3, 3),
+            (2, 2),
+            (1, 1),
+            (0, 0),
+            (5, 0),
+            (0, 5),
+        ] {
+            let mut app = help_app();
+            for code in [KeyCode::End, KeyCode::PageUp, KeyCode::Down, KeyCode::Home] {
+                draw_text(&mut app, width, height);
+                press_in(&mut app, code);
+            }
+            // Smaller than it was, then bigger again.
+            draw_text(&mut app, width, height);
+            assert!(matches!(app.mode, Mode::Help(_)), "{width}x{height}");
+            let view = help_view(&app);
+            assert!(view.top <= view.last, "{width}x{height}");
+            press_in(&mut app, KeyCode::Esc);
+            assert_eq!(app.mode, Mode::Browse, "{width}x{height}");
+        }
+        // The text is never cut: a narrow overlay scrolls through the whole content.
+        let mut app = help_app();
+        let text = draw_text(&mut app, 40, 10);
+        let view = help_view(&app);
+        assert_eq!((view.page, view.last > 0), (7, true));
+        assert!(text.lines().next().unwrap().starts_with("┌Help"));
+
+        // Notices take every row the list would have: the overlay has none, and still closes.
+        let mut app = help_app();
+        for index in 0..8 {
+            app.notices.push(Notice {
+                kind: NoticeKind::Session,
+                lines: vec![format!("Notice number {index}.")],
+                dismiss: Dismiss::OnNextNonQuitKey,
+            });
+        }
+        for height in [1, 2, 3, 4, 6, 8] {
+            draw_text(&mut app, 30, height);
+            assert!(matches!(app.mode, Mode::Help(_)), "height {height}");
+        }
+        press_in(&mut app, KeyCode::Char('?'));
+        assert_eq!(app.mode, Mode::Browse);
+    }
+
+    #[test]
+    fn resize_keeps_the_top_line_clamped() {
+        let mut app = help_app();
+        draw_text(&mut app, 80, 24);
+        press_in(&mut app, KeyCode::End);
+        draw_text(&mut app, 80, 24);
+        assert_eq!(help_view(&app).top, 9);
+        // Two more rows: the end moves up by two, and the top with it.
+        draw_text(&mut app, 80, 26);
+        assert_eq!((help_view(&app).top, help_view(&app).last), (7, 7));
+        // Everything fits: the top returns to 0 and is not restored by shrinking again.
+        draw_text(&mut app, 80, 50);
+        assert_eq!((help_view(&app).top, help_view(&app).last), (0, 0));
+        draw_text(&mut app, 80, 24);
+        assert_eq!((help_view(&app).top, help_view(&app).last), (0, 9));
+        // A narrower terminal wraps more lines; the top stays inside the new range.
+        press_in(&mut app, KeyCode::End);
+        draw_text(&mut app, 80, 24);
+        draw_text(&mut app, 30, 24);
+        let view = help_view(&app);
+        assert!(view.top <= view.last);
+        assert_eq!(view.page, 21);
+        assert!(view.last > 9);
+    }
+
+    #[test]
+    fn help_hint_is_visible_at_80_columns_in_every_browse_state() {
+        let mut working = app_with_statuses(&[SessionStatus::Working]);
+        working.selected = Some(Selected::Session(SessionId(1)));
+        let mut exited = app_with_statuses(&[SessionStatus::Exited]);
+        exited.selected = Some(Selected::Session(SessionId(1)));
+        let mut waiting = app_with_statuses(&[SessionStatus::Waiting]);
+        waiting.selected = Some(Selected::Session(SessionId(1)));
+        let apps = [
+            ("empty", App::default()),
+            ("header", app_with_projects(&[("/a/p1", true, false)], 0)),
+            ("running", working),
+            ("exited", exited),
+            ("waiting", waiting),
+            ("unassigned", app_with_unassigned_selected("scratch")),
+            ("unassigned exited", app_with_unassigned_selected("old-run")),
+        ];
+        for (name, app) in apps {
+            let terminal = draw(&app, 80, 24);
+            let text = buffer_text(&terminal);
+            let summary = text.lines().last().unwrap();
+            assert!(summary.starts_with("? Help  "), "{name}: {summary:?}");
+            assert_eq!(summary.chars().count(), 80, "{name}");
+        }
     }
 
     #[test]
@@ -4545,7 +4830,7 @@ mod tests {
                 "oxherd/fix-login were already gone; removed the stale",
                 "registration.",
                 // The summary is wider than 60 columns and is cut at the width.
-                "n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s",
+                "? Help  n New session  Enter Attach  X Delete  ↑↓ Select  f",
             ]
         );
     }
@@ -5529,7 +5814,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "w Next waiting  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑",
+                "? Help  w Next waiting  n New session  p Quick prompt  Enter Attach  S Stop  X D",
             ]
         );
         // The paragraph clips the long row at the edge: no row is wider than the screen.

@@ -630,7 +630,7 @@ pub const SCREEN_40X7: [&str; 7] = [
     "",
     "",
     "",
-    "a Add project  s Settings  q Quit",
+    "? Help  a Add project  s Settings  q Qui",
 ];
 
 /// The same screen at width 50: the hint starts at column `floor((50 - 22) / 2)` = 14.
@@ -641,7 +641,7 @@ pub const SCREEN_50X7: [&str; 7] = [
     "",
     "",
     "",
-    "a Add project  s Settings  q Quit",
+    "? Help  a Add project  s Settings  q Quit",
 ];
 
 /// Environment with the real `tmux` plus fake `claude` and `antigravity` on `PATH`.

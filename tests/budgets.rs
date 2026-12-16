@@ -745,6 +745,50 @@ fn settings_keys_within_100_milliseconds_with_10_sessions() {
     assert_key_budget(slowest, "the slowest Settings key");
 }
 
+/// FR-013, SC-001, SC-007: with ten sessions whose screens keep changing, opening the help
+/// overlay, scrolling it with `PageDown`, `End`, and `Home`, and closing it each take under 100 ms,
+/// handled and drawn. Observation ticks run between the keys, as the run loop does.
+#[test]
+fn help_keys_within_100_milliseconds_with_10_sessions() {
+    let rig = SessionRig::with_screens(TEN);
+    let (mut launched, _) = rig.launch();
+    set_screen(rig.screens(), "idle-empty");
+    tick_until_rows("ten Idle sessions", &mut launched, 24, |rows| {
+        rows[0].contains("Idle 10")
+    });
+    let plain = |code| press(code, KeyModifiers::NONE);
+    let events = [
+        key('?'),
+        plain(KeyCode::PageDown),
+        plain(KeyCode::End),
+        plain(KeyCode::Home),
+        key('?'),
+    ];
+    let samples = ["working-thinking", "waiting-permission-bash", "idle-empty"];
+
+    let mut slowest = Duration::ZERO;
+    for (index, event) in events.iter().enumerate() {
+        for id in 1..=TEN {
+            set_screen_of(
+                rig.screens(),
+                id,
+                samples[(index + id as usize) % samples.len()],
+            );
+        }
+        launched
+            .app
+            .tick(launched.services.timer.now(), &mut launched.services);
+        let started = Instant::now();
+        launched.app.handle_event(event, &mut launched.services);
+        render_lines(&mut launched.app, &launched.services, 80, 24);
+        slowest = slowest.max(started.elapsed());
+        thread::sleep(Duration::from_millis(120));
+    }
+
+    assert_eq!(launched.app.mode, oxherd::ui::Mode::Browse);
+    assert_key_budget(slowest, "the slowest help key");
+}
+
 /// SC-001, SC-010: with ten sessions whose screens keep changing, opening the Key bindings
 /// section, moving to Stop, starting the capture, and the key that remaps it (with its fsynced
 /// write) each take under 100 ms, handled and drawn. Observation ticks run between the keys.
