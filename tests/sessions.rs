@@ -781,7 +781,9 @@ fn unrecorded_running_agent_is_not_listed_or_touched(tool: ToolCase) {
     // Nothing changed: the launch wrote nothing, and only the record is listed.
     assert_eq!(read_state(&rig.env), before);
     assert_eq!(rig.launched.app.sessions.sessions.len(), 1);
-    let rows = rig.screen(110, 6);
+    // Eight rows: the no-tool notice wraps to two rows at this width, and the list still needs
+    // room for the project, its session, the Unassigned header and the unrecorded agent.
+    let rows = rig.screen(110, 8);
     assert_eq!(
         without_time(rows[1].trim_end()),
         format!("      ● Working  session-1  {}  project dir", tool.display),
@@ -790,8 +792,8 @@ fn unrecorded_running_agent_is_not_listed_or_touched(tool: ToolCase) {
     // The unrecorded agent shows only under Unassigned, never as a session of the project.
     let unassigned = rows.iter().position(|row| row.contains("Unassigned"));
     let foreign = rows.iter().position(|row| row.contains("oxherd-7"));
-    assert!(unassigned < foreign, "{rows:?}");
     assert!(foreign.is_some(), "{rows:?}");
+    assert!(unassigned < foreign, "{rows:?}");
 
     // A poll sees both agents and still touches nothing.
     let origin = rig.launched.services.timer.now();
