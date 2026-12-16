@@ -17,6 +17,7 @@ pub enum Action {
     Stop,
     NextWaiting,
     QuickPrompt,
+    Settings,
 }
 
 impl Action {
@@ -34,6 +35,7 @@ impl Action {
             Self::Stop => "Stop",
             Self::NextWaiting => "Next waiting",
             Self::QuickPrompt => "Quick prompt",
+            Self::Settings => "Settings",
         }
     }
 }
@@ -79,6 +81,10 @@ pub enum SummaryState {
     FinalOutput,
     /// The "final output no longer available" message of an ended session.
     OutputGone,
+    /// The Settings screen is open with no entry.
+    Settings,
+    /// The Settings screen is open with the session-limit entry.
+    SettingsEntry,
 }
 
 /// A key and the modifiers held with it.
@@ -138,6 +144,7 @@ impl Default for KeyBindings {
                 (shifted('X'), Action::Remove),
                 (plain(KeyCode::Char('n')), Action::NewSession),
                 (plain(KeyCode::Char('p')), Action::QuickPrompt),
+                (plain(KeyCode::Char('s')), Action::Settings),
                 (plain(KeyCode::Enter), Action::Attach),
                 (plain(KeyCode::Char('w')), Action::NextWaiting),
                 (plain(KeyCode::Char('S')), Action::Stop),
@@ -167,13 +174,14 @@ impl KeyBindings {
         let summary = match state {
             SummaryState::BrowseEmpty => {
                 format!(
-                    "{}  {}",
+                    "{}  {}  {}",
                     self.pair(Action::AddProject),
+                    self.pair(Action::Settings),
                     self.pair(Action::Quit)
                 )
             }
             SummaryState::Browse => format!(
-                "{}  {}  {}  ↑↓ {}  {}  {}  {}  {}",
+                "{}  {}  {}  ↑↓ {}  {}  {}  {}  {}  {}",
                 self.pair(Action::AddProject),
                 self.pair(Action::NewSession),
                 self.pair(Action::QuickPrompt),
@@ -181,37 +189,42 @@ impl KeyBindings {
                 self.pair(Action::Fold),
                 self.pair(Action::Rename),
                 self.pair(Action::Remove),
+                self.pair(Action::Settings),
                 self.pair(Action::Quit),
             ),
             SummaryState::BrowseRunning => format!(
-                "{}  {}  {}  {}  X Delete  ↑↓ {}  {}  {}",
+                "{}  {}  {}  {}  X Delete  ↑↓ {}  {}  {}  {}",
                 self.pair(Action::NewSession),
                 self.pair(Action::QuickPrompt),
                 self.pair(Action::Attach),
                 self.pair(Action::Stop),
                 Action::SelectUp.label(),
                 self.pair(Action::Fold),
+                self.pair(Action::Settings),
                 self.pair(Action::Quit),
             ),
             SummaryState::BrowseExited => format!(
-                "{}  {}  X Delete  ↑↓ {}  {}  {}",
+                "{}  {}  X Delete  ↑↓ {}  {}  {}  {}",
                 self.pair(Action::NewSession),
                 self.pair(Action::Attach),
                 Action::SelectUp.label(),
                 self.pair(Action::Fold),
+                self.pair(Action::Settings),
                 self.pair(Action::Quit),
             ),
             SummaryState::BrowseUnassigned => format!(
-                "{}  {}  X Delete  ↑↓ {}  {}",
+                "{}  {}  X Delete  ↑↓ {}  {}  {}",
                 self.pair(Action::Attach),
                 self.pair(Action::Stop),
                 Action::SelectUp.label(),
+                self.pair(Action::Settings),
                 self.pair(Action::Quit),
             ),
             SummaryState::BrowseUnassignedExited => format!(
-                "{}  X Delete  ↑↓ {}  {}",
+                "{}  X Delete  ↑↓ {}  {}  {}",
                 self.pair(Action::Attach),
                 Action::SelectUp.label(),
+                self.pair(Action::Settings),
                 self.pair(Action::Quit),
             ),
             SummaryState::Input => "Enter Confirm  Esc Cancel".to_string(),
@@ -237,6 +250,8 @@ impl KeyBindings {
             }
             SummaryState::FinalOutput => format!("{DETACH_LABEL} Back"),
             SummaryState::OutputGone => format!("X Delete  {DETACH_LABEL} Back  Esc Back"),
+            SummaryState::Settings => "↑↓ Select  Enter/Space Change  Esc Back".to_string(),
+            SummaryState::SettingsEntry => "Enter Confirm  Esc Cancel".to_string(),
         };
         format!("{jump}{summary}")
     }
@@ -391,7 +406,83 @@ mod tests {
             Some(Action::Stop)
         );
         assert_eq!(action(KeyCode::Char('S'), KeyModifiers::CONTROL), None);
-        assert_eq!(action(KeyCode::Char('s'), KeyModifiers::NONE), None);
+        assert_eq!(
+            action(KeyCode::Char('s'), KeyModifiers::NONE),
+            Some(Action::Settings)
+        );
+    }
+
+    #[test]
+    fn plain_s_opens_settings_and_upper_case_s_stays_stop() {
+        let bindings = KeyBindings::default();
+        assert_eq!(
+            action(KeyCode::Char('s'), KeyModifiers::NONE),
+            Some(Action::Settings)
+        );
+        assert_eq!(bindings.key_for(Action::Settings).as_deref(), Some("s"));
+        assert_eq!(Action::Settings.label(), "Settings");
+        assert_eq!(action(KeyCode::Char('s'), KeyModifiers::SHIFT), None);
+        assert_eq!(action(KeyCode::Char('s'), KeyModifiers::CONTROL), None);
+        assert_eq!(
+            action(KeyCode::Char('S'), KeyModifiers::NONE),
+            Some(Action::Stop)
+        );
+        assert_eq!(
+            action(KeyCode::Char('S'), KeyModifiers::SHIFT),
+            Some(Action::Stop)
+        );
+    }
+
+    #[test]
+    fn the_settings_summaries_are_exact() {
+        let bindings = KeyBindings::default();
+        assert_eq!(
+            bindings.summary_for(SummaryState::Settings, false),
+            "↑↓ Select  Enter/Space Change  Esc Back"
+        );
+        assert_eq!(
+            bindings.summary_for(SummaryState::SettingsEntry, false),
+            "Enter Confirm  Esc Cancel"
+        );
+        // The jump prefix belongs to the browse states only.
+        assert_eq!(
+            bindings.summary_for(SummaryState::Settings, true),
+            bindings.summary_for(SummaryState::Settings, false)
+        );
+    }
+
+    #[test]
+    fn the_six_browse_summaries_list_settings_before_quit() {
+        let bindings = KeyBindings::default();
+        let expected = [
+            (
+                SummaryState::BrowseEmpty,
+                "a Add project  s Settings  q Quit",
+            ),
+            (
+                SummaryState::Browse,
+                "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit",
+            ),
+            (
+                SummaryState::BrowseRunning,
+                "n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit",
+            ),
+            (
+                SummaryState::BrowseExited,
+                "n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s Settings  q Quit",
+            ),
+            (
+                SummaryState::BrowseUnassigned,
+                "Enter Attach  S Stop  X Delete  ↑↓ Select  s Settings  q Quit",
+            ),
+            (
+                SummaryState::BrowseUnassignedExited,
+                "Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit",
+            ),
+        ];
+        for (state, summary) in expected {
+            assert_eq!(bindings.summary_for(state, false), summary, "{state:?}");
+        }
     }
 
     #[test]
@@ -424,19 +515,19 @@ mod tests {
         let bindings = KeyBindings::default();
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseEmpty, false),
-            "a Add project  q Quit"
+            "a Add project  s Settings  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::Browse, false),
-            "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  q Quit"
+            "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseRunning, false),
-            "n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  q Quit"
+            "n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseExited, false),
-            "n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  q Quit"
+            "n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s Settings  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::NewSession, false),
@@ -473,11 +564,11 @@ mod tests {
         let bindings = KeyBindings::default();
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseUnassigned, false),
-            "Enter Attach  S Stop  X Delete  ↑↓ Select  q Quit"
+            "Enter Attach  S Stop  X Delete  ↑↓ Select  s Settings  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseUnassignedExited, false),
-            "Enter Attach  X Delete  ↑↓ Select  q Quit"
+            "Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit"
         );
         for state in [
             SummaryState::BrowseUnassigned,
@@ -581,7 +672,7 @@ mod tests {
         }
         assert_eq!(
             bindings.summary_for(SummaryState::Browse, true),
-            "w Next waiting  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  q Quit"
+            "w Next waiting  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit"
         );
         // Every other state is the same whatever waits.
         for state in [

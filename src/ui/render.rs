@@ -11,6 +11,8 @@ use std::path::Path;
 use super::editor::{FORM_PROMPT_LINES, INPUT_LINES};
 use super::form::{FormFocus, FormIsolation, SessionForm};
 use super::keys::{Action, DETACH_LABEL, KeyBindings, SummaryState};
+use super::settings_screen::{SettingsItem, SettingsView};
+use super::theme::PaintPlan;
 use super::{
     App, DeleteDecision, ListRow, Mode, Notice, NoticeKind, OutputContent, OutputView, Prompt,
     QuickPrompt, Selected, Services, confirm_clean_line, confirm_delete_line,
@@ -23,6 +25,7 @@ use crate::session_counts::{SessionCounts, StatusCounts};
 use crate::session_host::Handle;
 use crate::sessions::unassigned::{UnassignedSession, display_host_name};
 use crate::sessions::{Location, Session, SessionId, SessionStatus};
+use crate::settings::Settings;
 use crate::status::elapsed::{format_elapsed, slow_start};
 use crate::status::sanitize::sanitize;
 
@@ -39,9 +42,10 @@ const PREVIEW_INDENT: usize = 8;
 const PROMPT_INDENT: usize = 2;
 
 /// Draws the main screen: the list area, the notice area, the input area, and the key summary on
-/// the last row. No colors or text styles are used in this slice. Everything shown comes from
+/// the last row. No colors or text styles are used: the returned [`PaintPlan`] tells
+/// [`theme::paint`](super::theme::paint) which rows take which role. Everything shown comes from
 /// `app`, except the time in status, which counts up to the clock of `services`.
-pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
+pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPlan {
     let area = frame.area();
     let notice_lines = wrapped_notice_lines(app, area.width);
     let notice_height = u16::try_from(notice_lines.len()).unwrap_or(u16::MAX);
@@ -79,7 +83,9 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
             form_cursor = cursor;
             lines
         }
-        Mode::QuickPrompt(_) | Mode::Browse | Mode::FinalOutput(_) => Vec::new(),
+        Mode::QuickPrompt(_) | Mode::Browse | Mode::FinalOutput(_) | Mode::Settings(_) => {
+            Vec::new()
+        }
     };
     let input_height = match &app.mode {
         Mode::Input(_) => u16::try_from(input_lines.len() + 1).unwrap_or(u16::MAX),
@@ -91,7 +97,7 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
         | Mode::CreateFailed(_)
         | Mode::NewSession(_) => u16::try_from(input_lines.len()).unwrap_or(u16::MAX),
         Mode::QuickPrompt(_) => panel.as_ref().map_or(0, |panel| panel.height),
-        Mode::Browse | Mode::FinalOutput(_) => 0,
+        Mode::Browse | Mode::FinalOutput(_) | Mode::Settings(_) => 0,
     };
 
     let [list, notices, input, summary] = Layout::vertical([
@@ -102,13 +108,16 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
     ])
     .areas(area);
 
+    let mut selected_row = None;
     if let Mode::FinalOutput(view) = &app.mode {
         render_final_output(frame, list, view);
+    } else if let Mode::Settings(view) = &app.mode {
+        selected_row = render_settings(frame, list, view, &app.settings);
     } else if app.projects.projects.is_empty() && app.unassigned.rows().is_empty() {
         render_hint(frame, list);
     } else {
         scroll_to_selection(app, usize::from(list.height));
-        render_rows(frame, list, app, services, wall_seconds(services));
+        selected_row = render_rows(frame, list, app, services, wall_seconds(services));
     }
     frame.render_widget(
         Paragraph::new(notice_lines.into_iter().map(Line::from).collect::<Vec<_>>()),
@@ -131,7 +140,7 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
                 render_quick_prompt(frame, input, quick, panel);
             }
         }
-        Mode::Browse | Mode::FinalOutput(_) => {}
+        Mode::Browse | Mode::FinalOutput(_) | Mode::Settings(_) => {}
     }
     let any_waiting = app
         .sessions
@@ -142,6 +151,11 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) {
         Paragraph::new(app.bindings.summary_for(summary_state(app), any_waiting)),
         summary,
     );
+    PaintPlan {
+        selected_row,
+        notice_rows: notices.y..notices.y + notices.height,
+        summary_row: summary.y,
+    }
 }
 
 /// How tall the Quick prompt panel is and what goes in it (contracts/main-screen.md §2).
@@ -472,7 +486,81 @@ pub(super) fn summary_state(app: &App) -> SummaryState {
         Mode::CreateFailed(_) => SummaryState::CreateFailed,
         Mode::FinalOutput(view) if view.content == OutputContent::Gone => SummaryState::OutputGone,
         Mode::FinalOutput(_) => SummaryState::FinalOutput,
+        Mode::Settings(view) if view.entry.is_some() => SummaryState::SettingsEntry,
+        Mode::Settings(_) => SummaryState::Settings,
     }
+}
+
+/// The columns the label of a Settings item is padded to.
+const SETTINGS_LABEL_WIDTH: usize = 18;
+
+/// The Settings screen in place of the list: the title, a blank line, and the five items, each
+/// clipped to the width and never wrapped (contracts/settings-screen.md §2). When the area has
+/// fewer rows than the items need, the items scroll so that the selected one stays visible.
+/// With the session-limit entry open its text replaces the value and the terminal cursor sits in
+/// it; a rejection is drawn wrapped under the items. Returns the row of the selected item,
+/// absolute in the frame.
+fn render_settings(
+    frame: &mut Frame,
+    area: Rect,
+    view: &SettingsView,
+    settings: &Settings,
+) -> Option<u16> {
+    let height = usize::from(area.height);
+    let header = if height >= 3 { 2 } else { 0 };
+    let room = height - header;
+    let first = (view.selected.index() + 1).saturating_sub(room);
+    let value_column = 2 + SETTINGS_LABEL_WIDTH;
+    let mut cursor_column = None;
+    let mut lines: Vec<String> = Vec::new();
+    if header > 0 {
+        lines.push("Settings".to_string());
+        lines.push(String::new());
+    }
+    for item in SettingsItem::ALL.iter().skip(first).take(room) {
+        match &view.entry {
+            Some(entry) if *item == SettingsItem::SessionLimit => {
+                let (text, column) =
+                    entry.window(usize::from(area.width).saturating_sub(value_column));
+                lines.push(format!("{}{text}", settings_label(view, *item)));
+                cursor_column = Some(value_column + column);
+            }
+            _ => lines.push(settings_line(view, *item, settings)),
+        }
+    }
+    if let Some(error) = &view.error {
+        lines.push(String::new());
+        lines.extend(wrap(error, usize::from(area.width)));
+    }
+    frame.render_widget(
+        Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>()),
+        area,
+    );
+    // With no room for an item, `first` passes the selected index and nothing is selected.
+    let row = header + view.selected.index().checked_sub(first)?;
+    let row = (row < height).then(|| area.y + u16::try_from(row).unwrap_or(u16::MAX))?;
+    if let Some(column) = cursor_column.filter(|column| *column < usize::from(area.width)) {
+        frame.set_cursor_position(Position::new(
+            area.x + u16::try_from(column).unwrap_or(u16::MAX),
+            row,
+        ));
+    }
+    Some(row)
+}
+
+/// The marker and the label padded to [`SETTINGS_LABEL_WIDTH`]: what comes before the value.
+fn settings_label(view: &SettingsView, item: SettingsItem) -> String {
+    let marker = if item == view.selected { "> " } else { "  " };
+    format!("{marker}{:<SETTINGS_LABEL_WIDTH$}", item.label())
+}
+
+/// One item: the marker, the label, and the value.
+fn settings_line(view: &SettingsView, item: SettingsItem, settings: &Settings) -> String {
+    format!(
+        "{}{}",
+        settings_label(view, item),
+        view.value_text(item, settings)
+    )
 }
 
 /// The final output screen in place of the list: the header and the last rows that fit, each
@@ -535,12 +623,20 @@ fn scroll_to_selection(app: &mut App, height: usize) {
 /// One row per drawn row from `app.offset`, as many as the list area has rows. `now` is the wall
 /// second the time in status counts up to, and `services` give the adapter of each session's tool.
 /// The preview of the selected session goes right under its row and pushes the rows after it down.
-fn render_rows(frame: &mut Frame, list: Rect, app: &App, services: &Services, now: u64) {
+/// Returns the row of the selected row when it is drawn, absolute in the frame.
+fn render_rows(
+    frame: &mut Frame,
+    list: Rect,
+    app: &App,
+    services: &Services,
+    now: u64,
+) -> Option<u16> {
     let display = app.display_rows();
     let free = usize::from(list.height).saturating_sub(display.len());
     let rows = display.into_iter().skip(app.offset);
     let width = usize::from(list.width);
     let mut y = 0_u16;
+    let mut selected_row = None;
     for row in rows {
         if y >= list.height {
             break;
@@ -609,6 +705,9 @@ fn render_rows(frame: &mut Frame, list: Rect, app: &App, services: &Services, no
             Paragraph::new(line),
             Rect::new(list.x, list.y + y, list.width, 1),
         );
+        if selected {
+            selected_row = Some(list.y + y);
+        }
         y += 1;
         if let (true, ListRow::Session(id)) = (selected, &row) {
             for line in preview_lines(app, *id, free, width) {
@@ -620,6 +719,7 @@ fn render_rows(frame: &mut Frame, list: Rect, app: &App, services: &Services, no
             }
         }
     }
+    selected_row
 }
 
 /// The preview lines under the selected session `id` (contracts/main-screen.md "Preview"): each
@@ -921,7 +1021,9 @@ mod tests {
     use crate::session_host::Handle;
     use crate::sessions::stop::{SessionTiming, StopThen, Stopping, UnassignedStop};
     use crate::sessions::{SessionId, SessionStatus};
+    use crate::settings::{SessionLimit, ThemeChoice};
     use crate::store::DamagedCopy;
+    use crate::ui::settings_screen::{SettingsItem, SettingsView, session_tool_ids};
     use crate::ui::testing::{
         NOW_SECONDS, select_index, selected_index, services, services_with_readiness, sessions,
         unassigned_rows,
@@ -945,7 +1047,9 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let mut app = app.clone();
         terminal
-            .draw(|frame| render(frame, &mut app, services))
+            .draw(|frame| {
+                let _ = render(frame, &mut app, services);
+            })
             .unwrap();
         terminal
     }
@@ -977,7 +1081,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "a Add project  q Quit",
+                "a Add project  s Settings  q Quit",
             ],
         ));
     }
@@ -988,7 +1092,9 @@ mod tests {
         let mut terminal = draw(&app, 40, 7);
         terminal.backend_mut().resize(50, 7);
         terminal
-            .draw(|frame| render(frame, &mut app, &services()))
+            .draw(|frame| {
+                let _ = render(frame, &mut app, &services());
+            })
             .unwrap();
         terminal.backend().assert_buffer_lines(screen(
             50,
@@ -999,7 +1105,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "a Add project  q Quit",
+                "a Add project  s Settings  q Quit",
             ],
         ));
     }
@@ -1020,7 +1126,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "a Add project  q Quit",
+                "a Add project  s Settings  q Q",
             ],
         ));
     }
@@ -1043,7 +1149,7 @@ mod tests {
                 "",
                 "",
                 "Something is missing",
-                "a Add project  q Quit",
+                "a Add project  s Settings  q Quit",
             ],
         ));
     }
@@ -1081,7 +1187,7 @@ mod tests {
                 "",
                 "Antigravity (agy) not found: sessions using Antigravity",
                 "cannot be created; install it and restart oxherd",
-                "a Add project  q Quit",
+                "a Add project  s Settings  q Quit",
             ],
         ));
     }
@@ -1099,7 +1205,7 @@ mod tests {
                 "",
                 "Claude Code (claude) not found: sessions using Claude Code",
                 "cannot be created; install it and restart oxherd",
-                "a Add project  q Quit",
+                "a Add project  s Settings  q Quit",
             ],
         ));
     }
@@ -1119,7 +1225,7 @@ mod tests {
                 "No supported agent tool found (Claude Code: claude,",
                 "Antigravity: agy): no sessions can be created; install",
                 "Claude Code or Antigravity and restart oxherd",
-                "a Add project  q Quit",
+                "a Add project  s Settings  q Quit",
             ],
         ));
     }
@@ -1136,7 +1242,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "a Add project  q Quit",
+                "a Add project  s Settings  q Quit",
             ],
         ));
     }
@@ -1168,7 +1274,7 @@ mod tests {
                 "expected value at line 1 column 1",
                 "Antigravity (agy) not found: sessions using Antigravity",
                 "cannot be created; install it and restart oxherd",
-                "a Add project  q Quit",
+                "a Add project  s Settings  q Quit",
             ],
         ));
     }
@@ -1195,7 +1301,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "a Add project  q Quit",
+                "a Add project  s Settings  q Quit",
             ],
         ));
     }
@@ -1260,7 +1366,7 @@ mod tests {
                     "write",
                     "project",
                     "tools",
-                    "a Add project  q Quit",
+                    "a Add project  s Settings  q Quit",
                 ],
             ));
         }
@@ -1298,10 +1404,10 @@ mod tests {
 
     // ---- group headers ----
 
-    const SUMMARY_BROWSE: &str = "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  q Quit";
-    const SUMMARY_WORKING: &str =
-        "n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  q Quit";
-    const SUMMARY_EXITED: &str = "n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  q Quit";
+    const SUMMARY_BROWSE: &str = "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit";
+    const SUMMARY_WORKING: &str = "n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit";
+    const SUMMARY_EXITED: &str =
+        "n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s Settings  q Quit";
     const SUMMARY_FORM: &str = "Enter Create  Tab Next field  Esc Cancel";
 
     #[test]
@@ -1654,7 +1760,7 @@ mod tests {
             88,
             &[
                 "> ▾ web  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session",
-                "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  q Q",
+                "a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s S",
             ],
         ));
     }
@@ -1699,7 +1805,9 @@ mod tests {
     /// names of the header rows, in order.
     fn redraw(terminal: &mut Terminal<TestBackend>, app: &mut App) -> Vec<String> {
         terminal
-            .draw(|frame| render(frame, app, &services()))
+            .draw(|frame| {
+                let _ = render(frame, app, &services());
+            })
             .unwrap();
         let buffer = terminal.backend().buffer();
         let area = buffer.area;
@@ -1806,7 +1914,9 @@ mod tests {
     /// non-empty list row.
     fn redraw_rows(terminal: &mut Terminal<TestBackend>, app: &mut App) -> Vec<String> {
         terminal
-            .draw(|frame| render(frame, app, &services()))
+            .draw(|frame| {
+                let _ = render(frame, app, &services());
+            })
             .unwrap();
         let buffer = terminal.backend().buffer();
         let area = buffer.area;
@@ -2061,9 +2171,12 @@ mod tests {
         for (name, summary) in [
             (
                 "scratch",
-                "Enter Attach  S Stop  X Delete  ↑↓ Select  q Quit",
+                "Enter Attach  S Stop  X Delete  ↑↓ Select  s Settings  q Quit",
             ),
-            ("old-run", "Enter Attach  X Delete  ↑↓ Select  q Quit"),
+            (
+                "old-run",
+                "Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit",
+            ),
         ] {
             let app = app_with_unassigned_selected(name);
             assert_eq!(top_rows(&draw(&app, 80, 8), 8)[7], summary, "{name}");
@@ -2073,7 +2186,7 @@ mod tests {
         app.sessions = sessions(&[(1, 1, "w", SessionStatus::Waiting)]);
         assert_eq!(
             top_rows(&draw(&app, 80, 8), 8)[7],
-            "w Next waiting  Enter Attach  X Delete  ↑↓ Select  q Quit"
+            "w Next waiting  Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit"
         );
     }
 
@@ -2129,7 +2242,9 @@ mod tests {
         app.selected = Some(Selected::Session(SessionId(2)));
 
         terminal
-            .draw(|frame| render(frame, &mut app, &services()))
+            .draw(|frame| {
+                let _ = render(frame, &mut app, &services());
+            })
             .unwrap();
 
         terminal.backend().assert_buffer_lines(screen(
@@ -2153,7 +2268,9 @@ mod tests {
                 .with_displayed(&[(SessionId(1), SessionStatus::Exited, NOW_SECONDS)]);
 
         terminal
-            .draw(|frame| render(frame, &mut app, &services()))
+            .draw(|frame| {
+                let _ = render(frame, &mut app, &services());
+            })
             .unwrap();
 
         terminal.backend().assert_buffer_lines(screen(
@@ -2174,7 +2291,9 @@ mod tests {
         app.projects = app.projects.with_toggled_fold(ProjectId(1));
 
         terminal
-            .draw(|frame| render(frame, &mut app, &services()))
+            .draw(|frame| {
+                let _ = render(frame, &mut app, &services());
+            })
             .unwrap();
 
         terminal.backend().assert_buffer_lines(screen(
@@ -2341,8 +2460,314 @@ mod tests {
         assert_eq!(summary(&app), format!("{SUMMARY_BROWSE:<110}"));
         assert_eq!(
             summary(&App::default()),
-            format!("{:<110}", "a Add project  q Quit")
+            format!("{:<110}", "a Add project  s Settings  q Quit")
         );
+    }
+
+    fn settings_app(selected: SettingsItem) -> App {
+        let mut view = SettingsView::new(session_tool_ids());
+        view.selected = selected;
+        App {
+            mode: Mode::Settings(view),
+            ..App::default()
+        }
+    }
+
+    const SETTINGS_SUMMARY: &str = "↑↓ Select  Enter/Space Change  Esc Back";
+
+    #[test]
+    fn settings_lists_exactly_five_items_snapshot() {
+        let terminal = draw(&settings_app(SettingsItem::Theme), 80, 24);
+
+        let mut lines = vec![
+            "Settings",
+            "",
+            "> Theme             system",
+            "  Bell              on",
+            "  Default tool      Claude Code (automatic)",
+            "  Default isolation on",
+            "  Session limit     10",
+        ];
+        lines.resize(23, "");
+        lines.push(SETTINGS_SUMMARY);
+        terminal.backend().assert_buffer_lines(screen(80, &lines));
+    }
+
+    #[test]
+    fn settings_marks_the_selected_item_and_shows_the_saved_values() {
+        let mut app = settings_app(SettingsItem::DefaultIsolation);
+        app.settings.theme = ThemeChoice::Dark;
+        app.settings.bell_enabled = false;
+        app.settings.default_isolation = false;
+        app.settings.session_limit = SessionLimit::parse("7").unwrap();
+        let terminal = draw(&app, 60, 9);
+
+        terminal.backend().assert_buffer_lines(screen(
+            60,
+            &[
+                "Settings",
+                "",
+                "  Theme             dark",
+                "  Bell              off",
+                "  Default tool      Claude Code (automatic)",
+                "> Default isolation off",
+                "  Session limit     7",
+                "",
+                SETTINGS_SUMMARY,
+            ],
+        ));
+    }
+
+    #[test]
+    fn settings_replaces_the_list_and_has_no_mouse_or_key_binding_item() {
+        let mut app = app_with_projects(&[("/a/api", true, false)], 0);
+        app.mode = Mode::Settings(SettingsView::new(session_tool_ids()));
+        let terminal = draw(&app, 80, 24);
+        let text = buffer_text(&terminal);
+        assert!(!text.contains("api"), "{text}");
+        assert!(!text.to_lowercase().contains("mouse"), "{text}");
+        assert!(!text.to_lowercase().contains("key binding"), "{text}");
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("> ") || line.starts_with("  "))
+                .filter(|line| !line.trim().is_empty())
+                .count(),
+            5
+        );
+    }
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn settings_at_80x24() {
+        let mut app = settings_app(SettingsItem::Bell);
+        app.notices.push(Notice {
+            kind: NoticeKind::Session,
+            lines: vec!["Cannot create a session: no.".to_string()],
+            dismiss: Dismiss::OnNextNonQuitKey,
+        });
+        let terminal = draw(&app, 80, 24);
+        let text = buffer_text(&terminal);
+        let rows: Vec<&str> = text.lines().collect();
+
+        assert_eq!(rows[0].trim_end(), "Settings");
+        assert_eq!(rows[2].trim_end(), "  Theme             system");
+        assert_eq!(rows[3].trim_end(), "> Bell              on");
+        assert_eq!(rows[6].trim_end(), "  Session limit     10");
+        assert_eq!(rows[22].trim_end(), "Cannot create a session: no.");
+        assert_eq!(rows[23].trim_end(), SETTINGS_SUMMARY);
+    }
+
+    #[test]
+    fn settings_clips_at_40x10_and_20x6() {
+        let terminal = draw(&settings_app(SettingsItem::Theme), 40, 10);
+        terminal.backend().assert_buffer_lines(screen(
+            40,
+            &[
+                "Settings",
+                "",
+                "> Theme             system",
+                "  Bell              on",
+                "  Default tool      Claude Code (automat",
+                "  Default isolation on",
+                "  Session limit     10",
+                "",
+                "",
+                "↑↓ Select  Enter/Space Change  Esc Back",
+            ],
+        ));
+
+        // Five rows for the list: the title, a blank line, and three items. Lines are cut at the
+        // width, never wrapped.
+        let terminal = draw(&settings_app(SettingsItem::Theme), 20, 6);
+        terminal.backend().assert_buffer_lines(screen(
+            20,
+            &[
+                "Settings",
+                "",
+                "> Theme",
+                "  Bell",
+                "  Default tool",
+                "↑↓ Select  Enter/Spa",
+            ],
+        ));
+
+        // The selected item stays visible by scrolling the items: three rows hold three items.
+        for (selected, expected) in [
+            (SettingsItem::Bell, ["  Theme", "> Bell", "  Default tool"]),
+            (
+                SettingsItem::DefaultTool,
+                ["  Theme", "  Bell", "> Default tool"],
+            ),
+            (
+                SettingsItem::DefaultIsolation,
+                ["  Bell", "  Default tool", "> Default isolation"],
+            ),
+            (
+                SettingsItem::SessionLimit,
+                ["  Default tool", "  Default isolation", "> Session limit"],
+            ),
+        ] {
+            let terminal = draw(&settings_app(selected), 20, 6);
+            let text = buffer_text(&terminal);
+            let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+            assert_eq!(rows[0], "Settings", "{selected:?}");
+            assert_eq!(rows[2..5], expected, "{selected:?}");
+        }
+    }
+
+    const SETTINGS_ENTRY_SUMMARY: &str = "Enter Confirm  Esc Cancel";
+
+    /// Settings on Session limit with the entry open on `text`, the cursor after `cursor`
+    /// characters.
+    fn entry_app(text: &str, cursor: usize, error: Option<&str>) -> App {
+        let mut app = settings_app(SettingsItem::SessionLimit);
+        if let Mode::Settings(view) = &mut app.mode {
+            let mut entry = TextInput::with_text(text.to_string());
+            entry.cursor = cursor;
+            view.entry = Some(entry);
+            view.error = error.map(str::to_string);
+        }
+        app
+    }
+
+    #[test]
+    fn settings_entry_replaces_the_limit_value_and_the_cursor_sits_in_it() {
+        let mut terminal = draw(&entry_app("42", 2, None), 80, 24);
+
+        let text = buffer_text(&terminal);
+        let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+        assert_eq!(rows[5], "  Default isolation on");
+        assert_eq!(rows[6], "> Session limit     42");
+        assert_eq!(rows[7], "");
+        assert_eq!(rows[8], "");
+        assert_eq!(rows[23], SETTINGS_ENTRY_SUMMARY);
+        // `> ` and the label take 20 columns; the cursor is after the two characters.
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(22, 6));
+
+        let mut terminal = draw(&entry_app("42", 1, None), 80, 24);
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(21, 6));
+
+        // An empty entry shows no value, the cursor at its start.
+        let mut terminal = draw(&entry_app("", 0, None), 80, 24);
+        let text = buffer_text(&terminal);
+        assert_eq!(text.lines().nth(6).unwrap().trim_end(), "> Session limit");
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(20, 6));
+    }
+
+    #[test]
+    fn settings_without_an_entry_has_no_session_limit_cursor() {
+        let mut terminal = draw(&settings_app(SettingsItem::SessionLimit), 80, 24);
+
+        let text = buffer_text(&terminal);
+        assert_eq!(
+            text.lines().nth(6).unwrap().trim_end(),
+            "> Session limit     10"
+        );
+        // With no entry the cursor stays hidden where the backend left it (the origin).
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(0, 0));
+    }
+
+    #[test]
+    fn settings_limit_message_shows_under_the_items_wrapped_to_the_width() {
+        let message = "Session limit must be a whole number from 1 to 9999. The limit stays 10. \
+                       Type a number from 1 to 9999 and press Enter, or press Esc to cancel.";
+        for width in [80_u16, 50] {
+            let app = entry_app("abc", 3, Some(message));
+            let terminal = draw(&app, width, 24);
+            let text = buffer_text(&terminal);
+            let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+
+            assert_eq!(rows[6], "> Session limit     abc");
+            assert_eq!(rows[7], "", "a blank line under the items");
+            let expected = wrap(message, usize::from(width));
+            assert!(expected.len() > 1, "the message wraps at {width}");
+            assert_eq!(rows[8..8 + expected.len()], expected[..], "width {width}");
+            assert_eq!(rows[8 + expected.len()], "");
+            assert_eq!(rows[23], SETTINGS_ENTRY_SUMMARY);
+        }
+    }
+
+    #[test]
+    fn settings_resize_keeps_entry() {
+        let mut app = entry_app(
+            "123456789012345",
+            15,
+            Some("Session limit must be a whole number."),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let draw_now = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+            terminal
+                .draw(|frame| {
+                    let _ = render(frame, app, &services());
+                })
+                .unwrap();
+        };
+
+        draw_now(&mut terminal, &mut app);
+        let text = buffer_text(&terminal);
+        assert_eq!(
+            text.lines().nth(6).unwrap().trim_end(),
+            "> Session limit     123456789012345"
+        );
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(35, 6));
+
+        // Narrower: the window follows the cursor, which stays on the entry's last character.
+        terminal.backend_mut().resize(30, 10);
+        terminal
+            .resize(ratatui::layout::Rect::new(0, 0, 30, 10))
+            .unwrap();
+        draw_now(&mut terminal, &mut app);
+        let text = buffer_text(&terminal);
+        assert_eq!(
+            text.lines().nth(6).unwrap().trim_end(),
+            "> Session limit     789012345"
+        );
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(29, 6));
+        assert_eq!(
+            text.lines().nth(9).unwrap().trim_end(),
+            SETTINGS_ENTRY_SUMMARY
+        );
+
+        // Wide again: the whole entry is back.
+        terminal.backend_mut().resize(80, 24);
+        terminal
+            .resize(ratatui::layout::Rect::new(0, 0, 80, 24))
+            .unwrap();
+        draw_now(&mut terminal, &mut app);
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(35, 6));
+
+        // The state the screen draws from never changed.
+        let Mode::Settings(view) = &app.mode else {
+            panic!("Settings must stay open");
+        };
+        assert_eq!(view.selected, SettingsItem::SessionLimit);
+        let entry = view.entry.as_ref().unwrap();
+        assert_eq!((entry.text.as_str(), entry.cursor), ("123456789012345", 15));
     }
 
     #[test]
@@ -3660,7 +4085,7 @@ mod tests {
                 "oxherd/fix-login were already gone; removed the stale",
                 "registration.",
                 // The summary is wider than 60 columns and is cut at the width.
-                "n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  q",
+                "n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s",
             ]
         );
     }
@@ -4661,7 +5086,9 @@ mod tests {
         for (width, height) in [(80, 24), (30, 6), (20, 4), (120, 40), (80, 24)] {
             terminal.backend_mut().resize(width, height);
             terminal
-                .draw(|frame| render(frame, &mut app, &services()))
+                .draw(|frame| {
+                    let _ = render(frame, &mut app, &services());
+                })
                 .unwrap();
             assert_eq!(
                 app.selected,
@@ -5232,6 +5659,224 @@ mod tests {
                 summary_state(&output_app(content)),
                 SummaryState::FinalOutput
             );
+        }
+    }
+
+    /// Drawing with a theme: `render`, then `paint` (contracts/theme.md §2).
+    mod themed {
+        use super::*;
+        use crate::ui::theme::{PaintPlan, Palette, Theme, paint};
+        use ratatui::buffer::Buffer;
+
+        const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
+
+        fn draw_themed(app: &App, theme: Theme, width: u16, height: u16) -> (Buffer, PaintPlan) {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = app.clone();
+            let mut plan = None;
+            terminal
+                .draw(|frame| {
+                    let drawn = render(frame, &mut app, &services());
+                    let area = frame.area();
+                    paint(frame.buffer_mut(), area, &drawn, theme.palette());
+                    plan = Some(drawn);
+                })
+                .unwrap();
+            (terminal.backend().buffer().clone(), plan.unwrap())
+        }
+
+        fn row_text(buffer: &Buffer, y: u16) -> String {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        }
+
+        fn row_has(buffer: &Buffer, y: u16, pair: crate::ui::theme::Pair) -> bool {
+            (0..buffer.area.width)
+                .all(|x| (buffer[(x, y)].fg, buffer[(x, y)].bg) == (pair.fg, pair.bg))
+        }
+
+        fn in_palette(buffer: &Buffer, palette: Palette) -> Option<(u16, u16)> {
+            let pairs = palette.pairs();
+            (0..buffer.area.height)
+                .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
+                .find(|&(x, y)| {
+                    let cell = &buffer[(x, y)];
+                    !pairs
+                        .iter()
+                        .any(|pair| (cell.fg, cell.bg) == (pair.fg, pair.bg))
+                })
+        }
+
+        /// One app of every screen kind of P1.
+        fn every_screen() -> Vec<(&'static str, App)> {
+            let mut list = app_with_statuses(&[
+                SessionStatus::Starting,
+                SessionStatus::Working,
+                SessionStatus::Waiting,
+                SessionStatus::Idle,
+                SessionStatus::Exited,
+            ]);
+            list.selected = Some(Selected::Session(SessionId(2)));
+            let mut unassigned = app_with_unassigned_selected("scratch");
+            unassigned.notices = vec![Notice {
+                kind: NoticeKind::MissingTools,
+                lines: vec!["Something is missing".to_string()],
+                dismiss: Dismiss::Never,
+            }];
+            let mut stop = app_with_projects(&[("/a/p1", true, false)], 0);
+            stop.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            stop.selected = Some(Selected::Session(SessionId(1)));
+            stop.mode = Mode::ConfirmStop(SessionId(1));
+            let mut remove = api_app();
+            remove.mode = Mode::ConfirmRemove(ProjectId(1));
+            let mut rename = api_app();
+            rename.mode = Mode::Input(rename_prompt("new", vec!["A message".to_string()]));
+            let mut stop_unassigned = app_with_unassigned_selected("scratch");
+            stop_unassigned.mode = Mode::ConfirmStopUnassigned(Handle::listed("scratch"));
+            let mut entry = settings_app(SettingsItem::SessionLimit);
+            if let Mode::Settings(view) = &mut entry.mode {
+                view.error = Some("A message".to_string());
+            }
+            vec![
+                ("empty hint", App::default()),
+                ("list", list),
+                ("unassigned", unassigned),
+                (
+                    "notice",
+                    App::new(vec![Notice {
+                        kind: NoticeKind::MissingTools,
+                        lines: vec!["Something is missing".to_string()],
+                        dismiss: Dismiss::Never,
+                    }]),
+                ),
+                ("form", form_app(true)),
+                ("form with switch", isolation_form(Some(true), true, true)),
+                ("rename input", rename),
+                ("confirm remove", remove),
+                ("confirm stop", stop),
+                ("confirm stop unassigned", stop_unassigned),
+                (
+                    "confirm delete",
+                    delete_app(
+                        SessionStatus::Working,
+                        DeleteDecision::Dirty {
+                            id: SessionId(1),
+                            changed: 2,
+                            unmerged: 1,
+                        },
+                    ),
+                ),
+                (
+                    "creation failed",
+                    failed_app(Some("detail"), RollbackReport::default()),
+                ),
+                (
+                    "quick prompt",
+                    quick_prompt_app(SessionStatus::Waiting, "go on"),
+                ),
+                ("final output", output_app(rows(&["one", "two"]))),
+                ("settings", settings_app(SettingsItem::Bell)),
+                ("settings with error", entry),
+            ]
+        }
+
+        #[test]
+        fn themed_cells_use_only_palette_pairs() {
+            for theme in THEMES {
+                for (name, app) in every_screen() {
+                    for (width, height) in [(80, 24), (40, 10), (20, 6)] {
+                        let (buffer, _) = draw_themed(&app, theme, width, height);
+                        assert_eq!(
+                            in_palette(&buffer, theme.palette()),
+                            None,
+                            "{name} in {theme:?} at {width}x{height}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn status_symbol_and_label_present_in_both_themes() {
+            let app = app_with_statuses(&[
+                SessionStatus::Starting,
+                SessionStatus::Working,
+                SessionStatus::Waiting,
+                SessionStatus::Idle,
+                SessionStatus::Exited,
+            ]);
+            let words = ["◌ Starting", "● Working", "◆ Waiting", "◇ Idle", "○ Exited"];
+            for theme in THEMES {
+                let (buffer, _) = draw_themed(&app, theme, 80, 24);
+                // The header row comes first, then one row per session.
+                for (word, y) in words.iter().zip(1_u16..) {
+                    let row = row_text(&buffer, y);
+                    assert!(row.contains(word), "{theme:?} row {y}: {row:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn selected_row_keeps_marker_when_themed() {
+            let app = app_with_projects(&[("/a/p1", true, false), ("/a/p2", true, false)], 1);
+            for theme in THEMES {
+                let palette = theme.palette();
+                let (buffer, plan) = draw_themed(&app, theme, 80, 24);
+                let selected: Vec<u16> = (0..buffer.area.height)
+                    .filter(|&y| row_has(&buffer, y, palette.selected))
+                    .collect();
+                assert_eq!(selected.len(), 1, "{theme:?}");
+                assert_eq!(plan.selected_row, selected.first().copied());
+                assert!(row_text(&buffer, selected[0]).starts_with("> "));
+            }
+        }
+
+        #[test]
+        fn selected_settings_item_is_painted_and_keeps_marker() {
+            for theme in THEMES {
+                let palette = theme.palette();
+                let (buffer, plan) =
+                    draw_themed(&settings_app(SettingsItem::DefaultTool), theme, 80, 24);
+                // Title, blank line, then Theme, Bell, Default tool.
+                assert_eq!(plan.selected_row, Some(4));
+                assert!(row_has(&buffer, 4, palette.selected));
+                assert!(row_text(&buffer, 4).starts_with("> Default tool"));
+                assert!(!row_has(&buffer, 3, palette.selected));
+            }
+        }
+
+        #[test]
+        fn notice_and_summary_rows_take_their_roles() {
+            let app = App::new(vec![Notice {
+                kind: NoticeKind::MissingTools,
+                lines: vec!["Something is missing".to_string()],
+                dismiss: Dismiss::Never,
+            }]);
+            for theme in THEMES {
+                let palette = theme.palette();
+                let (buffer, plan) = draw_themed(&app, theme, 40, 7);
+                assert_eq!(plan.notice_rows, 5..6);
+                assert_eq!(plan.summary_row, 6);
+                assert_eq!(plan.selected_row, None);
+                assert!(row_has(&buffer, 5, palette.notice));
+                assert!(row_has(&buffer, 6, palette.summary));
+                assert!(row_has(&buffer, 2, palette.base));
+            }
+        }
+
+        #[test]
+        fn painting_changes_no_symbol() {
+            for (name, app) in every_screen() {
+                let (plain, _) = {
+                    let terminal = draw(&app, 80, 24);
+                    (terminal.backend().buffer().clone(), ())
+                };
+                let (themed, _) = draw_themed(&app, Theme::Dark, 80, 24);
+                for y in 0..24 {
+                    assert_eq!(row_text(&plain, y), row_text(&themed, y), "{name} row {y}");
+                }
+            }
         }
     }
 }

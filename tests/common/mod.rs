@@ -581,10 +581,10 @@ pub fn state_json_v2(next_project_id: u64, projects: &[(u64, &str, &str, bool, b
     text
 }
 
-/// A version-8 `state.json` with no sessions and the bell on, as this build writes it for
-/// projects alone. Each project is `(id, name, path, repository, folded)`.
+/// A version-9 `state.json` with no sessions and the five default settings, as this build writes
+/// it for projects alone. Each project is `(id, name, path, repository, folded)`.
 pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
-    state_json_v8(next_project_id, projects, 1, &[], true)
+    state_json_v9(next_project_id, projects, 1, &[], true)
 }
 
 /// The state directory the binary resolves for `env`; the launch environment sets no `XDG_STATE_HOME`.
@@ -630,7 +630,7 @@ pub const SCREEN_40X7: [&str; 7] = [
     "",
     "",
     "",
-    "a Add project  q Quit",
+    "a Add project  s Settings  q Quit",
 ];
 
 /// The same screen at width 50: the hint starts at column `floor((50 - 22) / 2)` = 14.
@@ -641,7 +641,7 @@ pub const SCREEN_50X7: [&str; 7] = [
     "",
     "",
     "",
-    "a Add project  q Quit",
+    "a Add project  s Settings  q Quit",
 ];
 
 /// Environment with the real `tmux` plus fake `claude` and `antigravity` on `PATH`.
@@ -844,7 +844,11 @@ pub fn paste(app: &mut App, services: &mut Services, text: &str) {
 /// The screen of `app` at `width`×`height` as plain text, one string per row, padded to the width.
 pub fn render_lines(app: &mut App, services: &Services, width: u16, height: u16) -> Vec<String> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    terminal.draw(|frame| render(frame, app, services)).unwrap();
+    terminal
+        .draw(|frame| {
+            let _ = render(frame, app, services);
+        })
+        .unwrap();
     let buffer = terminal.backend().buffer();
     let mut rows = Vec::new();
     for y in 0..height {
@@ -1473,7 +1477,7 @@ pub fn seed_sessions_of(
         .iter()
         .map(|&(id, project, name, status)| (id, project, name, status, None, None))
         .collect();
-    let text = state_json_v8(next_project, projects, next_session, &rows, true).replace(
+    let text = state_json_v9(next_project, projects, next_session, &rows, true).replace(
         "\"tool\": \"claude\"",
         &format!("\"tool\": \"{}\"", tool.id),
     );
@@ -1855,8 +1859,45 @@ pub type SessionRowV7<'a> = (
     Option<&'a str>,
 );
 
-/// A version-8 `state.json` of contracts/state-store.md, which is what every write of this build
-/// holds: the fields of [`state_json_v7`], and the `tool` of every session is `claude`.
+/// A version-9 `state.json` of contracts/state-store.md, which is what every write of this build
+/// holds: the fields of [`state_json_v8`], and a `settings` record of the five fields, all default
+/// but `bell_enabled`.
+pub fn state_json_v9(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[SessionRowV5],
+    bell_enabled: bool,
+) -> String {
+    as_v9(&state_json_v8(
+        next_project_id,
+        projects,
+        next_session_id,
+        sessions,
+        bell_enabled,
+    ))
+}
+
+/// The version-9 form of a version-7 or version-8 pretty `text`: the version number, and the four
+/// settings that version 9 added at their defaults after `bell_enabled` (which is kept).
+pub fn as_v9(text: &str) -> String {
+    let text = text
+        .replacen("\"version\": 7", "\"version\": 9", 1)
+        .replacen("\"version\": 8", "\"version\": 9", 1);
+    for bell_enabled in [true, false] {
+        let old = format!("\"settings\": {{\n    \"bell_enabled\": {bell_enabled}\n  }}");
+        if text.contains(&old) {
+            let new = format!(
+                "\"settings\": {{\n    \"theme\": \"system\",\n    \"bell_enabled\": {bell_enabled},\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10\n  }}"
+            );
+            return text.replacen(&old, &new, 1);
+        }
+    }
+    panic!("no bell-only settings record in {text}");
+}
+
+/// A version-8 `state.json` of contracts/state-store.md, the previous format: the fields of
+/// [`state_json_v7`], and the `tool` of every session is `claude`.
 pub fn state_json_v8(
     next_project_id: u64,
     projects: &[(u64, &str, &str, bool, bool)],

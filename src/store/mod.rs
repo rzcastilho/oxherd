@@ -17,7 +17,7 @@ use crate::session_host::Handle;
 use crate::sessions::name::validate_session_name;
 use crate::sessions::prompt::PromptText;
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
-use crate::settings::Settings;
+use crate::settings::{SessionLimit, Settings, ThemeChoice};
 use crate::workspace::{ObjectId, Workspace, workspace_path};
 
 mod atomic;
@@ -29,7 +29,7 @@ pub use guard::InstanceGuard;
 pub use sink::{FileSink, SaveError, StateSink};
 
 /// The saved-state format this build reads and writes.
-pub const CURRENT_VERSION: u32 = 8;
+pub const CURRENT_VERSION: u32 = 9;
 
 /// The contents of `state.json`. Fields this build does not know are ignored when loading.
 ///
@@ -38,8 +38,10 @@ pub const CURRENT_VERSION: u32 = 8;
 /// `next_session_id = 1`; a version-3 file loads with every session non-isolated
 /// (contracts/state-store.md "Load classification"); a version-3 or version-4 file loads with every
 /// `status_since` null; a file of version 1 to 5 loads with the bell on; a file of version 3 to 6
-/// loads with no pending prompt (contracts/state-store.md "Load classification"). `version` holds the number of the file that was read; every write is
-/// version [`CURRENT_VERSION`].
+/// loads with no pending prompt; a file of version 1 to 8 loads with the defaults of the theme,
+/// default tool, default isolation, and session limit (contracts/state-store.md "Load
+/// classification"). `version` holds the number of the file that was read; every write is version
+/// [`CURRENT_VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedState {
     pub version: u32,
@@ -47,15 +49,23 @@ pub struct SavedState {
     pub projects: Vec<StoredProject>,
     pub next_session_id: u64,
     pub sessions: Vec<StoredSession>,
-    /// Required in version 6; a file of version 1 to 5 has none.
+    /// Required in version 6, with all five fields in version 9; a file of version 1 to 5 has none.
     pub settings: StoredSettings,
 }
 
-/// The settings as `state.json` holds them (data-model.md `Settings`). Fields this build does not
-/// know are ignored when loading and not written back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The settings as `state.json` holds them (data-model.md `Settings`). Strings and the limit stay
+/// plain values here so that one this build does not know is reported by [`SavedState::validate`]
+/// instead of failing to deserialize. Fields this build does not know are ignored when loading and
+/// not written back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredSettings {
+    pub theme: String,
     pub bell_enabled: bool,
+    /// `null` until a tool is chosen; an absent field is an error.
+    #[serde(deserialize_with = "present_or_null")]
+    pub default_tool: Option<String>,
+    pub default_isolation: bool,
+    pub session_limit: u64,
 }
 
 impl Default for StoredSettings {
@@ -67,15 +77,27 @@ impl Default for StoredSettings {
 impl From<&Settings> for StoredSettings {
     fn from(settings: &Settings) -> Self {
         Self {
+            theme: settings.theme.as_str().to_string(),
             bell_enabled: settings.bell_enabled,
+            default_tool: settings.default_tool.map(|tool| tool.as_str().to_string()),
+            default_isolation: settings.default_isolation,
+            session_limit: settings.session_limit.get() as u64,
         }
     }
 }
 
+/// The settings of a validated state. A value this build does not know falls back to its default;
+/// validation at load makes that unreachable.
 impl From<&StoredSettings> for Settings {
     fn from(stored: &StoredSettings) -> Self {
+        let defaults = Self::default();
         Self {
+            theme: ThemeChoice::parse(&stored.theme).unwrap_or(defaults.theme),
             bell_enabled: stored.bell_enabled,
+            default_tool: stored.default_tool.as_deref().and_then(ToolId::parse),
+            default_isolation: stored.default_isolation,
+            session_limit: SessionLimit::parse(&stored.session_limit.to_string())
+                .unwrap_or(defaults.session_limit),
         }
     }
 }
@@ -285,7 +307,33 @@ impl SavedState {
     /// reasons": the project rules first, then the session rules.
     fn validate(&self) -> Result<(), String> {
         self.validate_projects()?;
-        self.validate_sessions()
+        self.validate_sessions()?;
+        self.validate_settings()
+    }
+
+    /// The first broken rule of the settings (contracts/state-store.md §2).
+    fn validate_settings(&self) -> Result<(), String> {
+        let settings = &self.settings;
+        if ThemeChoice::parse(&settings.theme).is_none() {
+            return Err(format!(
+                "settings: \"theme\" \"{}\" is not light, dark, or system",
+                settings.theme
+            ));
+        }
+        if let Some(tool) = &settings.default_tool
+            && ToolId::parse(tool).is_none()
+        {
+            return Err(format!(
+                "settings: \"default_tool\" \"{tool}\" is not a supported tool"
+            ));
+        }
+        if SessionLimit::parse(&settings.session_limit.to_string()).is_err() {
+            return Err(format!(
+                "settings: \"session_limit\" {} is not between 1 and 9999",
+                settings.session_limit
+            ));
+        }
+        Ok(())
     }
 
     /// The first broken rule of the project fields (the version-2 rules).
@@ -563,12 +611,13 @@ pub fn load(state_file: &Path) -> LoadOutcome {
             }
             Err(err) => damaged(err.to_string()),
         },
-        // Version 3 predates workspaces, version 4 live status, version 5 settings, and version 6
-        // pending prompts: every session loads without the first two (`workspace` and
-        // `status_since` null) and without a pending prompt (null), a file older than 6 loads
-        // with the bell on, and the file stays as it is until the first change writes the
-        // current version.
-        3..=6 => {
+        // Version 3 predates workspaces, version 4 live status, version 5 settings, version 6
+        // pending prompts, and version 9 the theme, default tool, default isolation, and session
+        // limit: every session loads without the first two (`workspace` and `status_since` null)
+        // and without a pending prompt (null), a file older than 6 loads with the bell on, a file
+        // older than 9 loads with the defaults of the four newer settings, and the file stays as it
+        // is until the first change writes the current version.
+        3..=8 => {
             let mut value = value;
             if let Some(sessions) = value.get_mut("sessions").and_then(|v| v.as_array_mut()) {
                 for session in sessions.iter_mut().filter_map(|v| v.as_object_mut()) {
@@ -578,7 +627,9 @@ pub fn load(state_file: &Path) -> LoadOutcome {
                     if found <= 4 {
                         session.insert("status_since".to_string(), serde_json::Value::Null);
                     }
-                    session.insert("pending_prompt".to_string(), serde_json::Value::Null);
+                    if found <= 6 {
+                        session.insert("pending_prompt".to_string(), serde_json::Value::Null);
+                    }
                 }
             }
             if let Some(object) = value.as_object_mut().filter(|_| found <= 5) {
@@ -586,6 +637,9 @@ pub fn load(state_file: &Path) -> LoadOutcome {
                     "settings".to_string(),
                     serde_json::json!({ "bell_enabled": true }),
                 );
+            }
+            if let Some(settings) = value.get_mut("settings").and_then(|v| v.as_object_mut()) {
+                insert_new_setting_defaults(settings);
             }
             match serde_json::from_value::<SavedState>(value) {
                 Ok(state) => match state.validate() {
@@ -602,6 +656,19 @@ pub fn load(state_file: &Path) -> LoadOutcome {
             },
             Err(err) => damaged(err.to_string()),
         },
+    }
+}
+
+/// Puts the defaults of the four settings that version 9 added into the `settings` object of an
+/// older file, replacing any value of the same name (an older file cannot hold them).
+fn insert_new_setting_defaults(settings: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Ok(serde_json::Value::Object(defaults)) = serde_json::to_value(StoredSettings::default())
+    {
+        settings.extend(
+            defaults
+                .into_iter()
+                .filter(|(key, _)| key != "bell_enabled"),
+        );
     }
 }
 
@@ -855,6 +922,7 @@ mod tests {
     // ---- load classification ----
 
     use crate::clock::FixedClock;
+    use crate::settings::{SessionLimit, ThemeChoice};
     use std::time::{Duration, UNIX_EPOCH};
 
     fn load_bytes(bytes: &[u8]) -> LoadOutcome {
@@ -896,8 +964,8 @@ mod tests {
     #[test]
     fn a_newer_version_is_newer_whatever_else_the_file_holds() {
         assert_eq!(
-            load_bytes(b"{\"version\":9}"),
-            LoadOutcome::Newer { found: 9 }
+            load_bytes(b"{\"version\":10}"),
+            LoadOutcome::Newer { found: 10 }
         );
         assert_eq!(
             load_bytes(b"{\"version\":99,\"x\":1}"),
@@ -964,7 +1032,7 @@ mod tests {
     const FIXED_TIMESTAMP: &str = "20261214T090807Z";
 
     /// contracts/state-store.md "Default".
-    const DEFAULT_TEXT: &str = "{\n  \"version\": 8,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"bell_enabled\": true\n  }\n}\n";
+    const DEFAULT_TEXT: &str = "{\n  \"version\": 9,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10\n  }\n}\n";
 
     fn clock() -> FixedClock {
         FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_287))
@@ -1080,21 +1148,21 @@ mod tests {
     fn a_newer_file_fails_launch_and_stays_exactly_as_it_was() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
-        fs::write(&location.state_file, b"{\"version\":9,\"x\":1}").unwrap();
+        fs::write(&location.state_file, b"{\"version\":10,\"x\":1}").unwrap();
 
         let err = load_or_create(&location, &clock()).unwrap_err();
 
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found: 9, supported: 8 }
+                LaunchError::StateFromNewerVersion { path, found: 10, supported: 9 }
                     if *path == location.state_file
             ),
             "{err:?}"
         );
         assert_eq!(
             fs::read(&location.state_file).unwrap(),
-            b"{\"version\":9,\"x\":1}"
+            b"{\"version\":10,\"x\":1}"
         );
         let names: Vec<_> = fs::read_dir(&location.dir).unwrap().collect();
         assert_eq!(names.len(), 1, "{names:?}");
@@ -1397,7 +1465,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&list, &sessions, &Settings::default())),
             SavedState {
-                version: 8,
+                version: 9,
                 ..state
             }
         );
@@ -1426,7 +1494,7 @@ mod tests {
             &SessionList::from(&loaded),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 8);
+        assert_eq!(written.version, 9);
     }
 
     // ---- version 3 ----
@@ -1832,7 +1900,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&ProjectList::from(&state), &list, &Settings::default())),
             SavedState {
-                version: 8,
+                version: 9,
                 ..state
             }
         );
@@ -1897,7 +1965,7 @@ mod tests {
         assert_eq!(
             written,
             SavedState {
-                version: 8,
+                version: 9,
                 ..state_v5(3, state.sessions.clone())
             }
         );
@@ -2101,10 +2169,10 @@ mod tests {
     }
 
     #[test]
-    fn a_version_9_file_is_newer() {
+    fn a_version_10_file_is_newer() {
         assert_eq!(
-            load_bytes(b"{\"version\":9,\"x\":1}"),
-            LoadOutcome::Newer { found: 9 }
+            load_bytes(b"{\"version\":10,\"x\":1}"),
+            LoadOutcome::Newer { found: 10 }
         );
     }
 
@@ -2135,7 +2203,10 @@ mod tests {
     fn state_v6(bell_enabled: bool) -> SavedState {
         SavedState {
             version: 6,
-            settings: StoredSettings { bell_enabled },
+            settings: StoredSettings {
+                bell_enabled,
+                ..StoredSettings::default()
+            },
             ..state_v5(
                 3,
                 vec![stored_session(1, 1, "a"), stored_session(2, 1, "b")],
@@ -2166,7 +2237,9 @@ mod tests {
         let at: Vec<usize> = keys.iter().map(|key| text.find(key).unwrap()).collect();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
         assert!(
-            text.ends_with("\"settings\":{\"bell_enabled\":true}}"),
+            text.ends_with(
+                "\"settings\":{\"theme\":\"system\",\"bell_enabled\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10}}"
+            ),
             "{text}"
         );
     }
@@ -2193,7 +2266,7 @@ mod tests {
     #[test]
     fn the_default_state_carries_the_bell_on() {
         let state = SavedState::default();
-        assert_eq!(state.version, 8);
+        assert_eq!(state.version, 9);
         assert!(state.settings.bell_enabled);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
     }
@@ -2201,10 +2274,13 @@ mod tests {
     #[test]
     fn every_write_carries_the_settings_it_is_given() {
         for bell_enabled in [true, false] {
-            let settings = Settings { bell_enabled };
+            let settings = Settings {
+                bell_enabled,
+                ..Settings::default()
+            };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 8);
+            assert_eq!(state.version, 9);
             assert_eq!(state.settings.bell_enabled, bell_enabled);
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -2321,7 +2397,10 @@ mod tests {
         assert_eq!(list.sessions[1].tool, ToolId::Antigravity);
         assert_eq!(
             SavedState::from((&ProjectList::from(&loaded), &list, &Settings::default())),
-            loaded
+            SavedState {
+                version: 9,
+                ..loaded
+            }
         );
     }
 
@@ -2382,7 +2461,7 @@ mod tests {
             &SessionList::from(&loaded.state),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 8);
+        assert_eq!(written.version, 9);
     }
 
     #[test]
@@ -2418,7 +2497,7 @@ mod tests {
             &sessions,
             &Settings::default(),
         ));
-        assert_eq!(state.version, 8);
+        assert_eq!(state.version, 9);
         assert_eq!(state.sessions[0].pending_prompt.as_deref(), Some("hello"));
         let text = serde_json::to_string(&state.sessions[0]).unwrap();
         let created = text.find("\"created_at\"").unwrap();
@@ -2548,6 +2627,385 @@ mod tests {
             assert_eq!(state.version, version);
             assert!(state.sessions.iter().all(|s| s.pending_prompt.is_none()));
             assert_eq!(state.settings.bell_enabled, version <= 5);
+        }
+    }
+
+    // ---- version 9: theme, default tool, default isolation, session limit ----
+
+    fn non_default_settings() -> StoredSettings {
+        StoredSettings {
+            theme: "dark".to_string(),
+            bell_enabled: false,
+            default_tool: Some("antigravity".to_string()),
+            default_isolation: false,
+            session_limit: 7,
+        }
+    }
+
+    fn state_v9(settings: StoredSettings) -> SavedState {
+        SavedState {
+            version: 9,
+            settings,
+            ..state_v8(vec![
+                with_tool(1, "a", "claude"),
+                with_tool(2, "b", "antigravity"),
+            ])
+        }
+    }
+
+    fn v9_value_with(settings: serde_json::Value) -> serde_json::Value {
+        let mut value = serde_json::to_value(state_v9(StoredSettings::default())).unwrap();
+        value["settings"] = settings;
+        value
+    }
+
+    fn v9_settings_json() -> serde_json::Value {
+        serde_json::json!({
+            "theme": "light",
+            "bell_enabled": true,
+            "default_tool": "claude",
+            "default_isolation": true,
+            "session_limit": 25
+        })
+    }
+
+    #[test]
+    fn v9_round_trips_non_default_values_byte_stable() {
+        let state = state_v9(non_default_settings());
+        let text = serde_json::to_string_pretty(&state).unwrap();
+
+        let LoadOutcome::Valid(loaded) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+
+        assert_eq!(loaded, state);
+        assert_eq!(serde_json::to_string_pretty(&loaded).unwrap(), text);
+        assert_eq!(
+            Settings::from(&loaded.settings),
+            Settings {
+                theme: ThemeChoice::Dark,
+                bell_enabled: false,
+                default_tool: Some(ToolId::Antigravity),
+                default_isolation: false,
+                session_limit: SessionLimit::parse("7").unwrap(),
+            }
+        );
+    }
+
+    #[test]
+    fn v9_writes_the_five_settings_in_the_contract_order() {
+        let text = serde_json::to_string(&state_v9(StoredSettings::default())).unwrap();
+        assert!(
+            text.ends_with(
+                "\"settings\":{\"theme\":\"system\",\"bell_enabled\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10}}"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn every_write_carries_all_five_settings() {
+        let settings = Settings::from(&non_default_settings());
+        let state = SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
+        assert_eq!(state.version, 9);
+        assert_eq!(state.settings, non_default_settings());
+        assert_eq!(Settings::from(&state.settings), settings);
+    }
+
+    #[test]
+    fn the_default_state_carries_the_five_defaults() {
+        let state = SavedState::default();
+        assert_eq!(state.version, 9);
+        assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
+        assert_eq!(state.settings.theme, "system");
+        assert_eq!(state.settings.default_tool, None);
+        assert!(state.settings.default_isolation);
+        assert_eq!(state.settings.session_limit, 10);
+    }
+
+    #[test]
+    fn versions_1_to_5_load_all_five_defaults() {
+        for version in 1..=5u32 {
+            let text = match version {
+                1 => "{\"version\":1}".to_string(),
+                2 => "{\"version\":2,\"next_project_id\":1,\"projects\":[]}".to_string(),
+                _ => {
+                    let mut value = serde_json::to_value(SavedState {
+                        version,
+                        ..state_v5(2, vec![stored_session(1, 1, "a")])
+                    })
+                    .unwrap();
+                    value.as_object_mut().unwrap().remove("settings");
+                    for session in value["sessions"].as_array_mut().unwrap() {
+                        let session = session.as_object_mut().unwrap();
+                        session.remove("pending_prompt");
+                        if version == 3 {
+                            session.remove("workspace");
+                        }
+                        if version <= 4 {
+                            session.remove("status_since");
+                        }
+                    }
+                    serde_json::to_string(&value).unwrap()
+                }
+            };
+
+            let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+                panic!("expected Valid for version {version}");
+            };
+
+            assert_eq!(state.version, version);
+            assert_eq!(
+                Settings::from(&state.settings),
+                Settings::default(),
+                "version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn versions_6_to_8_load_their_bell_and_four_defaults() {
+        for version in 6..=8u32 {
+            for bell_enabled in [true, false] {
+                let mut value = serde_json::to_value(SavedState {
+                    version,
+                    ..state_v8(vec![stored_session(1, 1, "a")])
+                })
+                .unwrap();
+                // An old file holds the bell only; any other settings field is ignored.
+                value["settings"] =
+                    serde_json::json!({ "bell_enabled": bell_enabled, "volume": 3 });
+                let text = serde_json::to_string(&value).unwrap();
+
+                let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+                    panic!("expected Valid for version {version}");
+                };
+
+                assert_eq!(state.version, version);
+                assert_eq!(
+                    Settings::from(&state.settings),
+                    Settings {
+                        bell_enabled,
+                        ..Settings::default()
+                    },
+                    "version {version}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn versions_6_to_8_ignore_new_settings_fields_they_cannot_hold() {
+        for version in 6..=8u32 {
+            let mut value = serde_json::to_value(SavedState {
+                version,
+                ..state_v8(Vec::new())
+            })
+            .unwrap();
+            value["settings"] = serde_json::json!({
+                "bell_enabled": false,
+                "theme": "dark",
+                "default_tool": "antigravity",
+                "default_isolation": false,
+                "session_limit": 3
+            });
+            let text = serde_json::to_string(&value).unwrap();
+
+            let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+                panic!("expected Valid for version {version}");
+            };
+
+            assert_eq!(
+                Settings::from(&state.settings),
+                Settings {
+                    bell_enabled: false,
+                    ..Settings::default()
+                },
+                "version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn loading_an_older_file_does_not_rewrite_it() {
+        for version in [5u32, 6, 8] {
+            let tmp = tempfile::tempdir().unwrap();
+            let location = location(&tmp);
+            fs::create_dir_all(&location.dir).unwrap();
+            let mut value = serde_json::to_value(SavedState {
+                version,
+                ..state_v8(vec![stored_session(1, 1, "a")])
+            })
+            .unwrap();
+            if version <= 5 {
+                value.as_object_mut().unwrap().remove("settings");
+                value["sessions"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("pending_prompt");
+            } else {
+                value["settings"] = serde_json::json!({ "bell_enabled": false });
+            }
+            let text = serde_json::to_string_pretty(&value).unwrap();
+            fs::write(&location.state_file, &text).unwrap();
+
+            let loaded = load_or_create(&location, &clock()).unwrap();
+
+            assert_eq!(loaded.damaged, None);
+            assert_eq!(loaded.state.version, version);
+            assert_eq!(fs::read_to_string(&location.state_file).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn v9_with_all_five_fields_valid_loads() {
+        let text = serde_json::to_string(&v9_value_with(v9_settings_json())).unwrap();
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+        assert_eq!(
+            Settings::from(&state.settings),
+            Settings {
+                theme: ThemeChoice::Light,
+                bell_enabled: true,
+                default_tool: Some(ToolId::ClaudeCode),
+                default_isolation: true,
+                session_limit: SessionLimit::parse("25").unwrap(),
+            }
+        );
+    }
+
+    #[test]
+    fn v9_unknown_settings_fields_are_ignored_and_not_written_back() {
+        let mut settings = v9_settings_json();
+        settings["volume"] = serde_json::json!(3);
+        let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+
+        assert!(!serde_json::to_string(&state).unwrap().contains("volume"));
+    }
+
+    #[test]
+    fn v9_settings_without_a_field_is_damaged_naming_the_field() {
+        for field in [
+            "theme",
+            "bell_enabled",
+            "default_tool",
+            "default_isolation",
+            "session_limit",
+        ] {
+            let mut settings = v9_settings_json();
+            settings.as_object_mut().unwrap().remove(field);
+            let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+            assert_eq!(
+                damaged_error(text.as_bytes()),
+                format!("missing field `{field}`")
+            );
+        }
+    }
+
+    #[test]
+    fn v9_settings_without_the_record_is_damaged() {
+        let mut value = v9_value_with(v9_settings_json());
+        value.as_object_mut().unwrap().remove("settings");
+        let text = serde_json::to_string(&value).unwrap();
+        assert_eq!(damaged_error(text.as_bytes()), "missing field `settings`");
+    }
+
+    #[test]
+    fn v9_settings_field_of_the_wrong_type_is_damaged() {
+        for (field, replacement, reason) in [
+            (
+                "theme",
+                serde_json::json!(1),
+                "invalid type: integer `1`, expected a string",
+            ),
+            (
+                "bell_enabled",
+                serde_json::json!("yes"),
+                "invalid type: string \"yes\", expected a boolean",
+            ),
+            (
+                "default_tool",
+                serde_json::json!(5),
+                "invalid type: integer `5`, expected a string",
+            ),
+            (
+                "default_isolation",
+                serde_json::json!(1),
+                "invalid type: integer `1`, expected a boolean",
+            ),
+            (
+                "session_limit",
+                serde_json::json!("10"),
+                "invalid type: string \"10\", expected u64",
+            ),
+            (
+                "session_limit",
+                serde_json::json!(2.5),
+                "invalid type: floating point `2.5`, expected u64",
+            ),
+            (
+                "session_limit",
+                serde_json::json!(null),
+                "invalid type: null, expected u64",
+            ),
+        ] {
+            let mut settings = v9_settings_json();
+            settings[field] = replacement;
+            let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+            assert!(
+                damaged_error(text.as_bytes()).starts_with(reason),
+                "{field}: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn v9_unknown_theme_is_damaged() {
+        for theme in ["", "Dark", "auto", "solarized"] {
+            let mut settings = v9_settings_json();
+            settings["theme"] = serde_json::json!(theme);
+            let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+            assert_eq!(
+                damaged_error(text.as_bytes()),
+                format!("settings: \"theme\" \"{theme}\" is not light, dark, or system")
+            );
+        }
+    }
+
+    #[test]
+    fn v9_default_tool_that_is_not_a_session_tool_is_damaged() {
+        for tool in ["", "gemini", "Claude", "claude "] {
+            let mut settings = v9_settings_json();
+            settings["default_tool"] = serde_json::json!(tool);
+            let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+            assert_eq!(
+                damaged_error(text.as_bytes()),
+                format!("settings: \"default_tool\" \"{tool}\" is not a supported tool")
+            );
+        }
+    }
+
+    #[test]
+    fn v9_session_limit_outside_1_to_9999_is_damaged() {
+        for limit in [0u64, 10_000, 99_999_999_999] {
+            let mut settings = v9_settings_json();
+            settings["session_limit"] = serde_json::json!(limit);
+            let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+            assert_eq!(
+                damaged_error(text.as_bytes()),
+                format!("settings: \"session_limit\" {limit} is not between 1 and 9999")
+            );
+        }
+        for limit in [1u64, 9999] {
+            let mut settings = v9_settings_json();
+            settings["session_limit"] = serde_json::json!(limit);
+            let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+            assert!(matches!(load_bytes(text.as_bytes()), LoadOutcome::Valid(_)));
         }
     }
 }

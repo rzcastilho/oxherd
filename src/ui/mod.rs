@@ -5,9 +5,11 @@ pub mod form;
 pub mod input;
 pub mod keys;
 pub mod render;
+pub mod settings_screen;
 pub mod terminal;
 #[cfg(test)]
 pub(crate) mod testing;
+pub mod theme;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
@@ -55,7 +57,9 @@ use self::editor::{PromptEditor, TooLong};
 use self::form::{FormFocus, FormIsolation, SessionForm, ToolChoice};
 use self::input::TextInput;
 use self::keys::{Action, KeyBindings, is_detach, is_force_quit};
+use self::settings_screen::{SettingsItem, SettingsKey, SettingsView};
 use self::terminal::{BellOutput, CrosstermControl, NoScreen, Screen, TerminalSession};
+use self::theme::{Theme, ThemeSignal};
 
 /// What a notice reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +191,23 @@ impl Notice {
     /// M-SAVE as a notice (fold and remove): the change was not applied.
     pub fn save_failed(location: &StateLocation, source: &io::Error) -> Self {
         Self::state_write(save_failed_lines(location, source))
+    }
+
+    /// M-SET-SAVE: a settings change was not saved, so nothing changed. `old` is the value as
+    /// Settings shows it.
+    pub fn setting_save_failed(
+        location: &StateLocation,
+        item: SettingsItem,
+        old: &str,
+        source: &io::Error,
+    ) -> Self {
+        let item = item.saved_name();
+        let summary = format!(
+            "Could not save the {item} setting to {}. Nothing was changed: {item} stays {old}. Free disk space or fix permissions on {}, then try again.",
+            location.state_file.display(),
+            location.dir.display(),
+        );
+        Self::state_write(with_os_lines(summary, source))
     }
 
     /// M-SAVE-UNCONFIRMED: the file was replaced but the directory flush failed.
@@ -482,7 +503,7 @@ fn with_detail_lines(summary: String, detail: &str) -> Vec<String> {
 /// M-S-LIMIT.
 fn limit_line(count: usize, limit: usize) -> String {
     format!(
-        "Cannot create a session: {count} of {limit} sessions are not Exited (limit {limit}). Nothing was created. Stop or delete a session first; the limit will be adjustable in Settings in a later release."
+        "Cannot create a session: {count} of {limit} sessions are not Exited (limit {limit}). Nothing was created. Stop or delete a session, or raise the limit in Settings (press s)."
     )
 }
 
@@ -927,6 +948,8 @@ pub enum Mode {
     /// The last output of an ended session, or the message that stands in for it, drawn by the
     /// manager itself. Read-only: the detach key leaves it.
     FinalOutput(OutputView),
+    /// The Settings screen is open in place of the list.
+    Settings(SettingsView),
 }
 
 /// The row a final output view belongs to.
@@ -1194,6 +1217,8 @@ pub struct App {
     pub last_tick_wall: Option<u64>,
     /// The saved settings, carried unchanged by every write of saved state.
     pub settings: Settings,
+    /// The theme the manager draws with, resolved from `settings.theme`; never saved (W3).
+    pub theme: Theme,
     /// What the attention bell remembers between ticks; never saved.
     pub bell: BellState,
     /// The sessions whose held prompt already got its one failure notice (FR-013). A session
@@ -1244,8 +1269,6 @@ pub struct Services {
     /// The time `created_at` is taken from.
     pub clock: Box<dyn Clock>,
     pub timing: SessionTiming,
-    /// The most sessions that may be non-Exited at once.
-    pub limit: usize,
     /// The names of the environment variables an agent receives (`LaunchEnv.agent_env`, names only).
     pub agent_env_names: Vec<OsString>,
     /// Columns and rows of the terminal, for the size an agent starts with.
@@ -1254,6 +1277,8 @@ pub struct Services {
     pub adapter: fn(ToolId) -> &'static dyn AgentTool,
     /// The attention bell: the only way a bell reaches the terminal.
     pub bell: Box<dyn BellOutput>,
+    /// What the terminal reports about its background: the only way "system" is resolved.
+    pub theme_signal: Box<dyn ThemeSignal>,
 }
 
 /// What [`App::commit`] did with a change.
@@ -1359,6 +1384,37 @@ impl App {
             }
             Err(error) => CommitOutcome::NotApplied(error),
         }
+    }
+
+    /// [`App::commit`] for the settings: writes `next` and uses it only if the write committed
+    /// (FR-004, ST-06). A failure before the rename leaves the settings as they were.
+    fn commit_settings(&mut self, services: &mut Services, next: Settings) -> CommitOutcome {
+        match services
+            .sink
+            .save(&SavedState::from((&self.projects, &self.sessions, &next)))
+        {
+            Ok(()) => {
+                self.apply_settings(services, next);
+                CommitOutcome::Applied
+            }
+            Err(error) if error.committed => {
+                self.apply_settings(services, next);
+                CommitOutcome::AppliedUnconfirmed(Notice::save_unconfirmed(
+                    &services.location,
+                    &error.source,
+                ))
+            }
+            Err(error) => CommitOutcome::NotApplied(error),
+        }
+    }
+
+    /// Puts `next` in force. The theme is resolved again only when the chosen theme changed, and
+    /// the terminal signal is read only when that choice is `System` (contracts/theme.md R1).
+    fn apply_settings(&mut self, services: &Services, next: Settings) {
+        if next.theme != self.settings.theme {
+            self.theme = theme::resolve(next.theme, services.theme_signal.as_ref());
+        }
+        self.settings = next;
     }
 
     /// Whether anything can change by itself: a session or an Unassigned session that is not
@@ -1991,7 +2047,10 @@ impl App {
     /// that go on the next key, then acts.
     fn handle_key(&mut self, key: &KeyEvent, services: &mut Services) {
         if is_force_quit(key) {
-            self.quit();
+            // No key of Settings quits the manager (A-ST3): Esc, then `q`.
+            if !matches!(self.mode, Mode::Settings(_)) {
+                self.quit();
+            }
             return;
         }
         match &self.mode {
@@ -2014,8 +2073,13 @@ impl App {
                     Some(Action::SelectDown) => self.select_next(),
                     Some(Action::Fold) => self.toggle_fold(services),
                     Some(Action::NextWaiting) => self.select_next_waiting(services),
+                    Some(Action::Settings) => self.open_settings(services),
                     _ => {}
                 }
+            }
+            Mode::Settings(_) => {
+                self.dismiss_notices();
+                self.handle_settings_key(key, services);
             }
             Mode::Input(_) => {
                 self.dismiss_notices();
@@ -2099,6 +2163,51 @@ impl App {
                         self.run_in_project_dir(failure.form, services);
                     }
                     _ => self.mode = Mode::Browse,
+                }
+            }
+        }
+    }
+
+    /// `s`: opens Settings with the first item selected. The installed tools are looked up now,
+    /// once (ST-14).
+    fn open_settings(&mut self, services: &Services) {
+        self.mode = Mode::Settings(SettingsView::new(installed_tool_ids(services)));
+    }
+
+    /// One key in Settings: the view says what it asks for. A change is saved first and shown
+    /// only if the save committed; a failed save leaves the old value on screen and in force.
+    fn handle_settings_key(&mut self, key: &KeyEvent, services: &mut Services) {
+        let Mode::Settings(view) = &mut self.mode else {
+            return;
+        };
+        match view.key(key, &self.settings) {
+            SettingsKey::Nothing => {}
+            SettingsKey::Close => self.mode = Mode::Browse,
+            SettingsKey::Change(next) => {
+                let item = view.selected;
+                let old = view.value_text(item, &self.settings);
+                let committed = match self.commit_settings(services, next) {
+                    CommitOutcome::Applied => true,
+                    CommitOutcome::AppliedUnconfirmed(notice) => {
+                        self.notices.push(notice);
+                        true
+                    }
+                    CommitOutcome::NotApplied(error) => {
+                        self.notices.push(Notice::setting_save_failed(
+                            &services.location,
+                            item,
+                            &old,
+                            &error.source,
+                        ));
+                        false
+                    }
+                };
+                // A committed tool change looks the installed tools up once more (ST-14).
+                if committed && item == SettingsItem::DefaultTool {
+                    let installed = installed_tool_ids(services);
+                    if let Mode::Settings(view) = &mut self.mode {
+                        view.set_installed(installed);
+                    }
                 }
             }
         }
@@ -2526,9 +2635,11 @@ impl App {
             return;
         }
         let live = self.sessions.live_count();
-        if live >= services.limit {
-            self.notices
-                .push(Notice::session_limit(live, services.limit));
+        if live >= self.settings.session_limit.get() {
+            self.notices.push(Notice::session_limit(
+                live,
+                self.settings.session_limit.get(),
+            ));
             return;
         }
         if check_dir {
@@ -2557,7 +2668,9 @@ impl App {
         let isolation = form_isolation(services, &path);
         self.mode = Mode::NewSession(
             SessionForm::new(project, tools, proposal, shared)
+                .with_tool(self.settings.default_tool)
                 .with_isolation(isolation)
+                .with_isolated_default(self.settings.default_isolation)
                 .with_focus(focus),
         );
     }
@@ -2761,10 +2874,12 @@ impl App {
             }
         };
         let live = self.sessions.live_count();
-        if live >= services.limit {
+        if live >= self.settings.session_limit.get() {
             self.mode = Mode::Browse;
-            self.notices
-                .push(Notice::session_limit(live, services.limit));
+            self.notices.push(Notice::session_limit(
+                live,
+                self.settings.session_limit.get(),
+            ));
             return;
         }
         match self.start_session(&form, &project, &name, services) {
@@ -3790,6 +3905,16 @@ fn form_isolation(services: &Services, path: &Path) -> FormIsolation {
     FormIsolation::from_checks(availability, uncommitted)
 }
 
+/// The session tools that are installed now, in `SESSION_TOOLS` order, as Settings shows them.
+fn installed_tool_ids(services: &Services) -> Vec<ToolId> {
+    services
+        .tools
+        .installed()
+        .into_iter()
+        .filter_map(|presence| ToolId::parse(presence.id))
+        .collect()
+}
+
 /// The session tools that are installed now, as the form offers them.
 fn tool_choices(services: &Services) -> Vec<ToolChoice> {
     services
@@ -3875,7 +4000,11 @@ where
 {
     loop {
         terminal
-            .draw(|frame| render::render(frame, app, services))
+            .draw(|frame| {
+                let plan = render::render(frame, app, services);
+                let area = frame.area();
+                theme::paint(frame.buffer_mut(), area, &plan, app.theme.palette());
+            })
             .map_err(io::Error::other)?;
         let timeout = app.next_wake(services.timer.now());
         if let Some(event) = events.next(timeout)? {
@@ -4482,15 +4611,29 @@ mod tests {
             &mut terminal,
         )
         .unwrap();
-        terminal.backend().assert_buffer_lines([
-            " ".repeat(40),
-            " ".repeat(40),
-            format!("{:<40}", "         Add a project to begin"),
-            " ".repeat(40),
-            " ".repeat(40),
-            " ".repeat(40),
-            format!("{:<40}", "a Add project  q Quit"),
-        ]);
+        let buffer = terminal.backend().buffer();
+        let symbols: Vec<String> = (0..7)
+            .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        assert_eq!(
+            symbols,
+            [
+                " ".repeat(40),
+                " ".repeat(40),
+                format!("{:<40}", "         Add a project to begin"),
+                " ".repeat(40),
+                " ".repeat(40),
+                " ".repeat(40),
+                format!("{:<40}", "a Add project  s Settings  q Quit"),
+            ]
+        );
+        // Every style is a pair of the palette the screen is drawn with (P1).
+        let pairs = Theme::Dark.palette().pairs();
+        assert!(buffer.content().iter().all(|cell| {
+            pairs
+                .iter()
+                .any(|pair| (cell.fg, cell.bg) == (pair.fg, pair.bg))
+        }));
     }
 
     #[test]
@@ -6435,7 +6578,7 @@ mod tests {
                 Self::over(MemorySink::default(), ScriptedProbe::ok("/work/api"))
             }
 
-            fn over(sink: MemorySink, probe: ScriptedProbe) -> Self {
+            pub(super) fn over(sink: MemorySink, probe: ScriptedProbe) -> Self {
                 let bin = tempfile::tempdir().unwrap();
                 let claude = bin.path().join("claude");
                 fs::write(&claude, "#!/bin/sh\n").unwrap();
@@ -6522,12 +6665,16 @@ mod tests {
             (id, name, SessionStatus::Working)
         }
 
-        const NO_TOOL_TEXT: &str = "Cannot create a session: no supported agent tool is installed (looked for: claude, agy). Nothing was created. Install Claude Code or Antigravity, then press n again.";
+        pub(super) const NO_TOOL_TEXT: &str = "Cannot create a session: no supported agent tool is installed (looked for: claude, agy). Nothing was created. Install Claude Code or Antigravity, then press n again.";
+
+        pub(super) fn limit_text_for(count: usize, limit: usize) -> String {
+            format!(
+                "Cannot create a session: {count} of {limit} sessions are not Exited (limit {limit}). Nothing was created. Stop or delete a session, or raise the limit in Settings (press s)."
+            )
+        }
 
         pub(super) fn limit_text(count: usize) -> String {
-            format!(
-                "Cannot create a session: {count} of 10 sessions are not Exited (limit 10). Nothing was created. Stop or delete a session first; the limit will be adjustable in Settings in a later release."
-            )
+            limit_text_for(count, 10)
         }
 
         #[test]
@@ -7024,7 +7171,7 @@ mod tests {
         #[test]
         fn limit_counts_records_only() {
             let mut rig = Rig::new();
-            rig.services.limit = 1;
+            rig.app.settings.session_limit = crate::settings::SessionLimit::parse("1").unwrap();
             rig.app.unassigned = unassigned_rows(&[
                 ("scratch", 3, false),
                 ("other", 4, false),
@@ -7383,7 +7530,9 @@ mod tests {
                     .handle_event(&Event::Paste(big.clone()), &mut rig.services);
                 let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
                 terminal
-                    .draw(|frame| render::render(frame, &mut rig.app, &rig.services))
+                    .draw(|frame| {
+                        let _ = render::render(frame, &mut rig.app, &rig.services);
+                    })
                     .unwrap();
             }
         }
@@ -8162,6 +8311,25 @@ mod tests {
                     "error: cannot delete branch",
                 ]
             );
+        }
+
+        #[test]
+        fn reopening_after_a_failure_keeps_the_switch_the_user_set_not_the_default() {
+            let mut rig = Rig::new();
+            failing_create(&mut rig, disk_full());
+            rig.app.settings.default_isolation = false;
+            rig.open_form();
+            assert!(!rig.form().isolated);
+            rig.press(KeyCode::Tab);
+            rig.press(KeyCode::Char(' '));
+            assert!(rig.form().isolated);
+            rig.press(KeyCode::Enter);
+            assert!(matches!(rig.app.mode, Mode::CreateFailed(_)));
+
+            rig.press(KeyCode::Char('n'));
+
+            assert!(rig.form().isolated);
+            assert!(!rig.app.settings.default_isolation);
         }
 
         #[test]
@@ -11149,7 +11317,9 @@ mod tests {
             fn rows(&mut self, width: u16, height: u16) -> Vec<String> {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal
-                    .draw(|frame| crate::ui::render::render(frame, &mut self.app, &self.services))
+                    .draw(|frame| {
+                        let _ = crate::ui::render::render(frame, &mut self.app, &self.services);
+                    })
                     .unwrap();
                 let buffer = terminal.backend().buffer();
                 (0..height)
@@ -11864,17 +12034,17 @@ mod tests {
         use crate::ui::terminal::{BellOutput, RecordingBell};
         use crate::ui::testing::{FakeTimer, put_screen, services_full, session_of, sessions};
 
-        struct Rig {
-            app: App,
-            services: Services,
-            host: ScriptedHost,
-            bell: RecordingBell,
+        pub(super) struct Rig {
+            pub(super) app: App,
+            pub(super) services: Services,
+            pub(super) host: ScriptedHost,
+            pub(super) bell: RecordingBell,
         }
 
         impl Rig {
             /// One project `/work/api` with `one` Working and `old` Exited; the first poll is
             /// due at 500 ms.
-            fn new() -> Self {
+            pub(super) fn new() -> Self {
                 Self::starting_as(SessionStatus::Working)
             }
 
@@ -11904,7 +12074,7 @@ mod tests {
             }
 
             /// The screen of `one` starts with `first_row` from now on.
-            fn show(&self, first_row: &str) {
+            pub(super) fn show(&self, first_row: &str) {
                 put_screen(&self.host, 1, first_row);
             }
 
@@ -11916,19 +12086,19 @@ mod tests {
             }
 
             /// One observation tick at `at`; returns the rings it made.
-            fn tick(&mut self, at: u64) -> usize {
+            pub(super) fn tick(&mut self, at: u64) -> usize {
                 let before = self.bell.rings();
                 self.app.tick(ms(at), &mut self.services);
                 self.bell.rings() - before
             }
 
-            fn status(&self) -> SessionStatus {
+            pub(super) fn status(&self) -> SessionStatus {
                 self.app.sessions.get(SessionId(1)).unwrap().status
             }
 
             /// Two ticks (500 ms and 1.0 s) that agree with what `one` shows, so its baseline is
             /// decided and a later change is a real one.
-            fn settle(&mut self, screen: &str) {
+            pub(super) fn settle(&mut self, screen: &str) {
                 self.show(screen);
                 assert_eq!(self.tick(500), 0);
                 assert_eq!(self.tick(1000), 0);
@@ -12643,7 +12813,9 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(110, 12)).unwrap();
             let mut app = rig.app.clone();
             terminal
-                .draw(|frame| crate::ui::render::render(frame, &mut app, &rig.services))
+                .draw(|frame| {
+                    let _ = crate::ui::render::render(frame, &mut app, &rig.services);
+                })
                 .unwrap();
             let buffer = terminal.backend().buffer();
             (0..buffer.area.height)
@@ -13391,7 +13563,9 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
             let mut app = fleet.app.clone();
             terminal
-                .draw(|frame| crate::ui::render::render(frame, &mut app, &fleet.services))
+                .draw(|frame| {
+                    let _ = crate::ui::render::render(frame, &mut app, &fleet.services);
+                })
                 .unwrap();
             terminal.backend().buffer().clone()
         }
@@ -13918,7 +14092,9 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
             let mut app = rig.app.clone();
             terminal
-                .draw(|frame| crate::ui::render::render(frame, &mut app, &rig.services))
+                .draw(|frame| {
+                    let _ = crate::ui::render::render(frame, &mut app, &rig.services);
+                })
                 .unwrap();
             let buffer = terminal.backend().buffer().clone();
             (0..12)
@@ -14631,6 +14807,889 @@ mod tests {
         }
     }
 
+    mod settings {
+        use super::bell::Rig as BellRig;
+        use super::*;
+
+        use super::new_session::{Rig as FormRig, limit_text_for, working};
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::{HostCall, ScriptedHost};
+        use crate::settings::{SessionLimit, ThemeChoice};
+        use crate::ui::settings_screen::SettingsItem;
+        use crate::ui::testing::{FakeTimer, services_full, services_with_signal};
+        use crate::ui::theme::Brightness;
+        use crate::workspace::fake::ScriptedWorkspaces;
+
+        const ENTER: KeyCode = KeyCode::Enter;
+        const DOWN: KeyCode = KeyCode::Down;
+
+        fn press(app: &mut App, services: &mut Services, codes: &[KeyCode]) {
+            for code in codes {
+                app.handle_event(&key(*code, KeyModifiers::NONE), services);
+            }
+        }
+
+        fn selected_item(app: &App) -> SettingsItem {
+            let Mode::Settings(view) = &app.mode else {
+                panic!("Settings is not open: {:?}", app.mode);
+            };
+            view.selected
+        }
+
+        /// Two projects, the second one folded, the second one selected.
+        fn browsing_app() -> App {
+            let mut app = app_over(&["/work/api", "/work/web"]);
+            let web = app.projects.projects[1].id;
+            app.projects = app.projects.with_toggled_fold(web);
+            app.selected = Some(Selected::Project(web));
+            app
+        }
+
+        fn drawn(app: &App, services: &Services, width: u16, height: u16) -> Vec<String> {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = app.clone();
+            terminal
+                .draw(|frame| {
+                    let _ = render::render(frame, &mut app, services);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..height)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        }
+
+        #[test]
+        fn s_opens_settings_with_theme_selected() {
+            let mut app = browsing_app();
+            let mut services = services();
+            press(&mut app, &mut services, &[KeyCode::Char('s')]);
+            assert!(matches!(app.mode, Mode::Settings(_)));
+            assert_eq!(selected_item(&app), SettingsItem::Theme);
+        }
+
+        #[test]
+        fn s_in_another_mode_keeps_its_meaning() {
+            let mut app = browsing_app();
+            let mut services = services();
+            press(
+                &mut app,
+                &mut services,
+                &[KeyCode::Char('a'), KeyCode::Char('s')],
+            );
+            let Mode::Input(prompt) = &app.mode else {
+                panic!("the add input is not open");
+            };
+            assert_eq!(prompt.input.text, "s");
+        }
+
+        #[test]
+        fn esc_closes_settings_keeping_selection_and_folds() {
+            let mut app = browsing_app();
+            let mut services = services();
+            let (projects, selected, offset) =
+                (app.projects.clone(), app.selected.clone(), app.offset);
+            press(
+                &mut app,
+                &mut services,
+                &[KeyCode::Char('s'), DOWN, DOWN, KeyCode::Esc],
+            );
+            assert_eq!(app.mode, Mode::Browse);
+            assert_eq!(app.projects, projects);
+            assert_eq!(app.selected, selected);
+            assert_eq!(app.offset, offset);
+        }
+
+        #[test]
+        fn opening_closing_and_moving_write_nothing() {
+            let sink = MemorySink::default();
+            let mut app = browsing_app();
+            let mut services = services_with(sink.clone());
+            press(
+                &mut app,
+                &mut services,
+                &[
+                    KeyCode::Char('s'),
+                    DOWN,
+                    DOWN,
+                    KeyCode::Up,
+                    KeyCode::Char('j'),
+                    KeyCode::Char('x'),
+                    KeyCode::Esc,
+                ],
+            );
+            assert!(sink.saved().is_empty());
+            assert_eq!(app.settings, Settings::default());
+        }
+
+        #[test]
+        fn settings_change_is_saved_and_in_force() {
+            let sink = MemorySink::default();
+            let mut app = browsing_app();
+            let mut services = services_with(sink.clone());
+            press(&mut app, &mut services, &[KeyCode::Char('s'), DOWN, ENTER]);
+
+            assert!(!app.settings.bell_enabled);
+            let saved = sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert!(!saved[0].settings.bell_enabled);
+            assert_eq!(saved[0].settings.theme, "system");
+            assert_eq!(saved[0].projects.len(), 2);
+            assert!(app.notices.is_empty());
+            // The screen shows the new value.
+            let rows = drawn(&app, &services, 80, 24);
+            assert_eq!(rows[3], "> Bell              off");
+        }
+
+        #[test]
+        fn each_change_saves_its_own_item() {
+            let sink = MemorySink::default();
+            let mut app = App::default();
+            let mut services = services_with(sink.clone());
+            // Theme, then isolation (Down x3, Space).
+            press(&mut app, &mut services, &[KeyCode::Char('s'), ENTER]);
+            assert_eq!(app.settings.theme, ThemeChoice::Light);
+            press(
+                &mut app,
+                &mut services,
+                &[DOWN, DOWN, DOWN, KeyCode::Char(' ')],
+            );
+            assert!(!app.settings.default_isolation);
+            assert_eq!(app.settings.session_limit, SessionLimit::default());
+            let saved = sink.saved();
+            assert_eq!(saved.len(), 2);
+            assert_eq!(saved[1].settings.theme, "light");
+            assert!(!saved[1].settings.default_isolation);
+        }
+
+        #[test]
+        fn settings_save_failure_keeps_old_value_and_says_so() {
+            let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+            let mut app = browsing_app();
+            let mut services = services_with(sink.clone());
+            press(&mut app, &mut services, &[KeyCode::Char('s'), DOWN, ENTER]);
+
+            assert!(app.settings.bell_enabled);
+            assert!(sink.saved().is_empty());
+            assert!(matches!(app.mode, Mode::Settings(_)));
+            assert_eq!(app.notices.len(), 1);
+            assert_eq!(app.notices[0].kind, NoticeKind::StateWrite);
+            assert_eq!(
+                app.notices[0].lines,
+                [
+                    "Could not save the bell setting to /s/oxherd/state.json. Nothing was changed: bell stays on. Free disk space or fix permissions on /s/oxherd, then try again.",
+                    "No space left on device (os error 28)",
+                ]
+            );
+            // The old value is on screen, and the notice and the Settings summary with it.
+            let rows = drawn(&app, &services, 100, 12);
+            assert_eq!(rows[3], "> Bell              on");
+            assert!(
+                rows.iter()
+                    .any(|row| row.starts_with("Could not save the bell"))
+            );
+            assert_eq!(rows[11], "↑↓ Select  Enter/Space Change  Esc Back");
+        }
+
+        #[test]
+        fn settings_save_failure_names_each_item_and_its_old_value() {
+            let cases = [
+                (vec![ENTER], "theme", "system"),
+                (vec![DOWN, ENTER], "bell", "on"),
+                (vec![DOWN, DOWN, DOWN, ENTER], "default isolation", "on"),
+            ];
+            for (keys, item, old) in cases {
+                let mut app = App::default();
+                let mut services = services_with(MemorySink::failing(false, "disk full"));
+                press(&mut app, &mut services, &[KeyCode::Char('s')]);
+                press(&mut app, &mut services, &keys);
+                let line = &app.notices[0].lines[0];
+                assert!(
+                    line.contains(&format!(
+                        "Could not save the {item} setting to /s/oxherd/state.json. Nothing was changed: {item} stays {old}. "
+                    )),
+                    "{line}"
+                );
+                assert_eq!(app.settings, Settings::default(), "{item}");
+            }
+        }
+
+        #[test]
+        fn settings_unconfirmed_save_applies_with_notice() {
+            let sink = MemorySink::failing(true, "sync failed");
+            let mut app = App::default();
+            let mut services = services_with(sink.clone());
+            press(&mut app, &mut services, &[KeyCode::Char('s'), DOWN, ENTER]);
+
+            assert!(!app.settings.bell_enabled);
+            assert_eq!(sink.saved().len(), 1);
+            assert_eq!(app.notices.len(), 1);
+            assert_eq!(app.notices[0].kind, NoticeKind::StateWrite);
+            assert!(
+                app.notices[0].lines[0].contains("the save could not be confirmed on disk"),
+                "{:?}",
+                app.notices[0].lines
+            );
+            assert!(matches!(app.mode, Mode::Settings(_)));
+        }
+
+        #[test]
+        fn a_notice_does_not_hide_settings_or_its_summary() {
+            let mut app = App::default();
+            let mut services = services_with(MemorySink::failing(false, "disk full"));
+            press(&mut app, &mut services, &[KeyCode::Char('s'), ENTER]);
+            assert_eq!(app.notices.len(), 1);
+            let rows = drawn(&app, &services, 80, 24);
+            assert_eq!(rows[0], "Settings");
+            assert_eq!(rows[2], "> Theme             system");
+            assert_eq!(rows[23], "↑↓ Select  Enter/Space Change  Esc Back");
+            assert!(
+                rows[19..23]
+                    .iter()
+                    .any(|row| row.starts_with("Could not save the theme"))
+            );
+            // The next key dismisses the notice like every other mode's keys do.
+            press(&mut app, &mut services, &[DOWN]);
+            assert!(app.notices.is_empty());
+        }
+
+        #[test]
+        fn two_quick_edits_apply_in_order() {
+            let sink = MemorySink::default();
+            let mut app = App::default();
+            let mut services = services_with(sink.clone());
+            press(
+                &mut app,
+                &mut services,
+                &[KeyCode::Char('s'), ENTER, ENTER, DOWN, ENTER, ENTER],
+            );
+            // Theme system → light → dark; bell off → on.
+            assert_eq!(app.settings.theme, ThemeChoice::Dark);
+            assert!(app.settings.bell_enabled);
+            let saved = sink.saved();
+            let themes: Vec<_> = saved.iter().map(|s| s.settings.theme.as_str()).collect();
+            let bells: Vec<_> = saved.iter().map(|s| s.settings.bell_enabled).collect();
+            assert_eq!(themes, ["light", "dark", "dark", "dark"]);
+            assert_eq!(bells, [true, true, false, true]);
+            assert_eq!(
+                saved
+                    .last()
+                    .map(|s| (s.settings.theme.as_str(), s.settings.bell_enabled)),
+                Some(("dark", true))
+            );
+        }
+
+        #[test]
+        fn ctrl_c_is_inert_in_settings() {
+            let mut app = App::default();
+            let mut services = services();
+            press(&mut app, &mut services, &[KeyCode::Char('s')]);
+            app.handle_event(
+                &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut services,
+            );
+            assert!(!app.should_quit);
+            assert!(matches!(app.mode, Mode::Settings(_)));
+            // Esc, then q quits.
+            press(&mut app, &mut services, &[KeyCode::Esc, KeyCode::Char('q')]);
+            assert!(app.should_quit);
+        }
+
+        #[test]
+        fn main_screen_letters_do_nothing_in_settings() {
+            let sink = MemorySink::default();
+            let mut app = browsing_app();
+            let mut services = services_with(sink.clone());
+            press(&mut app, &mut services, &[KeyCode::Char('s')]);
+            for c in ['n', 'q', 'a', 'w', 'f', 'r', 'p', 'S', 'X'] {
+                app.handle_event(&char_key(c), &mut services);
+            }
+            assert!(matches!(app.mode, Mode::Settings(_)));
+            assert!(!app.should_quit);
+            assert!(sink.saved().is_empty());
+        }
+
+        /// Opens Settings, types `digits` into the Session limit entry, confirms, and closes
+        /// Settings.
+        fn set_limit(rig: &mut FormRig, digits: &str) {
+            for code in [KeyCode::Char('s'), DOWN, DOWN, DOWN, DOWN, ENTER] {
+                rig.press(code);
+            }
+            // More than any limit has digits: the entry is empty afterwards.
+            for _ in 0..5 {
+                rig.press(KeyCode::Backspace);
+            }
+            rig.type_text(digits);
+            rig.press(ENTER);
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            rig.app.notices.clear();
+        }
+
+        fn seeded_rig(live: u64) -> FormRig {
+            let mut rig = FormRig::new();
+            let names: Vec<String> = (1..=live).map(|id| format!("s{id}")).collect();
+            let rows: Vec<_> = (1..=live)
+                .zip(&names)
+                .map(|(id, name)| working(id, name))
+                .collect();
+            rig.seed(&rows);
+            rig
+        }
+
+        #[test]
+        fn limit_from_settings_blocks_and_unblocks() {
+            // Five live sessions, limit 3: refused with `5 of 3`.
+            let mut rig = seeded_rig(5);
+            set_limit(&mut rig, "3");
+            assert_eq!(rig.app.settings.session_limit.get(), 3);
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), limit_text_for(5, 3));
+            assert!(rig.notice_text().contains("5 of 3"));
+            assert!(rig.host.calls().is_empty());
+
+            // Two left (the others deleted): accepted.
+            rig.app.notices.clear();
+            rig.seed(&[working(1, "s1"), working(2, "s2")]);
+            rig.press(KeyCode::Char('n'));
+            assert!(
+                matches!(rig.app.mode, Mode::NewSession(_)),
+                "{:?}",
+                rig.app.mode
+            );
+            rig.press(KeyCode::Esc);
+
+            // At the limit, then raised from 3 to 4: accepted.
+            rig.seed(&[working(1, "s1"), working(2, "s2"), working(3, "s3")]);
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), limit_text_for(3, 3));
+            rig.app.notices.clear();
+            set_limit(&mut rig, "4");
+            rig.press(KeyCode::Char('n'));
+            assert!(
+                matches!(rig.app.mode, Mode::NewSession(_)),
+                "{:?}",
+                rig.app.mode
+            );
+        }
+
+        #[test]
+        fn a_limit_lowered_before_confirm_refuses_the_creation() {
+            let mut rig = seeded_rig(2);
+            rig.open_form();
+            rig.app.settings.session_limit = SessionLimit::parse("2").unwrap();
+
+            rig.press(ENTER);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), limit_text_for(2, 2));
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn lowering_limit_stops_nothing() {
+            let mut rig = seeded_rig(5);
+            let before = rig.app.sessions.clone();
+
+            set_limit(&mut rig, "3");
+
+            assert_eq!(rig.app.settings.session_limit.get(), 3);
+            assert_eq!(rig.app.sessions, before);
+            assert_eq!(rig.app.sessions.live_count(), 5);
+            assert!(rig.app.stopping.is_empty());
+            assert!(rig.host.calls().is_empty(), "{:?}", rig.host.calls());
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].sessions.len(), 5);
+            assert_eq!(saved[0].settings.session_limit, 3);
+        }
+
+        #[test]
+        fn limit_message_points_to_settings() {
+            for (count, limit) in [(5, 3), (10, 10), (1, 1)] {
+                assert_eq!(
+                    Notice::session_limit(count, limit).lines,
+                    [format!(
+                        "Cannot create a session: {count} of {limit} sessions are not Exited (limit {limit}). Nothing was created. Stop or delete a session, or raise the limit in Settings (press s)."
+                    )]
+                );
+            }
+            let notice = Notice::session_limit(5, 3);
+            assert_eq!(notice.kind, NoticeKind::Session);
+        }
+
+        #[test]
+        fn a_failed_save_of_a_limit_entry_keeps_the_old_limit_and_says_so() {
+            let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+            let mut app = App::default();
+            let mut services = services_with(sink.clone());
+            press(
+                &mut app,
+                &mut services,
+                &[KeyCode::Char('s'), DOWN, DOWN, DOWN, DOWN, ENTER],
+            );
+            press(&mut app, &mut services, &[KeyCode::Backspace; 2]);
+            press(&mut app, &mut services, &[KeyCode::Char('3'), ENTER]);
+
+            assert_eq!(app.settings.session_limit, SessionLimit::default());
+            assert!(sink.saved().is_empty());
+            assert!(matches!(app.mode, Mode::Settings(_)));
+            assert_eq!(app.notices.len(), 1);
+            assert_eq!(app.notices[0].kind, NoticeKind::StateWrite);
+            assert_eq!(
+                app.notices[0].lines,
+                [
+                    "Could not save the session limit setting to /s/oxherd/state.json. Nothing was changed: session limit stays 10. Free disk space or fix permissions on /s/oxherd, then try again.",
+                    "No space left on device (os error 28)",
+                ]
+            );
+            let rows = drawn(&app, &services, 100, 12);
+            assert_eq!(rows[6], "> Session limit     10");
+        }
+
+        #[test]
+        fn an_invalid_limit_entry_saves_nothing_and_keeps_settings_open() {
+            let sink = MemorySink::default();
+            let mut app = App::default();
+            let mut services = services_with(sink.clone());
+            for text in ["0", "10000", "abc", ""] {
+                press(
+                    &mut app,
+                    &mut services,
+                    &[KeyCode::Char('s'), DOWN, DOWN, DOWN, DOWN, ENTER],
+                );
+                press(&mut app, &mut services, &[KeyCode::Backspace; 3]);
+                for c in text.chars() {
+                    press(&mut app, &mut services, &[KeyCode::Char(c)]);
+                }
+                press(&mut app, &mut services, &[ENTER]);
+                assert_eq!(
+                    app.settings.session_limit,
+                    SessionLimit::default(),
+                    "{text:?}"
+                );
+                let Mode::Settings(view) = &app.mode else {
+                    panic!("Settings must stay open on {text:?}");
+                };
+                assert!(view.error.is_some() && view.entry.is_some(), "{text:?}");
+                // The message is drawn under the items.
+                let rows = drawn(&app, &services, 80, 24);
+                assert!(
+                    rows[8].starts_with("Session limit must be a whole number"),
+                    "{rows:?}"
+                );
+                press(&mut app, &mut services, &[KeyCode::Esc, KeyCode::Esc]);
+                assert_eq!(app.mode, Mode::Browse);
+            }
+            assert!(sink.saved().is_empty());
+        }
+
+        #[test]
+        fn settings_keys_never_call_gateways() {
+            let host = ScriptedHost::new();
+            let workspaces = ScriptedWorkspaces::new();
+            let sink = MemorySink::default();
+            let mut services = services_full(
+                sink.clone(),
+                ScriptedProbe::ok("/work/api"),
+                host.clone(),
+                RecordingSignals::new(),
+                FakeTimer::default(),
+            );
+            services.workspaces = Box::new(workspaces.clone());
+            let mut app = browsing_app();
+            app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            let host_before = host.calls();
+
+            press(&mut app, &mut services, &[KeyCode::Char('s')]);
+            for code in [
+                DOWN,
+                ENTER,
+                KeyCode::Char(' '),
+                DOWN,
+                DOWN,
+                ENTER,
+                DOWN,
+                ENTER,
+                KeyCode::Up,
+                KeyCode::Tab,
+                KeyCode::Char('n'),
+                KeyCode::Char('S'),
+                KeyCode::Char('X'),
+                KeyCode::Esc,
+            ] {
+                press(&mut app, &mut services, &[code]);
+            }
+
+            assert_eq!(host.calls(), host_before);
+            assert!(!host.calls().iter().any(|call| matches!(
+                call,
+                HostCall::Create(_) | HostCall::Remove(_) | HostCall::Attach { .. }
+            )));
+            assert!(workspaces.calls().is_empty());
+            assert_eq!(app.sessions.sessions.len(), 1);
+            assert_eq!(app.projects.projects.len(), 2);
+        }
+
+        #[test]
+        fn ticks_continue_while_settings_open() {
+            let mut rig = BellRig::new();
+            rig.settle("working");
+            let mut keys = services();
+            press(&mut rig.app, &mut keys, &[KeyCode::Char('s')]);
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
+
+            rig.show("idle");
+            assert_eq!(rig.tick(1500), 0, "first sighting only");
+            assert_eq!(rig.tick(2000), 1, "the status changes and the bell rings");
+            assert_eq!(rig.status(), SessionStatus::Idle);
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
+        }
+
+        #[test]
+        fn a_committed_default_tool_change_refreshes_the_installed_tools() {
+            let mut rig = FormRig::new();
+            rig.press(KeyCode::Char('s'));
+            rig.install("agy");
+            // Theme, Bell, then Default tool.
+            for code in [DOWN, DOWN, ENTER] {
+                rig.press(code);
+            }
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            assert_eq!(view.installed, [ToolId::ClaudeCode, ToolId::Antigravity]);
+            assert_eq!(rig.app.settings.default_tool, Some(ToolId::Antigravity));
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn a_failed_default_tool_save_keeps_the_installed_tools_and_the_old_choice() {
+            let mut rig = FormRig::over(
+                MemorySink::failing(false, "disk full"),
+                ScriptedProbe::ok("/work/api"),
+            );
+            rig.press(KeyCode::Char('s'));
+            rig.install("agy");
+            for code in [DOWN, DOWN, ENTER] {
+                rig.press(code);
+            }
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            assert_eq!(view.installed, [ToolId::ClaudeCode]);
+            assert_eq!(rig.app.settings.default_tool, None);
+        }
+
+        #[test]
+        fn bell_off_from_settings_silences_next_transition() {
+            let mut rig = BellRig::new();
+            rig.settle("working");
+            // Turn the bell off through the Settings screen, on the services of the rig.
+            press(
+                &mut rig.app,
+                &mut rig.services,
+                &[KeyCode::Char('s'), DOWN, ENTER, KeyCode::Esc],
+            );
+            assert!(!rig.app.settings.bell_enabled);
+
+            rig.show("idle");
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.tick(2000), 0);
+            assert_eq!(rig.status(), SessionStatus::Idle);
+            assert_eq!(rig.bell.rings(), 0);
+        }
+
+        #[test]
+        fn bell_on_again_rings_next_transition() {
+            let mut rig = BellRig::new();
+            rig.settle("working");
+            press(
+                &mut rig.app,
+                &mut rig.services,
+                &[KeyCode::Char('s'), DOWN, ENTER, ENTER, KeyCode::Esc],
+            );
+            assert!(rig.app.settings.bell_enabled);
+
+            rig.show("idle");
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.tick(2000), 1);
+            assert_eq!(rig.bell.rings(), 1);
+        }
+
+        /// The cell styles of `buffer` that are not a pair of `theme`'s palette.
+        fn foreign_styles(buffer: &ratatui::buffer::Buffer, theme: Theme) -> usize {
+            let pairs = theme.palette().pairs();
+            buffer
+                .content()
+                .iter()
+                .filter(|cell| {
+                    !pairs
+                        .iter()
+                        .any(|pair| (cell.fg, cell.bg) == (pair.fg, pair.bg))
+                })
+                .count()
+        }
+
+        #[test]
+        fn theme_change_redraws_in_new_palette_at_once() {
+            let (mut services, _signal) = services_with_signal(None);
+            let mut app = App::default();
+            app.settings.theme = ThemeChoice::Dark;
+            let mut terminal = Terminal::new(TestBackend::new(40, 9)).unwrap();
+            // The run ends with an error when its queue is dry, after the draw that follows the
+            // last event, so each call below leaves that draw in the buffer.
+            let mut events = VecDeque::from([char_key('s')]);
+            let _ = run(&mut app, &mut services, &mut events, &mut terminal);
+            assert_eq!(foreign_styles(terminal.backend().buffer(), Theme::Dark), 0);
+
+            // Enter on Theme: dark to system, then light.
+            let mut events = VecDeque::from([key(KeyCode::Enter, KeyModifiers::NONE)]);
+            let _ = run(&mut app, &mut services, &mut events, &mut terminal);
+            assert_eq!(app.settings.theme, ThemeChoice::System);
+            let mut events = VecDeque::from([key(KeyCode::Enter, KeyModifiers::NONE)]);
+            let _ = run(&mut app, &mut services, &mut events, &mut terminal);
+            assert_eq!(app.settings.theme, ThemeChoice::Light);
+            assert_eq!(app.theme, Theme::Light);
+
+            let buffer = terminal.backend().buffer();
+            assert_eq!(foreign_styles(buffer, Theme::Light), 0);
+            let palette = Theme::Light.palette();
+            // Row 0 is the title (base), row 2 the selected Theme item, row 8 the key summary.
+            assert_eq!(buffer[(0, 0)].bg, palette.base.bg);
+            assert_eq!(buffer[(0, 8)].bg, palette.summary.bg);
+            assert_eq!(buffer[(0, 2)].bg, palette.selected.bg);
+            let row: String = (0..40).map(|x| buffer[(x, 2)].symbol()).collect();
+            assert!(row.starts_with("> Theme"), "{row:?}");
+            assert!(row.contains("light"), "{row:?}");
+        }
+
+        #[test]
+        fn selecting_system_reads_signal_once_and_shows_system() {
+            let (mut services, signal) = services_with_signal(Some(Brightness::Light));
+            let mut app = App::default();
+            app.settings.theme = ThemeChoice::Dark;
+            // Dark to system: one read, drawn light, and Settings names the chosen value.
+            press(&mut app, &mut services, &[KeyCode::Char('s'), ENTER]);
+            assert_eq!(signal.reads.get(), 1);
+            assert_eq!(app.theme, Theme::Light);
+            let rows = drawn(&app, &services, 80, 24);
+            assert_eq!(rows[2], "> Theme             system");
+            // Drawing and moving never read it again.
+            press(&mut app, &mut services, &[DOWN, KeyCode::Up]);
+            assert_eq!(signal.reads.get(), 1);
+
+            // Light and dark are not read.
+            press(&mut app, &mut services, &[ENTER, ENTER]);
+            assert_eq!(app.settings.theme, ThemeChoice::Dark);
+            assert_eq!(app.theme, Theme::Dark);
+            assert_eq!(signal.reads.get(), 1);
+
+            // Selecting system again asks again, and the new answer is used.
+            signal.answer.set(Some(Brightness::Dark));
+            press(&mut app, &mut services, &[ENTER]);
+            assert_eq!(app.settings.theme, ThemeChoice::System);
+            assert_eq!(signal.reads.get(), 2);
+            assert_eq!(app.theme, Theme::Dark);
+        }
+
+        #[test]
+        fn system_resolves_light_dark_and_absent() {
+            for (answer, expected) in [
+                (Some(Brightness::Light), Theme::Light),
+                (Some(Brightness::Dark), Theme::Dark),
+                (None, Theme::Dark),
+            ] {
+                let (mut services, signal) = services_with_signal(answer);
+                let mut app = App::default();
+                app.settings.theme = ThemeChoice::Dark;
+                press(&mut app, &mut services, &[KeyCode::Char('s'), ENTER]);
+                assert_eq!(app.theme, expected, "{answer:?}");
+                assert_eq!(signal.reads.get(), 1, "{answer:?}");
+            }
+        }
+
+        #[test]
+        fn failed_theme_save_keeps_the_theme_and_reads_nothing() {
+            let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+            let (services, signal) = services_with_signal(Some(Brightness::Light));
+            let mut services = Services {
+                sink: Box::new(sink),
+                ..services
+            };
+            let mut app = App::default();
+            app.settings.theme = ThemeChoice::Dark;
+            press(&mut app, &mut services, &[KeyCode::Char('s'), ENTER]);
+            assert_eq!(app.settings.theme, ThemeChoice::Dark);
+            assert_eq!(app.theme, Theme::Dark);
+            assert_eq!(signal.reads.get(), 0);
+        }
+
+        #[test]
+        fn a_change_of_another_item_keeps_the_resolved_theme_and_reads_nothing() {
+            let (mut services, signal) = services_with_signal(Some(Brightness::Light));
+            let mut app = App::default();
+            app.settings.theme = ThemeChoice::System;
+            app.theme = Theme::Dark;
+            press(&mut app, &mut services, &[KeyCode::Char('s'), DOWN, ENTER]);
+            assert!(!app.settings.bell_enabled);
+            assert_eq!(app.theme, Theme::Dark);
+            assert_eq!(signal.reads.get(), 0);
+        }
+    }
+
+    mod form_defaults {
+        use super::new_session::Rig;
+        use super::*;
+
+        use crate::settings::Settings;
+        use crate::workspace::fake::ScriptedWorkspaces;
+        use crate::workspace::{Availability, ObjectId, Unavailable};
+        use std::fs;
+
+        fn available() -> Availability {
+            Availability::Available {
+                base: ObjectId::parse(&"a".repeat(40)).unwrap(),
+            }
+        }
+
+        /// A rig with `claude` installed, `agy` too when `both`, and isolation available.
+        fn rig(both: bool, settings: Settings) -> Rig {
+            let mut rig = Rig::new();
+            if both {
+                rig.install("agy");
+            }
+            rig.services.workspaces =
+                Box::new(ScriptedWorkspaces::new().with_availability(vec![available()]));
+            rig.app.settings = settings;
+            rig
+        }
+
+        fn chosen(rig: &Rig) -> Option<ToolId> {
+            rig.form().chosen_tool().map(|tool| tool.id)
+        }
+
+        fn with_tool(tool: Option<ToolId>) -> Settings {
+            Settings {
+                default_tool: tool,
+                ..Settings::default()
+            }
+        }
+
+        #[test]
+        fn form_preselects_default_tool() {
+            for tool in [ToolId::ClaudeCode, ToolId::Antigravity] {
+                let mut rig = rig(true, with_tool(Some(tool)));
+                rig.open_form();
+                assert_eq!(chosen(&rig), Some(tool));
+            }
+        }
+
+        #[test]
+        fn form_falls_back_when_default_tool_missing() {
+            let mut rig = rig(false, with_tool(Some(ToolId::Antigravity)));
+            rig.open_form();
+            assert_eq!(chosen(&rig), Some(ToolId::ClaudeCode));
+            assert_eq!(rig.app.settings.default_tool, Some(ToolId::Antigravity));
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn first_run_preselects_the_first_installed_tool() {
+            let mut rig = rig(true, Settings::default());
+            rig.open_form();
+            assert_eq!(chosen(&rig), Some(ToolId::ClaudeCode));
+            rig.press(KeyCode::Esc);
+
+            fs::remove_file(rig.claude()).unwrap();
+            rig.open_form();
+            assert_eq!(chosen(&rig), Some(ToolId::Antigravity));
+        }
+
+        #[test]
+        fn form_switch_change_keeps_saved_default() {
+            let settings = Settings {
+                default_isolation: true,
+                ..Settings::default()
+            };
+            let mut rig = rig(true, settings);
+            rig.open_form();
+            assert!(rig.form().isolated);
+            rig.press(KeyCode::Tab);
+            rig.press(KeyCode::Char(' '));
+            assert!(!rig.form().isolated);
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.settings, settings);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn form_tool_change_keeps_saved_default() {
+            let settings = with_tool(Some(ToolId::ClaudeCode));
+            let mut rig = rig(true, settings);
+            rig.open_form();
+            rig.press(KeyCode::BackTab);
+            rig.press(KeyCode::Right);
+            assert_eq!(chosen(&rig), Some(ToolId::Antigravity));
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.settings, settings);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn default_isolation_sets_the_switch_when_isolation_is_available() {
+            for default in [true, false] {
+                let mut rig = rig(
+                    false,
+                    Settings {
+                        default_isolation: default,
+                        ..Settings::default()
+                    },
+                );
+                rig.open_form();
+                assert_eq!(rig.form().isolated, default);
+                assert!(rig.form().isolation_enabled());
+            }
+        }
+
+        #[test]
+        fn isolation_unavailable_keeps_the_switch_off_and_disabled_whatever_the_default() {
+            for default in [true, false] {
+                let mut rig = rig(
+                    false,
+                    Settings {
+                        default_isolation: default,
+                        ..Settings::default()
+                    },
+                );
+                rig.services.workspaces =
+                    Box::new(ScriptedWorkspaces::new().with_availability(vec![
+                        Availability::Unavailable(Unavailable::NoCommits),
+                    ]));
+                rig.open_form();
+                assert!(!rig.form().isolated);
+                assert!(!rig.form().isolation_enabled());
+            }
+        }
+
+        #[test]
+        fn a_default_tool_does_not_hide_the_no_tool_refusal() {
+            let mut rig = rig(false, with_tool(Some(ToolId::Antigravity)));
+            fs::remove_file(rig.claude()).unwrap();
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), super::new_session::NO_TOOL_TEXT);
+        }
+    }
+
     mod stop {
         use super::*;
 
@@ -14765,7 +15824,8 @@ mod tests {
         fn lower_case_s_is_not_stop() {
             let mut rig = Rig::new();
             rig.press(KeyCode::Char('s'));
-            assert_eq!(rig.app.mode, Mode::Browse);
+            // Plain `s` opens Settings (feature 014); it stops nothing.
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
             rig.nothing_happened();
         }
 
@@ -15215,7 +16275,9 @@ mod tests {
             rig.app.handle_event(&Event::Paste(big), &mut rig.services);
             let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
             terminal
-                .draw(|frame| render::render(frame, &mut rig.app, &rig.services))
+                .draw(|frame| {
+                    let _ = render::render(frame, &mut rig.app, &rig.services);
+                })
                 .unwrap();
         }
 
@@ -15706,7 +16768,9 @@ mod tests {
             );
             let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
             terminal
-                .draw(|frame| render::render(frame, &mut rig.app, &rig.services))
+                .draw(|frame| {
+                    let _ = render::render(frame, &mut rig.app, &rig.services);
+                })
                 .unwrap();
         }
     }
@@ -17344,7 +18408,7 @@ mod tests {
                 (3, 1, "older", SessionStatus::Exited),
                 (4, 1, "oldest", SessionStatus::Exited),
             ]);
-            rig.services.limit = 1;
+            rig.app.settings.session_limit = crate::settings::SessionLimit::parse("1").unwrap();
             assert_eq!(rig.app.sessions.live_count(), 1);
 
             rig.app.selected = Some(Selected::Session(SessionId(2)));
@@ -18870,7 +19934,7 @@ mod tests {
         fn missing_refusal_comes_before_limit_and_no_tool() {
             let mut rig = Rig::new(&[API]);
             rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
-            rig.services.limit = 1;
+            rig.app.settings.session_limit = crate::settings::SessionLimit::parse("1").unwrap();
             rig.services.tools = ToolLookup::for_sessions(Some("/nonexistent".into()));
             rig.mark(1);
             rig.app.selected = Some(Selected::Project(ProjectId(1)));
@@ -18883,7 +19947,7 @@ mod tests {
             // The same state in an available project is the limit, then the tool.
             let mut rig = Rig::new(&[API]);
             rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
-            rig.services.limit = 1;
+            rig.app.settings.session_limit = crate::settings::SessionLimit::parse("1").unwrap();
             rig.press('n');
             assert!(rig.app.notices[0].lines[0].starts_with("Cannot create a session: 1 of 1"));
         }
@@ -19345,7 +20409,7 @@ mod tests {
     // ---- the same results for both session tools (012, US2, SC-004) ----
 
     mod both_tools {
-        use super::new_session::{Rig as FormRig, limit_text};
+        use super::new_session::{Rig as FormRig, limit_text, limit_text_for};
         use super::stop::Rig as StopRig;
         use super::*;
 
@@ -19595,6 +20659,26 @@ mod tests {
 
         /// `(index in TOOLS, id, name, status)`.
         type UnderTestRow<'a> = (usize, u64, &'a str, SessionStatus);
+
+        #[test]
+        fn both_tools_count_toward_limit() {
+            // Two Claude Code sessions and one Antigravity session against a limit of 3.
+            let mut rig = form_rig(&[
+                (0, 1, "s1", SessionStatus::Working),
+                (0, 2, "s2", SessionStatus::Working),
+                (1, 3, "s3", SessionStatus::Working),
+            ]);
+            rig.app.settings.session_limit = crate::settings::SessionLimit::parse("3").unwrap();
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), limit_text_for(3, 3));
+
+            // Raised to 4 the same sessions leave room.
+            rig.app.notices.clear();
+            rig.app.settings.session_limit = crate::settings::SessionLimit::parse("4").unwrap();
+            rig.press(KeyCode::Char('n'));
+            assert!(matches!(rig.app.mode, Mode::NewSession(_)));
+        }
 
         #[test]
         fn the_limit_counts_live_sessions_of_both_tools_together() {

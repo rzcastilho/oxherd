@@ -22,6 +22,7 @@ use oxherd::sessions::stop::SessionTiming;
 use oxherd::sessions::{SessionId, SessionStatus};
 use oxherd::store::{FileSink, StateLocation};
 use oxherd::ui::terminal::RecordingBell;
+use oxherd::ui::theme::ColorFgBg;
 use oxherd::ui::{App, Mode, NoticeKind, OutputContent, PathContext, Selected, Services, run};
 use oxherd::workspace::GitWorkspaces;
 use ratatui::Terminal;
@@ -84,11 +85,11 @@ fn q_sets_quit_within_100_milliseconds() {
         timer: Box::<StdPollTimer>::default(),
         clock: Box::new(SystemClock),
         timing: SessionTiming::default(),
-        limit: 10,
         agent_env_names: Vec::new(),
         terminal_size: || (80, 24),
         adapter: oxherd::sessions::ToolId::adapter,
         bell: Box::<RecordingBell>::default(),
+        theme_signal: Box::new(ColorFgBg { value: None }),
     };
     let mut events = VecDeque::from([Event::Key(KeyEvent::new_with_kind(
         KeyCode::Char('q'),
@@ -584,6 +585,62 @@ fn ten_sessions_key_feedback_within_100ms() {
     }
 
     assert_key_budget(slowest, "the slowest event");
+}
+
+/// SC-001, SC-009: with ten sessions whose screens keep changing, opening Settings, moving through
+/// it, and toggling the bell and the default isolation (each with its fsynced write) each take
+/// under 100 ms, handled and drawn. Observation ticks run between the keys, as the run loop does.
+#[test]
+fn settings_keys_within_100_milliseconds_with_10_sessions() {
+    let rig = SessionRig::with_screens(TEN);
+    let (mut launched, _) = rig.launch();
+    set_screen(rig.screens(), "idle-empty");
+    tick_until_rows("ten Idle sessions", &mut launched, 24, |rows| {
+        rows[0].contains("Idle 10")
+    });
+    let plain = |code| press(code, KeyModifiers::NONE);
+    let events = [
+        key('s'),
+        plain(KeyCode::Down),
+        plain(KeyCode::Enter),
+        plain(KeyCode::Enter),
+        plain(KeyCode::Down),
+        plain(KeyCode::Down),
+        plain(KeyCode::Char(' ')),
+        plain(KeyCode::Enter),
+        plain(KeyCode::Up),
+        plain(KeyCode::Up),
+        plain(KeyCode::Up),
+        plain(KeyCode::Esc),
+    ];
+    let samples = ["working-thinking", "waiting-permission-bash", "idle-empty"];
+
+    let mut slowest = Duration::ZERO;
+    for (index, event) in events.iter().enumerate() {
+        for id in 1..=TEN {
+            set_screen_of(
+                rig.screens(),
+                id,
+                samples[(index + id as usize) % samples.len()],
+            );
+        }
+        launched
+            .app
+            .tick(launched.services.timer.now(), &mut launched.services);
+        let started = Instant::now();
+        launched.app.handle_event(event, &mut launched.services);
+        render_lines(&mut launched.app, &launched.services, 80, 24);
+        slowest = slowest.max(started.elapsed());
+        thread::sleep(Duration::from_millis(120));
+    }
+
+    assert_eq!(launched.app.mode, oxherd::ui::Mode::Browse);
+    assert!(launched.app.settings.bell_enabled, "the bell toggled twice");
+    assert!(
+        launched.app.settings.default_isolation,
+        "the isolation toggled twice"
+    );
+    assert_key_budget(slowest, "the slowest Settings key");
 }
 
 /// SC-001, FR-004, SC-010 (constitution Technology Stack budget clause): from replacing the screen
