@@ -11,6 +11,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::activity::{ActivityLog, FileLog};
 use crate::adapters::{self, AgentTool, SUPPORTED_TOOLS, ToolLookup, ToolPresence};
 use crate::clock::{Clock, SystemClock};
+use crate::diagnostics;
 use crate::error::LaunchError;
 use crate::platform::{self, Os};
 use crate::process::{
@@ -22,7 +23,8 @@ use crate::projects::availability::ProjectCheck;
 use crate::projects::path::PathContext;
 use crate::projects::probe::{DirProbe, StdDirProbe};
 use crate::session_host::{
-    self, AgentState, Liveness, SessionGateway, SessionHost, SessionHostStatus, TmuxGateway,
+    self, AgentState, HostProbe, Liveness, PathProbe, SessionGateway, SessionHost,
+    SessionHostStatus, TmuxGateway,
 };
 use crate::sessions::stop::SessionTiming;
 use crate::sessions::unassigned::UnassignedList;
@@ -150,6 +152,8 @@ pub struct LaunchDeps {
     pub timing: SessionTiming,
     /// Builds the gateway to the session host.
     pub host: fn(HostSetup) -> Box<dyn SessionGateway>,
+    /// Builds the probe the diagnostics view runs again, from the `PATH` value of the launch.
+    pub host_probe: fn(Option<OsString>) -> Box<dyn HostProbe>,
 }
 
 /// What the production gateway is built from.
@@ -182,6 +186,15 @@ fn tmux_gateway(setup: HostSetup) -> Box<dyn SessionGateway> {
     ))
 }
 
+/// The production probe of the session host: the launch probe again, on the same `PATH`.
+fn path_probe(path: Option<OsString>) -> Box<dyn HostProbe> {
+    Box::new(PathProbe::new(
+        Box::new(StdProcessRunner::new()),
+        path,
+        session_host::PROBE_TIMEOUT,
+    ))
+}
+
 /// The production sink: `state.json` in the state directory.
 fn file_sink(location: &StateLocation) -> Box<dyn StateSink> {
     Box::new(FileSink::new(location.clone()))
@@ -208,6 +221,7 @@ impl Default for LaunchDeps {
             timer: std_timer,
             timing: SessionTiming::default(),
             host: tmux_gateway,
+            host_probe: path_probe,
         }
     }
 }
@@ -378,6 +392,8 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         bell: Box::new(TerminalBell),
         theme_signal: Box::new(theme_signal),
         activity: (deps.activity)(&location),
+        host_probe: (deps.host_probe)(env.path.clone()),
+        terminal_facts: diagnostics::shipped_terminal_facts,
     };
     Ok(Launched {
         location,
@@ -420,7 +436,7 @@ fn reconcile_sessions(
     launched_at: u64,
 ) -> Reconciled {
     let liveness = host.liveness();
-    if let Liveness::Unknown(failure) = &liveness {
+    if let Liveness::Unknown(failure, _) = &liveness {
         return Reconciled {
             sessions,
             unassigned: UnassignedList::default(),
@@ -1189,7 +1205,7 @@ mod tests {
         let state = fs::read_to_string(launched.location.state_file).unwrap();
         assert_eq!(
             state,
-            "{\n  \"version\": 11,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n"
+            "{\n  \"version\": 12,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n"
         );
     }
 
@@ -1216,7 +1232,7 @@ mod tests {
     #[test]
     fn a_state_from_a_newer_version_stops_launch_at_step_5() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":12}");
+        write_state(&machine, b"{\"version\":13}");
 
         let err = run_launch(&machine.env, &interactive()).unwrap_err();
 
@@ -1224,8 +1240,8 @@ mod tests {
             matches!(
                 err,
                 LaunchError::StateFromNewerVersion {
-                    found: 12,
-                    supported: 11,
+                    found: 13,
+                    supported: 12,
                     ..
                 }
             ),
@@ -1326,7 +1342,7 @@ mod tests {
                 row(""),
                 row("Antigravity (agy) not found: sessions using Antigravity"),
                 row("cannot be created; install it and restart oxherd"),
-                row("? Help  a Add project  s Settings  q Quit"),
+                row("? Help  a Add project  i Diagnostics  s Settings  q Quit"),
             ]
         );
         // Every style is a pair of the palette of the resolved theme (no COLORFGBG here: dark).
@@ -1719,18 +1735,18 @@ mod tests {
     #[test]
     fn newer_state_lists_no_unassigned() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":12}");
+        write_state(&machine, b"{\"version\":13}");
         let (deps, host) = reconcile_deps([listing_named(&[("scratch", 8, false, None)])], None);
 
         let err = run_launch(&machine.env, &deps).unwrap_err();
 
         assert!(
-            matches!(err, LaunchError::StateFromNewerVersion { found: 12, .. }),
+            matches!(err, LaunchError::StateFromNewerVersion { found: 13, .. }),
             "{err:?}"
         );
         // The launch stopped before it asked the host, and the file is as it was.
         assert!(host.calls().is_empty());
-        assert_untouched(&machine, b"{\"version\":12}");
+        assert_untouched(&machine, b"{\"version\":13}");
     }
 
     #[test]

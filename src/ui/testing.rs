@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::activity::{MemoryLog, NoActivityLog};
 use crate::adapters::{AgentTool, Classification, ScriptedTool, ToolLookup};
 use crate::clock::{Clock, FixedClock};
+use crate::diagnostics::shipped_terminal_facts;
 use crate::process::{PollTimer, RecordingSignals};
 use crate::workspace::fake::ScriptedWorkspaces;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -17,7 +18,7 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use crate::projects::ProjectId;
 use crate::projects::path::PathContext;
 use crate::projects::probe::fake::ScriptedProbe;
-use crate::session_host::fake::{ScriptedHost, listing_named};
+use crate::session_host::fake::{FixedProbe, ScriptedHost, listing_named};
 use crate::session_host::{Handle, HostFailure};
 use crate::sessions::prompt::PromptText;
 use crate::sessions::stop::SessionTiming;
@@ -477,6 +478,8 @@ pub(crate) fn services_full(
         bell: Box::<RecordingBell>::default(),
         theme_signal: Box::<ScriptedSignal>::default(),
         activity: Box::new(NoActivityLog),
+        host_probe: Box::new(FixedProbe::available("/usr/bin/tmux")),
+        terminal_facts: shipped_terminal_facts,
     }
 }
 

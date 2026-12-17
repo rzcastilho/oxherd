@@ -319,7 +319,7 @@ impl SessionCounts for SessionList {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_host::{HostFailure, PaneInfo};
+    use crate::session_host::{FailureCause, HostFailure, PaneInfo};
     use crate::workspace::ObjectId;
     use std::collections::BTreeMap;
 
@@ -616,10 +616,13 @@ mod tests {
     #[test]
     fn ended_by_an_unknown_answer_names_none() {
         let list = list(&[(1, API, SessionStatus::Working)]);
-        let unknown = Liveness::Unknown(HostFailure {
-            what: "list".to_string(),
-            detail: "timed out after 2s".to_string(),
-        });
+        let unknown = Liveness::Unknown(
+            HostFailure {
+                what: "list".to_string(),
+                detail: "timed out after 2s".to_string(),
+            },
+            FailureCause::TimedOut,
+        );
         assert!(list.ended_by(&unknown).is_empty());
     }
 

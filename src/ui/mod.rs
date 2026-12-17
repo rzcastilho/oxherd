@@ -32,6 +32,7 @@ use crate::activity::{
 };
 use crate::adapters::{AgentTool, ToolLookup, ToolPresence};
 use crate::clock::Clock;
+use crate::diagnostics::{self, DiagnosticsReport, TerminalFacts};
 use crate::process::{GroupSignals, PollTimer, SignalOutcome};
 use crate::projects::availability::{DirState, dir_state};
 use crate::projects::name::{NameError, validate_name};
@@ -41,8 +42,8 @@ use crate::projects::probe::DirProbe;
 use crate::projects::{Duplicate, Project, ProjectId, ProjectList};
 use crate::session_host::config::hint_text;
 use crate::session_host::{
-    AgentState, AttachClient, CreateRequest, FinalOutput, Handle, HostFailure, Liveness, Screens,
-    SessionGateway,
+    AgentState, AttachClient, CreateRequest, FinalOutput, Handle, HostFailure, HostProbe, Liveness,
+    Screens, SessionGateway,
 };
 use crate::sessions::name::{propose_name, validate_session_name};
 use crate::sessions::prompt::PromptText;
@@ -1060,6 +1061,19 @@ pub enum Mode {
     Settings(SettingsView),
     /// The help overlay is open above the list.
     Help(HelpView),
+    /// The diagnostics view: a read-only report over the list, built once when it opened.
+    Diagnostics(DiagnosticsView),
+}
+
+/// What the diagnostics view shows and where it is scrolled (data-model.md "DiagnosticsView").
+/// Dropped with the mode, so nothing of it outlives the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticsView {
+    pub report: DiagnosticsReport,
+    /// The first wrapped line drawn. The renderer clamps it to the last page.
+    pub scroll: usize,
+    /// Rows of the content area at the last draw, which `PgUp` and `PgDn` move by; at least 1.
+    pub page: usize,
 }
 
 /// The row a final output view belongs to.
@@ -1399,6 +1413,10 @@ pub struct Services {
     pub theme_signal: Box<dyn ThemeSignal>,
     /// The activity log. Recording never fails and never changes what the app shows (spec 014).
     pub activity: Box<dyn ActivityLog>,
+    /// Runs the launch probe of the session host again, for the diagnostics view (spec 015).
+    pub host_probe: Box<dyn HostProbe>,
+    /// What the manager knows about the terminal (spec 015 FR-007).
+    pub terminal_facts: fn() -> TerminalFacts,
 }
 
 /// What [`App::commit`] did with a change.
@@ -1717,10 +1735,10 @@ impl App {
         let before = self.last_tick_wall;
         let slept = crate::status::is_wall_gap(before, wall, services.timing.poll);
         self.last_tick_wall = Some(wall);
-        if let Liveness::Unknown(failure) = &liveness {
+        if let Liveness::Unknown(failure, _) = &liveness {
             self.raise_host_query(failure);
         }
-        if slept || matches!(liveness, Liveness::Unknown(_)) {
+        if slept || matches!(liveness, Liveness::Unknown(..)) {
             self.forget_pending();
         }
         // The wake check opens the bell's wake window: the changes it and the next ticks find
@@ -1787,7 +1805,7 @@ impl App {
                 }
                 self.host_watch.live_at_last_check = false;
             }
-            Liveness::Unknown(_) => {}
+            Liveness::Unknown(..) => {}
         }
     }
 
@@ -2376,6 +2394,7 @@ impl App {
                     Some(Action::NextWaiting) => self.select_next_waiting(services),
                     Some(Action::Settings) => self.open_settings(services),
                     Some(Action::Help) => self.mode = Mode::Help(HelpView::new()),
+                    Some(Action::Diagnostics) => self.open_diagnostics(services),
                     _ => {}
                 }
             }
@@ -2465,6 +2484,9 @@ impl App {
                     }
                 }
             }
+            // Read-only: only `mode` and the scroll change. Notices stay, and nothing reaches the
+            // host, a session, or the saved state (FR-013).
+            Mode::Diagnostics(_) => self.handle_diagnostics_key(key),
             Mode::CreateFailed(failure) => {
                 let failure = failure.clone();
                 self.dismiss_notices();
@@ -2531,6 +2553,49 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// Opens the diagnostics view over the list: gathers the facts once, and nothing else of the
+    /// app changes (spec 015).
+    fn open_diagnostics(&mut self, services: &Services) {
+        let report = diagnostics::gather(
+            &services.tools,
+            services.host_probe.as_ref(),
+            services.host.as_ref(),
+            (services.terminal_facts)(),
+            &services.location,
+        );
+        self.mode = Mode::Diagnostics(DiagnosticsView {
+            report,
+            scroll: 0,
+            page: 1,
+        });
+    }
+
+    /// One key press in the diagnostics view: `Esc` or a key of the Diagnostics action closes it,
+    /// the arrows and the page keys scroll it, and every other key does nothing
+    /// (contracts/diagnostics-view.md §1).
+    fn handle_diagnostics_key(&mut self, key: &KeyEvent) {
+        let bindings = self.settings.key_bindings;
+        let Mode::Diagnostics(view) = &mut self.mode else {
+            return;
+        };
+        let is_diagnostics = Key::from_event(key)
+            .is_some_and(|pressed| bindings.keys_of(Action::Diagnostics).contains(pressed));
+        if is_diagnostics || (key.code == KeyCode::Esc && key.modifiers.is_empty()) {
+            self.mode = Mode::Browse;
+            return;
+        }
+        if !key.modifiers.is_empty() {
+            return;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => view.scroll = view.scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => view.scroll = view.scroll.saturating_add(1),
+            KeyCode::PageUp => view.scroll = view.scroll.saturating_sub(view.page),
+            KeyCode::PageDown => view.scroll = view.scroll.saturating_add(view.page),
+            _ => {}
         }
     }
 
@@ -3142,7 +3207,7 @@ impl App {
             return Err(gone());
         }
         match services.host.liveness() {
-            Liveness::Unknown(failure) => Err((
+            Liveness::Unknown(failure, _) => Err((
                 prompt_send_failed_line(name, &failure.detail),
                 PromptFailure::HostUnreachable,
             )),
@@ -3449,7 +3514,7 @@ impl App {
         // listing has it (R-09).
         let shown = |id| self.unassigned.holds(Handle::of(id).as_str());
         let id = match services.host.liveness() {
-            Liveness::Unknown(failure) => {
+            Liveness::Unknown(failure, _) => {
                 return Err(StartFailure::ended(start_query_lines(name, &failure)));
             }
             Liveness::NoServer => self.sessions.first_free_id(shown),
@@ -3729,7 +3794,7 @@ impl App {
         match liveness.state_of(handle) {
             AgentState::Ended => self.finish_unassigned(handle, then, &liveness, services),
             AgentState::Unknown => {
-                if let Liveness::Unknown(failure) = &liveness {
+                if let Liveness::Unknown(failure, _) = &liveness {
                     self.raise_host_query_failed(services, action, &subject, failure);
                 }
             }
@@ -3823,7 +3888,7 @@ impl App {
                 self.finish_delete(id, &liveness, services);
             }
             AgentState::Unknown => {
-                if let Liveness::Unknown(failure) = &liveness {
+                if let Liveness::Unknown(failure, _) = &liveness {
                     self.raise_host_query_failed(
                         services,
                         ErrorAction::DeleteSession,
@@ -4057,7 +4122,7 @@ impl App {
                     .push(Notice::session_exited(&name, &self.settings.key_bindings));
             }
             AgentState::Unknown => {
-                if let Liveness::Unknown(failure) = &liveness {
+                if let Liveness::Unknown(failure, _) = &liveness {
                     self.raise_host_query_failed(
                         services,
                         ErrorAction::StopSession,
@@ -4120,7 +4185,7 @@ impl App {
         match liveness.state_of(&session.handle) {
             AgentState::Alive(_) => {}
             AgentState::Unknown => {
-                if let Liveness::Unknown(failure) = &liveness {
+                if let Liveness::Unknown(failure, _) = &liveness {
                     self.raise_host_query(failure);
                 }
             }
@@ -4185,7 +4250,7 @@ impl App {
         match liveness.state_of(handle) {
             AgentState::Alive(_) => {}
             AgentState::Unknown => {
-                if let Liveness::Unknown(failure) = liveness {
+                if let Liveness::Unknown(failure, _) = liveness {
                     self.raise_host_query(failure);
                 }
             }
@@ -5285,7 +5350,7 @@ mod tests {
                 " ".repeat(40),
                 " ".repeat(40),
                 " ".repeat(40),
-                format!("{:<40}", "? Help  a Add project  s Settings  q Qui"),
+                format!("{:<40}", "? Help  a Add project  i Diagnostics  s"),
             ]
         );
         // Every style is a pair of the palette the screen is drawn with (P1).
@@ -17561,7 +17626,7 @@ mod tests {
             // The section stays open on the Reset row, with the defaults drawn.
             let rows = drawn(&rig.app, &rig.services, 100, 24);
             assert_eq!(rows[11], "  Stop                  S");
-            assert_eq!(rows[17], "> Reset to defaults");
+            assert_eq!(rows[18], "> Reset to defaults");
             // One write, holding the defaults.
             assert_eq!(rig.sink.saved().len(), 1);
             let saved = rig.sink.saved()[0].settings.key_bindings.clone();
@@ -24774,6 +24839,7 @@ mod tests {
                 Action::Settings => matches!(rig.app.mode, Mode::Settings(_)),
                 Action::Quit => rig.app.should_quit,
                 Action::Help => matches!(rig.app.mode, Mode::Help(_)),
+                Action::Diagnostics => matches!(rig.app.mode, Mode::Diagnostics(_)),
                 Action::Detach => false,
             }
         }
@@ -24939,7 +25005,7 @@ mod tests {
                 .with(Action::Stop, Key::parse("x").unwrap())
                 .with(Action::Attach, Key::parse("F6").unwrap())
                 .with(Action::Fold, Key::parse("F8").unwrap())
-                .with(Action::SelectUp, Key::parse("i").unwrap())
+                .with(Action::SelectUp, Key::parse("u").unwrap())
                 .with(Action::Quit, Key::parse("Q").unwrap())
                 .with(Action::Help, Key::parse("H").unwrap())
                 .with(Action::Detach, Key::parse("Ctrl+\\").unwrap());
@@ -26558,6 +26624,375 @@ mod tests {
                     .calls()
                     .iter()
                     .all(|call| matches!(call, HostCall::Liveness))
+            );
+        }
+    }
+
+    mod diagnostics {
+        use super::*;
+
+        use crate::activity::MemoryLog;
+        use crate::process::RecordingSignals;
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::{FixedProbe, HostCall, ScriptedHost, listing};
+        use crate::ui::testing::{FakeTimer, services_full, sessions, unassigned_rows};
+
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            host: ScriptedHost,
+            probe: FixedProbe,
+            log: MemoryLog,
+        }
+
+        /// What closing the view must leave as it was.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct Place {
+            selected: Option<Selected>,
+            offset: usize,
+            folds: Vec<bool>,
+        }
+
+        impl Rig {
+            /// Two projects, `/work/api` (unfolded) with `one` Working and `old` Exited and
+            /// `/work/web` (folded), then the Unassigned rows `scratch` (Working) and `old-run`
+            /// (Exited). `one` is selected and the offset is 2.
+            fn new() -> Self {
+                let host = ScriptedHost::new();
+                let probe = FixedProbe::available("/usr/bin/tmux");
+                let log = MemoryLog::default();
+                let sink = MemorySink::default();
+                let mut services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    RecordingSignals::new(),
+                    FakeTimer::default(),
+                );
+                services.host_probe = Box::new(probe.clone());
+                services.activity = Box::new(log.clone());
+                let mut app = app_over(&["/work/api", "/work/web"]);
+                app.projects = app.projects.with_toggled_fold(ProjectId(2));
+                app.sessions = sessions(&[
+                    (1, 1, "one", SessionStatus::Working),
+                    (2, 1, "old", SessionStatus::Exited),
+                ]);
+                app.unassigned =
+                    unassigned_rows(&[("scratch", 501, false), ("old-run", 502, true)]);
+                app.selected = Some(Selected::Session(SessionId(1)));
+                app.offset = 2;
+                Self {
+                    app,
+                    services,
+                    sink,
+                    host,
+                    probe,
+                    log,
+                }
+            }
+
+            fn press(&mut self, code: KeyCode) {
+                self.press_with(code, KeyModifiers::NONE);
+            }
+
+            fn press_with(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+                self.app
+                    .handle_event(&key(code, modifiers), &mut self.services);
+            }
+
+            fn open(&mut self) {
+                self.press(KeyCode::Char('i'));
+                assert!(
+                    matches!(self.app.mode, Mode::Diagnostics(_)),
+                    "{:?}",
+                    self.app.mode
+                );
+            }
+
+            fn view(&self) -> &DiagnosticsView {
+                match &self.app.mode {
+                    Mode::Diagnostics(view) => view,
+                    other => panic!("not in the diagnostics view: {other:?}"),
+                }
+            }
+
+            fn place(&self) -> Place {
+                Place {
+                    selected: self.app.selected.clone(),
+                    offset: self.app.offset,
+                    folds: self
+                        .app
+                        .projects
+                        .projects
+                        .iter()
+                        .map(|project| project.folded)
+                        .collect(),
+                }
+            }
+
+            fn notice_text(&self) -> Vec<String> {
+                self.app
+                    .notices
+                    .iter()
+                    .flat_map(|notice| notice.lines.iter().cloned())
+                    .collect()
+            }
+
+            fn nothing_written(&self) {
+                assert!(self.sink.saved().is_empty());
+                assert!(self.log.entries().is_empty());
+            }
+        }
+
+        /// The rows `Rig::new` can have selected, and the empty list.
+        fn selections() -> Vec<Option<Selected>> {
+            vec![
+                Some(Selected::Session(SessionId(1))),
+                Some(Selected::Session(SessionId(2))),
+                Some(Selected::Project(ProjectId(1))),
+                Some(Selected::Project(ProjectId(2))),
+                Some(Selected::Unassigned(Handle::listed("scratch"))),
+                Some(Selected::Unassigned(Handle::listed("old-run"))),
+                None,
+            ]
+        }
+
+        #[test]
+        fn diagnostics_opens_from_every_browse_state() {
+            for selected in selections() {
+                let mut rig = Rig::new();
+                rig.app.selected = selected.clone();
+                rig.open();
+                assert_eq!(rig.view().scroll, 0, "{selected:?}");
+                assert_eq!(rig.view().page, 1, "{selected:?}");
+            }
+            // The empty list.
+            let mut rig = Rig::new();
+            rig.app = App::default();
+            rig.open();
+            assert_eq!(rig.view().scroll, 0);
+        }
+
+        #[test]
+        fn diagnostics_key_is_inert_outside_browse() {
+            // Text inputs take the letter as text.
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('a'));
+            rig.press(KeyCode::Char('i'));
+            match &rig.app.mode {
+                Mode::Input(prompt) => assert_eq!(prompt.input.text, "i"),
+                other => panic!("{other:?}"),
+            }
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('p'));
+            rig.press(KeyCode::Char('i'));
+            match &rig.app.mode {
+                Mode::QuickPrompt(quick) => assert!(!quick.editor.is_empty()),
+                other => panic!("{other:?}"),
+            }
+            // Confirmations treat it as "any other key": cancel.
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('S'));
+            assert!(matches!(rig.app.mode, Mode::ConfirmStop(_)));
+            rig.press(KeyCode::Char('i'));
+            assert!(matches!(rig.app.mode, Mode::Browse));
+            let mut rig = Rig::new();
+            rig.app.mode = Mode::ConfirmRemove(ProjectId(2));
+            rig.press(KeyCode::Char('i'));
+            assert!(matches!(rig.app.mode, Mode::Browse));
+            let mut rig = Rig::new();
+            rig.app.mode = Mode::ConfirmStopUnassigned(Handle::listed("scratch"));
+            rig.press(KeyCode::Char('i'));
+            assert!(matches!(rig.app.mode, Mode::Browse));
+            let mut rig = Rig::new();
+            rig.app.mode = Mode::ConfirmDeleteUnassigned(Handle::listed("old-run"));
+            rig.press(KeyCode::Char('i'));
+            assert!(matches!(rig.app.mode, Mode::Browse));
+            // The final output view keeps its meaning: nothing.
+            let mut rig = Rig::new();
+            let view = OutputView {
+                target: OutputTarget::Session(SessionId(2)),
+                name: "old".to_string(),
+                content: OutputContent::Lines(vec!["row".to_string()]),
+            };
+            rig.app.mode = Mode::FinalOutput(view.clone());
+            rig.press(KeyCode::Char('i'));
+            assert_eq!(rig.app.mode, Mode::FinalOutput(view));
+            // No path above gathered anything.
+            assert_eq!(rig.probe.calls(), 0);
+        }
+
+        #[test]
+        fn diagnostics_close_keeps_selection_offset_and_folds() {
+            for selected in selections() {
+                for close in [KeyCode::Esc, KeyCode::Char('i')] {
+                    let mut rig = Rig::new();
+                    rig.app.selected = selected.clone();
+                    let before = rig.place();
+                    rig.open();
+                    rig.press(close);
+                    assert!(matches!(rig.app.mode, Mode::Browse), "{close:?}");
+                    assert_eq!(rig.place(), before, "{selected:?} closed by {close:?}");
+                }
+            }
+            let mut rig = Rig::new();
+            rig.app = App::default();
+            let before = rig.place();
+            rig.open();
+            rig.press(KeyCode::Esc);
+            assert!(matches!(rig.app.mode, Mode::Browse));
+            assert_eq!(rig.place(), before);
+        }
+
+        #[test]
+        fn diagnostics_close_after_selected_session_removed() {
+            let mut rig = Rig::new();
+            rig.open();
+            rig.app.sessions = SessionList::default();
+            rig.press(KeyCode::Esc);
+            assert!(matches!(rig.app.mode, Mode::Browse));
+            // The list still answers movement, whatever the stale selection was.
+            rig.press(KeyCode::Down);
+            rig.press(KeyCode::Up);
+            assert!(matches!(rig.app.mode, Mode::Browse));
+        }
+
+        #[test]
+        fn diagnostics_ignores_other_keys() {
+            let others = [
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Char('S'), KeyModifiers::NONE),
+                (KeyCode::Char('S'), KeyModifiers::SHIFT),
+                (KeyCode::Char('X'), KeyModifiers::NONE),
+                (KeyCode::Char('n'), KeyModifiers::NONE),
+                (KeyCode::Char('p'), KeyModifiers::NONE),
+                (KeyCode::Char('q'), KeyModifiers::NONE),
+                (KeyCode::Char('f'), KeyModifiers::NONE),
+                (KeyCode::Char('r'), KeyModifiers::NONE),
+                (KeyCode::Char('a'), KeyModifiers::NONE),
+                (KeyCode::Char('w'), KeyModifiers::NONE),
+                (KeyCode::Char(']'), KeyModifiers::CONTROL),
+                (KeyCode::Char('i'), KeyModifiers::CONTROL),
+                (KeyCode::Esc, KeyModifiers::SHIFT),
+            ];
+            for (code, modifiers) in others {
+                let mut rig = Rig::new();
+                rig.open();
+                rig.app.notices.push(Notice::save_failed(
+                    &rig.services.location,
+                    &std::io::Error::other("kept"),
+                ));
+                let notices = rig.notice_text();
+                let view = rig.view().clone();
+                let before = rig.place();
+                rig.press_with(code, modifiers);
+                assert_eq!(rig.view(), &view, "{code:?} {modifiers:?}");
+                assert_eq!(rig.place(), before, "{code:?} {modifiers:?}");
+                assert_eq!(rig.notice_text(), notices, "{code:?} {modifiers:?}");
+                assert!(!rig.app.should_quit, "{code:?} {modifiers:?}");
+                assert_eq!(rig.host.calls(), [HostCall::Liveness], "{code:?}");
+                rig.nothing_written();
+            }
+        }
+
+        #[test]
+        fn diagnostics_scroll_keys_move_by_line_and_page() {
+            let mut rig = Rig::new();
+            rig.open();
+            rig.press(KeyCode::Down);
+            rig.press(KeyCode::Char('j'));
+            assert_eq!(rig.view().scroll, 2);
+            rig.press(KeyCode::Up);
+            rig.press(KeyCode::Char('k'));
+            assert_eq!(rig.view().scroll, 0);
+            rig.press(KeyCode::Up);
+            assert_eq!(rig.view().scroll, 0);
+            if let Mode::Diagnostics(view) = &mut rig.app.mode {
+                view.page = 9;
+            }
+            rig.press(KeyCode::PageDown);
+            assert_eq!(rig.view().scroll, 9);
+            rig.press(KeyCode::PageUp);
+            rig.press(KeyCode::PageUp);
+            assert_eq!(rig.view().scroll, 0);
+        }
+
+        #[test]
+        fn diagnostics_ctrl_c_quits() {
+            let mut rig = Rig::new();
+            rig.open();
+            rig.press_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(rig.app.should_quit);
+        }
+
+        #[test]
+        fn diagnostics_makes_only_probe_and_listing_calls() {
+            let mut rig = Rig::new();
+            rig.open();
+            assert_eq!(rig.probe.calls(), 1);
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+            rig.press(KeyCode::Down);
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.probe.calls(), 1);
+            assert_eq!(rig.host.calls(), [HostCall::Liveness]);
+
+            let mut rig = Rig::new();
+            rig.services.host_probe = Box::new(FixedProbe::unavailable(
+                crate::error::HostUnavailableReason::NotFound,
+            ));
+            rig.open();
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn diagnostics_writes_no_state_and_no_activity() {
+            let mut rig = Rig::new();
+            rig.open();
+            rig.press(KeyCode::Down);
+            rig.press(KeyCode::PageDown);
+            rig.press(KeyCode::Esc);
+            rig.nothing_written();
+        }
+
+        #[test]
+        fn diagnostics_tick_applies_while_open() {
+            let mut rig = Rig::new();
+            rig.app.next_poll = Some(Duration::from_secs(1));
+            rig.open();
+            // The agent of `one` is gone at the next poll.
+            rig.host.script_liveness([listing(&[])]);
+            rig.app.tick(Duration::from_secs(1), &mut rig.services);
+            assert!(matches!(rig.app.mode, Mode::Diagnostics(_)));
+            assert_eq!(
+                rig.app.sessions.get(SessionId(1)).unwrap().status,
+                SessionStatus::Exited
+            );
+            assert!(!rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn diagnostics_drawn_in_same_turn() {
+            let mut rig = Rig::new();
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            let mut events = VecDeque::from([
+                key(KeyCode::Char('i'), KeyModifiers::NONE),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ]);
+            run(&mut rig.app, &mut rig.services, &mut events, &mut terminal).unwrap();
+            // One draw before each read, and the second one shows the view.
+            assert_eq!(terminal.get_frame().count(), 2);
+            let rows: Vec<String> = terminal
+                .backend()
+                .buffer()
+                .content()
+                .chunks(80)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect();
+            assert_eq!(rows[0].trim_end(), "Diagnostics");
+            assert_eq!(
+                rows[23].trim_end(),
+                "↑↓ Scroll  PgUp PgDn Page  i Back  Esc Back"
             );
         }
     }

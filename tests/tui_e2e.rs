@@ -94,7 +94,7 @@ const SCREEN_60X8_ANTIGRAVITY_MISSING: [&str; 8] = [
     "",
     "Antigravity (agy) not found: sessions using Antigravity",
     "cannot be created; install it and restart oxherd",
-    "? Help  a Add project  s Settings  q Quit",
+    "? Help  a Add project  i Diagnostics  s Settings  q Quit",
 ];
 
 #[test]
@@ -211,7 +211,7 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
     );
     assert_eq!(
         screen.last().map(String::as_str),
-        Some("? Help  a Add project  s Settings  q Quit")
+        Some("? Help  a Add project  i Diagnostics  s Settings  q Quit")
     );
 
     // An ordinary key removes the notice; the rest of the screen stays.
@@ -255,7 +255,7 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
 }
 
 #[test]
-fn the_state_file_exists_with_version_11_before_quitting() {
+fn the_state_file_exists_with_version_12_before_quitting() {
     let env = env_with_both_tools();
     let server = TmuxTestServer::new(&env);
     start_oxherd(&env, &server, 40, 7);
@@ -267,7 +267,7 @@ fn the_state_file_exists_with_version_11_before_quitting() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 11,
+            "version": 12,
             "next_project_id": 1,
             "projects": [],
             "next_session_id": 1,
@@ -418,11 +418,11 @@ const SCREEN_110X8_EMPTY: [&str; 8] = [
     "",
     "",
     "",
-    "? Help  a Add project  s Settings  q Quit",
+    "? Help  a Add project  i Diagnostics  s Settings  q Quit",
 ];
 
-/// The Browse summary on a 110-column screen: the full line is 113 cells wide.
-const SUMMARY_BROWSE: &str = "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Qui";
+/// The Browse summary on a 110-column screen: the full line is 126 cells wide.
+const SUMMARY_BROWSE: &str = "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  i Diagnostics  s";
 
 const API_HEADER: &str =
     "▾ api  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session";
@@ -490,8 +490,9 @@ use common::{FakeAgentDir, HostGuard, canonical, real_tmux, seed_sessions};
 /// The locale of the user's terminal: tmux draws non-ASCII text only for a UTF-8 client.
 const LOCALE: &str = "C.UTF-8";
 
-/// The key summary while a Working session is selected.
-const SUMMARY_WORKING: &str = "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit";
+/// The key summary while a Working session is selected, as a 120-column screen shows it: the full
+/// line is 123 cells wide.
+const SUMMARY_WORKING: &str = "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  i Diagnostics  s Settings  q Q";
 
 /// A binary run for attach tests: its own private session host (per-test `TMUX_TMPDIR`), a
 /// directory of fake agents plus the real `tmux` on `PATH`, and projects seeded into saved state.
@@ -938,7 +939,7 @@ fn outer_pane_mouse_flags_follow_the_setting() {
     assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
     let state = fs::read(state_dir(&run.env).join("state.json")).unwrap();
     let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
-    assert_eq!(state["version"], 11);
+    assert_eq!(state["version"], 12);
     assert_eq!(state["settings"]["mouse_enabled"], false);
     run.server.tmux(&["kill-session", "-t", SESSION]);
     fs::remove_file(exit_file(&run.env)).unwrap();
@@ -1374,7 +1375,7 @@ fn remapping_stop_to_x_is_in_force_saved_and_kept_after_a_restart() {
     assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(state_dir(&run.env).join("state.json")).unwrap()).unwrap();
-    assert_eq!(state["version"], 11);
+    assert_eq!(state["version"], 12);
     assert_eq!(
         state["settings"]["key_bindings"]["stop"],
         serde_json::json!(["x"])
@@ -1388,11 +1389,11 @@ fn remapping_stop_to_x_is_in_force_saved_and_kept_after_a_restart() {
     assert!(!run.screen().contains("S Stop"), "{}", run.screen());
 }
 
-/// Replaces the saved state of `run` with a version-11 file of its project `api` that binds each
+/// Replaces the saved state of `run` with a version-12 file of its project `api` that binds each
 /// `(stored action id, key text)` of `edits`, before the binary starts.
 fn rebind_in_state(run: &AttachRun, edits: &[(&str, &str)]) {
     let project = canonical(&run.env.home().join("api"));
-    let text = common::state_json_v11(
+    let text = common::state_json_v12(
         2,
         &[(1, "api", &project.to_string_lossy(), false, false)],
         1,
@@ -1590,4 +1591,47 @@ fn enlarge_message_replaces_and_restores_the_list_in_the_real_terminal() {
     );
     assert!(!run.screen().contains("Window too small"));
     assert_eq!(common::read_state(&run.env), state);
+}
+
+// ---- diagnostics view (spec 015, quickstart scenario F) ----
+
+#[test]
+fn i_opens_diagnostics_and_esc_returns() {
+    let env = env_with_both_tools();
+    let server = TmuxTestServer::new(&env);
+    start_oxherd(&env, &server, 80, 24);
+    let on_screen = |text: &'static str| {
+        let server = &server;
+        move || server.capture_pane(SESSION).contains(text)
+    };
+    wait_until(
+        "the main screen with the diagnostics key",
+        on_screen("i Diagnostics  s Settings  q Quit"),
+    );
+
+    server.send_keys(SESSION, &["i"]);
+    wait_until(
+        "the diagnostics view and its key summary",
+        on_screen("↑↓ Scroll  PgUp PgDn Page  i Back  Esc Back"),
+    );
+    let view = server.capture_pane(SESSION);
+    for section in [
+        "Diagnostics",
+        "Agent tools",
+        "Session host",
+        "Terminal",
+        "Files",
+    ] {
+        assert!(view.contains(section), "{section}: {view}");
+    }
+
+    server.send_keys(SESSION, &["Escape"]);
+    wait_until(
+        "the main screen with the diagnostics key",
+        on_screen("i Diagnostics  s Settings  q Quit"),
+    );
+    assert!(!server.capture_pane(SESSION).contains("Agent tools"));
+
+    server.send_keys(SESSION, &["q"]);
+    assert_eq!(wait_for_exit_file(&env).trim(), "exit=0");
 }

@@ -23,12 +23,12 @@ use common::{
     snapshot_dir, state_json, state_json_v2, type_text, working_sessions,
 };
 
-const SUMMARY_BROWSE: &str = "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit";
-
-/// [`SUMMARY_BROWSE`] on a 110-column screen: the full line is 113 cells wide.
-const SUMMARY_BROWSE_110: &str = "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Qui";
+/// The Browse summary on a 110-column screen: the full line is 126 cells wide.
+const SUMMARY_BROWSE_110: &str = "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  i Diagnostics  s";
+/// The Browse summary on a 120-column screen.
+const SUMMARY_BROWSE_120: &str = "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  i Diagnostics  s Settings";
 const SUMMARY_INPUT: &str = "Enter Confirm  Esc Cancel";
-const SUMMARY_EMPTY: &str = "? Help  a Add project  s Settings  q Quit";
+const SUMMARY_EMPTY: &str = "? Help  a Add project  i Diagnostics  s Settings  q Quit";
 const SUMMARY_CONFIRM: &str = "y Remove  any other key Cancel";
 const NO_SESSIONS: &str = "Starting 0  Working 0  Waiting 0  Idle 0  Exited 0";
 
@@ -839,7 +839,7 @@ fn seeded_projects_launch_with_the_first_selected_and_the_fold_state_shown() {
                 "",
                 "",
                 "",
-                SUMMARY_BROWSE,
+                SUMMARY_BROWSE_120,
             ]
         )
     );

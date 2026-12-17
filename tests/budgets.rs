@@ -14,11 +14,12 @@ use std::time::{Duration, Instant};
 use oxherd::activity::NoActivityLog;
 use oxherd::adapters::ToolLookup;
 use oxherd::clock::SystemClock;
+use oxherd::diagnostics::shipped_terminal_facts;
 use oxherd::launch::{FixedTerminalProbe, LaunchDeps, Launched, run_launch};
 use oxherd::process::{StdForegroundRunner, StdPollTimer, StdProcessRunner, SystemSignals};
 use oxherd::projects::ProjectId;
 use oxherd::projects::probe::StdDirProbe;
-use oxherd::session_host::TmuxGateway;
+use oxherd::session_host::{PROBE_TIMEOUT, PathProbe, TmuxGateway};
 use oxherd::sessions::prompt::PROMPT_LIMIT;
 use oxherd::sessions::stop::SessionTiming;
 use oxherd::sessions::{SessionId, SessionStatus};
@@ -98,6 +99,12 @@ fn q_sets_quit_within_100_milliseconds() {
         bell: Box::<RecordingBell>::default(),
         theme_signal: Box::new(ColorFgBg { value: None }),
         activity: Box::new(NoActivityLog),
+        host_probe: Box::new(PathProbe::new(
+            Box::new(StdProcessRunner::new()),
+            None,
+            PROBE_TIMEOUT,
+        )),
+        terminal_facts: shipped_terminal_facts,
     };
     let mut events = VecDeque::from([Event::Key(KeyEvent::new_with_kind(
         KeyCode::Char('q'),
@@ -1288,6 +1295,56 @@ fn final_output_view_opens_within_500_ms() {
         detached,
         "leaving the final output view",
     );
+}
+
+// ---- 015: diagnostics view ----
+
+/// SC-004, plan.md Performance Goals of 015: with the real `tmux -V` probe and the real
+/// `list-panes` listing, `i` (the key handling, which gathers the report, and the first draw on an
+/// 80×24 screen) takes under 100 ms. The best of three opens is judged, each closed with Esc: the
+/// other tests of this binary run in parallel and load the CPU, which would otherwise fail a cost
+/// far below the budget.
+#[test]
+fn diagnostics_view_opens_within_100ms() {
+    let env = TempEnv::new();
+    let guard = HostGuard::new();
+    env.symlink_real_tmux();
+    env.fake_tool("claude");
+    env.fake_tool("agy");
+    let launch = launch_env(&env, &env.home());
+    let deps = LaunchDeps {
+        terminal: Box::new(FixedTerminalProbe::INTERACTIVE),
+        socket_name: guard.socket().to_string(),
+        ..LaunchDeps::default()
+    };
+    let mut launched = serialized(|| run_launch(&launch, &deps)).unwrap();
+
+    let mut fastest = Duration::MAX;
+    for _ in 0..3 {
+        // Timed from inside the spawn lock, so a wait for another test thread is not counted.
+        let (rows, elapsed) = serialized(|| {
+            let started = Instant::now();
+            launched.app.handle_event(&key('i'), &mut launched.services);
+            let rows = render_lines(&mut launched.app, &launched.services, 80, 24);
+            (rows, started.elapsed())
+        });
+        assert!(
+            matches!(launched.app.mode, Mode::Diagnostics(_)),
+            "the view is not open: {rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("Diagnostics")),
+            "the view is not drawn: {rows:#?}"
+        );
+        fastest = fastest.min(elapsed);
+        launched.app.handle_event(
+            &press(KeyCode::Esc, KeyModifiers::NONE),
+            &mut launched.services,
+        );
+        assert_eq!(launched.app.mode, Mode::Browse);
+    }
+
+    assert_key_budget(fastest, "opening the diagnostics view");
 }
 
 // ---- 012: Antigravity sessions ----

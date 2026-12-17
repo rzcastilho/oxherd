@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::{HostFailure, Liveness, PaneInfo};
+use super::{FailureCause, HostFailure, Liveness, PaneInfo};
 use crate::error::probe_detail;
 use crate::process::{ProcessOutput, RunError};
 
@@ -24,17 +24,25 @@ const NO_SESSION_PREFIX: &str = "no current target";
 /// Turns the outcome of the listing command into a [`Liveness`]. Never fails: every problem is
 /// [`Liveness::Unknown`], which changes no session status.
 pub(super) fn interpret(result: Result<ProcessOutput, RunError>, timeout: Duration) -> Liveness {
-    let unknown = |detail: String| {
-        Liveness::Unknown(HostFailure {
-            what: LIST_WHAT.to_string(),
-            detail,
-        })
+    let unknown = |detail: String, cause: FailureCause| {
+        Liveness::Unknown(
+            HostFailure {
+                what: LIST_WHAT.to_string(),
+                detail,
+            },
+            cause,
+        )
     };
     let output = match result {
         Ok(output) => output,
-        Err(RunError::Spawn(error)) => return unknown(error.to_string()),
+        Err(RunError::Spawn(error)) => {
+            return unknown(error.to_string(), FailureCause::SpawnFailed);
+        }
         Err(RunError::TimedOut) => {
-            return unknown(format!("timed out after {}s", timeout.as_secs()));
+            return unknown(
+                format!("timed out after {}s", timeout.as_secs()),
+                FailureCause::TimedOut,
+            );
         }
     };
     if !output.status.success() {
@@ -48,15 +56,21 @@ pub(super) fn interpret(result: Result<ProcessOutput, RunError>, timeout: Durati
             return Liveness::Listing(BTreeMap::new());
         }
         let detail = probe_detail(&output.stderr, &output.stdout);
-        return unknown(if detail.is_empty() {
-            output.status.to_string()
-        } else {
-            detail
-        });
+        return unknown(
+            if detail.is_empty() {
+                output.status.to_string()
+            } else {
+                detail
+            },
+            FailureCause::Exited(output.status.code()),
+        );
     }
     match parse_panes(&output.stdout) {
         Some(panes) => Liveness::Listing(panes),
-        None => unknown(probe_detail(&output.stderr, &output.stdout)),
+        None => unknown(
+            probe_detail(&output.stderr, &output.stdout),
+            FailureCause::Unreadable,
+        ),
     }
 }
 
@@ -122,7 +136,7 @@ mod tests {
 
     fn failure(liveness: Liveness) -> HostFailure {
         match liveness {
-            Liveness::Unknown(failure) => failure,
+            Liveness::Unknown(failure, _) => failure,
             other => panic!("expected Unknown, got {other:?}"),
         }
     }
@@ -235,7 +249,7 @@ mod tests {
         );
         assert!(matches!(
             answer(1, "", "other no current target\n"),
-            Liveness::Unknown(_)
+            Liveness::Unknown(..)
         ));
     }
 
@@ -287,7 +301,7 @@ mod tests {
     #[test]
     fn one_bad_line_spoils_the_whole_listing() {
         let liveness = answer(0, "oxherd-1\t4242\t0\t\nnot a line\n", "");
-        assert!(matches!(liveness, Liveness::Unknown(_)));
+        assert!(matches!(liveness, Liveness::Unknown(..)));
     }
 
     #[test]
@@ -352,6 +366,53 @@ mod tests {
             failure(liveness).detail,
             io::Error::from_raw_os_error(2).to_string()
         );
+    }
+
+    fn cause(liveness: Liveness) -> FailureCause {
+        match liveness {
+            Liveness::Unknown(_, cause) => cause,
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failure_cause_spawn_error_is_spawn_failed() {
+        let liveness = interpret(
+            Err(RunError::Spawn(io::Error::from_raw_os_error(2))),
+            TIMEOUT,
+        );
+        assert_eq!(cause(liveness), FailureCause::SpawnFailed);
+    }
+
+    #[test]
+    fn failure_cause_timeout_is_timed_out() {
+        let liveness = interpret(Err(RunError::TimedOut), TIMEOUT);
+        assert_eq!(cause(liveness), FailureCause::TimedOut);
+    }
+
+    #[test]
+    fn failure_cause_non_zero_exit_carries_the_code() {
+        let liveness = answer(3, "", "protocol version mismatch\n");
+        assert_eq!(cause(liveness), FailureCause::Exited(Some(3)));
+    }
+
+    #[test]
+    fn failure_cause_signal_exit_has_no_code() {
+        let signaled = interpret(
+            Ok(ProcessOutput {
+                status: signal_status(9),
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+            TIMEOUT,
+        );
+        assert_eq!(cause(signaled), FailureCause::Exited(None));
+    }
+
+    #[test]
+    fn failure_cause_unparsable_output_is_unreadable() {
+        let liveness = answer(0, "garbage\n", "");
+        assert_eq!(cause(liveness), FailureCause::Unreadable);
     }
 
     #[test]

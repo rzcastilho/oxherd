@@ -87,7 +87,20 @@ pub enum Liveness {
     /// No tmux server answers: every handle is absent.
     NoServer,
     /// The host could not be asked; no status may change.
-    Unknown(HostFailure),
+    Unknown(HostFailure, FailureCause),
+}
+
+/// Why the listing command gave no usable answer, without its text (spec 015).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureCause {
+    /// The command could not be started.
+    SpawnFailed,
+    /// The command did not finish in time.
+    TimedOut,
+    /// The command exited with a failure; `None` when it ended without an exit code.
+    Exited(Option<i32>),
+    /// The command exited 0 but its output could not be read.
+    Unreadable,
 }
 
 /// What a [`Liveness`] says about one handle.
@@ -112,7 +125,7 @@ impl Liveness {
                 Some(PaneInfo { dead: true, .. }) | None => AgentState::Ended,
             },
             Self::NoServer => AgentState::Ended,
-            Self::Unknown(_) => AgentState::Unknown,
+            Self::Unknown(..) => AgentState::Unknown,
         }
     }
 }
@@ -188,6 +201,38 @@ impl<'a> SessionHost<'a> {
             }
             Err(RunError::TimedOut) => unavailable(HostUnavailableReason::TimedOut, String::new()),
         }
+    }
+}
+
+/// The launch probe of the session host, run again on demand (spec 015).
+pub trait HostProbe: Debug {
+    /// Looks tmux up on `PATH` and runs `tmux -V`, bounded by the probe timeout. No server is
+    /// started.
+    fn probe(&self) -> SessionHostStatus;
+}
+
+/// The production [`HostProbe`]: the same lookup and `-V` run as [`SessionHost::probe`], with the
+/// `PATH` value of the launch.
+#[derive(Debug)]
+pub struct PathProbe {
+    runner: Box<dyn ProcessRunner>,
+    path: Option<OsString>,
+    timeout: Duration,
+}
+
+impl PathProbe {
+    pub fn new(runner: Box<dyn ProcessRunner>, path: Option<OsString>, timeout: Duration) -> Self {
+        Self {
+            runner,
+            path,
+            timeout,
+        }
+    }
+}
+
+impl HostProbe for PathProbe {
+    fn probe(&self) -> SessionHostStatus {
+        SessionHost::new(&*self.runner, self.timeout).probe(self.path.as_deref())
     }
 }
 
@@ -696,6 +741,43 @@ mod tests {
         assert_eq!(
             probe(&runner, &path),
             unavailable(HostUnavailableReason::TimedOut, "")
+        );
+    }
+
+    #[test]
+    fn path_probe_matches_session_host_probe() {
+        type Make = fn() -> ScriptedRunner;
+        let cases: [(&str, Make); 5] = [
+            ("available", || ScriptedRunner::exits(0, "tmux 3.4\n", "")),
+            ("non-zero exit", || ScriptedRunner::exits(1, "", "broken\n")),
+            ("spawn failure", || {
+                ScriptedRunner::new(|| Err(RunError::Spawn(io::Error::from_raw_os_error(2))))
+            }),
+            ("timeout", || {
+                ScriptedRunner::new(|| Err(RunError::TimedOut))
+            }),
+            ("not found", || ScriptedRunner::exits(0, "tmux 3.4\n", "")),
+        ];
+        for (name, make) in cases {
+            let (_tmp, with) = with_tmux();
+            let empty = tempfile::tempdir().unwrap();
+            let path = if name == "not found" {
+                empty.path().as_os_str().to_owned()
+            } else {
+                with
+            };
+            let expected = SessionHost::new(&make(), PROBE_TIMEOUT).probe(Some(&path));
+            let actual = PathProbe::new(Box::new(make()), Some(path), PROBE_TIMEOUT).probe();
+            assert_eq!(actual, expected, "{name}");
+        }
+        let none = PathProbe::new(
+            Box::new(ScriptedRunner::exits(0, "", "")),
+            None,
+            PROBE_TIMEOUT,
+        );
+        assert_eq!(
+            none.probe(),
+            SessionHost::new(&ScriptedRunner::exits(0, "", ""), PROBE_TIMEOUT).probe(None)
         );
     }
 

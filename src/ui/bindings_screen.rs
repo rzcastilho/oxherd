@@ -12,7 +12,7 @@ use crate::settings::Settings;
 /// How long a capture waits for the new key (FR-006).
 pub const CAPTURE_LIMIT: Duration = Duration::from_secs(5);
 
-/// A row of the section: one of the fifteen actions, then Reset to defaults.
+/// A row of the section: one of the sixteen actions, then Reset to defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingsRow {
     Action(Action),
@@ -21,7 +21,7 @@ pub enum BindingsRow {
 
 impl BindingsRow {
     /// Every row, top to bottom.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Action(Action::SelectUp),
         Self::Action(Action::SelectDown),
         Self::Action(Action::Fold),
@@ -33,6 +33,7 @@ impl BindingsRow {
         Self::Action(Action::NextWaiting),
         Self::Action(Action::Stop),
         Self::Action(Action::Remove),
+        Self::Action(Action::Diagnostics),
         Self::Action(Action::Settings),
         Self::Action(Action::Help),
         Self::Action(Action::Quit),
@@ -283,12 +284,12 @@ mod tests {
     }
 
     #[test]
-    fn rows_are_the_fifteen_actions_then_reset() {
-        assert_eq!(BindingsRow::ALL.len(), 16);
+    fn rows_are_the_sixteen_actions_then_reset() {
+        assert_eq!(BindingsRow::ALL.len(), 17);
         for (row, action) in BindingsRow::ALL.iter().zip(Action::ALL) {
             assert_eq!(*row, BindingsRow::Action(action));
         }
-        assert_eq!(BindingsRow::ALL[15], BindingsRow::Reset);
+        assert_eq!(BindingsRow::ALL[16], BindingsRow::Reset);
         for (index, row) in BindingsRow::ALL.iter().enumerate() {
             assert_eq!(row.index(), index);
         }
@@ -673,7 +674,7 @@ mod tests {
                 pairs += 1;
             }
         }
-        assert_eq!(pairs, 14 * 13);
+        assert_eq!(pairs, 15 * 14);
     }
 
     #[test]
@@ -1105,6 +1106,7 @@ mod tests {
             (Action::NextWaiting, "w"),
             (Action::Stop, "S"),
             (Action::Remove, "X"),
+            (Action::Diagnostics, "i"),
             (Action::Settings, "s"),
             (Action::Help, "?"),
             (Action::Quit, "q"),
