@@ -1,5 +1,11 @@
 # Contract: Row Layout at Every Width from the Minimum Up
 
+> **Amended by 020** (`specs/020-modern-interface/contracts/chrome.md` and
+> `contracts/two-pane.md`): the row rules below still describe the Compact tier and the one-pane
+> framed tier (the rows lose two columns to the pane border). From 100 columns with a non-empty
+> list, the two-pane tier replaces the project header and session rows by the sidebar and card
+> layouts of two-pane §2 and §3.
+
 **Feature**: `specs/018-adaptive-layout` | Makes the 005 narrowing rules (FR-020, FR-021 of 005)
 a verified contract and adds the FR-004 steps. Decisions AL-xx are in
 [../research.md](../research.md). `cells(s)` is the display width defined in

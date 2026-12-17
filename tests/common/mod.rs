@@ -20,7 +20,7 @@ use oxherd::platform::oxherd_home;
 use oxherd::projects::ProjectId;
 use oxherd::session_host::Handle;
 use oxherd::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
-use oxherd::ui::render::render;
+use oxherd::ui::render::render_content as render;
 use oxherd::ui::terminal::RecordingBell;
 use oxherd::ui::{App, Selected, Services};
 use ratatui::Terminal;
@@ -605,7 +605,7 @@ pub fn state_json_v2(next_project_id: u64, projects: &[(u64, &str, &str, bool, b
 /// A version-13 `state.json` with no sessions and the default settings, as this build writes it
 /// for projects alone. Each project is `(id, name, path, repository, folded)`.
 pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
-    state_json_v13(next_project_id, projects, 1, &[], true)
+    state_json_v14(next_project_id, projects, 1, &[], true)
 }
 
 /// The `~/.oxherd` folder the binary resolves for `env`.
@@ -657,7 +657,7 @@ pub const SCREEN_40X7: [&str; 7] = [
     "",
     "",
     "",
-    "? Help  a Add project  i Diagnostics  s",
+    " BROWSE  ? Help  a Add project  i Diagno",
 ];
 
 /// The same screen at width 50: the hint starts at column `floor((50 - 22) / 2)` = 14.
@@ -668,7 +668,7 @@ pub const SCREEN_50X7: [&str; 7] = [
     "",
     "",
     "",
-    "? Help  a Add project  i Diagnostics  s Settings",
+    " BROWSE  ? Help  a Add project  i Diagnostics  s S",
 ];
 
 /// Environment with the real `tmux` plus fake `claude` and `antigravity` on `PATH`.
@@ -688,7 +688,7 @@ pub fn exit_file(env: &TempEnv) -> std::path::PathBuf {
 /// in the exit file and then lingers, so the pane (and its terminal state) stays inspectable.
 pub fn start_oxherd(env: &TempEnv, server: &TmuxTestServer, width: u16, height: u16) {
     let command = format!(
-        "env -i PATH='{path}' HOME='{home}' TERM=xterm-256color '{bin}'; echo exit=$? > '{exit}'; sleep 30",
+        "env -i PATH='{path}' HOME='{home}' TERM=xterm-256color NO_COLOR=1 '{bin}'; echo exit=$? > '{exit}'; sleep 30",
         path = env.path_value().to_string_lossy(),
         home = env.home_value().to_string_lossy(),
         bin = env!("CARGO_BIN_EXE_oxherd"),
@@ -1934,16 +1934,16 @@ pub type SessionRowV7<'a> = (
     Option<&'a str>,
 );
 
-/// A version-13 `state.json` of contracts/state-store.md, which is what every write of this build
-/// holds: the version-12 file with the number raised (the schema did not change).
-pub fn state_json_v13(
+/// A version-14 `state.json` of contracts/state-store.md, which is what every write of this build
+/// holds: the version-12 file with the number raised and `animation` added.
+pub fn state_json_v14(
     next_project_id: u64,
     projects: &[(u64, &str, &str, bool, bool)],
     next_session_id: u64,
     sessions: &[SessionRowV5],
     bell_enabled: bool,
 ) -> String {
-    as_v13(&state_json_v12(
+    as_v14(&state_json_v12(
         next_project_id,
         projects,
         next_session_id,
@@ -1952,9 +1952,17 @@ pub fn state_json_v13(
     ))
 }
 
-/// The version-13 form of a version-12 pretty `text`: only the version number differs.
-pub fn as_v13(text: &str) -> String {
-    text.replacen("\"version\": 12", "\"version\": 13", 1)
+/// The version-14 form of a version-12 pretty `text`: the version number, and `animation` after
+/// `bell_enabled`.
+pub fn as_v14(text: &str) -> String {
+    let text = text.replacen("\"version\": 12", "\"version\": 14", 1);
+    let old = "\"bell_enabled\": ";
+    let at = text
+        .find(old)
+        .expect("no bell_enabled in the settings record");
+    let end = at + text[at..].find('\n').unwrap();
+    let (head, tail) = text.split_at(end);
+    format!("{head}\n    \"animation\": true,{tail}")
 }
 
 /// A version-12 `state.json` of contracts/state-store.md, the previous format: the fields of

@@ -163,9 +163,10 @@ fn dialog_question(rows: &[String], non_empty: &[usize], zone: &[usize]) -> Opti
     None
 }
 
-/// Whether `row` is the input line of an empty prompt: `>` or `❯`, alone or before a `Try "…"`
-/// placeholder. Claude Code separates the pointer from the placeholder with a no-break space
-/// (U+00A0), so any whitespace counts as the separator.
+/// Whether `row` is the input line of the prompt: `>` or `❯`, alone, before a `Try "…"`
+/// placeholder, or before a draft the user has typed. Claude Code separates the pointer from the
+/// text with a no-break space (U+00A0), so any whitespace counts as the separator. A numbered
+/// option row (`❯ 1. Yes`) belongs to a dialog, not to the prompt.
 fn is_prompt(inner: &str) -> bool {
     match inner
         .strip_prefix('>')
@@ -174,7 +175,7 @@ fn is_prompt(inner: &str) -> bool {
         Some("") => true,
         Some(rest) => rest
             .strip_prefix(char::is_whitespace)
-            .is_some_and(|text| text.trim_start().starts_with("Try \"")),
+            .is_some_and(|text| option(&format!("{POINTER} {}", text.trim_start())).is_none()),
         None => false,
     }
 }
@@ -467,15 +468,38 @@ mod tests {
         ];
         assert_eq!(verdict(&rows), IDLE);
         let rows = [FRAME, "❯\u{a0}fix the login", FRAME];
-        assert_eq!(verdict(&rows), Verdict::Undecidable);
+        assert_eq!(verdict(&rows), IDLE);
     }
 
     #[test]
-    fn a_prompt_with_typed_text_is_not_ready() {
-        for prompt in ["> fix the login", "> Tr", ">x", "> Try fix"] {
+    fn a_prompt_with_a_typed_draft_is_ready() {
+        // A draft in the input box does not make the agent busy: with no activity cue, Idle.
+        for prompt in [
+            "> fix the login",
+            "> Tr",
+            "> Try fix",
+            "❯\u{a0}fix the login",
+        ] {
             let rows = [FRAME, prompt, FRAME];
-            assert_eq!(verdict(&rows), Verdict::Undecidable, "{prompt}");
+            assert_eq!(verdict(&rows), IDLE, "{prompt}");
         }
+        // A suggested prompt (Tab fills it in) is drawn in the input box like a draft.
+        let rows = [
+            "● Done.",
+            FRAME,
+            "❯\u{a0}run the tests and fix any failure",
+            FRAME,
+            "  ? for shortcuts                    Tab to accept",
+        ];
+        assert_eq!(verdict(&rows), IDLE);
+        // No separator after the pointer: not a prompt.
+        assert_eq!(verdict(&[FRAME, ">x", FRAME]), Verdict::Undecidable);
+        // A draft never hides activity, and an option row is not a prompt.
+        assert_eq!(
+            verdict(&["✻ Thinking… (esc to interrupt)", FRAME, "> fix", FRAME]),
+            WORKING
+        );
+        assert_eq!(verdict(&[FRAME, "❯ 1. Yes", FRAME]), Verdict::Undecidable);
     }
 
     #[test]

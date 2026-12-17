@@ -5,23 +5,25 @@ use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
+use std::ops::Range;
 use std::path::Path;
 
 use super::bindings_screen::{BindingsRow, BindingsView};
 use super::editor::{FORM_PROMPT_LINES, INPUT_LINES};
 use super::form::{FormFocus, FormIsolation, SessionForm};
 use super::help_screen::{HelpView, help_lines};
+use super::keys::SummarySegment;
 use super::keys::{Action, KeyBindings, SummaryState};
-use super::mouse::{DrawnLine, DrawnList};
+use super::mouse::{CardRow, DrawnCards, DrawnLine, DrawnList, DrawnPanes};
 use super::settings_screen::{SettingsItem, SettingsView};
-use super::theme::PaintPlan;
+use super::theme::{Attrs, ColorDepth, PaintPlan, Role, StyledSpan};
 use super::{
-    App, DeleteDecision, DiagnosticsView, ListRow, Mode, Notice, NoticeKind, OutputContent,
-    OutputView, Prompt, QuickPrompt, Selected, Services, confirm_clean_line, confirm_delete_line,
-    confirm_delete_unassigned_line, confirm_remove_line, confirm_stop_line, dirty_line,
-    missing_delete_lines, missing_plain_line, prompt_selection_line, unverified_lines,
+    App, DeleteDecision, DiagnosticsView, ListRow, Mode, Notice, NoticeKind, NoticeLevel,
+    OutputContent, OutputView, Prompt, QuickPrompt, Selected, Services, confirm_clean_line,
+    confirm_delete_line, confirm_delete_unassigned_line, confirm_remove_line, confirm_stop_line,
+    dirty_line, missing_delete_lines, missing_plain_line, prompt_selection_line, unverified_lines,
     wall_seconds,
 };
 use crate::projects::{Project, ProjectId};
@@ -52,11 +54,88 @@ pub(super) const MIN_WIDTH: u16 = 30;
 /// The shortest window the main list is laid out for (FR-009, FR-016).
 pub(super) const MIN_HEIGHT: u16 = 6;
 
-/// Draws the main screen: the list area, the notice area, the input area, and the key summary on
-/// the last row. No colors or text styles are used: the returned [`PaintPlan`] tells
-/// [`theme::paint`](super::theme::paint) which rows take which role. Everything shown comes from
-/// `app`, except the time in status, which counts up to the clock of `services`.
+/// The narrowest window the frame (header, borders, modals) is drawn in (FR-014, FR-018).
+const FRAME_WIDTH: u16 = 60;
+
+/// The shortest window the frame is drawn in.
+const FRAME_HEIGHT: u16 = 12;
+
+/// The narrowest window the two-pane layout is drawn in (FR-020).
+const TWO_PANE_WIDTH: u16 = 100;
+
+/// How much chrome a draw gets, from the size of the window (data-model.md §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tier {
+    /// Browse below the minimum size: the enlarge message only.
+    TooSmall,
+    /// Today's layout; the footer holds the mode pill from 30×6.
+    Compact,
+    /// Header, pane border, modals and toasts.
+    Framed,
+    /// `Framed` with the Projects and Sessions panes.
+    TwoPane,
+}
+
+impl Tier {
+    /// The tier of a window of `area` in `mode`.
+    pub(super) fn of(area: Rect, mode: &Mode) -> Self {
+        if below_minimum(area) {
+            if *mode == Mode::Browse {
+                Self::TooSmall
+            } else {
+                Self::Compact
+            }
+        } else if area.width < FRAME_WIDTH || area.height < FRAME_HEIGHT {
+            Self::Compact
+        } else if area.width >= TWO_PANE_WIDTH {
+            Self::TwoPane
+        } else {
+            Self::Framed
+        }
+    }
+}
+
+/// Draws the screen for the tier of the window: the plain layout with a footer pill, or the frame
+/// around it. The returned [`PaintPlan`] tells [`theme::paint`](super::theme::paint) which rows
+/// and spans take which role. Everything shown comes from `app`, except the time in status and the
+/// spinner frame, which come from the clock of `services`.
 pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPlan {
+    let area = frame.area();
+    app.drawn_panes = None;
+    match Tier::of(area, &app.mode) {
+        Tier::Framed => render_framed(frame, app, services, false),
+        Tier::TwoPane => render_framed(frame, app, services, true),
+        Tier::Compact => {
+            app.layout_was_two_pane = false;
+            render_screen(frame, app, services, !below_minimum(area))
+        }
+        Tier::TooSmall => {
+            app.layout_was_two_pane = false;
+            render_screen(frame, app, services, false)
+        }
+    }
+}
+
+/// [`render`] without any chrome: today's layout, text only, no pill and no toast icon. What the
+/// text snapshots of the 014 to 019 tests were written against. The Starting spinner stays off, so
+/// a Starting row keeps its `◌`.
+pub fn render_content(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPlan {
+    app.drawn_panes = None;
+    app.plain_draw = true;
+    let plan = render_screen(frame, app, services, false);
+    app.plain_draw = false;
+    plan
+}
+
+/// Draws the plain layout: the list area, the notice area, the input area, and the key summary on
+/// the last row. With `decorated`, the summary starts with the mode pill and each notice with its
+/// level icon (the compact tier); without it the text is exactly today's.
+fn render_screen(
+    frame: &mut Frame,
+    app: &mut App,
+    services: &Services,
+    decorated: bool,
+) -> PaintPlan {
     let area = frame.area();
     // Browse in a window below the minimum shows the enlarge message and nothing else; no press
     // can hit a row of a list that is not drawn (contracts/enlarge-message.md §1, §4, §5).
@@ -73,14 +152,10 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPla
             area,
             &enlarge_message(area.width, area.height, &quit),
         );
-        return PaintPlan {
-            selected_row: None,
-            notice_rows: 0..0,
-            summary_row: None,
-        };
+        return PaintPlan::default();
     }
     app.too_small = false;
-    let mut notice_lines = wrapped_notice_lines(app, area.width);
+    let mut notice_lines = notice_rows(app, area.width, decorated);
     // Browse keeps one row for the list and one for the key summary; the notices that do not fit
     // are not drawn until there is room (contracts/enlarge-message.md §8). Other modes keep their
     // layout.
@@ -155,6 +230,7 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPla
     .areas(area);
 
     let mut selected_row = None;
+    let mut spans = Vec::new();
     // Only the list shown in this draw is hit by a press (data-model.md `DrawnList`).
     app.drawn = DrawnList::default();
     if let Mode::FinalOutput(view) = &app.mode {
@@ -172,18 +248,32 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPla
         render_hint(frame, list);
     } else {
         scroll_to_selection(app, usize::from(list.height));
-        let (row, lines) = render_rows(frame, list, app, services, wall_seconds(services));
+        let (row, lines) = render_rows(
+            frame,
+            list,
+            app,
+            services,
+            wall_seconds(services),
+            &mut spans,
+        );
         selected_row = row;
         if list.height > 0 {
             app.drawn = DrawnList {
                 top: list.y,
                 height: list.height,
                 lines,
+                ..DrawnList::default()
             };
         }
     }
+    record_toasts(&mut spans, &notice_lines, notices);
     frame.render_widget(
-        Paragraph::new(notice_lines.into_iter().map(Line::from).collect::<Vec<_>>()),
+        Paragraph::new(
+            notice_lines
+                .into_iter()
+                .map(|(text, _)| Line::from(text))
+                .collect::<Vec<_>>(),
+        ),
         notices,
     );
     match &app.mode {
@@ -200,7 +290,7 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPla
         Mode::NewSession(_) => render_form(frame, input, input_lines, form_cursor),
         Mode::QuickPrompt(quick) => {
             if let Some(panel) = panel {
-                render_quick_prompt(frame, input, quick, panel);
+                render_quick_prompt(frame, input, quick, panel, false);
             }
         }
         Mode::Browse
@@ -209,23 +299,235 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPla
         | Mode::Help(_)
         | Mode::Diagnostics(_) => {}
     }
-    let any_waiting = app
-        .sessions
-        .sessions
-        .iter()
-        .any(|session| session.status == SessionStatus::Waiting);
+    let segments = footer_segments(app);
+    let prefix = if decorated {
+        footer_prefix(app, summary.y, &mut spans)
+    } else {
+        String::new()
+    };
+    let prefix_width = u16::try_from(cells(&prefix)).unwrap_or(u16::MAX);
     frame.render_widget(
-        Paragraph::new(
-            app.settings
-                .key_bindings
-                .summary_for(summary_state(app), any_waiting),
-        ),
+        Paragraph::new(format!("{prefix}{}", summary_text(&segments))),
         summary,
+    );
+    record_summary_spans(
+        &mut spans,
+        &segments,
+        Rect::new(
+            summary.x + prefix_width.min(summary.width),
+            summary.y,
+            summary.width.saturating_sub(prefix_width),
+            1,
+        ),
     );
     PaintPlan {
         selected_row,
         notice_rows: notices.y..notices.y + notices.height,
         summary_row: Some(summary.y),
+        spans,
+        selected_area: None,
+    }
+}
+
+/// The key hints of the footer for the mode and the selection.
+fn footer_segments(app: &App) -> Vec<SummarySegment> {
+    let any_waiting = app
+        .sessions
+        .sessions
+        .iter()
+        .any(|session| session.status == SessionStatus::Waiting);
+    app.settings
+        .key_bindings
+        .summary_segments(summary_state(app), any_waiting)
+}
+
+/// The key hints as the footer draws them: segments joined by two spaces.
+fn summary_text(segments: &[SummarySegment]) -> String {
+    segments
+        .iter()
+        .map(SummarySegment::text)
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+/// The pill at the start of the footer on `row`, ` <MODE> ` then one space, and its span.
+fn footer_prefix(app: &App, row: u16, spans: &mut Vec<StyledSpan>) -> String {
+    let pill = format!(" {} ", mode_label(&app.mode));
+    let width = u16::try_from(cells(&pill)).unwrap_or(u16::MAX);
+    spans.push(StyledSpan {
+        row,
+        cols: 0..width,
+        fg: Some(Role::Background),
+        bg: Some(Role::Accent),
+        attrs: Attrs::BOLD,
+    });
+    format!("{pill} ")
+}
+
+/// The text of the mode pill (data-model.md §6).
+fn mode_label(mode: &Mode) -> &'static str {
+    match mode {
+        Mode::Browse => "BROWSE",
+        Mode::Input(_) => "INPUT",
+        Mode::NewSession(_) => "NEW SESSION",
+        Mode::QuickPrompt(_) => "QUICK PROMPT",
+        Mode::ConfirmRemove(_)
+        | Mode::ConfirmStop(_)
+        | Mode::ConfirmDelete(_)
+        | Mode::ConfirmStopUnassigned(_)
+        | Mode::ConfirmDeleteUnassigned(_) => "CONFIRM",
+        Mode::CreateFailed(_) => "CREATE FAILED",
+        Mode::FinalOutput(_) => "OUTPUT",
+        Mode::Settings(_) => "SETTINGS",
+        Mode::Help(_) => "HELP",
+        Mode::Diagnostics(_) => "DIAGNOSTICS",
+    }
+}
+
+/// The icon and the role of a notice level (data-model.md §9).
+fn level_icon(level: NoticeLevel) -> (char, Role) {
+    match level {
+        NoticeLevel::Error => ('✖', Role::Danger),
+        NoticeLevel::Warning => ('⚠', Role::Warning),
+        NoticeLevel::Info => ('ℹ', Role::Info),
+    }
+}
+
+/// The notice kinds in the order their rows are drawn.
+const NOTICE_ORDER: [NoticeKind; 7] = [
+    NoticeKind::DamagedState,
+    NoticeKind::HostLost,
+    NoticeKind::StateWrite,
+    NoticeKind::HostQuery,
+    NoticeKind::Session,
+    NoticeKind::Project,
+    NoticeKind::MissingTools,
+];
+
+/// The rows of the notice area, in kind order, and the level whose icon starts a row. Plain: the
+/// lines wrapped at `width`, no icon. Decorated (toasts): the first row of a notice starts with its
+/// icon and one space, every other row with two spaces, wrapped at `width - 2`.
+fn notice_rows(app: &App, width: u16, decorated: bool) -> Vec<(String, Option<NoticeLevel>)> {
+    if !decorated {
+        return wrapped_notice_lines(app, width)
+            .into_iter()
+            .map(|line| (line, None))
+            .collect();
+    }
+    let room = usize::from(width.saturating_sub(2));
+    let mut rows = Vec::new();
+    for kind in NOTICE_ORDER {
+        for notice in app.notices.iter().filter(|notice| notice.kind == kind) {
+            let mut first = true;
+            for line in &notice.lines {
+                for piece in wrap(line, room) {
+                    if first {
+                        let (icon, _) = level_icon(kind.level());
+                        rows.push((format!("{icon} {piece}"), Some(kind.level())));
+                        first = false;
+                    } else {
+                        rows.push((format!("  {piece}"), None));
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// The icon span of each toast row that starts a notice.
+fn record_toasts(spans: &mut Vec<StyledSpan>, rows: &[(String, Option<NoticeLevel>)], area: Rect) {
+    for ((_, level), y) in rows.iter().zip(area.y..area.y + area.height) {
+        if let Some(level) = level {
+            spans.push(StyledSpan {
+                row: y,
+                cols: area.x..area.x + 1,
+                fg: Some(level_icon(*level).1),
+                bg: None,
+                attrs: Attrs::BOLD,
+            });
+        }
+    }
+}
+
+/// The role, background and decoration of a run of ink (contracts/theme-roles.md §4).
+fn ink_style(ink: Ink) -> (Role, Attrs) {
+    match ink {
+        Ink::Plain => (Role::Text, Attrs::NONE),
+        Ink::Status(status) => match status {
+            SessionStatus::Starting => (Role::Info, Attrs::NONE),
+            SessionStatus::Working => (Role::Warning, Attrs::NONE),
+            SessionStatus::Waiting => (Role::Danger, Attrs::BOLD),
+            SessionStatus::Idle => (Role::Success, Attrs::NONE),
+            SessionStatus::Exited => (Role::Muted, Attrs::DIM),
+        },
+        Ink::Name => (Role::Accent, Attrs::BOLD),
+        Ink::Meta => (Role::Muted, Attrs::NONE),
+        Ink::Flag => (Role::Warning, Attrs::NONE),
+        Ink::Edge => (Role::Accent, Attrs::BOLD),
+    }
+}
+
+/// Records one span for each run of `parts` that is not plain, on `row`, starting at column
+/// `left` and clipped at column `right`.
+fn record_spans(spans: &mut Vec<StyledSpan>, parts: &[Part], left: u16, row: u16, right: u16) {
+    let mut column = usize::from(left);
+    for part in parts {
+        let start = column;
+        column += cells(&part.text);
+        if part.ink == Ink::Plain || part.text.is_empty() {
+            continue;
+        }
+        let (role, attrs) = ink_style(part.ink);
+        let clip = |value: usize| u16::try_from(value).unwrap_or(u16::MAX).min(right);
+        if clip(start) < clip(column) {
+            spans.push(StyledSpan {
+                row,
+                cols: clip(start)..clip(column),
+                fg: Some(role),
+                bg: None,
+                attrs,
+            });
+        }
+    }
+}
+
+/// Records the keycap span of each key and the muted span of each label of the key summary,
+/// which is drawn at the left of `summary`.
+fn record_summary_spans(spans: &mut Vec<StyledSpan>, segments: &[SummarySegment], summary: Rect) {
+    let right = summary.x + summary.width;
+    let clip = |value: usize| u16::try_from(value).unwrap_or(u16::MAX).min(right);
+    let mut column = usize::from(summary.x);
+    for (index, segment) in segments.iter().enumerate() {
+        if index > 0 {
+            column += 2;
+        }
+        let key_end = column + cells(&segment.key);
+        let label_start = if segment.key.is_empty() {
+            column
+        } else {
+            key_end + 1
+        };
+        let label_end = label_start + cells(&segment.label);
+        if clip(column) < clip(key_end) {
+            spans.push(StyledSpan {
+                row: summary.y,
+                cols: clip(column)..clip(key_end),
+                fg: Some(Role::Background),
+                bg: Some(Role::Accent),
+                attrs: Attrs::BOLD,
+            });
+        }
+        if clip(label_start) < clip(label_end) {
+            spans.push(StyledSpan {
+                row: summary.y,
+                cols: clip(label_start)..clip(label_end),
+                fg: Some(Role::Muted),
+                bg: None,
+                attrs: Attrs::NONE,
+            });
+        }
+        column = label_end;
     }
 }
 
@@ -303,14 +605,18 @@ fn panel_layout(quick: &QuickPrompt, warning: bool, area: Rect, notice_height: u
 
 /// The Quick prompt panel: a border titled `Prompt to "<name>"`, the text area under it, and the
 /// error lines below that. Nothing wraps; the terminal cursor goes on the editor's cursor.
-fn render_quick_prompt(frame: &mut Frame, area: Rect, quick: &QuickPrompt, panel: PanelLayout) {
-    // The title sits in the top border, between its corners.
-    let room = usize::from(area.width.saturating_sub(2));
-    let fixed = Span::raw("Prompt to \"\"").width();
-    let name = truncate_name(&quick.name, room.saturating_sub(fixed));
-    let block = Block::new()
-        .borders(Borders::ALL)
-        .title(format!("Prompt to \"{name}\""));
+fn render_quick_prompt(
+    frame: &mut Frame,
+    area: Rect,
+    quick: &QuickPrompt,
+    panel: PanelLayout,
+    rounded: bool,
+) {
+    let title = quick_title(quick, area.width);
+    let mut block = Block::new().borders(Borders::ALL).title(title);
+    if rounded {
+        block = block.border_type(BorderType::Rounded);
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.is_empty() {
@@ -347,6 +653,15 @@ fn render_quick_prompt(frame: &mut Frame, area: Rect, quick: &QuickPrompt, panel
     if row < text_height && column < inner.width {
         frame.set_cursor_position(Position::new(inner.x + column, text_top + row));
     }
+}
+
+/// The title of the Quick prompt border for a panel `width` columns wide: `Prompt to "<name>"`,
+/// the name cut to fit between the corners.
+fn quick_title(quick: &QuickPrompt, width: u16) -> String {
+    let room = usize::from(width.saturating_sub(2));
+    let fixed = Span::raw("Prompt to \"\"").width();
+    let name = truncate_name(&quick.name, room.saturating_sub(fixed));
+    format!("Prompt to \"{name}\"")
 }
 
 /// The inline error lines of `prompt`, wrapped to `width`.
@@ -563,6 +878,1082 @@ fn render_form(frame: &mut Frame, area: Rect, lines: Vec<String>, cursor: Option
     }
 }
 
+// ---- Framed and two-pane screens (feature 020, contracts/chrome.md, contracts/two-pane.md) ----
+
+/// The longest a short modal is, in columns (FR-015).
+const SHORT_MODAL_WIDTH: u16 = 72;
+
+/// Draws the framed screen: header, the list (one pane or two), toasts, the footer, and over the
+/// dimmed list the modal of any mode that is not Browse (contracts/chrome.md §2).
+fn render_framed(
+    frame: &mut Frame,
+    app: &mut App,
+    services: &Services,
+    two_pane_tier: bool,
+) -> PaintPlan {
+    let area = frame.area();
+    app.too_small = false;
+    app.drawn = DrawnList::default();
+    let mut spans = Vec::new();
+
+    let mut toasts = notice_rows(app, area.width, true);
+    let between = area.height.saturating_sub(2);
+    // The pane keeps one content row, which takes three rows with its border.
+    toasts.truncate(usize::from(between.saturating_sub(3)));
+    let toast_height = u16::try_from(toasts.len()).unwrap_or(u16::MAX);
+    let header = Rect::new(0, 0, area.width, 1);
+    let body = Rect::new(0, 1, area.width, between - toast_height);
+    let notices = Rect::new(0, 1 + body.height, area.width, toast_height);
+    let footer = Rect::new(0, area.height - 1, area.width, 1);
+
+    render_header(frame, app, header, &mut spans);
+
+    let empty = app.projects.projects.is_empty() && app.unassigned.rows().is_empty();
+    let modal = app.mode != Mode::Browse;
+    let two_pane = two_pane_tier && !empty;
+    app.layout_was_two_pane = two_pane;
+    let now = wall_seconds(services);
+    let mut selected_area = if two_pane {
+        draw_two_pane(frame, app, services, body, now, modal, &mut spans)
+    } else {
+        draw_list_pane(frame, app, services, body, now, modal, &mut spans)
+    };
+    if modal {
+        dim_body(&mut spans, body);
+        selected_area = render_modal(frame, app, body, &mut spans);
+    }
+
+    record_toasts(&mut spans, &toasts, notices);
+    frame.render_widget(
+        Paragraph::new(
+            toasts
+                .into_iter()
+                .map(|(text, _)| Line::from(text))
+                .collect::<Vec<_>>(),
+        ),
+        notices,
+    );
+
+    let segments = footer_segments(app);
+    let prefix = footer_prefix(app, footer.y, &mut spans);
+    let prefix_width = u16::try_from(cells(&prefix)).unwrap_or(u16::MAX);
+    frame.render_widget(
+        Paragraph::new(format!("{prefix}{}", summary_text(&segments))),
+        footer,
+    );
+    record_summary_spans(
+        &mut spans,
+        &segments,
+        Rect::new(
+            prefix_width.min(footer.width),
+            footer.y,
+            footer.width.saturating_sub(prefix_width),
+            1,
+        ),
+    );
+    PaintPlan {
+        selected_row: selected_area.map(|selected| selected.y),
+        notice_rows: notices.y..notices.y + notices.height,
+        summary_row: Some(footer.y),
+        spans,
+        selected_area,
+    }
+}
+
+/// The status counts the header chips show: every recorded session and every Unassigned one, in
+/// the order Starting, Working, Waiting, Idle, Exited.
+fn status_totals(app: &App) -> [u32; 5] {
+    let mut totals = [0_u32; 5];
+    let mut add = |status: SessionStatus| {
+        let slot = match status {
+            SessionStatus::Starting => 0,
+            SessionStatus::Working => 1,
+            SessionStatus::Waiting => 2,
+            SessionStatus::Idle => 3,
+            SessionStatus::Exited => 4,
+        };
+        totals[slot] += 1;
+    };
+    for session in &app.sessions.sessions {
+        add(session.status);
+    }
+    for row in app.unassigned.rows() {
+        add(row.status);
+    }
+    totals
+}
+
+/// The symbol and lowercase label of a status chip.
+fn chip_parts(status: SessionStatus) -> (char, &'static str) {
+    match status {
+        SessionStatus::Starting => ('◌', "starting"),
+        SessionStatus::Working => ('●', "working"),
+        SessionStatus::Waiting => ('◆', "waiting"),
+        SessionStatus::Idle => ('◇', "idle"),
+        SessionStatus::Exited => ('○', "exited"),
+    }
+}
+
+/// The header row (contracts/chrome.md §3): the wordmark, one chip per status that has a session,
+/// and the version at the right. Chips that would come within two columns of the version are
+/// dropped, rightmost first.
+fn render_header(frame: &mut Frame, app: &App, area: Rect, spans: &mut Vec<StyledSpan>) {
+    let row = area.y;
+    spans.push(StyledSpan {
+        row,
+        cols: area.x..area.x + area.width,
+        fg: None,
+        bg: Some(Role::Surface),
+        attrs: Attrs::NONE,
+    });
+    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let width = usize::from(area.width);
+    let version_column = width.saturating_sub(cells(&version) + 1);
+    let mut text = String::from(" oxherd");
+    let mut chips = Vec::new();
+    let statuses = [
+        SessionStatus::Starting,
+        SessionStatus::Working,
+        SessionStatus::Waiting,
+        SessionStatus::Idle,
+        SessionStatus::Exited,
+    ];
+    for (status, count) in statuses.into_iter().zip(status_totals(app)) {
+        if count == 0 {
+            continue;
+        }
+        let (symbol, label) = chip_parts(status);
+        let chip = format!("{symbol} {count} {label}");
+        let start = cells(&text) + 2;
+        let end = start + cells(&chip);
+        if end + 2 > version_column {
+            break;
+        }
+        text.push_str("  ");
+        text.push_str(&chip);
+        chips.push((start, end, status));
+    }
+    let padding = version_column.saturating_sub(cells(&text));
+    text.push_str(&" ".repeat(padding));
+    text.push_str(&version);
+    frame.render_widget(Paragraph::new(text), area);
+
+    let column = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
+    let mut span = |start: usize, end: usize, role: Role, attrs: Attrs| {
+        spans.push(StyledSpan {
+            row,
+            cols: column(start)..column(end),
+            fg: Some(role),
+            bg: None,
+            attrs,
+        });
+    };
+    // The wordmark is two-colored at full depth, accent elsewhere.
+    if app.depth == ColorDepth::Rgb {
+        span(1, 3, Role::Accent, Attrs::BOLD);
+        span(3, 7, Role::AltAccent, Attrs::BOLD);
+    } else {
+        span(1, 7, Role::Accent, Attrs::BOLD);
+    }
+    for (start, end, status) in chips {
+        let (role, attrs) = ink_style(Ink::Status(status));
+        span(start, end, role, attrs);
+    }
+    span(
+        version_column,
+        version_column + cells(&version),
+        Role::Muted,
+        Attrs::NONE,
+    );
+}
+
+/// A rounded block with `title`, drawn with `Borders::ALL`.
+fn rounded_block(title: &str) -> Block<'_> {
+    Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(title)
+}
+
+/// Gives the edge of the box at `rect` the border `role`, and the `title` in its top edge the text
+/// role, bold (a title is text, so it meets the 4.5:1 rule).
+fn border_spans(spans: &mut Vec<StyledSpan>, rect: Rect, role: Role, title: &str) {
+    if rect.width < 2 || rect.height < 2 {
+        return;
+    }
+    let span = |row: u16, cols: Range<u16>, role: Role, attrs: Attrs| StyledSpan {
+        row,
+        cols,
+        fg: Some(role),
+        bg: None,
+        attrs,
+    };
+    let right = rect.x + rect.width;
+    let bottom = rect.y + rect.height - 1;
+    let title_width = u16::try_from(cells(title))
+        .unwrap_or(u16::MAX)
+        .min(rect.width - 2);
+    spans.push(span(rect.y, rect.x..rect.x + 1, role, Attrs::NONE));
+    spans.push(span(
+        rect.y,
+        rect.x + 1..rect.x + 1 + title_width,
+        Role::Text,
+        Attrs::BOLD,
+    ));
+    spans.push(span(
+        rect.y,
+        rect.x + 1 + title_width..right,
+        role,
+        Attrs::NONE,
+    ));
+    for row in rect.y + 1..bottom {
+        spans.push(span(row, rect.x..rect.x + 1, role, Attrs::NONE));
+        spans.push(span(row, right - 1..right, role, Attrs::NONE));
+    }
+    spans.push(span(bottom, rect.x..right, role, Attrs::NONE));
+}
+
+/// Draws the list behind the frame in the muted role over the whole body, for a modal that follows.
+fn dim_body(spans: &mut Vec<StyledSpan>, body: Rect) {
+    for row in body.y..body.y + body.height {
+        spans.push(StyledSpan {
+            row,
+            cols: body.x..body.x + body.width,
+            fg: Some(Role::Muted),
+            bg: Some(Role::Background),
+            attrs: Attrs::NONE,
+        });
+    }
+}
+
+/// The one-pane list in a rounded pane titled `Sessions` (contracts/chrome.md §4). Returns the
+/// cells of the selected row. With `modal`, nothing of it can be hit.
+fn draw_list_pane(
+    frame: &mut Frame,
+    app: &mut App,
+    services: &Services,
+    body: Rect,
+    now: u64,
+    modal: bool,
+    spans: &mut Vec<StyledSpan>,
+) -> Option<Rect> {
+    const TITLE: &str = " Sessions ";
+    let block = rounded_block(TITLE);
+    let content = block.inner(body);
+    frame.render_widget(block, body);
+    border_spans(spans, body, Role::Border, TITLE);
+    if content.is_empty() {
+        return None;
+    }
+    if app.projects.projects.is_empty() && app.unassigned.rows().is_empty() {
+        render_hint(frame, content);
+        return None;
+    }
+    scroll_to_selection(app, usize::from(content.height));
+    let (row, lines) = render_rows(frame, content, app, services, now, spans);
+    if !modal {
+        app.drawn = DrawnList {
+            top: content.y,
+            height: content.height,
+            lines,
+            left: content.x,
+            width: content.width,
+        };
+    }
+    let y = row?;
+    // The edge takes the place of `> `; the rest of the row's text is unchanged (FR-016).
+    frame.buffer_mut()[(content.x, y)].set_symbol("▌");
+    spans.push(StyledSpan {
+        row: y,
+        cols: content.x..content.x + 1,
+        fg: Some(Role::Accent),
+        bg: None,
+        attrs: Attrs::BOLD,
+    });
+    Some(Rect::new(content.x, y, content.width, 1))
+}
+
+/// The title of the modal of `mode`, in sentence case.
+fn modal_title(mode: &Mode) -> &'static str {
+    match mode {
+        Mode::Browse => "",
+        Mode::Input(_) => " Input ",
+        Mode::NewSession(_) => " New session ",
+        Mode::QuickPrompt(_) => "",
+        Mode::ConfirmRemove(_) => " Remove project ",
+        Mode::ConfirmStop(_) | Mode::ConfirmStopUnassigned(_) => " Stop session ",
+        Mode::ConfirmDelete(_) | Mode::ConfirmDeleteUnassigned(_) => " Delete session ",
+        Mode::CreateFailed(_) => " Create failed ",
+        Mode::FinalOutput(_) => " Final output ",
+        Mode::Settings(view) if view.bindings.is_some() => " Key bindings ",
+        Mode::Settings(_) => " Settings ",
+        Mode::Help(_) => " Help ",
+        Mode::Diagnostics(_) => " Diagnostics ",
+    }
+}
+
+/// What a short modal holds.
+enum ShortBody {
+    /// Lines of text.
+    Lines(Vec<String>),
+    /// The inline errors above the input row.
+    Input(Vec<String>),
+    /// The new-session form lines and where the cursor goes.
+    Form(Vec<String>, Option<(usize, usize)>),
+    /// The Quick prompt panel, which brings its own border.
+    Quick(PanelLayout),
+}
+
+/// The modal of the current mode, over the body (contracts/chrome.md §5). Returns the cells of the
+/// selected Settings row, which a modal draws inside its box.
+fn render_modal(
+    frame: &mut Frame,
+    app: &mut App,
+    body: Rect,
+    spans: &mut Vec<StyledSpan>,
+) -> Option<Rect> {
+    let danger = matches!(
+        app.mode,
+        Mode::ConfirmRemove(_)
+            | Mode::ConfirmStop(_)
+            | Mode::ConfirmDelete(_)
+            | Mode::ConfirmStopUnassigned(_)
+            | Mode::ConfirmDeleteUnassigned(_)
+    );
+    let border = if danger {
+        Role::Danger
+    } else {
+        Role::FocusedBorder
+    };
+    let title = modal_title(&app.mode);
+    let long = matches!(
+        app.mode,
+        Mode::FinalOutput(_) | Mode::Settings(_) | Mode::Help(_) | Mode::Diagnostics(_)
+    );
+    if long {
+        let rect = Rect::new(
+            body.x + 2.min(body.width / 2),
+            body.y + 1.min(body.height / 2),
+            body.width.saturating_sub(4).max(body.width.min(1)),
+            body.height.saturating_sub(2).max(body.height.min(1)),
+        )
+        .intersection(body);
+        let inner = open_modal(frame, rect, title, border, spans);
+        if inner.is_empty() {
+            return None;
+        }
+        let mut selected = None;
+        if let Mode::FinalOutput(view) = &app.mode {
+            render_final_output(frame, inner, view, &app.settings.key_bindings);
+        } else if let Mode::Settings(view) = &app.mode {
+            selected = match &view.bindings {
+                Some(section) => render_bindings(frame, inner, section, &app.settings),
+                None => render_settings(frame, inner, view, &app.settings),
+            };
+        } else if let Mode::Help(view) = &mut app.mode {
+            render_help_body(frame, inner, view, &app.settings.key_bindings);
+        } else if let Mode::Diagnostics(view) = &mut app.mode {
+            render_diagnostics(frame, inner, view);
+        }
+        let row = selected?;
+        spans.push(StyledSpan {
+            row,
+            cols: inner.x..inner.x + inner.width,
+            fg: None,
+            bg: Some(Role::Surface),
+            attrs: Attrs::NONE,
+        });
+        return Some(Rect::new(inner.x, row, inner.width, 1));
+    }
+
+    let modal_width = body.width.saturating_sub(4).min(SHORT_MODAL_WIDTH);
+    let modal_width = if modal_width < 3 {
+        body.width
+    } else {
+        modal_width
+    };
+    let inner_width = modal_width.saturating_sub(2);
+    let short = match &app.mode {
+        Mode::Input(prompt) => ShortBody::Input(wrapped_error_lines(prompt, inner_width)),
+        Mode::ConfirmRemove(id) => ShortBody::Lines(wrapped_confirm_lines(app, *id, inner_width)),
+        Mode::ConfirmStop(id) => ShortBody::Lines(wrapped_stop_lines(app, *id, inner_width)),
+        Mode::ConfirmDelete(decision) => {
+            ShortBody::Lines(wrapped_delete_lines(app, decision, inner_width))
+        }
+        Mode::ConfirmStopUnassigned(handle) => ShortBody::Lines(wrapped_unassigned_lines(
+            app,
+            handle,
+            Question::Stop,
+            inner_width,
+        )),
+        Mode::ConfirmDeleteUnassigned(handle) => ShortBody::Lines(wrapped_unassigned_lines(
+            app,
+            handle,
+            Question::Delete,
+            inner_width,
+        )),
+        Mode::CreateFailed(failure) => ShortBody::Lines(
+            failure
+                .lines()
+                .iter()
+                .flat_map(|line| wrap(line, usize::from(inner_width)))
+                .collect(),
+        ),
+        Mode::NewSession(form) => {
+            let (lines, cursor) = form_block(app, form, inner_width);
+            ShortBody::Form(lines, cursor)
+        }
+        Mode::QuickPrompt(quick) => {
+            let warning = app
+                .observations
+                .get(&quick.target)
+                .is_some_and(|observation| observation.selection);
+            let area = Rect::new(0, 0, modal_width, body.height);
+            ShortBody::Quick(panel_layout(quick, warning, area, 0))
+        }
+        Mode::Browse
+        | Mode::FinalOutput(_)
+        | Mode::Settings(_)
+        | Mode::Help(_)
+        | Mode::Diagnostics(_) => return None,
+    };
+    let content_height = match &short {
+        ShortBody::Lines(lines) | ShortBody::Form(lines, _) => lines.len(),
+        ShortBody::Input(errors) => errors.len() + 1,
+        ShortBody::Quick(panel) => usize::from(panel.height.saturating_sub(2)),
+    };
+    let height = u16::try_from(content_height + 2)
+        .unwrap_or(u16::MAX)
+        .min(body.height);
+    let rect = Rect::new(
+        body.x + (body.width - modal_width) / 2,
+        body.y + (body.height - height) / 2,
+        modal_width,
+        height,
+    );
+    if let ShortBody::Quick(panel) = short {
+        restore_body(spans, rect);
+        frame.render_widget(Clear, rect);
+        if let Mode::QuickPrompt(quick) = &app.mode {
+            let title = quick_title(quick, rect.width);
+            border_spans(spans, rect, border, &title);
+            render_quick_prompt(frame, rect, quick, panel, true);
+        }
+        return None;
+    }
+    let inner = open_modal(frame, rect, title, border, spans);
+    if inner.is_empty() {
+        return None;
+    }
+    match short {
+        ShortBody::Lines(lines) => frame.render_widget(
+            Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>()),
+            inner,
+        ),
+        ShortBody::Input(errors) => {
+            if let Mode::Input(prompt) = &app.mode {
+                render_input(frame, inner, prompt, errors);
+            }
+        }
+        ShortBody::Form(lines, cursor) => render_form(frame, inner, lines, cursor),
+        ShortBody::Quick(_) => {}
+    }
+    None
+}
+
+/// Gives the cells of `rect` the plain text colors again, over the dimmed list.
+fn restore_body(spans: &mut Vec<StyledSpan>, rect: Rect) {
+    for row in rect.y..rect.y + rect.height {
+        spans.push(StyledSpan {
+            row,
+            cols: rect.x..rect.x + rect.width,
+            fg: Some(Role::Text),
+            bg: Some(Role::Background),
+            attrs: Attrs::NONE,
+        });
+    }
+}
+
+/// Clears `rect`, draws the rounded border with `title` and gives it the `border` role; returns
+/// the inside.
+fn open_modal(
+    frame: &mut Frame,
+    rect: Rect,
+    title: &str,
+    border: Role,
+    spans: &mut Vec<StyledSpan>,
+) -> Rect {
+    restore_body(spans, rect);
+    frame.render_widget(Clear, rect);
+    let block = rounded_block(title);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    border_spans(spans, rect, border, title);
+    inner
+}
+
+// ---- Two panes (contracts/two-pane.md) ----
+
+/// The group of rows the Sessions pane shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Project(ProjectId),
+    Unassigned,
+    Nothing,
+}
+
+/// The group that holds the selection.
+fn pane_group(app: &App) -> Group {
+    match &app.selected {
+        Some(Selected::Project(id)) => Group::Project(*id),
+        Some(Selected::Session(id)) => app
+            .sessions
+            .get(*id)
+            .map_or(Group::Nothing, |session| Group::Project(session.project)),
+        Some(Selected::Unassigned(_)) => Group::Unassigned,
+        None => Group::Nothing,
+    }
+}
+
+/// The rows of the Projects pane: each project, then `None` for the Unassigned entry when it has
+/// sessions.
+pub(super) fn sidebar_entries(app: &App) -> Vec<Option<ProjectId>> {
+    let mut entries: Vec<Option<ProjectId>> = app
+        .projects
+        .projects
+        .iter()
+        .map(|project| Some(project.id))
+        .collect();
+    if !app.unassigned.rows().is_empty() {
+        entries.push(None);
+    }
+    entries
+}
+
+/// The index in `entries` of the row that holds the selection.
+pub(super) fn sidebar_holder(app: &App, entries: &[Option<ProjectId>]) -> Option<usize> {
+    let group = match pane_group(app) {
+        Group::Project(id) => Some(id),
+        Group::Unassigned => None,
+        Group::Nothing => return None,
+    };
+    entries.iter().position(|entry| *entry == group)
+}
+
+/// The cards of the Sessions pane, as the selections they stand for, in tree order. Empty for a
+/// folded project and for a group with no session.
+pub(super) fn pane_cards(app: &App) -> Vec<Selected> {
+    let group = pane_group(app);
+    let mut current = None;
+    let mut cards = Vec::new();
+    for row in app.display_rows() {
+        match row {
+            ListRow::Project(id) => current = Some(id),
+            ListRow::UnassignedHeader => current = None,
+            ListRow::Session(id) if group == Group::Project(current.unwrap_or(ProjectId(0))) => {
+                cards.push(Selected::Session(id));
+            }
+            ListRow::Unassigned(handle) if group == Group::Unassigned => {
+                cards.push(Selected::Unassigned(handle));
+            }
+            ListRow::Session(_) | ListRow::Unassigned(_) => {}
+        }
+    }
+    cards
+}
+
+/// The width of the Projects pane of a window `width` columns wide.
+fn sidebar_width(width: u16) -> u16 {
+    (width * 30 / 100).clamp(24, 40)
+}
+
+/// Moves `offset` the least that shows rows `first..last` in a window of `height` rows, then keeps
+/// the window inside `len` rows.
+fn follow(offset: usize, first: usize, last: usize, height: usize, len: usize) -> usize {
+    let mut offset = offset;
+    if first < offset {
+        offset = first;
+    } else if last > offset + height {
+        offset = last.saturating_sub(height);
+    }
+    offset.min(len.saturating_sub(height))
+}
+
+/// The row of the Projects pane for `entry`: `<edge><fold> <name>  <counts>  <badges>`, narrowed
+/// for `width` columns (contracts/two-pane.md §2).
+fn sidebar_parts(app: &App, entry: Option<ProjectId>, holder: bool, width: usize) -> Vec<Part> {
+    let edge = part(
+        if holder { "▌" } else { " " },
+        if holder { Ink::Edge } else { Ink::Plain },
+    );
+    let (fold, name, counts, folded_waiting, missing, no_isolation) = match entry {
+        Some(id) => {
+            let Some(index) = app.projects.index_of(id) else {
+                return vec![edge];
+            };
+            let project = &app.projects.projects[index];
+            let counts = app.sessions.counts(id);
+            (
+                if project.folded { '▸' } else { '▾' },
+                project.name.clone(),
+                counts,
+                project.folded && counts.waiting > 0,
+                app.missing.contains(&id),
+                !project.repository,
+            )
+        }
+        None => {
+            let mut counts = StatusCounts::default();
+            for row in app.unassigned.rows() {
+                if row.status == SessionStatus::Exited {
+                    counts.exited += 1;
+                } else {
+                    counts.working += 1;
+                }
+            }
+            (' ', "Unassigned".to_string(), counts, false, false, false)
+        }
+    };
+    let mut counts_parts = Vec::new();
+    for (status, count) in [
+        (SessionStatus::Starting, counts.starting),
+        (SessionStatus::Working, counts.working),
+        (SessionStatus::Waiting, counts.waiting),
+        (SessionStatus::Idle, counts.idle),
+        (SessionStatus::Exited, counts.exited),
+    ] {
+        let (symbol, _) = chip_parts(status);
+        if !counts_parts.is_empty() {
+            counts_parts.push(part(" ", Ink::Plain));
+        }
+        counts_parts.push(part(format!("{symbol}{count}"), Ink::Status(status)));
+    }
+    let mut badges = Vec::new();
+    if missing {
+        badges.push("missing");
+    }
+    if folded_waiting {
+        badges.push("! waiting");
+    }
+    if no_isolation {
+        badges.push("no isolation");
+    }
+    let head = vec![edge, part(format!("{fold} "), Ink::Plain)];
+    let head_width = 2 + 1;
+    let tail_of = |with_counts: bool, badge_count: usize| {
+        let mut tail = Vec::new();
+        if with_counts {
+            tail.push(part("  ", Ink::Plain));
+            tail.extend(counts_parts.clone());
+        }
+        for badge in badges.iter().take(badge_count) {
+            tail.push(part(format!("  {badge}"), Ink::Flag));
+        }
+        tail
+    };
+    // Badges drop first, right to left; then the counts, whole; then the name is cut.
+    let mut choice = (true, badges.len());
+    let tail = loop {
+        let tail = tail_of(choice.0, choice.1);
+        if head_width + cells(&name) + cells(&text_of(&tail)) <= width {
+            break tail;
+        }
+        if choice.1 > 0 {
+            choice.1 -= 1;
+        } else if choice.0 {
+            choice.0 = false;
+        } else {
+            break Vec::new();
+        }
+    };
+    let name = truncate_name(
+        &name,
+        width.saturating_sub(head_width + cells(&text_of(&tail))),
+    );
+    let mut parts = head;
+    parts.push(part(name, Ink::Name));
+    parts.extend(tail);
+    parts
+}
+
+/// The two rows of the card of `target`: `<edge> <symbol> <label><flag>  <name>` and
+/// `    <tool>  <location>  <time>` (contracts/two-pane.md §3), for `width` columns.
+fn card_parts(
+    app: &App,
+    services: &Services,
+    target: &Selected,
+    selected: bool,
+    now: u64,
+    width: usize,
+) -> Option<(Vec<Part>, Vec<Part>)> {
+    let edge = part(
+        if selected { "▌ " } else { "  " },
+        if selected { Ink::Edge } else { Ink::Plain },
+    );
+    let mut spinner = None;
+    let (status, flag, name, stopping, meta): (SessionStatus, &str, String, bool, Vec<String>) =
+        match target {
+            Selected::Session(id) => {
+                let session = app.sessions.get(*id)?;
+                let (flags, time) = session_flags(app, services, session, now);
+                spinner = flags.spinner;
+                let flag = if flags.reduced && session.status == SessionStatus::Working {
+                    " reduced status"
+                } else if flags.low_confidence && session.status == SessionStatus::Working {
+                    " ?"
+                } else if flags.slow_start && session.status == SessionStatus::Starting {
+                    " slow start"
+                } else {
+                    ""
+                };
+                let location = match session.location() {
+                    Location::ProjectDir => "project dir".to_string(),
+                    Location::Branch(branch) => branch.to_string(),
+                    Location::Removed => "workspace removed".to_string(),
+                };
+                (
+                    session.status,
+                    flag,
+                    session.name.clone(),
+                    app.stopping.contains_key(&session.id),
+                    vec![session.tool.display_name().to_string(), location, time],
+                )
+            }
+            Selected::Unassigned(handle) => {
+                let row = app.unassigned.get(handle)?;
+                let status = if row.status == SessionStatus::Exited {
+                    SessionStatus::Exited
+                } else {
+                    SessionStatus::Working
+                };
+                (
+                    status,
+                    "",
+                    display_host_name(handle.as_str()),
+                    app.unassigned_stops.contains_key(handle),
+                    vec![format_elapsed(now.saturating_sub(row.since))],
+                )
+            }
+            Selected::Project(_) => return None,
+        };
+    let (mut symbol, label, _) = status_symbol(status);
+    if status == SessionStatus::Starting {
+        symbol = spinner.unwrap_or(symbol);
+    }
+    let stop = if stopping { "  stopping…" } else { "" };
+    let mut first = vec![edge, part(format!("{symbol} {label}"), Ink::Status(status))];
+    if !flag.is_empty() {
+        first.push(part(flag, Ink::Flag));
+    }
+    first.push(part("  ", Ink::Plain));
+    let head_width = cells(&text_of(&first));
+    let stop_width = cells(stop);
+    let (name, stop) = if width > head_width + stop_width {
+        (truncate_name(&name, width - head_width - stop_width), stop)
+    } else {
+        (truncate_name(&name, width.saturating_sub(head_width)), "")
+    };
+    first.push(part(name, Ink::Plain));
+    if !stop.is_empty() {
+        first.push(part(stop, Ink::Meta));
+    }
+    // Row 2: whatever of tool, location and time fits, dropped from the right.
+    let mut second = vec![part("    ", Ink::Plain)];
+    let mut used = 4;
+    for (index, item) in meta.iter().enumerate() {
+        let piece = if index == 0 {
+            item.clone()
+        } else {
+            format!("  {item}")
+        };
+        if used + cells(&piece) > width {
+            break;
+        }
+        used += cells(&piece);
+        second.push(part(piece, Ink::Meta));
+    }
+    Some((first, second))
+}
+
+/// The symbol, label and status of a status row.
+fn status_symbol(status: SessionStatus) -> (char, &'static str, SessionStatus) {
+    match status {
+        SessionStatus::Starting => ('◌', "Starting", status),
+        SessionStatus::Working => ('●', "Working", status),
+        SessionStatus::Waiting => ('◆', "Waiting", status),
+        SessionStatus::Idle => ('◇', "Idle", status),
+        SessionStatus::Exited => ('○', "Exited", status),
+    }
+}
+
+/// Draws one row made of `parts` at `rect.x`, `y`, clipped to `rect`, with its spans.
+fn draw_parts(frame: &mut Frame, spans: &mut Vec<StyledSpan>, rect: Rect, y: u16, parts: &[Part]) {
+    record_spans(spans, parts, rect.x, y, rect.x + rect.width);
+    frame.render_widget(
+        Paragraph::new(text_of(parts)),
+        Rect::new(rect.x, y, rect.width, 1),
+    );
+}
+
+/// The two-pane main list (contracts/two-pane.md): the Projects pane at the left, the Sessions
+/// pane with the cards and the preview box at the right. Sets the offsets of both panes so the
+/// selected row is on screen, and `App.drawn_panes` unless a modal is open. Returns the cells the
+/// selection paints.
+fn draw_two_pane(
+    frame: &mut Frame,
+    app: &mut App,
+    services: &Services,
+    body: Rect,
+    now: u64,
+    modal: bool,
+    spans: &mut Vec<StyledSpan>,
+) -> Option<Rect> {
+    let side_width = sidebar_width(frame.area().width).min(body.width);
+    let side = Rect::new(body.x, body.y, side_width, body.height);
+    let main = Rect::new(
+        body.x + side_width,
+        body.y,
+        body.width - side_width,
+        body.height,
+    );
+    let sessions_focused = matches!(
+        app.selected,
+        Some(Selected::Session(_) | Selected::Unassigned(_))
+    );
+    let mut selected_area = None;
+    let mut panes = DrawnPanes::default();
+
+    // Projects pane.
+    let side_title = " Projects ";
+    let side_block = rounded_block(side_title);
+    let side_content = side_block.inner(side);
+    frame.render_widget(side_block, side);
+    border_spans(
+        spans,
+        side,
+        if sessions_focused {
+            Role::Border
+        } else {
+            Role::FocusedBorder
+        },
+        side_title,
+    );
+    let entries = sidebar_entries(app);
+    let holder = sidebar_holder(app, &entries);
+    if !side_content.is_empty() {
+        let height = usize::from(side_content.height);
+        if let Some(holder) = holder {
+            app.sidebar_offset = follow(
+                app.sidebar_offset,
+                holder,
+                holder + 1,
+                height,
+                entries.len(),
+            );
+        } else {
+            app.sidebar_offset = app.sidebar_offset.min(entries.len().saturating_sub(height));
+        }
+        let mut lines = Vec::new();
+        for (index, entry) in entries
+            .iter()
+            .enumerate()
+            .skip(app.sidebar_offset)
+            .take(height)
+        {
+            let y = side_content.y + u16::try_from(index - app.sidebar_offset).unwrap_or(0);
+            let is_holder = holder == Some(index);
+            let parts = sidebar_parts(app, *entry, is_holder, usize::from(side_content.width));
+            draw_parts(frame, spans, side_content, y, &parts);
+            lines.push(DrawnLine::Row(match entry {
+                Some(id) => ListRow::Project(*id),
+                None => ListRow::UnassignedHeader,
+            }));
+            if is_holder && matches!(app.selected, Some(Selected::Project(_))) {
+                selected_area = Some(Rect::new(side_content.x, y, side_content.width, 1));
+            }
+        }
+        panes.sidebar = DrawnList {
+            top: side_content.y,
+            height: side_content.height,
+            lines,
+            left: side_content.x,
+            width: side_content.width,
+        };
+    }
+
+    // Sessions pane.
+    let group = pane_group(app);
+    let group_name = match group {
+        Group::Project(id) => app
+            .projects
+            .index_of(id)
+            .map(|index| app.projects.projects[index].name.clone()),
+        Group::Unassigned => Some("Unassigned".to_string()),
+        Group::Nothing => None,
+    };
+    let main_title = match group_name {
+        Some(name) => format!(
+            " Sessions · {} ",
+            truncate_name(&name, usize::from(main.width.saturating_sub(16)))
+        ),
+        None => " Sessions ".to_string(),
+    };
+    let main_block = rounded_block(&main_title);
+    let content = main_block.inner(main);
+    frame.render_widget(main_block, main);
+    border_spans(
+        spans,
+        main,
+        if sessions_focused {
+            Role::FocusedBorder
+        } else {
+            Role::Border
+        },
+        &main_title,
+    );
+    if content.is_empty() {
+        return selected_area;
+    }
+    let cards = pane_cards(app);
+    if cards.is_empty() {
+        let message = match group {
+            Group::Project(id)
+                if app
+                    .projects
+                    .index_of(id)
+                    .is_some_and(|index| app.projects.projects[index].folded) =>
+            {
+                let key = app
+                    .settings
+                    .key_bindings
+                    .key_for(Action::Fold)
+                    .unwrap_or_default();
+                Some(format!("Folded. Press {key} to unfold."))
+            }
+            Group::Project(_) | Group::Unassigned => {
+                let key = app
+                    .settings
+                    .key_bindings
+                    .key_for(Action::NewSession)
+                    .unwrap_or_default();
+                Some(format!("no sessions · {key} New session"))
+            }
+            Group::Nothing => None,
+        };
+        if let Some(message) = message {
+            let line = truncate_name(&message, usize::from(content.width.saturating_sub(1)));
+            frame.render_widget(
+                Paragraph::new(format!(" {line}")),
+                Rect::new(content.x, content.y, content.width, 1),
+            );
+            spans.push(StyledSpan {
+                row: content.y,
+                cols: content.x..content.x + content.width,
+                fg: Some(Role::Muted),
+                bg: None,
+                attrs: Attrs::NONE,
+            });
+        }
+        app.card_offset = 0;
+        if !modal {
+            app.drawn_panes = Some(panes);
+        }
+        return selected_area;
+    }
+
+    // The preview box takes the bottom of the pane, leaving at least one card above it.
+    let selected_card = app
+        .selected
+        .as_ref()
+        .and_then(|selected| cards.iter().position(|card| card == selected));
+    let preview: Vec<String> = match &app.selected {
+        Some(Selected::Session(id)) => app
+            .preview_lines(*id)
+            .unwrap_or_default()
+            .iter()
+            .map(|line| sanitize(line))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let wanted = u16::try_from(preview.len() + 2).unwrap_or(u16::MAX);
+    let preview_height = wanted.min(content.height.saturating_sub(2));
+    let preview_height = if preview.is_empty() || preview_height < 3 {
+        0
+    } else {
+        preview_height
+    };
+    let window = content.height - preview_height;
+    let total = cards.len() * 2;
+    let height = usize::from(window);
+    app.card_offset = match selected_card {
+        Some(index) => follow(app.card_offset, 2 * index, 2 * index + 2, height, total),
+        None => app.card_offset.min(total.saturating_sub(height)),
+    };
+    let width = usize::from(content.width);
+    let mut rows = Vec::new();
+    for virtual_row in app.card_offset..(app.card_offset + height).min(total) {
+        let index = virtual_row / 2;
+        let first = virtual_row % 2 == 0;
+        let target = &cards[index];
+        let selected = selected_card == Some(index);
+        let y = content.y + u16::try_from(virtual_row - app.card_offset).unwrap_or(0);
+        if let Some((one, two)) = card_parts(app, services, target, selected, now, width) {
+            draw_parts(frame, spans, content, y, if first { &one } else { &two });
+        }
+        rows.push(CardRow {
+            target: target.clone(),
+            first,
+        });
+    }
+    if let Some(index) = selected_card {
+        let start = (2 * index).max(app.card_offset);
+        let end = (2 * index + 2).min(app.card_offset + height);
+        if start < end {
+            selected_area = Some(Rect::new(
+                content.x,
+                content.y + u16::try_from(start - app.card_offset).unwrap_or(0),
+                content.width,
+                u16::try_from(end - start).unwrap_or(0),
+            ));
+        }
+    }
+    panes.cards = DrawnCards {
+        top: content.y,
+        left: content.x,
+        width: content.width,
+        height: window,
+        rows,
+    };
+    if preview_height > 0 {
+        let rect = Rect::new(content.x, content.y + window, content.width, preview_height);
+        let title = " Preview ";
+        let block = rounded_block(title);
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
+        for row in rect.y..rect.y + rect.height {
+            spans.push(StyledSpan {
+                row,
+                cols: rect.x..rect.x + rect.width,
+                fg: Some(Role::Text),
+                bg: Some(Role::AltSurface),
+                attrs: Attrs::NONE,
+            });
+        }
+        border_spans(spans, rect, Role::Border, title);
+        let available = usize::from(inner.width);
+        for (line, y) in preview.iter().zip(inner.y..inner.y + inner.height) {
+            frame.render_widget(
+                Paragraph::new(truncate_name(line, available)),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+        }
+    }
+    if !modal {
+        app.drawn_panes = Some(panes);
+    }
+    selected_area
+}
+
 /// Which key summary the bottom row shows.
 pub(super) fn summary_state(app: &App) -> SummaryState {
     match &app.mode {
@@ -617,6 +2008,11 @@ fn render_help(frame: &mut Frame, area: Rect, view: &mut HelpView, bindings: &Ke
     let block = Block::default().borders(Borders::ALL).title("Help");
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    render_help_body(frame, inner, view, bindings);
+}
+
+/// The slice of the help content that fits `inner`, without a border.
+fn render_help_body(frame: &mut Frame, inner: Rect, view: &mut HelpView, bindings: &KeyBindings) {
     let lines = help_lines(bindings, usize::from(inner.width));
     view.fit(usize::from(inner.height), lines.len());
     let shown: Vec<Line> = lines
@@ -881,6 +2277,7 @@ fn render_rows(
     app: &App,
     services: &Services,
     now: u64,
+    spans: &mut Vec<StyledSpan>,
 ) -> (Option<u16>, Vec<DrawnLine>) {
     let display = app.display_rows();
     let free = usize::from(list.height).saturating_sub(display.len());
@@ -899,7 +2296,7 @@ fn render_rows(
         let line = match &row {
             ListRow::Project(id) => app.projects.index_of(*id).map(|index| {
                 let project = &app.projects.projects[index];
-                header_line(
+                header_parts(
                     project,
                     selected,
                     app.sessions.counts(project.id),
@@ -910,51 +2307,26 @@ fn render_rows(
             }),
             ListRow::Session(id) => app.sessions.get(*id).map(|session| {
                 let stopping = app.stopping.contains_key(&session.id);
-                // Before a session has a saved start of its status, its time counts from the
-                // first observation of this run (from its creation while Starting).
-                let since = crate::status::status_start(
-                    session.status,
-                    session.status_since,
-                    session.created_at,
-                    app.observations
-                        .get(&session.id)
-                        .and_then(|observation| observation.first_observed),
-                    now,
-                );
-                let time = format_elapsed(now.saturating_sub(since));
-                let slow = slow_start(session.status, since, now);
-                let low_confidence = app
-                    .observations
-                    .get(&session.id)
-                    .is_some_and(|observation| observation.low_confidence);
-                session_line(
-                    session,
-                    selected,
-                    stopping,
-                    Flags {
-                        low_confidence,
-                        slow_start: slow,
-                        reduced: crate::status::reduced_status((services.adapter)(session.tool)),
-                    },
-                    &time,
-                    width,
-                )
+                let (flags, time) = session_flags(app, services, session, now);
+                session_parts(session, selected, stopping, flags, &time, width)
             }),
-            ListRow::UnassignedHeader => {
-                Some(unassigned_header_line(app.unassigned.rows().len(), width))
-            }
+            ListRow::UnassignedHeader => Some(vec![part(
+                unassigned_header_line(app.unassigned.rows().len(), width),
+                Ink::Plain,
+            )]),
             ListRow::Unassigned(handle) => app.unassigned.get(handle).map(|row| {
                 let time = format_elapsed(now.saturating_sub(row.since));
                 let stopping = app.unassigned_stops.contains_key(handle);
-                unassigned_line(row, selected, stopping, &time, width)
+                unassigned_parts(row, selected, stopping, &time, width)
             }),
         };
-        let Some(line) = line else {
+        let Some(parts) = line else {
             continue;
         };
+        record_spans(spans, &parts, list.x, list.y + y, list.x + list.width);
         // A paragraph without wrapping clips at the right edge of its area.
         frame.render_widget(
-            Paragraph::new(line),
+            Paragraph::new(text_of(&parts)),
             Rect::new(list.x, list.y + y, list.width, 1),
         );
         if selected {
@@ -978,6 +2350,32 @@ fn render_rows(
         }
     }
     (selected_row, drawn)
+}
+
+/// The flags and the time in status of `session` at the wall second `now`. Before a session has a
+/// saved start of its status, its time counts from the first observation of this run (from its
+/// creation while Starting).
+fn session_flags(app: &App, services: &Services, session: &Session, now: u64) -> (Flags, String) {
+    let since = crate::status::status_start(
+        session.status,
+        session.status_since,
+        session.created_at,
+        app.observations
+            .get(&session.id)
+            .and_then(|observation| observation.first_observed),
+        now,
+    );
+    let time = format_elapsed(now.saturating_sub(since));
+    let flags = Flags {
+        low_confidence: app
+            .observations
+            .get(&session.id)
+            .is_some_and(|observation| observation.low_confidence),
+        slow_start: slow_start(session.status, since, now),
+        reduced: crate::status::reduced_status((services.adapter)(session.tool)),
+        spinner: spinner_frame(app, services),
+    };
+    (flags, time)
 }
 
 /// The preview lines under the selected session `id` (contracts/main-screen.md "Preview"): each
@@ -1006,6 +2404,24 @@ struct Flags {
     slow_start: bool,
     /// The session's adapter cannot recognize Idle, so a Working row says so.
     reduced: bool,
+    /// The turning symbol of a Starting session in place of `◌` (FR-025); `None` keeps `◌`.
+    spinner: Option<char>,
+}
+
+/// The braille frames of the Starting spinner, one per 100 ms.
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// The frame of the spinner at the clock of `services`: only with the animation on and color not
+/// monochrome. The frame comes from the clock at draw time, so it adds no wake-up and no draw
+/// (contracts/two-pane.md §7).
+fn spinner_frame(app: &App, services: &Services) -> Option<char> {
+    if app.plain_draw || !app.settings.animation || app.depth == ColorDepth::Mono {
+        return None;
+    }
+    let tick = services.timer.now().as_millis() / 100;
+    SPINNER
+        .get(usize::try_from(tick % 10).unwrap_or(0))
+        .copied()
 }
 
 /// The row of a session (contracts/main-screen.md "Session row") for a list area `width` columns
@@ -1022,6 +2438,7 @@ struct Flags {
 /// `flags` put ` reduced status` (the adapter has no Idle, FR-008), ` ?` (low confidence, FR-010),
 /// or ` slow start` (FR-011) after the label, the first that applies; they are part of the head,
 /// and only ` reduced status` gives way, as the last step.
+#[cfg(test)]
 fn session_line(
     session: &Session,
     selected: bool,
@@ -1030,9 +2447,59 @@ fn session_line(
     time: &str,
     width: usize,
 ) -> String {
+    text_of(&session_parts(
+        session, selected, stopping, flags, time, width,
+    ))
+}
+
+/// What a run of a row's text is, for painting (contracts/theme-roles.md §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ink {
+    /// The default text.
+    Plain,
+    /// The status symbol and label.
+    Status(SessionStatus),
+    /// A project name.
+    Name,
+    /// Tool, location, time in status, counts.
+    Meta,
+    /// A flag: `?`, ` slow start`, ` reduced status`, `missing`, `no isolation`, `! waiting`.
+    Flag,
+    /// The selection edge `▌`.
+    Edge,
+}
+
+/// A run of a row's text and what it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Part {
+    text: String,
+    ink: Ink,
+}
+
+fn part(text: impl Into<String>, ink: Ink) -> Part {
+    Part {
+        text: text.into(),
+        ink,
+    }
+}
+
+/// The text of `parts`, joined.
+fn text_of(parts: &[Part]) -> String {
+    parts.iter().map(|part| part.text.as_str()).collect()
+}
+
+/// [`session_line`] with each run of text marked with what it is. The text is the row.
+fn session_parts(
+    session: &Session,
+    selected: bool,
+    stopping: bool,
+    flags: Flags,
+    time: &str,
+    width: usize,
+) -> Vec<Part> {
     let marker = if selected { "> " } else { "  " };
     let (symbol, label) = match session.status {
-        SessionStatus::Starting => ('◌', "Starting"),
+        SessionStatus::Starting => (flags.spinner.unwrap_or('◌'), "Starting"),
         SessionStatus::Working => ('●', "Working"),
         SessionStatus::Waiting => ('◆', "Waiting"),
         SessionStatus::Idle => ('◇', "Idle"),
@@ -1047,8 +2514,17 @@ fn session_line(
     } else {
         ""
     };
-    let label_head = format!("{marker}    {symbol} {label}");
-    let head = format!("{label_head}{flag}  ");
+    let head = |with_flag: bool| {
+        let mut parts = vec![
+            part(format!("{marker}    "), Ink::Plain),
+            part(format!("{symbol} {label}"), Ink::Status(session.status)),
+        ];
+        if with_flag && !flag.is_empty() {
+            parts.push(part(flag, Ink::Flag));
+        }
+        parts.push(part("  ", Ink::Plain));
+        parts
+    };
     let tool = format!("  {}", session.tool.display_name());
     let stop = if stopping { "  stopping…" } else { "" };
     let workspace = match session.location() {
@@ -1056,53 +2532,70 @@ fn session_line(
         Location::Branch(branch) => Some(branch),
         Location::Removed => Some("workspace removed"),
     };
-    let fits = |text: &str| cells(text) <= width;
+    let fits = |parts: &[Part]| cells(&text_of(parts)) <= width;
     let location = match workspace {
         None => "  project dir".to_string(),
         Some(location) => format!("  {location}"),
     };
     let name = session.name.as_str();
-    let without_time = format!("{head}{name}{tool}{location}{stop}");
-    let full = format!("{without_time}  {time}");
-    if fits(&full) {
-        return full;
+    let compose = |with_tool: bool, with_location: bool, with_time: bool| {
+        let mut parts = head(true);
+        parts.push(part(name, Ink::Plain));
+        if with_tool {
+            parts.push(part(tool.as_str(), Ink::Meta));
+        }
+        if with_location {
+            parts.push(part(location.as_str(), Ink::Meta));
+        }
+        if !stop.is_empty() {
+            parts.push(part(stop, Ink::Meta));
+        }
+        if with_time {
+            parts.push(part(format!("  {time}"), Ink::Meta));
+        }
+        parts
+    };
+    for (with_tool, with_location, with_time) in [
+        (true, true, true),
+        (true, true, false),
+        (false, true, false),
+        (false, false, false),
+    ] {
+        let parts = compose(with_tool, with_location, with_time);
+        if fits(&parts) {
+            return parts;
+        }
     }
-    if fits(&without_time) {
-        return without_time;
-    }
-    let without_tool = format!("{head}{name}{location}{stop}");
-    if fits(&without_tool) {
-        return without_tool;
-    }
-    let without_location = format!("{head}{name}{stop}");
-    if fits(&without_location) {
-        return without_location;
-    }
-    let head_width = cells(&head);
+    let with_name = |mut parts: Vec<Part>, name: String, stop: &str| {
+        parts.push(part(name, Ink::Plain));
+        if !stop.is_empty() {
+            parts.push(part(stop, Ink::Meta));
+        }
+        parts
+    };
+    let head_width = cells(&text_of(&head(true)));
     let stop_width = cells(stop);
     // The name takes all the room the head and the stop leave, if `…` fits.
     if width > head_width + stop_width {
-        return format!(
-            "{head}{}{stop}",
-            truncate_name(name, width - head_width - stop_width)
-        );
+        let cut = truncate_name(name, width - head_width - stop_width);
+        return with_name(head(true), cut, stop);
     }
     // Not even `…` fits: the stop gives way.
     if !stop.is_empty() && width > head_width {
-        return format!("{head}{}", truncate_name(name, width - head_width));
+        let cut = truncate_name(name, width - head_width);
+        return with_name(head(true), cut, "");
     }
     // Then the note on the status gives way.
     if flag == " reduced status" {
-        let head = format!("{label_head}  ");
-        let head_width = cells(&head);
-        if width > head_width {
-            return format!("{head}{}", truncate_name(name, width - head_width));
+        let bare = head(false);
+        let bare_width = cells(&text_of(&bare));
+        if width > bare_width {
+            let cut = truncate_name(name, width - bare_width);
+            return with_name(bare, cut, "");
         }
     }
-    format!(
-        "{head}{}{stop}",
-        truncate_name(name, width.saturating_sub(head_width + stop_width))
-    )
+    let cut = truncate_name(name, width.saturating_sub(head_width + stop_width));
+    with_name(head(true), cut, stop)
 }
 
 /// The columns `text` takes on screen: the sum of `CellWidth::cell_width` over its grapheme
@@ -1127,6 +2620,7 @@ fn unassigned_header_line(count: usize, width: usize) -> String {
 /// There is no tool, location, or flag, because the tool is unknown. A row that is too wide drops
 /// the time first, then cuts the name with `…`; it never wraps. A row whose stop is running adds
 /// `  stopping…` after the name, and that stays when the name is cut.
+#[cfg(test)]
 fn unassigned_line(
     row: &UnassignedSession,
     selected: bool,
@@ -1134,31 +2628,55 @@ fn unassigned_line(
     time: &str,
     width: usize,
 ) -> String {
+    text_of(&unassigned_parts(row, selected, stopping, time, width))
+}
+
+/// [`unassigned_line`] with each run of text marked with what it is.
+fn unassigned_parts(
+    row: &UnassignedSession,
+    selected: bool,
+    stopping: bool,
+    time: &str,
+    width: usize,
+) -> Vec<Part> {
     let marker = if selected { "> " } else { "  " };
-    let (symbol, label) = match row.status {
-        SessionStatus::Exited => ('○', "Exited"),
-        _ => ('●', "Working"),
+    let (symbol, label, status) = match row.status {
+        SessionStatus::Exited => ('○', "Exited", SessionStatus::Exited),
+        _ => ('●', "Working", SessionStatus::Working),
     };
-    let head = format!("{marker}    {symbol} {label}  ");
+    let head = vec![
+        part(format!("{marker}    "), Ink::Plain),
+        part(format!("{symbol} {label}"), Ink::Status(status)),
+        part("  ", Ink::Plain),
+    ];
     let name = display_host_name(row.handle.as_str());
     let stop = if stopping { "  stopping…" } else { "" };
-    let fits = |text: &str| cells(text) <= width;
-    let full = format!("{head}{name}{stop}  {time}");
-    if fits(&full) {
-        return full;
+    let compose = |name: &str, with_time: bool| {
+        let mut parts = head.clone();
+        parts.push(part(name, Ink::Plain));
+        if !stop.is_empty() {
+            parts.push(part(stop, Ink::Meta));
+        }
+        if with_time {
+            parts.push(part(format!("  {time}"), Ink::Meta));
+        }
+        parts
+    };
+    for with_time in [true, false] {
+        let parts = compose(&name, with_time);
+        if cells(&text_of(&parts)) <= width {
+            return parts;
+        }
     }
-    let without_time = format!("{head}{name}{stop}");
-    if fits(&without_time) {
-        return without_time;
-    }
-    let available = width.saturating_sub(cells(&head) + cells(stop));
-    format!("{head}{}{stop}", truncate_name(&name, available))
+    let available = width.saturating_sub(cells(&text_of(&head)) + cells(stop));
+    compose(&truncate_name(&name, available), false)
 }
 
 /// The header row of a project (contracts/main-screen.md "Group header row") for a list area
 /// `width` columns wide: the name is cut first so the counts stay readable; what is still too
 /// wide is clipped by the paragraph. A `missing` project's directory is gone: the word comes
 /// first in the tail, so it stays visible when the name is cut (research R-15).
+#[cfg(test)]
 fn header_line(
     project: &Project,
     selected: bool,
@@ -1167,31 +2685,56 @@ fn header_line(
     bindings: &KeyBindings,
     width: usize,
 ) -> String {
+    text_of(&header_parts(
+        project, selected, counts, missing, bindings, width,
+    ))
+}
+
+/// [`header_line`] with each run of text marked with what it is.
+fn header_parts(
+    project: &Project,
+    selected: bool,
+    counts: StatusCounts,
+    missing: bool,
+    bindings: &KeyBindings,
+    width: usize,
+) -> Vec<Part> {
     let marker = if selected { "> " } else { "  " };
     let fold = if project.folded { '▸' } else { '▾' };
-    let mut tail = String::new();
+    let mut tail = Vec::new();
     if missing {
-        tail.push_str("  missing");
+        tail.push(part("  missing", Ink::Flag));
     }
-    tail.push_str(&format!(
-        "  Starting {}  Working {}  Waiting {}  Idle {}  Exited {}",
-        counts.starting, counts.working, counts.waiting, counts.idle, counts.exited,
+    tail.push(part(
+        format!(
+            "  Starting {}  Working {}  Waiting {}  Idle {}  Exited {}",
+            counts.starting, counts.working, counts.waiting, counts.idle, counts.exited,
+        ),
+        Ink::Meta,
     ));
     // A folded group hides its sessions, so it says when one of them waits (FR-017).
     if project.folded && counts.waiting > 0 {
-        tail.push_str("  ! waiting");
+        tail.push(part("  ! waiting", Ink::Flag));
     }
     if !project.repository {
-        tail.push_str("  no isolation");
+        tail.push(part("  no isolation", Ink::Flag));
     }
     if counts.total() == 0 {
         let key = bindings.key_for(Action::NewSession).unwrap_or_default();
-        tail.push_str(&format!("  no sessions · {key} New session"));
+        tail.push(part(
+            format!("  no sessions · {key} New session"),
+            Ink::Meta,
+        ));
     }
     // Marker, fold sign, and the space after it take 4 columns.
-    let available = width.saturating_sub(4 + cells(&tail));
+    let available = width.saturating_sub(4 + cells(&text_of(&tail)));
     let name = truncate_name(&project.name, available);
-    format!("{marker}{fold} {name}{tail}")
+    let mut parts = vec![
+        part(format!("{marker}{fold} "), Ink::Plain),
+        part(name, Ink::Name),
+    ];
+    parts.extend(tail);
+    parts
 }
 
 /// `name` if it fits in `available` columns; otherwise its longest prefix of at most
@@ -1239,16 +2782,7 @@ fn render_hint(frame: &mut Frame, list: Rect) {
 /// Every notice line wrapped to `width`, ordered by kind: `DamagedState`, `HostLost`,
 /// `StateWrite`, `HostQuery`, `Session`, `Project`, `MissingTools`.
 fn wrapped_notice_lines(app: &App, width: u16) -> Vec<String> {
-    const ORDER: [NoticeKind; 7] = [
-        NoticeKind::DamagedState,
-        NoticeKind::HostLost,
-        NoticeKind::StateWrite,
-        NoticeKind::HostQuery,
-        NoticeKind::Session,
-        NoticeKind::Project,
-        NoticeKind::MissingTools,
-    ];
-    ORDER
+    NOTICE_ORDER
         .into_iter()
         .flat_map(|kind| app.notices.iter().filter(move |notice| notice.kind == kind))
         .flat_map(|notice: &Notice| notice.lines.iter())
@@ -1346,7 +2880,7 @@ mod tests {
         let mut app = app.clone();
         terminal
             .draw(|frame| {
-                let _ = render(frame, &mut app, services);
+                let _ = render_content(frame, &mut app, services);
             })
             .unwrap();
         terminal
@@ -1391,7 +2925,7 @@ mod tests {
         terminal.backend_mut().resize(50, 7);
         terminal
             .draw(|frame| {
-                let _ = render(frame, &mut app, &services());
+                let _ = render_content(frame, &mut app, &services());
             })
             .unwrap();
         terminal.backend().assert_buffer_lines(screen(
@@ -2117,7 +3651,7 @@ mod tests {
     fn redraw(terminal: &mut Terminal<TestBackend>, app: &mut App) -> Vec<String> {
         terminal
             .draw(|frame| {
-                let _ = render(frame, app, &services());
+                let _ = render_content(frame, app, &services());
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -2234,7 +3768,7 @@ mod tests {
     fn redraw_rows(terminal: &mut Terminal<TestBackend>, app: &mut App) -> Vec<String> {
         terminal
             .draw(|frame| {
-                let _ = render(frame, app, &services());
+                let _ = render_content(frame, app, &services());
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -2563,7 +4097,7 @@ mod tests {
 
         terminal
             .draw(|frame| {
-                let _ = render(frame, &mut app, &services());
+                let _ = render_content(frame, &mut app, &services());
             })
             .unwrap();
 
@@ -2590,7 +4124,7 @@ mod tests {
 
         terminal
             .draw(|frame| {
-                let _ = render(frame, &mut app, &services());
+                let _ = render_content(frame, &mut app, &services());
             })
             .unwrap();
 
@@ -2615,7 +4149,7 @@ mod tests {
 
         terminal
             .draw(|frame| {
-                let _ = render(frame, &mut app, &services());
+                let _ = render_content(frame, &mut app, &services());
             })
             .unwrap();
 
@@ -2643,7 +4177,7 @@ mod tests {
         let draw = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
             terminal
                 .draw(|frame| {
-                    let _ = render(frame, app, &services());
+                    let _ = render_content(frame, app, &services());
                 })
                 .unwrap();
         };
@@ -2845,7 +4379,7 @@ mod tests {
     const SETTINGS_SUMMARY: &str = "↑↓ Select  Enter/Space Change  Esc Back";
 
     #[test]
-    fn settings_lists_exactly_seven_items_snapshot() {
+    fn settings_lists_exactly_eight_items_snapshot() {
         let terminal = draw(&settings_app(SettingsItem::Theme), 80, 24);
 
         let mut lines = vec![
@@ -2854,6 +4388,7 @@ mod tests {
             "> Theme             system",
             "  Mouse             on",
             "  Bell              on",
+            "  Animation         on",
             "  Default tool      Claude Code (automatic)",
             "  Default isolation on",
             "  Session limit     10",
@@ -2882,17 +4417,17 @@ mod tests {
                 "  Theme             dark",
                 "  Mouse             off",
                 "  Bell              off",
+                "  Animation         on",
                 "  Default tool      Claude Code (automatic)",
                 "> Default isolation off",
                 "  Session limit     7",
-                "  Key bindings",
                 SETTINGS_SUMMARY,
             ],
         ));
     }
 
     #[test]
-    fn settings_lists_seven_items_with_mouse_second_and_key_bindings_last() {
+    fn settings_lists_eight_items_with_mouse_second_and_key_bindings_last() {
         let mut app = app_with_projects(&[("/a/api", true, false)], 0);
         app.mode = Mode::Settings(SettingsView::new(session_tool_ids()));
         let terminal = draw(&app, 80, 24);
@@ -2903,10 +4438,10 @@ mod tests {
             .filter(|line| line.starts_with("> ") || line.starts_with("  "))
             .filter(|line| !line.trim().is_empty())
             .collect();
-        assert_eq!(items.len(), 7, "{text}");
+        assert_eq!(items.len(), 8, "{text}");
         assert!(items[1].trim_start_matches(['>', ' ']).starts_with("Mouse"));
         assert!(
-            items[6]
+            items[7]
                 .trim_start_matches(['>', ' '])
                 .starts_with("Key bindings")
         );
@@ -2940,8 +4475,9 @@ mod tests {
         assert_eq!(rows[2].trim_end(), "  Theme             system");
         assert_eq!(rows[3].trim_end(), "  Mouse             on");
         assert_eq!(rows[4].trim_end(), "> Bell              on");
-        assert_eq!(rows[7].trim_end(), "  Session limit     10");
-        assert_eq!(rows[8].trim_end(), "  Key bindings");
+        assert_eq!(rows[5].trim_end(), "  Animation         on");
+        assert_eq!(rows[8].trim_end(), "  Session limit     10");
+        assert_eq!(rows[9].trim_end(), "  Key bindings");
         assert_eq!(rows[22].trim_end(), "Cannot create a session: no.");
         assert_eq!(rows[23].trim_end(), SETTINGS_SUMMARY);
     }
@@ -2976,7 +4512,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
-                let _ = render(frame, app, &services());
+                let _ = render_content(frame, app, &services());
             })
             .unwrap();
         buffer_text(&terminal)
@@ -3211,10 +4747,10 @@ mod tests {
                 "> Theme             system",
                 "  Mouse             on",
                 "  Bell              on",
+                "  Animation         on",
                 "  Default tool      Claude Code (automat",
                 "  Default isolation on",
                 "  Session limit     10",
-                "  Key bindings",
                 "↑↓ Select  Enter/Space Change  Esc Back",
             ],
         ));
@@ -3239,12 +4775,16 @@ mod tests {
             (SettingsItem::Mouse, ["  Theme", "> Mouse", "  Bell"]),
             (SettingsItem::Bell, ["  Theme", "  Mouse", "> Bell"]),
             (
+                SettingsItem::Animation,
+                ["  Mouse", "  Bell", "> Animation"],
+            ),
+            (
                 SettingsItem::DefaultTool,
-                ["  Mouse", "  Bell", "> Default tool"],
+                ["  Bell", "  Animation", "> Default tool"],
             ),
             (
                 SettingsItem::DefaultIsolation,
-                ["  Bell", "  Default tool", "> Default isolation"],
+                ["  Animation", "  Default tool", "> Default isolation"],
             ),
             (
                 SettingsItem::SessionLimit,
@@ -3284,28 +4824,28 @@ mod tests {
 
         let text = buffer_text(&terminal);
         let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
-        assert_eq!(rows[6], "  Default isolation on");
-        assert_eq!(rows[7], "> Session limit     42");
-        assert_eq!(rows[8], "  Key bindings");
-        assert_eq!(rows[9], "");
+        assert_eq!(rows[7], "  Default isolation on");
+        assert_eq!(rows[8], "> Session limit     42");
+        assert_eq!(rows[9], "  Key bindings");
+        assert_eq!(rows[10], "");
         assert_eq!(rows[23], SETTINGS_ENTRY_SUMMARY);
         // `> ` and the label take 20 columns; the cursor is after the two characters.
         terminal
             .backend_mut()
-            .assert_cursor_position(Position::new(22, 7));
+            .assert_cursor_position(Position::new(22, 8));
 
         let mut terminal = draw(&entry_app("42", 1, None), 80, 24);
         terminal
             .backend_mut()
-            .assert_cursor_position(Position::new(21, 7));
+            .assert_cursor_position(Position::new(21, 8));
 
         // An empty entry shows no value, the cursor at its start.
         let mut terminal = draw(&entry_app("", 0, None), 80, 24);
         let text = buffer_text(&terminal);
-        assert_eq!(text.lines().nth(7).unwrap().trim_end(), "> Session limit");
+        assert_eq!(text.lines().nth(8).unwrap().trim_end(), "> Session limit");
         terminal
             .backend_mut()
-            .assert_cursor_position(Position::new(20, 7));
+            .assert_cursor_position(Position::new(20, 8));
     }
 
     #[test]
@@ -3314,7 +4854,7 @@ mod tests {
 
         let text = buffer_text(&terminal);
         assert_eq!(
-            text.lines().nth(7).unwrap().trim_end(),
+            text.lines().nth(8).unwrap().trim_end(),
             "> Session limit     10"
         );
         // With no entry the cursor stays hidden where the backend left it (the origin).
@@ -3333,13 +4873,13 @@ mod tests {
             let text = buffer_text(&terminal);
             let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
 
-            assert_eq!(rows[7], "> Session limit     abc");
-            assert_eq!(rows[8], "  Key bindings");
-            assert_eq!(rows[9], "", "a blank line under the items");
+            assert_eq!(rows[8], "> Session limit     abc");
+            assert_eq!(rows[9], "  Key bindings");
+            assert_eq!(rows[10], "", "a blank line under the items");
             let expected = wrap(message, usize::from(width));
             assert!(expected.len() > 1, "the message wraps at {width}");
-            assert_eq!(rows[10..10 + expected.len()], expected[..], "width {width}");
-            assert_eq!(rows[10 + expected.len()], "");
+            assert_eq!(rows[11..11 + expected.len()], expected[..], "width {width}");
+            assert_eq!(rows[11 + expected.len()], "");
             assert_eq!(rows[23], SETTINGS_ENTRY_SUMMARY);
         }
     }
@@ -3355,7 +4895,7 @@ mod tests {
         let draw_now = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
             terminal
                 .draw(|frame| {
-                    let _ = render(frame, app, &services());
+                    let _ = render_content(frame, app, &services());
                 })
                 .unwrap();
         };
@@ -3363,12 +4903,12 @@ mod tests {
         draw_now(&mut terminal, &mut app);
         let text = buffer_text(&terminal);
         assert_eq!(
-            text.lines().nth(7).unwrap().trim_end(),
+            text.lines().nth(8).unwrap().trim_end(),
             "> Session limit     123456789012345"
         );
         terminal
             .backend_mut()
-            .assert_cursor_position(Position::new(35, 7));
+            .assert_cursor_position(Position::new(35, 8));
 
         // Narrower: the window follows the cursor, which stays on the entry's last character.
         terminal.backend_mut().resize(30, 10);
@@ -3378,12 +4918,12 @@ mod tests {
         draw_now(&mut terminal, &mut app);
         let text = buffer_text(&terminal);
         assert_eq!(
-            text.lines().nth(7).unwrap().trim_end(),
+            text.lines().nth(8).unwrap().trim_end(),
             "> Session limit     789012345"
         );
         terminal
             .backend_mut()
-            .assert_cursor_position(Position::new(29, 7));
+            .assert_cursor_position(Position::new(29, 8));
         assert_eq!(
             text.lines().nth(9).unwrap().trim_end(),
             SETTINGS_ENTRY_SUMMARY
@@ -3397,7 +4937,7 @@ mod tests {
         draw_now(&mut terminal, &mut app);
         terminal
             .backend_mut()
-            .assert_cursor_position(Position::new(35, 7));
+            .assert_cursor_position(Position::new(35, 8));
 
         // The state the screen draws from never changed.
         let Mode::Settings(view) = &app.mode else {
@@ -3568,7 +5108,7 @@ mod tests {
         let draw_now = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
             terminal
                 .draw(|frame| {
-                    let _ = render(frame, app, &services());
+                    let _ = render_content(frame, app, &services());
                 })
                 .unwrap();
         };
@@ -6051,7 +7591,7 @@ mod tests {
             terminal.backend_mut().resize(width, height);
             terminal
                 .draw(|frame| {
-                    let _ = render(frame, &mut app, &services());
+                    let _ = render_content(frame, &mut app, &services());
                 })
                 .unwrap();
             assert_eq!(
@@ -6675,7 +8215,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
-                let _ = render(frame, app, &services());
+                let _ = render_content(frame, app, &services());
             })
             .unwrap();
     }
@@ -6701,6 +8241,7 @@ mod tests {
                     row_line(ListRow::Session(SessionId(1))),
                     row_line(ListRow::Session(SessionId(2))),
                 ],
+                ..DrawnList::default()
             }
         );
     }
@@ -6801,6 +8342,7 @@ mod tests {
             top: 9,
             height: 9,
             lines: vec![DrawnLine::Preview; 9],
+            ..DrawnList::default()
         };
 
         draw_in_place(&mut app, 60, 10);
@@ -6815,6 +8357,7 @@ mod tests {
             top: 1,
             height: 3,
             lines: vec![DrawnLine::Preview],
+            ..DrawnList::default()
         };
         let settings = {
             let mut app = app_with_statuses(&[SessionStatus::Working]);
@@ -6859,7 +8402,7 @@ mod tests {
     /// Drawing with a theme: `render`, then `paint` (contracts/theme.md §2).
     mod themed {
         use super::*;
-        use crate::ui::theme::{PaintPlan, Palette, Theme, paint};
+        use crate::ui::theme::{ColorDepth, PaintPlan, Palette, ResolvedPalette, Theme, paint};
         use ratatui::buffer::Buffer;
 
         const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
@@ -6870,9 +8413,14 @@ mod tests {
             let mut plan = None;
             terminal
                 .draw(|frame| {
-                    let drawn = render(frame, &mut app, &services());
+                    let drawn = render_content(frame, &mut app, &services());
                     let area = frame.area();
-                    paint(frame.buffer_mut(), area, &drawn, theme.palette());
+                    paint(
+                        frame.buffer_mut(),
+                        area,
+                        &drawn,
+                        &ResolvedPalette::new(theme, ColorDepth::Mono),
+                    );
                     plan = Some(drawn);
                 })
                 .unwrap();
@@ -6903,7 +8451,7 @@ mod tests {
         }
 
         /// One app of every screen kind of P1.
-        fn every_screen() -> Vec<(&'static str, App)> {
+        pub(super) fn every_screen() -> Vec<(&'static str, App)> {
             let mut list = app_with_statuses(&[
                 SessionStatus::Starting,
                 SessionStatus::Working,
@@ -7032,11 +8580,11 @@ mod tests {
                 let palette = theme.palette();
                 let (buffer, plan) =
                     draw_themed(&settings_app(SettingsItem::DefaultTool), theme, 80, 24);
-                // Title, blank line, then Theme, Mouse, Bell, Default tool.
-                assert_eq!(plan.selected_row, Some(5));
-                assert!(row_has(&buffer, 5, palette.selected));
-                assert!(row_text(&buffer, 5).starts_with("> Default tool"));
-                assert!(!row_has(&buffer, 4, palette.selected));
+                // Title, blank line, then Theme, Mouse, Bell, Animation, Default tool.
+                assert_eq!(plan.selected_row, Some(6));
+                assert!(row_has(&buffer, 6, palette.selected));
+                assert!(row_text(&buffer, 6).starts_with("> Default tool"));
+                assert!(!row_has(&buffer, 5, palette.selected));
             }
         }
 
@@ -7069,6 +8617,281 @@ mod tests {
                 let (themed, _) = draw_themed(&app, Theme::Dark, 80, 24);
                 for y in 0..24 {
                     assert_eq!(row_text(&plain, y), row_text(&themed, y), "{name} row {y}");
+                }
+            }
+        }
+    }
+
+    /// Story 1 of feature 020: the color roles painted by span (contracts/theme-roles.md §4).
+    mod roles {
+        use super::themed::every_screen;
+        use super::*;
+        use crate::ui::testing::{assert_contrast, draw_painted_content as draw_painted};
+        use crate::ui::theme::{ColorDepth, ResolvedPalette, Role, Theme, nearest};
+        use ratatui::buffer::Buffer;
+        use ratatui::style::{Color, Modifier};
+
+        const THEMES: [Theme; 2] = [Theme::Dark, Theme::Light];
+        const DEPTHS: [ColorDepth; 3] = [ColorDepth::Rgb, ColorDepth::Indexed256, ColorDepth::Mono];
+        const STATUSES: [SessionStatus; 5] = [
+            SessionStatus::Starting,
+            SessionStatus::Working,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+            SessionStatus::Exited,
+        ];
+
+        fn all_statuses() -> App {
+            app_with_statuses(&STATUSES)
+        }
+
+        fn paint_of(app: &App, theme: Theme, depth: ColorDepth) -> Buffer {
+            draw_painted(app, &services(), theme, depth, 80, 24).0
+        }
+
+        fn color_of(theme: Theme, depth: ColorDepth, role: Role) -> Color {
+            ResolvedPalette::new(theme, depth).color(role)
+        }
+
+        fn row_text(buffer: &Buffer, y: u16) -> String {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        }
+
+        /// The status role and decoration of each status (data-model.md §2).
+        fn status_role(status: SessionStatus) -> (Role, Modifier) {
+            match status {
+                SessionStatus::Starting => (Role::Info, Modifier::empty()),
+                SessionStatus::Working => (Role::Warning, Modifier::empty()),
+                SessionStatus::Waiting => (Role::Danger, Modifier::BOLD),
+                SessionStatus::Idle => (Role::Success, Modifier::empty()),
+                SessionStatus::Exited => (Role::Muted, Modifier::DIM),
+            }
+        }
+
+        #[test]
+        fn us1_1_each_status_takes_its_role_and_waiting_is_bold_exited_dim() {
+            let app = all_statuses();
+            for theme in THEMES {
+                for depth in [ColorDepth::Rgb, ColorDepth::Indexed256] {
+                    let buffer = paint_of(&app, theme, depth);
+                    for (status, y) in STATUSES.into_iter().zip(1_u16..) {
+                        let (role, modifier) = status_role(status);
+                        // Marker and indent take six columns; the symbol and label follow.
+                        let label_len = row_text(&buffer, y)[6..]
+                            .split("  ")
+                            .next()
+                            .map_or(0, |text| text.chars().count());
+                        for x in 6..6 + u16::try_from(label_len).unwrap() {
+                            let cell = &buffer[(x, y)];
+                            assert_eq!(cell.fg, color_of(theme, depth, role), "{status:?} x{x}");
+                            assert!(cell.modifier.contains(modifier), "{status:?} x{x}");
+                            if modifier.is_empty() {
+                                assert!(cell.modifier.is_empty(), "{status:?} x{x}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn us1_2_at_256_every_color_is_the_nearest_index() {
+            let app = all_statuses();
+            for theme in THEMES {
+                let buffer = paint_of(&app, theme, ColorDepth::Indexed256);
+                let expected = |role: Role| {
+                    let at = Role::ALL.iter().position(|r| *r == role).unwrap();
+                    Color::Indexed(nearest(theme.roles().rgb[at]))
+                };
+                for (status, y) in STATUSES.into_iter().zip(1_u16..) {
+                    assert_eq!(buffer[(6, y)].fg, expected(status_role(status).0));
+                }
+                for cell in buffer.content() {
+                    for color in [cell.fg, cell.bg] {
+                        assert!(matches!(color, Color::Indexed(16..=255)), "{color:?}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn us1_3_and_m1_mono_uses_the_four_pairs_and_no_modifier() {
+            for theme in THEMES {
+                for (name, app) in every_screen() {
+                    let buffer = paint_of(&app, theme, ColorDepth::Mono);
+                    let pairs = theme.palette().pairs();
+                    for (index, cell) in buffer.content().iter().enumerate() {
+                        assert!(cell.modifier.is_empty(), "{name} {theme:?} cell {index}");
+                        assert!(
+                            pairs.iter().any(|p| (cell.fg, cell.bg) == (p.fg, p.bg)),
+                            "{name} {theme:?} cell {index}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn us1_4_light_theme_meets_contrast_at_both_color_depths() {
+            for (name, app) in every_screen() {
+                for depth in [ColorDepth::Rgb, ColorDepth::Indexed256] {
+                    let (buffer, _) = draw_painted(&app, &services(), Theme::Light, depth, 80, 24);
+                    let area = buffer.area;
+                    let failures = crate::ui::testing::contrast_failures(&buffer, area);
+                    assert!(failures.is_empty(), "{name} {depth:?}: {failures:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn us1_5_keycaps_are_background_on_accent_bold_and_labels_muted() {
+            let app = all_statuses();
+            for theme in THEMES {
+                for depth in [ColorDepth::Rgb, ColorDepth::Indexed256] {
+                    let buffer = paint_of(&app, theme, depth);
+                    let y = 23;
+                    let text = row_text(&buffer, y);
+                    assert!(text.starts_with("? Help"), "{text:?}");
+                    let key = &buffer[(0, y)];
+                    assert_eq!(key.fg, color_of(theme, depth, Role::Background));
+                    assert_eq!(key.bg, color_of(theme, depth, Role::Accent));
+                    assert!(key.modifier.contains(Modifier::BOLD));
+                    // The space between the key and its label is not part of either span.
+                    let label = &buffer[(2, y)];
+                    assert_eq!(label.fg, color_of(theme, depth, Role::Muted));
+                    assert_ne!(label.bg, color_of(theme, depth, Role::Accent));
+                    assert_eq!(buffer[(1, y)].bg, color_of(theme, depth, Role::Surface));
+                }
+            }
+        }
+
+        #[test]
+        fn project_name_is_accent_bold_and_counts_are_muted() {
+            let app = all_statuses();
+            for theme in THEMES {
+                let depth = ColorDepth::Rgb;
+                let buffer = paint_of(&app, theme, depth);
+                let header = row_text(&buffer, 0);
+                assert!(header.starts_with("> ▾ p1"), "{header:?}");
+                let name = &buffer[(4, 0)];
+                assert_eq!(name.fg, color_of(theme, depth, Role::Accent));
+                assert!(name.modifier.contains(Modifier::BOLD));
+                let counts = header.find("Starting").unwrap();
+                assert_eq!(
+                    buffer[(counts as u16, 0)].fg,
+                    color_of(theme, depth, Role::Muted)
+                );
+            }
+        }
+
+        #[test]
+        fn us1_6_selected_row_takes_surface_and_keeps_its_marker() {
+            let mut app = all_statuses();
+            app.selected = Some(Selected::Session(SessionId(2)));
+            for theme in THEMES {
+                for depth in [ColorDepth::Rgb, ColorDepth::Indexed256] {
+                    let (buffer, plan) = draw_painted(&app, &services(), theme, depth, 80, 24);
+                    let y = plan.selected_row.expect("a selected row");
+                    assert!(row_text(&buffer, y).starts_with("> "));
+                    for x in 0..80 {
+                        assert_eq!(buffer[(x, y)].bg, color_of(theme, depth, Role::Surface));
+                    }
+                    let other = if y == 1 { 2 } else { 1 };
+                    assert_eq!(
+                        buffer[(0, other)].bg,
+                        color_of(theme, depth, Role::Background)
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn sc_003_five_statuses_have_distinct_symbol_and_label_at_every_depth() {
+            let app = all_statuses();
+            for depth in DEPTHS {
+                let buffer = paint_of(&app, Theme::Dark, depth);
+                let words: Vec<String> = (1_u16..=5)
+                    .map(|y| {
+                        row_text(&buffer, y)[6..]
+                            .split("  ")
+                            .next()
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect();
+                assert_eq!(
+                    words,
+                    ["◌ Starting", "● Working", "◆ Waiting", "◇ Idle", "○ Exited"]
+                );
+            }
+        }
+
+        #[test]
+        fn flags_are_warning() {
+            let mut app = app_with_projects(&[("/a/p1", false, true)], 0);
+            app.sessions = sessions(&[(1, 1, "one", SessionStatus::Waiting)]);
+            let (buffer, _) =
+                draw_painted(&app, &services(), Theme::Dark, ColorDepth::Rgb, 100, 10);
+            let header = row_text(&buffer, 0);
+            for word in ["! waiting", "no isolation"] {
+                let at = header
+                    .find(word)
+                    .unwrap_or_else(|| panic!("{word} in {header:?}"));
+                let at = header[..at].chars().count() as u16;
+                assert_eq!(
+                    buffer[(at, 0)].fg,
+                    color_of(Theme::Dark, ColorDepth::Rgb, Role::Warning),
+                    "{word}"
+                );
+            }
+        }
+
+        #[test]
+        fn p1_every_screen_meets_contrast_in_every_theme_and_depth() {
+            for (name, app) in every_screen() {
+                for theme in THEMES {
+                    for depth in DEPTHS {
+                        for (width, height) in [(80, 24), (40, 10), (30, 6)] {
+                            let (buffer, _) =
+                                draw_painted(&app, &services(), theme, depth, width, height);
+                            let area = buffer.area;
+                            let failures = crate::ui::testing::contrast_failures(&buffer, area);
+                            assert!(
+                                failures.is_empty(),
+                                "{name} {theme:?} {depth:?} {width}x{height}: {:?}",
+                                &failures[..failures.len().min(3)]
+                            );
+                        }
+                    }
+                }
+            }
+            // `assert_contrast` is the panicking form of the same check.
+            let (buffer, _) = draw_painted(
+                &all_statuses(),
+                &services(),
+                Theme::Dark,
+                ColorDepth::Rgb,
+                80,
+                24,
+            );
+            assert_contrast(&buffer, buffer.area);
+        }
+
+        #[test]
+        fn painting_changes_no_symbol_at_any_depth() {
+            for (name, app) in every_screen() {
+                let plain = draw(&app, 80, 24).backend().buffer().clone();
+                for depth in DEPTHS {
+                    let buffer = paint_of(&app, Theme::Light, depth);
+                    for y in 0..24 {
+                        assert_eq!(
+                            row_text(&plain, y),
+                            row_text(&buffer, y),
+                            "{name} {depth:?} row {y}"
+                        );
+                    }
                 }
             }
         }
@@ -8021,7 +9844,7 @@ mod tests {
 
         #[test]
         fn message_paints_base_only() {
-            use crate::ui::theme::{Theme, paint};
+            use crate::ui::theme::{ColorDepth, ResolvedPalette, Theme, paint};
             let mut app = app_with_session(
                 &session_of(
                     "one",
@@ -8036,9 +9859,14 @@ mod tests {
             let mut plan = None;
             terminal
                 .draw(|frame| {
-                    let drawn = render(frame, &mut app, &services());
+                    let drawn = render_content(frame, &mut app, &services());
                     let area = frame.area();
-                    paint(frame.buffer_mut(), area, &drawn, palette);
+                    paint(
+                        frame.buffer_mut(),
+                        area,
+                        &drawn,
+                        &ResolvedPalette::new(Theme::Dark, ColorDepth::Mono),
+                    );
                     plan = Some(drawn);
                 })
                 .unwrap();
@@ -8274,7 +10102,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
-                render(frame, app, &services());
+                render_content(frame, app, &services());
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -8473,5 +10301,728 @@ mod tests {
         assert_eq!(shown(&mut app, 80, 12)[11], DIAGNOSTICS_SUMMARY);
         // Not the browse summary, whatever waits.
         assert!(!shown(&mut app, 80, 24)[23].contains("Quit"));
+    }
+
+    mod chrome {
+        use super::themed::every_screen;
+        use super::*;
+        use crate::ui::testing::{assert_contrast, draw_painted};
+        use crate::ui::theme::{ColorDepth, ResolvedPalette, Role, Theme};
+        use ratatui::buffer::Buffer;
+
+        const THEMES: [Theme; 2] = [Theme::Dark, Theme::Light];
+
+        fn text_rows(buffer: &Buffer) -> Vec<String> {
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect()
+                })
+                .collect()
+        }
+
+        fn painted(app: &App, depth: ColorDepth, width: u16, height: u16) -> Buffer {
+            draw_painted(app, &services(), Theme::Dark, depth, width, height).0
+        }
+
+        fn framed(app: &App, width: u16, height: u16) -> Vec<String> {
+            text_rows(&painted(app, ColorDepth::Rgb, width, height))
+        }
+
+        fn color(role: Role) -> ratatui::style::Color {
+            ResolvedPalette::new(Theme::Dark, ColorDepth::Rgb).color(role)
+        }
+
+        fn working_and_waiting() -> App {
+            app_with_statuses(&[
+                SessionStatus::Working,
+                SessionStatus::Working,
+                SessionStatus::Working,
+                SessionStatus::Waiting,
+            ])
+        }
+
+        /// The box of the modal: the corner `╭` below the pane's top edge, and its extent.
+        fn modal_rect(rows: &[String]) -> Rect {
+            let chars = |row: &String| row.chars().collect::<Vec<_>>();
+            let (top, left) = rows
+                .iter()
+                .enumerate()
+                .skip(2)
+                .find_map(|(y, row)| chars(row).iter().position(|c| *c == '╭').map(|x| (y, x)))
+                .expect("a modal corner");
+            let top_row = chars(&rows[top]);
+            let right = top_row[left..]
+                .iter()
+                .position(|c| *c == '╮')
+                .map(|x| left + x)
+                .expect("the right corner");
+            let bottom = (top + 1..rows.len())
+                .find(|y| chars(&rows[*y]).get(left) == Some(&'╰'))
+                .expect("the bottom corner");
+            let to = |value: usize| u16::try_from(value).unwrap();
+            Rect::new(
+                to(left),
+                to(top),
+                to(right - left + 1),
+                to(bottom - top + 1),
+            )
+        }
+
+        fn inner_lines(rows: &[String], rect: Rect) -> Vec<String> {
+            (rect.y + 1..rect.y + rect.height - 1)
+                .map(|y| {
+                    rows[usize::from(y)]
+                        .chars()
+                        .skip(usize::from(rect.x) + 1)
+                        .take(usize::from(rect.width) - 2)
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        }
+
+        #[test]
+        fn us2_1_header_has_the_wordmark_chips_and_version_and_no_pill() {
+            let rows = framed(&working_and_waiting(), 80, 24);
+            assert!(
+                rows[0].starts_with(" oxherd  ● 3 working  ◆ 1 waiting"),
+                "{:?}",
+                rows[0]
+            );
+            assert!(
+                rows[0]
+                    .trim_end()
+                    .ends_with(concat!("v", env!("CARGO_PKG_VERSION")))
+            );
+            for absent in ["starting", "idle", "exited", "BROWSE"] {
+                assert!(!rows[0].contains(absent), "{absent} in {:?}", rows[0]);
+            }
+        }
+
+        #[test]
+        fn h2_wordmark_and_version_stay_at_60_columns_and_chips_give_way() {
+            let app = app_with_statuses(&[
+                SessionStatus::Starting,
+                SessionStatus::Working,
+                SessionStatus::Waiting,
+                SessionStatus::Idle,
+                SessionStatus::Exited,
+            ]);
+            let rows = framed(&app, 60, 12);
+            assert!(rows[0].starts_with(" oxherd"));
+            assert!(
+                rows[0]
+                    .trim_end()
+                    .ends_with(concat!("v", env!("CARGO_PKG_VERSION")))
+            );
+            // No chip is cut: a chip is whole or absent.
+            for chip in [
+                "◌ 1 starting",
+                "● 1 working",
+                "◆ 1 waiting",
+                "◇ 1 idle",
+                "○ 1 exited",
+            ] {
+                let word = chip.split(' ').nth(2).unwrap();
+                assert_eq!(rows[0].contains(word), rows[0].contains(chip), "{chip}");
+            }
+        }
+
+        #[test]
+        fn us2_2_the_list_sits_in_a_rounded_border_and_the_footer_starts_with_the_pill() {
+            let rows = framed(&working_and_waiting(), 80, 24);
+            assert!(rows[1].starts_with("╭ Sessions "));
+            assert!(rows[1].ends_with('╮'));
+            assert!(rows[22].starts_with('╰') && rows[22].ends_with('╯'));
+            assert!(rows[2].starts_with("│▌"), "{:?}", rows[2]);
+            assert!(rows[23].starts_with(" BROWSE  ? Help"));
+        }
+
+        #[test]
+        fn the_pill_is_background_on_accent_bold() {
+            let buffer = painted(&working_and_waiting(), ColorDepth::Rgb, 80, 24);
+            for x in 0..8 {
+                let cell = &buffer[(x, 23)];
+                assert_eq!(cell.fg, color(Role::Background), "{x}");
+                assert_eq!(cell.bg, color(Role::Accent), "{x}");
+            }
+        }
+
+        #[test]
+        fn the_edge_and_the_selected_row_surface() {
+            let buffer = painted(&working_and_waiting(), ColorDepth::Rgb, 80, 24);
+            assert_eq!(buffer[(1, 2)].symbol(), "▌");
+            assert_eq!(buffer[(1, 2)].fg, color(Role::Accent));
+            assert_eq!(buffer[(5, 2)].bg, color(Role::Surface));
+            assert_eq!(buffer[(5, 3)].bg, color(Role::Background));
+            // The border keeps the background.
+            assert_eq!(buffer[(0, 2)].bg, color(Role::Background));
+        }
+
+        #[test]
+        fn us2_3_the_delete_confirmation_is_centered_with_a_danger_border_over_a_muted_list() {
+            let mut app = working_and_waiting();
+            app.mode = Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) });
+            let buffer = painted(&app, ColorDepth::Rgb, 80, 24);
+            let rows = text_rows(&buffer);
+            let rect = modal_rect(&rows);
+            assert_eq!(rect.x, 4);
+            assert_eq!(rect.width, 72);
+            assert_eq!(rect.x * 2 + rect.width, 80);
+            assert_eq!(buffer[(rect.x, rect.y)].fg, color(Role::Danger));
+            assert_eq!(
+                buffer[(rect.x, rect.y + rect.height - 1)].fg,
+                color(Role::Danger)
+            );
+            let expected =
+                wrapped_delete_lines(&app, &DeleteDecision::Plain { id: SessionId(1) }, 70);
+            assert_eq!(inner_lines(&rows, rect)[..expected.len()], expected[..]);
+            // The list behind is muted: the sessions' status cells are not in their roles.
+            assert_eq!(buffer[(8, 3)].fg, color(Role::Muted));
+            assert_eq!(buffer[(8, 3)].bg, color(Role::Background));
+        }
+
+        /// The lines a short modal holds, from the builders the compact layout draws.
+        fn expected_short(app: &App, width: u16) -> Option<Vec<String>> {
+            Some(match &app.mode {
+                Mode::ConfirmRemove(id) => wrapped_confirm_lines(app, *id, width),
+                Mode::ConfirmStop(id) => wrapped_stop_lines(app, *id, width),
+                Mode::ConfirmDelete(decision) => wrapped_delete_lines(app, decision, width),
+                Mode::ConfirmStopUnassigned(handle) => {
+                    wrapped_unassigned_lines(app, handle, Question::Stop, width)
+                }
+                Mode::CreateFailed(failure) => failure
+                    .lines()
+                    .iter()
+                    .flat_map(|line| wrap(line, usize::from(width)))
+                    .collect(),
+                Mode::NewSession(form) => form_block(app, form, width).0,
+                Mode::Input(prompt) => wrapped_error_lines(prompt, width),
+                _ => return None,
+            })
+        }
+
+        #[test]
+        fn us2_4_every_modal_is_a_centered_rounded_box_with_todays_lines() {
+            let mut seen = 0;
+            for (name, app) in every_screen() {
+                if app.mode == Mode::Browse {
+                    continue;
+                }
+                let rows = framed(&app, 80, 24);
+                let rect = modal_rect(&rows);
+                assert!(rect.x >= 2 && rect.x + rect.width <= 78, "{name}: {rect:?}");
+                assert!(
+                    rect.y >= 2 && rect.y + rect.height <= 23,
+                    "{name}: {rect:?}"
+                );
+                if let Some(expected) = expected_short(&app, rect.width - 2) {
+                    let inner = inner_lines(&rows, rect);
+                    let trimmed: Vec<String> = expected
+                        .iter()
+                        .map(|line| line.trim_end().to_string())
+                        .collect();
+                    assert_eq!(inner[..trimmed.len()], trimmed[..], "{name}");
+                    assert_eq!(rect.x * 2 + rect.width, 80, "{name}: centered");
+                    assert!(rect.width <= 72, "{name}");
+                }
+                seen += 1;
+            }
+            assert!(seen >= 10, "{seen} modals checked");
+        }
+
+        #[test]
+        fn long_modals_fill_the_body_minus_a_margin() {
+            let diagnostics = super::diagnostics_app(super::report_with("/s"));
+            for (name, app, title) in [
+                ("help", help_app(), "╭ Help "),
+                ("settings", settings_app(SettingsItem::Bell), "╭ Settings "),
+                ("diagnostics", diagnostics, "╭ Diagnostics "),
+                ("output", output_app(rows(&["one"])), "╭ Final output "),
+            ] {
+                let rows = framed(&app, 80, 24);
+                let rect = modal_rect(&rows);
+                // The body is rows 1..23; the modal keeps 2 columns and 1 row of margin.
+                assert_eq!(rect, Rect::new(2, 2, 76, 20), "{name}");
+                assert!(rows[2].contains(title), "{name}: {:?}", rows[2]);
+            }
+        }
+
+        #[test]
+        fn confirmations_of_stop_and_delete_use_the_danger_border_and_others_the_focused_one() {
+            for (name, app) in every_screen() {
+                let danger = matches!(
+                    app.mode,
+                    Mode::ConfirmRemove(_)
+                        | Mode::ConfirmStop(_)
+                        | Mode::ConfirmDelete(_)
+                        | Mode::ConfirmStopUnassigned(_)
+                        | Mode::ConfirmDeleteUnassigned(_)
+                );
+                if app.mode == Mode::Browse || matches!(app.mode, Mode::QuickPrompt(_)) {
+                    continue;
+                }
+                let buffer = painted(&app, ColorDepth::Rgb, 80, 24);
+                let rect = modal_rect(&text_rows(&buffer));
+                let expected = if danger {
+                    color(Role::Danger)
+                } else {
+                    color(Role::FocusedBorder)
+                };
+                assert_eq!(
+                    buffer[(rect.x, rect.y + rect.height - 1)].fg,
+                    expected,
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn us2_5_toasts_have_level_icons_in_their_roles() {
+            let mut app = working_and_waiting();
+            app.notices = vec![
+                Notice {
+                    kind: NoticeKind::Session,
+                    lines: vec!["Gone".to_string()],
+                    dismiss: Dismiss::OnNextNonQuitKey,
+                },
+                Notice {
+                    kind: NoticeKind::HostLost,
+                    lines: vec![
+                        "The session host is gone, so no agent can be reached from here"
+                            .to_string(),
+                        "detail".to_string(),
+                    ],
+                    dismiss: Dismiss::Never,
+                },
+                Notice {
+                    kind: NoticeKind::MissingTools,
+                    lines: vec!["A tool is missing".to_string()],
+                    dismiss: Dismiss::Never,
+                },
+            ];
+            let buffer = painted(&app, ColorDepth::Rgb, 40, 24);
+            let rows = text_rows(&buffer);
+            // Kind order: HostLost, Session, MissingTools; the footer is last.
+            let toast = &rows[18..23];
+            assert!(
+                toast[0].starts_with("✖ The session host is gone, so no agent"),
+                "{toast:?}"
+            );
+            assert!(
+                toast[1].starts_with("  can be reached from here"),
+                "{toast:?}"
+            );
+            assert!(toast[2].starts_with("  detail"));
+            assert!(toast[3].starts_with("ℹ Gone"));
+            assert!(toast[4].starts_with("⚠ A tool is missing"));
+            assert_eq!(buffer[(0, 18)].fg, color(Role::Danger));
+            assert_eq!(buffer[(0, 21)].fg, color(Role::Info));
+            assert_eq!(buffer[(0, 22)].fg, color(Role::Warning));
+            assert_eq!(buffer[(5, 18)].bg, color(Role::Surface));
+        }
+
+        #[test]
+        fn toasts_never_take_the_last_content_row_of_the_pane() {
+            let mut app = working_and_waiting();
+            app.notices = vec![Notice {
+                kind: NoticeKind::Session,
+                lines: (0..30).map(|n| format!("line {n}")).collect(),
+                dismiss: Dismiss::Never,
+            }];
+            let rows = framed(&app, 60, 12);
+            // 12 rows: header, pane of 3 rows (border, one content row, border), 7 toasts, footer.
+            assert!(rows[1].starts_with('╭'));
+            assert!(rows[2].starts_with("│▌"), "{:?}", rows[2]);
+            assert!(rows[3].starts_with('╰'));
+            assert!(rows[4].starts_with("ℹ line 0"));
+            assert!(rows[11].starts_with(" BROWSE "));
+        }
+
+        #[test]
+        fn us2_6_below_60x12_there_is_no_header_border_or_edge_but_the_pill_stays() {
+            for (width, height) in [(59, 20), (80, 11), (30, 6), (59, 11)] {
+                let rows = framed(&working_and_waiting(), width, height);
+                assert!(
+                    !rows
+                        .iter()
+                        .any(|row| row.contains('╭') || row.contains("oxherd")),
+                    "{width}x{height}"
+                );
+                assert!(
+                    rows[0].starts_with("> ▾"),
+                    "{width}x{height}: {:?}",
+                    rows[0]
+                );
+                assert!(
+                    rows[usize::from(height) - 1].starts_with(" BROWSE "),
+                    "{width}x{height}: {:?}",
+                    rows[usize::from(height) - 1]
+                );
+            }
+        }
+
+        #[test]
+        fn us2_7_below_30x6_in_browse_only_the_enlarge_message_shows() {
+            for (width, height) in [(29, 10), (40, 5)] {
+                let rows = framed(&working_and_waiting(), width, height);
+                assert!(
+                    rows.iter()
+                        .any(|row| row.contains("Window too small") || row.contains("too")),
+                    "{rows:?}"
+                );
+                assert!(
+                    !rows
+                        .iter()
+                        .any(|row| row.contains("BROWSE") || row.contains('╭'))
+                );
+            }
+        }
+
+        #[test]
+        fn quick_prompt_is_a_rounded_modal_with_its_own_title() {
+            let app = quick_prompt_app(SessionStatus::Waiting, "go on");
+            let rows = framed(&app, 80, 24);
+            let rect = modal_rect(&rows);
+            assert!(rows[usize::from(rect.y)].contains("Prompt to \"fix-login\""));
+            assert!(
+                inner_lines(&rows, rect)
+                    .iter()
+                    .any(|line| line.contains("go on"))
+            );
+        }
+
+        #[test]
+        fn the_empty_list_shows_its_hint_inside_the_pane() {
+            let rows = framed(&App::default(), 80, 24);
+            assert!(rows[1].starts_with("╭ Sessions"));
+            assert!(
+                rows.iter()
+                    .any(|row| row.contains("Add a project to begin"))
+            );
+        }
+
+        #[test]
+        fn rows_in_the_pane_are_todays_rows_at_the_inner_width() {
+            let app = working_and_waiting();
+            for (width, height) in [(60, 12), (80, 24), (99, 30)] {
+                let rows = framed(&app, width, height);
+                let expected = {
+                    let terminal = draw_content(&app, width - 2, 8);
+                    text_rows(terminal.backend().buffer())
+                };
+                for (y, want) in expected.iter().take(5).enumerate() {
+                    let got: String = rows[y + 2]
+                        .chars()
+                        .skip(1)
+                        .take(usize::from(width) - 2)
+                        .collect();
+                    // Only the marker column differs: `>` becomes the edge.
+                    assert_eq!(
+                        got.chars().skip(1).collect::<String>(),
+                        want.chars().skip(1).collect::<String>(),
+                        "{width}x{height} row {y}"
+                    );
+                }
+            }
+        }
+
+        fn draw_content(app: &App, width: u16, height: u16) -> Terminal<TestBackend> {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = app.clone();
+            terminal
+                .draw(|frame| {
+                    let _ = render_content(frame, &mut app, &services());
+                })
+                .unwrap();
+            terminal
+        }
+
+        #[test]
+        fn every_painted_cell_meets_contrast_in_both_themes_and_depths() {
+            for theme in THEMES {
+                for depth in [ColorDepth::Rgb, ColorDepth::Indexed256] {
+                    for (name, app) in every_screen() {
+                        for (width, height) in
+                            [(60, 12), (61, 13), (80, 24), (99, 30), (100, 12), (200, 60)]
+                        {
+                            let (buffer, _) =
+                                draw_painted(&app, &services(), theme, depth, width, height);
+                            let area = Rect::new(0, 0, width, height);
+                            let failures = crate::ui::testing::contrast_failures(&buffer, area);
+                            assert!(
+                                failures.is_empty(),
+                                "{name} {theme:?} {depth:?} {width}x{height}: {:?}",
+                                &failures[..failures.len().min(3)]
+                            );
+                            let _ = assert_contrast;
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn the_text_of_a_framed_draw_has_no_cell_outside_the_buffer_for_any_size() {
+            for (name, app) in every_screen() {
+                for width in (30..=140).step_by(7) {
+                    for height in (6..=40).step_by(5) {
+                        let _ = draw_painted(
+                            &app,
+                            &services(),
+                            Theme::Dark,
+                            ColorDepth::Rgb,
+                            width,
+                            height,
+                        );
+                        let _ = name;
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn mono_draws_only_the_four_gray_pairs_and_no_modifier() {
+            for theme in THEMES {
+                let pairs = theme.palette().pairs();
+                for (name, app) in every_screen() {
+                    for (width, height) in [(80, 24), (120, 30)] {
+                        let (buffer, _) =
+                            draw_painted(&app, &services(), theme, ColorDepth::Mono, width, height);
+                        for cell in buffer.content() {
+                            assert!(
+                                pairs
+                                    .iter()
+                                    .any(|pair| (cell.fg, cell.bg) == (pair.fg, pair.bg)),
+                                "{name} {theme:?}"
+                            );
+                            assert!(cell.modifier.is_empty(), "{name}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The two-pane tier (020 contracts/two-pane.md §8).
+    mod two_pane {
+        use super::*;
+        use crate::process::RecordingSignals;
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::ScriptedHost;
+        use crate::ui::testing::{
+            FakeTimer, MemorySink, assert_contrast, draw_painted, services_full,
+        };
+        use crate::ui::theme::{ColorDepth, Theme};
+        use ratatui::buffer::Buffer;
+
+        fn rows_of(buffer: &Buffer) -> Vec<String> {
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect()
+                })
+                .collect()
+        }
+
+        fn timed(timer: &FakeTimer) -> Services {
+            services_full(
+                MemorySink::default(),
+                ScriptedProbe::ok("/work/api"),
+                ScriptedHost::new(),
+                RecordingSignals::new(),
+                timer.clone(),
+            )
+        }
+
+        fn rows(app: &App, services: &Services, depth: ColorDepth, w: u16, h: u16) -> Vec<String> {
+            let mut app = app.clone();
+            app.depth = depth;
+            rows_of(&draw_painted(&app, services, Theme::Dark, depth, w, h).0)
+        }
+
+        fn three_cards() -> App {
+            let mut app = app_with_statuses(&[
+                SessionStatus::Working,
+                SessionStatus::Waiting,
+                SessionStatus::Idle,
+            ]);
+            app.selected = Some(Selected::Session(SessionId(1)));
+            app
+        }
+
+        #[test]
+        fn us3_1_two_panes_with_three_cards_of_two_rows_at_120x30() {
+            let app = three_cards();
+            let text = rows(&app, &services(), ColorDepth::Rgb, 120, 30);
+            assert!(text[1].starts_with("╭ Projects "), "{text:#?}");
+            assert!(text[1].contains("╭ Sessions · p1 "), "{text:#?}");
+            let cards: Vec<_> = text
+                .iter()
+                .filter(|row| {
+                    ["● Working", "◆ Waiting", "○ Idle", "◇ Idle"]
+                        .iter()
+                        .any(|label| row.contains(label))
+                })
+                .collect();
+            assert_eq!(cards.len(), 3, "{text:#?}");
+            // Row 2 of each card names the tool.
+            let tools = text
+                .iter()
+                .filter(|row| row.contains("Claude Code"))
+                .count();
+            assert_eq!(tools, 3, "{text:#?}");
+            // The sidebar holds the project row with the selection edge.
+            assert!(text[2].starts_with("│▌"), "{text:#?}");
+        }
+
+        #[test]
+        fn us3_2_one_pane_at_99_columns() {
+            let app = three_cards();
+            let text = rows(&app, &services(), ColorDepth::Rgb, 99, 30);
+            assert!(
+                text.iter().all(|row| !row.contains("╭ Projects")),
+                "{text:#?}"
+            );
+            let wide = rows(&app, &services(), ColorDepth::Rgb, 100, 30);
+            assert!(wide[1].contains("╭ Projects"), "{wide:#?}");
+        }
+
+        fn starting() -> App {
+            let mut app = app_with_statuses(&[SessionStatus::Starting]);
+            app.selected = Some(Selected::Session(SessionId(1)));
+            app
+        }
+
+        fn spinner_glyph(text: &[String]) -> char {
+            let row = text
+                .iter()
+                .find(|row| row.contains("Starting  s"))
+                .unwrap_or_else(|| panic!("no Starting card in {text:#?}"));
+            let at = row.find(" Starting").unwrap();
+            row[..at].chars().last().unwrap()
+        }
+
+        #[test]
+        fn us3_5_and_sc_006_the_spinner_follows_the_clock_every_100_ms() {
+            let timer = FakeTimer::default();
+            let services = timed(&timer);
+            let mut seen = Vec::new();
+            for step in 0..10_u64 {
+                let text = rows(&starting(), &services, ColorDepth::Rgb, 120, 30);
+                let glyph = spinner_glyph(&text);
+                assert_eq!(glyph, SPINNER[step as usize], "step {step}");
+                seen.push(glyph);
+                timer.advance(Duration::from_millis(100));
+            }
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(seen.len(), 10);
+            // After ten frames it wraps.
+            let text = rows(&starting(), &services, ColorDepth::Rgb, 120, 30);
+            assert_eq!(spinner_glyph(&text), SPINNER[0]);
+            // A frame with an earlier clock draws an earlier frame and does not fail.
+            let earlier = timed(&FakeTimer::default());
+            let text = rows(&starting(), &earlier, ColorDepth::Rgb, 120, 30);
+            assert_eq!(spinner_glyph(&text), SPINNER[0]);
+        }
+
+        #[test]
+        fn us3_6_animation_off_and_mono_show_the_dot() {
+            let timer = FakeTimer::default();
+            timer.advance(Duration::from_millis(300));
+            let services = timed(&timer);
+            let mut off = starting();
+            off.settings.animation = false;
+            assert_eq!(
+                spinner_glyph(&rows(&off, &services, ColorDepth::Rgb, 120, 30)),
+                '◌'
+            );
+            assert_eq!(
+                spinner_glyph(&rows(&starting(), &services, ColorDepth::Mono, 120, 30)),
+                '◌'
+            );
+            assert_eq!(
+                spinner_glyph(&rows(&starting(), &services, ColorDepth::Rgb, 120, 30)),
+                SPINNER[3]
+            );
+            // The header chip and the Projects counts keep `◌` whatever the frame.
+            let text = rows(&starting(), &services, ColorDepth::Rgb, 120, 30);
+            assert!(text[0].contains("◌ 1 starting"), "{text:#?}");
+            assert!(text[2].contains("◌1"), "{text:#?}");
+        }
+
+        #[test]
+        fn us3_7_a_folded_project_says_so_and_names_the_fold_key() {
+            let mut app = app_with_projects(&[("/a/p1", true, true)], 0);
+            app.sessions = sessions(&[(1, 1, "s", SessionStatus::Working)]);
+            let text = rows(&app, &services(), ColorDepth::Rgb, 120, 30);
+            assert!(
+                text.iter()
+                    .any(|row| row.contains("Folded. Press f to unfold.")),
+                "{text:#?}"
+            );
+            assert!(
+                text.iter().all(|row| !row.contains("● Working")),
+                "{text:#?}"
+            );
+        }
+
+        #[test]
+        fn a_project_with_no_sessions_shows_the_hint() {
+            let app = app_with_projects(&[("/a/p1", true, false)], 0);
+            let text = rows(&app, &services(), ColorDepth::Rgb, 120, 30);
+            assert!(
+                text.iter()
+                    .any(|row| row.contains("no sessions · n New session")),
+                "{text:#?}"
+            );
+        }
+
+        #[test]
+        fn crossing_100_columns_keeps_the_selection_visible() {
+            let mut statuses = vec![SessionStatus::Idle; 30];
+            statuses[24] = SessionStatus::Working;
+            let mut app = app_with_statuses(&statuses);
+            app.selected = Some(Selected::Session(SessionId(25)));
+            for width in [99_u16, 100, 140, 99] {
+                let text = rows(&app, &services(), ColorDepth::Rgb, width, 14);
+                assert!(
+                    text.iter()
+                        .any(|row| row.contains("● Working") || row.contains("Working  s")),
+                    "width {width}: {text:#?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_sidebar_narrows_and_every_row_fits_for_any_width() {
+            let app = three_cards();
+            for width in 100..=200_u16 {
+                let text = rows(&app, &services(), ColorDepth::Rgb, width, 20);
+                for row in &text {
+                    assert_eq!(row.chars().count(), usize::from(width), "{width}");
+                }
+                // The sidebar is 24 to 40 columns: the first border closes there.
+                let first = text[1].chars().position(|c| c == '╮').unwrap();
+                assert!((23..=39).contains(&first), "width {width}: {first}");
+            }
+        }
+
+        #[test]
+        fn contrast_holds_over_the_two_pane_tier() {
+            for theme in [Theme::Dark, Theme::Light] {
+                for depth in [ColorDepth::Rgb, ColorDepth::Indexed256] {
+                    for app in [three_cards(), starting()] {
+                        let (buffer, _) = draw_painted(&app, &services(), theme, depth, 140, 30);
+                        assert_contrast(&buffer, buffer.area);
+                    }
+                }
+            }
+        }
     }
 }

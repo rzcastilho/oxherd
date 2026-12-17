@@ -50,8 +50,30 @@ fn screen(launched: &mut Launched) -> Vec<String> {
 /// The `settings` record of `state.json`.
 fn saved_settings(env: &TempEnv) -> serde_json::Value {
     let state: serde_json::Value = serde_json::from_slice(&read_state(env)).unwrap();
-    assert_eq!(state["version"], 13);
+    assert_eq!(state["version"], 14);
     state["settings"].clone()
+}
+
+/// 020 US3-8: turning the animation off in Settings is saved, and a relaunch shows it off.
+#[test]
+fn animation_off_survives_restart() {
+    let env = TempEnv::new();
+    let mut launched = launch_in_process(&env, &env.home());
+    assert!(launched.app.settings.animation);
+
+    // `s`, Down x3 to Animation, Enter (off), Esc, `q`.
+    character(&mut launched, 's');
+    keys(&mut launched, &[KeyCode::Down; 3]);
+    keys(&mut launched, &[KeyCode::Enter, KeyCode::Esc]);
+    character(&mut launched, 'q');
+    assert!(!launched.app.settings.animation);
+    assert_eq!(saved_settings(&env)["animation"], false);
+
+    let mut again = restart(&env, launched);
+    assert!(!again.app.settings.animation);
+    character(&mut again, 's');
+    let rows = screen(&mut again);
+    assert_eq!(rows[5], "  Animation         off");
 }
 
 /// Scenario A of quickstart.md §3: change the bell, the session limit, and the default isolation,
@@ -69,7 +91,7 @@ fn values_survive_restart() {
         &mut launched,
         &[KeyCode::Down, KeyCode::Down, KeyCode::Enter],
     );
-    keys(&mut launched, &[KeyCode::Down; 3]);
+    keys(&mut launched, &[KeyCode::Down; 4]);
     keys(
         &mut launched,
         &[KeyCode::Enter, KeyCode::Backspace, KeyCode::Backspace],
@@ -98,16 +120,17 @@ fn values_survive_restart() {
     assert_eq!(rows[2], "> Theme             system");
     assert_eq!(rows[3], "  Mouse             on");
     assert_eq!(rows[4], "  Bell              off");
-    assert_eq!(rows[6], "  Default isolation off");
-    assert_eq!(rows[7], "  Session limit     7");
-    assert_eq!(rows[8], "  Key bindings");
+    assert_eq!(rows[5], "  Animation         on");
+    assert_eq!(rows[7], "  Default isolation off");
+    assert_eq!(rows[8], "  Session limit     7");
+    assert_eq!(rows[9], "  Key bindings");
     assert_eq!(rows[23], "↑↓ Select  Enter/Space Change  Esc Back");
 }
 
 /// Settings, Key bindings, the row of `action` (Move up is the first), Enter: a capture is open.
 fn start_capture(launched: &mut Launched, action: Action) {
     character(launched, 's');
-    keys(launched, &[KeyCode::Down; 6]);
+    keys(launched, &[KeyCode::Down; 7]);
     keys(launched, &[KeyCode::Enter]);
     for _ in 0..action.index() {
         keys(launched, &[KeyCode::Down]);
@@ -150,7 +173,7 @@ fn remapped_stop_survives_restart() {
     assert_eq!(bindings.action_for(&upper), None);
 
     character(&mut again, 's');
-    keys(&mut again, &[KeyCode::Down; 6]);
+    keys(&mut again, &[KeyCode::Down; 7]);
     keys(&mut again, &[KeyCode::Enter]);
     let rows = screen(&mut again);
     assert_eq!(rows[0], "Key bindings");
@@ -273,7 +296,7 @@ impl HostRig {
     /// Settings, Session limit, the entry replaced by `digits`, Enter, Esc.
     fn set_limit(&mut self, digits: &str) {
         character(&mut self.launched, 's');
-        keys(&mut self.launched, &[KeyCode::Down; 5]);
+        keys(&mut self.launched, &[KeyCode::Down; 6]);
         keys(&mut self.launched, &[KeyCode::Enter]);
         keys(&mut self.launched, &[KeyCode::Backspace; 5]);
         for c in digits.chars() {
@@ -420,9 +443,10 @@ fn older_file_untouched_and_defaults_shown() {
     assert_eq!(rows[2], "> Theme             system");
     assert_eq!(rows[3], "  Mouse             on");
     assert_eq!(rows[4], "  Bell              off");
-    assert_eq!(rows[6], "  Default isolation on");
-    assert_eq!(rows[7], "  Session limit     10");
-    assert_eq!(rows[8], "  Key bindings");
+    assert_eq!(rows[5], "  Animation         on");
+    assert_eq!(rows[7], "  Default isolation on");
+    assert_eq!(rows[8], "  Session limit     10");
+    assert_eq!(rows[9], "  Key bindings");
     keys(&mut launched, &[KeyCode::Esc]);
     character(&mut launched, 'q');
     assert!(launched.app.should_quit);

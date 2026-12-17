@@ -177,14 +177,19 @@ fn std_timer() -> Box<dyn PollTimer> {
 }
 
 fn tmux_gateway(setup: HostSetup) -> Box<dyn SessionGateway> {
-    Box::new(TmuxGateway::new(
-        Box::new(StdProcessRunner::new()),
-        Box::new(StdForegroundRunner),
-        setup.program,
-        setup.socket_name,
-        setup.agent_env,
-        session_host::PROBE_TIMEOUT,
-    ))
+    // The status line of an attached session is drawn at the depth the manager detected (FR-011).
+    let depth = theme::ColorDepth::detect(&setup.agent_env);
+    Box::new(
+        TmuxGateway::new(
+            Box::new(StdProcessRunner::new()),
+            Box::new(StdForegroundRunner),
+            setup.program,
+            setup.socket_name,
+            setup.agent_env,
+            session_host::PROBE_TIMEOUT,
+        )
+        .with_depth(depth),
+    )
 }
 
 /// The production probe of the session host: the launch probe again, on the same `PATH`.
@@ -379,7 +384,8 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
             .find(|(name, _)| name == "COLORFGBG")
             .map(|(_, value)| value.clone()),
     };
-    app.theme = theme::resolve(settings.theme, &theme_signal);
+    app.depth = theme::ColorDepth::detect(&env.agent_env);
+    app.set_theme(theme::resolve(settings.theme, &theme_signal));
     app.settings = settings;
     app.missing = missing;
     let services = Services {
@@ -609,8 +615,68 @@ mod tests {
         let mut launched = run_launch(&machine.env, &interactive()).unwrap();
         // The time of launch is the one thing a launch sets on an otherwise empty screen.
         launched.app.launched_at = 0;
+        // No `NO_COLOR` and no `COLORTERM` in the machine's environment: 256 colors. The test
+        // `App` is monochrome, so compare with that depth put back.
+        assert_eq!(launched.app.depth, theme::ColorDepth::Indexed256);
+        launched.app.depth = theme::ColorDepth::Mono;
+        launched.app.set_theme(launched.app.theme);
         assert_eq!(launched.app, App::default());
         assert!(launched.app.notices.is_empty());
+    }
+
+    // ---- the color depth at launch (feature 020, FR-002, theme-roles D1) ----
+
+    #[test]
+    fn app_depth_is_detected_once_from_the_launch_environment() {
+        let cases: [(&[(&str, &str)], theme::ColorDepth); 4] = [
+            (&[], theme::ColorDepth::Indexed256),
+            (&[("COLORTERM", "truecolor")], theme::ColorDepth::Rgb),
+            (
+                &[("COLORTERM", "24bit"), ("NO_COLOR", "1")],
+                theme::ColorDepth::Mono,
+            ),
+            (
+                &[("COLORTERM", "24bit"), ("NO_COLOR", "")],
+                theme::ColorDepth::Rgb,
+            ),
+        ];
+        for (pairs, expected) in cases {
+            let mut machine = both_tools();
+            for (name, value) in pairs {
+                machine
+                    .env
+                    .agent_env
+                    .push(((*name).into(), (*value).into()));
+            }
+            let launched = run_launch(&machine.env, &interactive()).unwrap();
+            assert_eq!(launched.app.depth, expected, "{pairs:?}");
+            assert_eq!(launched.app.palette.depth, expected, "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn depth_does_not_follow_the_environment_after_launch() {
+        use crate::settings::ThemeChoice;
+        let mut machine = both_tools();
+        machine
+            .env
+            .agent_env
+            .push(("COLORTERM".into(), "truecolor".into()));
+        let mut launched = run_launch(&machine.env, &interactive()).unwrap();
+        assert_eq!(launched.app.depth, theme::ColorDepth::Rgb);
+        // A theme change leaves the depth as launched: nothing reads the environment again.
+        let mut next = launched.app.settings;
+        next.theme = if next.theme == ThemeChoice::Light {
+            ThemeChoice::Dark
+        } else {
+            ThemeChoice::Light
+        };
+        launched
+            .app
+            .apply_settings_for_test(&launched.services, next);
+        assert_eq!(launched.app.depth, theme::ColorDepth::Rgb);
+        assert_eq!(launched.app.palette.depth, theme::ColorDepth::Rgb);
+        assert_eq!(launched.app.palette.theme, launched.app.theme);
     }
 
     #[test]
@@ -1221,7 +1287,7 @@ mod tests {
         let state = fs::read_to_string(launched.location.state_file).unwrap();
         assert_eq!(
             state,
-            "{\n  \"version\": 13,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n"
+            "{\n  \"version\": 14,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"animation\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n"
         );
     }
 
@@ -1248,7 +1314,7 @@ mod tests {
     #[test]
     fn a_state_from_a_newer_version_stops_launch_at_step_5() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":14}");
+        write_state(&machine, b"{\"version\":15}");
 
         let err = run_launch(&machine.env, &interactive()).unwrap_err();
 
@@ -1256,8 +1322,8 @@ mod tests {
             matches!(
                 err,
                 LaunchError::StateFromNewerVersion {
-                    found: 14,
-                    supported: 13,
+                    found: 15,
+                    supported: 14,
                     ..
                 }
             ),
@@ -1323,9 +1389,12 @@ mod tests {
 
     #[test]
     fn steps_5_to_7_run_the_main_screen_with_the_damaged_notice_until_a_key_dismisses_it() {
-        let machine = Machine::new(&["claude"]);
+        let mut machine = Machine::new(&["claude"]);
+        // Monochrome keeps the screen to the four pairs of the theme; color is covered elsewhere.
+        machine.env.agent_env.push(("NO_COLOR".into(), "1".into()));
         write_state(&machine, b"[]");
         let mut launched = run_launch(&machine.env, &fixed_clock_deps()).unwrap();
+        assert_eq!(launched.app.depth, theme::ColorDepth::Mono);
         let mut terminal = Terminal::new(TestBackend::new(60, 9)).unwrap();
 
         // The first screen shows both notices; `x` dismisses the damaged one; `q` ends the run.
@@ -1356,9 +1425,9 @@ mod tests {
                 row(""),
                 row(""),
                 row(""),
-                row("Antigravity (agy) not found: sessions using Antigravity"),
-                row("cannot be created; install it and restart oxherd"),
-                row("? Help  a Add project  i Diagnostics  s Settings  q Quit"),
+                row("⚠ Antigravity (agy) not found: sessions using Antigravity"),
+                row("  cannot be created; install it and restart oxherd"),
+                row(" BROWSE  ? Help  a Add project  i Diagnostics  s Settings  q"),
             ]
         );
         // Every style is a pair of the palette of the resolved theme (no COLORFGBG here: dark).
@@ -1383,7 +1452,7 @@ mod tests {
     /// A version-9 state file holding only the theme `theme`.
     fn state_with_theme(theme: &str) -> String {
         format!(
-            "{{\n  \"version\": 10,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {{\n    \"theme\": \"{theme}\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10\n  }}\n}}\n"
+            "{{\n  \"version\": 10,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {{\n    \"theme\": \"{theme}\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"animation\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10\n  }}\n}}\n"
         )
     }
 
@@ -1751,18 +1820,18 @@ mod tests {
     #[test]
     fn newer_state_lists_no_unassigned() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":14}");
+        write_state(&machine, b"{\"version\":15}");
         let (deps, host) = reconcile_deps([listing_named(&[("scratch", 8, false, None)])], None);
 
         let err = run_launch(&machine.env, &deps).unwrap_err();
 
         assert!(
-            matches!(err, LaunchError::StateFromNewerVersion { found: 14, .. }),
+            matches!(err, LaunchError::StateFromNewerVersion { found: 15, .. }),
             "{err:?}"
         );
         // The launch stopped before it asked the host, and the file is as it was.
         assert!(host.calls().is_empty());
-        assert_untouched(&machine, b"{\"version\":14}");
+        assert_untouched(&machine, b"{\"version\":15}");
     }
 
     #[test]

@@ -1,5 +1,9 @@
 # Contract: The Settings Screen
 
+> **Amended by 020**: Settings lists eight items; `Animation` (`on` or `off`, Enter or Space
+> toggles it, saved at once like Mouse and Bell) sits between Bell and Default tool. State
+> version 14 stores it (`specs/020-modern-interface/contracts/state-store.md`).
+
 **Feature**: `014-settings-screen`. Covers FR-001 to FR-004, FR-010 to FR-013, FR-017, FR-018,
 SC-001, SC-008. Research: ST-04 to ST-06, ST-10, ST-14 to ST-16.
 

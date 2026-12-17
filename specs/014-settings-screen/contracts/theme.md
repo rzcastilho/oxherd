@@ -1,5 +1,10 @@
 # Contract: Themes, Painting, and the Terminal Signal
 
+> **Amended by 020** (`specs/020-modern-interface/contracts/theme-roles.md`): §1 palettes are now
+> the thirteen roles of 020 at `Rgb` and `Indexed256`; §2 painting applies per-span styles by
+> `ColorDepth`; the Mono pairs (§1 four gray pairs) and rules T2, T3, P1 to P3 are unchanged for
+> `Mono` and carried by 020 for the other depths. Read 020 first where the two differ.
+
 **Feature**: `014-settings-screen`. Covers FR-006 to FR-009, SC-002, SC-003, SC-006. Research:
 ST-01, ST-02, ST-03, ST-07.
 

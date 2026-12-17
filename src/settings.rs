@@ -17,6 +17,9 @@ pub struct Settings {
     pub mouse_enabled: bool,
     /// Whether the attention bell may ring.
     pub bell_enabled: bool,
+    /// Whether a Starting session shows a turning spinner (the spinner is off in monochrome mode
+    /// whatever this says).
+    pub animation: bool,
     /// The tool the new-session form preselects; `None` while the user has not chosen one.
     pub default_tool: Option<ToolId>,
     /// Whether the new-session form starts with isolation on, where isolation is available.
@@ -33,6 +36,7 @@ impl Default for Settings {
             theme: ThemeChoice::System,
             mouse_enabled: true,
             bell_enabled: true,
+            animation: true,
             default_tool: None,
             default_isolation: true,
             session_limit: SessionLimit::default(),
@@ -122,11 +126,12 @@ mod tests {
     use crate::sessions::ToolId;
 
     #[test]
-    fn defaults_are_system_mouse_on_bell_on_no_tool_isolation_on_limit_10() {
+    fn defaults_are_system_mouse_on_bell_on_animation_on_no_tool_isolation_on_limit_10() {
         let settings = Settings::default();
         assert_eq!(settings.theme, ThemeChoice::System);
         assert!(settings.mouse_enabled);
         assert!(settings.bell_enabled);
+        assert!(settings.animation);
         assert_eq!(settings.default_tool, None::<ToolId>);
         assert!(settings.default_isolation);
         assert_eq!(settings.session_limit, SessionLimit::default());

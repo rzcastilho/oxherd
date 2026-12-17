@@ -97,12 +97,12 @@ impl Fixture {
     }
 }
 
-/// The version-13 default of contracts/state-store.md, byte for byte.
-const DEFAULT_TEXT: &str = "{\n  \"version\": 13,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n";
+/// The version-14 default of contracts/state-store.md, byte for byte.
+const DEFAULT_TEXT: &str = "{\n  \"version\": 14,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"animation\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n";
 
 fn default_state() -> serde_json::Value {
     serde_json::json!({
-        "version": 13,
+        "version": 14,
         "next_project_id": 1,
         "projects": [],
         "next_session_id": 1,
@@ -111,6 +111,7 @@ fn default_state() -> serde_json::Value {
             "theme": "system",
             "mouse_enabled": true,
             "bell_enabled": true,
+            "animation": true,
             "default_tool": null,
             "default_isolation": true,
             "session_limit": 10,
@@ -351,7 +352,7 @@ fn a_read_only_state_dir_with_damage_exits_unchanged() {
 
 #[test]
 fn a_state_from_a_newer_version_stops_launch_and_is_left_alone() {
-    for bytes in [&b"{\"version\":14}"[..], &b"{\"version\":99,\"x\":1}"[..]] {
+    for bytes in [&b"{\"version\":15}"[..], &b"{\"version\":99,\"x\":1}"[..]] {
         let fixture = Fixture::new();
         fixture.create_dir();
         fs::write(fixture.state_file(), bytes).unwrap();
@@ -362,15 +363,15 @@ fn a_state_from_a_newer_version_stops_launch_and_is_left_alone() {
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found, supported: 13 }
-                    if *path == fixture.state_file() && [14, 99].contains(found)
+                LaunchError::StateFromNewerVersion { path, found, supported: 14 }
+                    if *path == fixture.state_file() && [15, 99].contains(found)
             ),
             "{err:?}"
         );
         assert!(
             err.user_message()
                 .render()
-                .contains("this build supports 13)"),
+                .contains("this build supports 14)"),
             "{err:?}"
         );
         // Bytes and names unchanged: no damaged copy, no temp file. Step 3 may add the lock
@@ -830,7 +831,7 @@ fn a_session_write_leaves_a_private_file_with_the_sessions_in_the_exact_format()
     // Folding is a write of both lists: the sessions are carried unchanged.
     send(&mut launched, common::key('f'));
 
-    let expected = common::state_json_v13(
+    let expected = common::state_json_v14(
         2,
         &[(1, "api", "/tmp/x/api", true, true)],
         3,
@@ -1059,7 +1060,7 @@ fn v3_file_loads_with_zero_isolated_sessions_and_is_not_rewritten() {
     send(&mut launched, common::key('f'));
     assert_eq!(
         fs::read_to_string(fixture.state_file()).unwrap(),
-        common::state_json_v13(
+        common::state_json_v14(
             2,
             &[(1, "api", "/home/dev/code/api", true, true)],
             3,
@@ -1102,7 +1103,7 @@ fn a_valid_version_4_file_round_trips_an_isolated_session() {
     let written = fs::read_to_string(fixture.state_file()).unwrap();
     assert_eq!(
         written,
-        common::state_json_v13(
+        common::state_json_v14(
             2,
             &[(1, "api", "/home/dev/code/api", true, true)],
             3,
@@ -1240,7 +1241,7 @@ fn v5_text_folded(sessions: &[(u64, &str, &str, Option<u64>)]) -> String {
         .iter()
         .map(|(id, name, status, since)| (*id, 1, *name, *status, *since, None))
         .collect();
-    common::state_json_v13(
+    common::state_json_v14(
         2,
         &[(1, "api", "/home/dev/code/api", true, true)],
         next,
@@ -1572,7 +1573,7 @@ fn v6_unknown_settings_fields_are_ignored_and_not_written_back() {
 
     assert_state_on_disk(
         &env,
-        &common::state_json_v13(2, &[(1, "api", &api_path, false, false)], 1, &[], false),
+        &common::state_json_v14(2, &[(1, "api", &api_path, false, false)], 1, &[], false),
         "add",
     );
 }
@@ -1590,7 +1591,7 @@ fn writes_keep_the_loaded_bell_setting() {
     let mut launched = common::launch_in_process(&env, &env.home());
     assert!(!launched.app.settings.bell_enabled);
     let both = |notes_name: &str, notes_folded: bool| {
-        common::state_json_v13(
+        common::state_json_v14(
             3,
             &[
                 (1, "api", &api_path, false, false),
@@ -1629,18 +1630,18 @@ fn writes_keep_the_loaded_bell_setting() {
     send(&mut launched, common::key('y'));
     assert_state_on_disk(
         &env,
-        &common::state_json_v13(3, &[(1, "api", &api_path, false, false)], 1, &[], false),
+        &common::state_json_v14(3, &[(1, "api", &api_path, false, false)], 1, &[], false),
         "remove",
     );
 }
 
 #[test]
-fn version_14_is_newer() {
+fn version_15_is_newer() {
     let fixture = Fixture::new();
     fixture.create_dir();
     let bytes = common::state_json_v7(1, &[], 1, &[], true).replacen(
         "\"version\": 7",
-        "\"version\": 14",
+        "\"version\": 15",
         1,
     );
     fs::write(fixture.state_file(), &bytes).unwrap();
@@ -1651,8 +1652,8 @@ fn version_14_is_newer() {
         matches!(
             &err,
             LaunchError::StateFromNewerVersion {
-                found: 14,
-                supported: 13,
+                found: 15,
+                supported: 14,
                 ..
             }
         ),
@@ -1661,14 +1662,14 @@ fn version_14_is_newer() {
     assert!(
         err.user_message()
             .render()
-            .contains("this build supports 13)")
+            .contains("this build supports 14)")
     );
     assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), bytes);
     assert!(!fixture.damaged_path("").exists());
 }
 
 #[test]
-fn written_state_has_exactly_the_seven_settings() {
+fn written_state_has_exactly_the_eight_settings() {
     let fixture = Fixture::new();
 
     let mut launched = fixture.launch_ok();
@@ -1685,6 +1686,7 @@ fn written_state_has_exactly_the_seven_settings() {
         assert_eq!(
             keys,
             [
+                "animation",
                 "bell_enabled",
                 "default_isolation",
                 "default_tool",
@@ -1730,7 +1732,7 @@ fn v7_text(sessions: &[(u64, &str, &str, Option<&str>)]) -> String {
 
 /// The version-13 text a fold of `V4_API` writes over the sessions of a version-7 file.
 fn v7_text_folded(sessions: &[(u64, &str, &str, Option<&str>)]) -> String {
-    common::as_v13(&common::as_v12(&common::as_v10(&common::as_v9(
+    common::as_v14(&common::as_v12(&common::as_v10(&common::as_v9(
         &v7_text(sessions).replacen("\"folded\": false", "\"folded\": true", 1),
     ))))
 }
@@ -1770,7 +1772,7 @@ fn v3_to_v6_load_without_pending_prompts_not_rewritten() {
         // The first change writes version 13, with `"pending_prompt": null` on the session.
         send(&mut launched, common::key('f'));
         let written: serde_json::Value = parsed(&fixture.state_file());
-        assert_eq!(written["version"], 13, "{label}");
+        assert_eq!(written["version"], 14, "{label}");
         assert!(
             written["sessions"][0]["pending_prompt"].is_null(),
             "{label}"
@@ -1967,7 +1969,7 @@ fn v8_antigravity_round_trips() {
     assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), text);
     send(&mut launched, common::key('f'));
     let written = parsed(&fixture.state_file());
-    assert_eq!(written["version"], 13);
+    assert_eq!(written["version"], 14);
     assert_eq!(written["sessions"][0]["tool"], "antigravity");
     assert!(!fixture.damaged_path("").exists());
 }
@@ -2174,13 +2176,14 @@ fn v6_to_v8_files_load_with_four_defaults_and_are_not_rewritten() {
 
         send(&mut launched, common::key('f'));
         let written = parsed(&fixture.state_file());
-        assert_eq!(written["version"], 13, "v{version}");
+        assert_eq!(written["version"], 14, "v{version}");
         assert_eq!(
             written["settings"],
             serde_json::json!({
                 "theme": "system",
                 "mouse_enabled": true,
                 "bell_enabled": false,
+                "animation": true,
                 "default_tool": null,
                 "default_isolation": true,
                 "session_limit": 10,
@@ -2379,7 +2382,7 @@ fn v12_round_trips_a_non_default_set_byte_for_byte() {
     // The first change writes the same set again, with all sixteen entries.
     send(&mut launched, common::key('f'));
     let written = parsed(&fixture.state_file());
-    assert_eq!(written["version"], 13);
+    assert_eq!(written["version"], 14);
     let bindings = written["settings"]["key_bindings"].as_object().unwrap();
     assert_eq!(bindings.len(), 16);
     assert_eq!(bindings["stop"], serde_json::json!(["Z"]));

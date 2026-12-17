@@ -19,6 +19,7 @@ use oxherd::process::{
 use oxherd::session_host::{AgentState, Handle, TmuxGateway};
 use oxherd::sessions::stop::{SessionTiming, StopPhase};
 use oxherd::sessions::{SessionId, SessionStatus, ToolId};
+use oxherd::ui::theme::ColorDepth;
 use oxherd::ui::{Effect, Mode, Notice, NoticeKind, Selected};
 use ratatui::crossterm::event::KeyCode;
 
@@ -358,7 +359,7 @@ fn confirm_starts_the_agent_in_the_project_dir_and_selects_the_row(tool: ToolCas
     assert_eq!(read_text(&out).trim_end(), rig.project.to_str().unwrap());
 
     let state = rig.state();
-    assert_eq!(state["version"], 13);
+    assert_eq!(state["version"], 14);
     assert_eq!(state["next_session_id"], 2);
     let session = &state["sessions"][0];
     assert_eq!(session["handle"], "oxherd-1");
@@ -1255,7 +1256,7 @@ fn every_detach_key_binds_on_a_private_host() {
         let text = key.describe();
         println!("{text}");
         let name = tmux_key_name(key).unwrap_or_else(|| panic!("{text} has no tmux name"));
-        let chain = host_config(key, Theme::Dark);
+        let chain = host_config(key, Theme::Dark, ColorDepth::Mono);
         let mut args = vec!["-f", "/dev/null"];
         args.extend(chain.iter().map(String::as_str));
         if first {
@@ -1298,7 +1299,7 @@ fn the_status_style_push_restyles_a_running_host() {
     // No server yet: nothing to restyle.
     gateway.set_status_style(Theme::Light).unwrap();
 
-    let chain = host_config(Key::default_detach(), Theme::Dark);
+    let chain = host_config(Key::default_detach(), Theme::Dark, ColorDepth::Mono);
     let mut args = vec!["-f", "/dev/null"];
     args.extend(chain.iter().map(String::as_str));
     args.extend([";", "new-session", "-d", "-s", "probe", "sleep 300"]);
@@ -1309,8 +1310,8 @@ fn the_status_style_push_restyles_a_running_host() {
             .trim_end()
             .to_string()
     };
-    assert_eq!(style(&guard), status_style(Theme::Dark));
+    assert_eq!(style(&guard), status_style(Theme::Dark, ColorDepth::Mono));
 
     gateway.set_status_style(Theme::Light).unwrap();
-    assert_eq!(style(&guard), status_style(Theme::Light));
+    assert_eq!(style(&guard), status_style(Theme::Light, ColorDepth::Mono));
 }
