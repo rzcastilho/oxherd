@@ -284,6 +284,7 @@ fn the_state_file_exists_with_version_12_before_quitting() {
                     "attach": ["Enter"],
                     "delete": ["X"],
                     "detach": ["Ctrl+]"],
+                    "diagnostics": ["i"],
                     "fold": ["f"],
                     "help": ["?"],
                     "move_down": ["Down", "j"],
