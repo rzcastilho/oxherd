@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use oxherd::activity::NoActivityLog;
 use oxherd::adapters::ToolLookup;
 use oxherd::clock::SystemClock;
 use oxherd::launch::{FixedTerminalProbe, LaunchDeps, Launched, run_launch};
@@ -89,6 +90,7 @@ fn q_sets_quit_within_100_milliseconds() {
         terminal_size: || (80, 24),
         adapter: oxherd::sessions::ToolId::adapter,
         bell: Box::<RecordingBell>::default(),
+        activity: Box::new(NoActivityLog),
     };
     let mut events = VecDeque::from([Event::Key(KeyEvent::new_with_kind(
         KeyCode::Char('q'),

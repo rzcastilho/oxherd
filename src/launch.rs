@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use crate::activity::{ActivityLog, FileLog};
 use crate::adapters::{self, AgentTool, SUPPORTED_TOOLS, ToolLookup, ToolPresence};
 use crate::clock::{Clock, SystemClock};
 use crate::error::LaunchError;
@@ -136,6 +137,8 @@ pub struct LaunchDeps {
     pub dirs: Arc<dyn DirProbe>,
     /// Builds the sink the main screen writes the project list through.
     pub sink: fn(&StateLocation) -> Box<dyn StateSink>,
+    /// Builds the activity log the main screen records what it did to.
+    pub activity: fn(&StateLocation) -> Box<dyn ActivityLog>,
     /// The tmux socket name of the private session host (`-L <name>`).
     pub socket_name: String,
     /// Builds the signals that end agents.
@@ -186,6 +189,11 @@ fn file_sink(location: &StateLocation) -> Box<dyn StateSink> {
     Box::new(FileSink::new(location.clone()))
 }
 
+/// The production activity log: `activity.log` in the state directory.
+fn file_activity_log(location: &StateLocation) -> Box<dyn ActivityLog> {
+    Box::new(FileLog::new(location.dir.clone()))
+}
+
 impl Default for LaunchDeps {
     fn default() -> Self {
         Self {
@@ -196,6 +204,7 @@ impl Default for LaunchDeps {
             clock: Box::new(SystemClock),
             dirs: Arc::new(StdDirProbe),
             sink: file_sink,
+            activity: file_activity_log,
             socket_name: session_host::SOCKET_NAME.to_string(),
             signals: system_signals,
             timer: std_timer,
@@ -360,6 +369,7 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         terminal_size: crate::ui::terminal_size,
         adapter: crate::sessions::ToolId::adapter,
         bell: Box::new(TerminalBell),
+        activity: (deps.activity)(&location),
     };
     Ok(Launched {
         location,
@@ -503,10 +513,15 @@ mod tests {
         }
     }
 
+    fn no_activity(_: &StateLocation) -> Box<dyn crate::activity::ActivityLog> {
+        Box::new(crate::activity::NoActivityLog)
+    }
+
     fn deps_with(terminal: FixedTerminalProbe, runner: ScriptedRunner) -> LaunchDeps {
         LaunchDeps {
             terminal: Box::new(terminal),
             runner: Box::new(runner),
+            activity: no_activity,
             ..LaunchDeps::default()
         }
     }
