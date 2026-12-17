@@ -19,7 +19,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -27,6 +27,9 @@ use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent,
 };
 
+use crate::activity::{
+    ActivityLog, DeletedWorkspace, Entry, ErrorAction, PromptFailure, Subject, WorkspaceOutcome,
+};
 use crate::adapters::{AgentTool, ToolLookup, ToolPresence};
 use crate::clock::Clock;
 use crate::process::{GroupSignals, PollTimer, SignalOutcome};
@@ -726,6 +729,80 @@ fn with_rollback_outcome(mut lines: Vec<String>, rollback: &RollbackReport) -> V
     lines
 }
 
+/// The `error` entry of a failed `action`: the notice or inline `lines` the user was shown, joined
+/// with `\n` (research R-08). The lines already hold git's, tmux's, or the OS's text verbatim.
+fn failed_entry(action: ErrorAction, subject: Subject, lines: &[String]) -> Entry {
+    Entry::Failed {
+        action,
+        subject,
+        message: lines.join("\n"),
+    }
+}
+
+/// Records the `error` entry of a failed `action` with its `lines`.
+fn record_failed(
+    services: &mut Services,
+    action: ErrorAction,
+    subject: &Subject,
+    lines: &[String],
+) {
+    App::record(services, &failed_entry(action, subject.clone(), lines));
+}
+
+/// Records one `error` entry for each part a removal or a rollback could not remove: a folder
+/// with its `path`, a branch with its `branch`, and the text of git or the OS as the message.
+fn record_remaining(
+    services: &mut Services,
+    action: ErrorAction,
+    subject: &Subject,
+    remaining: &[Remaining],
+) {
+    for part in remaining {
+        let (part_subject, detail) = match part {
+            Remaining::Folder { path, detail } => (
+                Subject {
+                    path: Some(path.clone()),
+                    ..subject.clone()
+                },
+                detail,
+            ),
+            Remaining::Branch { name, detail, .. } => (
+                Subject {
+                    branch: Some(name.clone()),
+                    ..subject.clone()
+                },
+                detail,
+            ),
+        };
+        App::record(
+            services,
+            &Entry::Failed {
+                action,
+                subject: part_subject,
+                message: detail.clone(),
+            },
+        );
+    }
+}
+
+/// The action of the `error` entry for a stop that ends as `then`.
+fn failed_action(then: StopThen) -> ErrorAction {
+    match then {
+        StopThen::Delete => ErrorAction::DeleteSession,
+        StopThen::MarkExited => ErrorAction::StopSession,
+    }
+}
+
+/// The subject of an `error` entry about a session of a project; `project` is `None` for an
+/// Unassigned session.
+fn session_subject(session: &str, project: Option<&str>) -> Subject {
+    Subject {
+        session: Some(session.to_string()),
+        project: project.map(str::to_string),
+        ..Subject::default()
+    }
+}
+
 /// M-NAME-*: why a new display name was refused, naming the name that was kept. Shown inline
 /// under the rename input.
 pub fn name_error_lines(error: NameError, old: &str) -> Vec<String> {
@@ -1320,6 +1397,8 @@ pub struct Services {
     pub bell: Box<dyn BellOutput>,
     /// What the terminal reports about its background: the only way "system" is resolved.
     pub theme_signal: Box<dyn ThemeSignal>,
+    /// The activity log. Recording never fails and never changes what the app shows (spec 014).
+    pub activity: Box<dyn ActivityLog>,
 }
 
 /// What [`App::commit`] did with a change.
@@ -1350,17 +1429,33 @@ struct Transition {
 struct TickChanges {
     displayed: Vec<(SessionId, SessionStatus, u64)>,
     transitions: Vec<Transition>,
+    /// The sessions whose displayed change is the first one after launch: it corrects a status
+    /// saved by the previous run, so the activity log does not write it (research R-07).
+    baseline: Vec<SessionId>,
 }
 
 /// A held prompt that is due for delivery in this tick.
 struct DuePrompt {
     id: SessionId,
     name: String,
+    /// The project's name, for the activity log.
+    project: String,
     handle: Handle,
     prompt: PromptText,
 }
 
 impl App {
+    /// Records `entry` at the time of `services.clock`.
+    pub fn record(services: &mut Services, entry: &Entry) {
+        let at = services.clock.now();
+        Self::record_at(services, at, entry);
+    }
+
+    /// Records `entry` at `at`, for an entry written after the step it describes (research R-02).
+    pub fn record_at(services: &mut Services, at: SystemTime, entry: &Entry) {
+        services.activity.record(at, entry);
+    }
+
     pub fn new(notices: Vec<Notice>) -> Self {
         Self {
             notices,
@@ -1668,7 +1763,7 @@ impl App {
         }
         changes.extend(seen.displayed);
         self.ring_bell(&seen.transitions, now, services);
-        self.apply_tick(&changes, &removed, &liveness, services);
+        self.apply_tick(&changes, &removed, &liveness, &seen.baseline, services);
         self.watch_host(&liveness);
     }
 
@@ -1866,6 +1961,9 @@ impl App {
                         since
                     };
                     seen.displayed.push((id, change.shown.status, since));
+                    if at_launch {
+                        seen.baseline.push(id);
+                    }
                     seen.transitions.push(Transition {
                         id,
                         from,
@@ -1938,6 +2036,23 @@ impl App {
                 continue;
             }
             let report = services.workspaces.remove(&project, workspace, false);
+            // The session stays, Exited, so there is no `session_deleted` (research R-06).
+            let project_name = self.project_name_of(session);
+            Self::record(
+                services,
+                &Entry::WorkspaceRemoved {
+                    session: session.name.clone(),
+                    project: project_name.clone(),
+                    branch: workspace.branch.clone(),
+                    path: workspace.path.clone(),
+                },
+            );
+            record_remaining(
+                services,
+                ErrorAction::RemoveWorkspace,
+                &session_subject(&session.name, Some(&project_name)),
+                &report.remaining,
+            );
             if report.remaining.is_empty() {
                 removed.push(*id);
             } else {
@@ -1963,12 +2078,23 @@ impl App {
                 continue;
             };
             let name = session.name.clone();
+            let project = self.project_name_of(session);
+            let subject = session_subject(&name, Some(&project));
+            let action = failed_action(stopping.then);
             match step(now, liveness.state_of(&session.handle), &stopping) {
                 StopStep::Wait => {}
                 StopStep::Ended => {
                     self.stopping.remove(&stopping.id);
                     if stopping.then == StopThen::Delete {
                         self.finish_delete(stopping.id, liveness, services);
+                    } else {
+                        Self::record(
+                            services,
+                            &Entry::SessionStopped {
+                                session: name,
+                                project: Some(project),
+                            },
+                        );
                     }
                 }
                 StopStep::SendKill => {
@@ -1981,15 +2107,16 @@ impl App {
                         Err(error) => {
                             self.stopping.remove(&stopping.id);
                             self.pending_delete.remove(&stopping.id);
-                            self.notices
-                                .push(Notice::kill_failed(&name, Some(&error.to_string())));
+                            let notice = Notice::kill_failed(&name, Some(&error.to_string()));
+                            self.raise_failed(services, action, &subject, notice);
                         }
                     }
                 }
                 StopStep::Failed => {
                     self.stopping.remove(&stopping.id);
                     self.pending_delete.remove(&stopping.id);
-                    self.notices.push(Notice::kill_failed(&name, None));
+                    let notice = Notice::kill_failed(&name, None);
+                    self.raise_failed(services, action, &subject, notice);
                 }
             }
         }
@@ -2008,6 +2135,8 @@ impl App {
         let stops: Vec<UnassignedStop> = self.unassigned_stops.values().cloned().collect();
         for stop in stops {
             let name = display_host_name(stop.handle.as_str());
+            let subject = session_subject(&name, None);
+            let action = failed_action(stop.then);
             let state = liveness.state_of(&stop.handle);
             match decide(now, state, stop.phase, stop.deadline) {
                 StopStep::Wait => {}
@@ -2024,14 +2153,15 @@ impl App {
                         }
                         Err(error) => {
                             self.unassigned_stops.remove(&stop.handle);
-                            self.notices
-                                .push(Notice::kill_failed(&name, Some(&error.to_string())));
+                            let notice = Notice::kill_failed(&name, Some(&error.to_string()));
+                            self.raise_failed(services, action, &subject, notice);
                         }
                     }
                 }
                 StopStep::Failed => {
                     self.unassigned_stops.remove(&stop.handle);
-                    self.notices.push(Notice::kill_failed(&name, None));
+                    let notice = Notice::kill_failed(&name, None);
+                    self.raise_failed(services, action, &subject, notice);
                 }
             }
         }
@@ -2051,6 +2181,13 @@ impl App {
         match then {
             StopThen::MarkExited => {
                 self.unassigned = self.unassigned.with_exited(handle, wall_seconds(services));
+                Self::record(
+                    services,
+                    &Entry::SessionStopped {
+                        session: display_host_name(handle.as_str()),
+                        project: None,
+                    },
+                );
             }
             StopThen::Delete => {
                 let shown = matches!(
@@ -2063,6 +2200,14 @@ impl App {
                 let rows = self.visible_rows();
                 self.unassigned = self.unassigned.without(handle);
                 self.reselect_after_removal(&rows, &Selected::Unassigned(handle.clone()));
+                Self::record(
+                    services,
+                    &Entry::SessionDeleted {
+                        session: display_host_name(handle.as_str()),
+                        project: None,
+                        workspace: None,
+                    },
+                );
             }
         }
     }
@@ -2922,7 +3067,8 @@ impl App {
             return;
         };
         let (target, name) = (quick.target, quick.name.clone());
-        if let Err(line) = self.check_prompt_target(target, &name, services) {
+        if let Err((line, failure)) = self.check_prompt_target(target, &name, services) {
+            self.record_prompt_failed(services, target, &name, failure);
             self.quick_prompt_errors(vec![line]);
             return;
         }
@@ -2934,37 +3080,75 @@ impl App {
             return;
         }
         match services.host.send_text(&session.handle, &prompt) {
-            Ok(()) => self.close_quick_prompt(target, Notice::prompt_sent(&name)),
+            Ok(()) => {
+                let entry = Entry::PromptSent {
+                    session: name.clone(),
+                    project: self.project_name_of(session),
+                };
+                Self::record(services, &entry);
+                self.close_quick_prompt(target, Notice::prompt_sent(&name));
+            }
             Err(failure) => {
+                self.record_prompt_failed(services, target, &name, PromptFailure::HostRefused);
                 self.quick_prompt_errors(vec![prompt_send_failed_line(&name, &failure.detail)]);
             }
         }
     }
 
+    /// Records a failed prompt delivery with its fixed reason (research R-09). The host's own
+    /// message and the prompt never reach the entry. A session that is gone from the list has no
+    /// project to write, so its entry carries an empty name.
+    fn record_prompt_failed(
+        &self,
+        services: &mut Services,
+        target: SessionId,
+        name: &str,
+        reason: PromptFailure,
+    ) {
+        let project = self
+            .sessions
+            .get(target)
+            .map(|session| self.project_name_of(session))
+            .unwrap_or_default();
+        Self::record(
+            services,
+            &Entry::PromptFailed {
+                session: name.to_string(),
+                project,
+                reason,
+            },
+        );
+    }
+
     /// Rows 2 to 4 of contracts/main-screen.md §4: the line that refuses the send, or `Ok` when
     /// the target may be written to. The host is asked once and nothing is written (research
     /// Q-12): an ended pane, no server, an Exited row, or a vanished session is "exited", and a
-    /// listing that failed is a host failure with the host's own text.
+    /// listing that failed is a host failure with the host's own text. The refusal comes with its fixed
+    /// reason for the activity log (P3 to P5).
     fn check_prompt_target(
         &self,
         target: SessionId,
         name: &str,
         services: &Services,
-    ) -> Result<(), String> {
+    ) -> Result<(), (String, PromptFailure)> {
+        let gone = || (prompt_exited_line(name), PromptFailure::SessionGone);
         if self.is_being_stopped(target) {
-            return Err(session_stopping_line(name));
+            return Err((session_stopping_line(name), PromptFailure::Stopping));
         }
         let Some(session) = self.sessions.get(target) else {
-            return Err(prompt_exited_line(name));
+            return Err(gone());
         };
         if session.status == SessionStatus::Exited {
-            return Err(prompt_exited_line(name));
+            return Err(gone());
         }
         match services.host.liveness() {
-            Liveness::Unknown(failure) => Err(prompt_send_failed_line(name, &failure.detail)),
+            Liveness::Unknown(failure) => Err((
+                prompt_send_failed_line(name, &failure.detail),
+                PromptFailure::HostUnreachable,
+            )),
             liveness => match liveness.state_of(&session.handle) {
                 AgentState::Alive(_) => Ok(()),
-                AgentState::Ended | AgentState::Unknown => Err(prompt_exited_line(name)),
+                AgentState::Ended | AgentState::Unknown => Err(gone()),
             },
         }
     }
@@ -2984,6 +3168,7 @@ impl App {
             .get(target)
             .is_some_and(|session| session.pending_prompt.is_some());
         if already {
+            self.record_prompt_failed(services, target, name, PromptFailure::AlreadyHeld);
             self.quick_prompt_errors(vec![prompt_already_held_line(name)]);
             return;
         }
@@ -2992,6 +3177,7 @@ impl App {
             CommitOutcome::Applied => {}
             CommitOutcome::AppliedUnconfirmed(notice) => self.notices.push(notice),
             CommitOutcome::NotApplied(error) => {
+                self.record_prompt_failed(services, target, name, PromptFailure::NotSaved);
                 self.quick_prompt_errors(save_failed_lines(&services.location, &error.source));
                 return;
             }
@@ -3075,7 +3261,21 @@ impl App {
             Ok(()) => {}
             Err(StartError::Inline(lines)) => self.show_form_errors(lines),
             Err(StartError::Workspace(error)) => {
-                self.mode = Mode::CreateFailed(CreateFailure::new(&form, &name, error));
+                let failure = CreateFailure::new(&form, &name, error);
+                let subject = session_subject(&name, Some(&project.name));
+                record_failed(
+                    services,
+                    ErrorAction::CreateWorkspace,
+                    &subject,
+                    &failure.lines(),
+                );
+                record_remaining(
+                    services,
+                    ErrorAction::RollbackWorkspace,
+                    &subject,
+                    &failure.leftovers.remaining,
+                );
+                self.mode = Mode::CreateFailed(failure);
             }
         }
     }
@@ -3120,26 +3320,14 @@ impl App {
         name: &str,
         services: &mut Services,
     ) -> Result<(), StartError> {
-        let tool = form
-            .chosen_tool()
-            .ok_or_else(|| missing_tool_lines(name, None, &services.tools))?;
-        let program = services
-            .tools
-            .installed()
-            .into_iter()
-            .find(|presence| ToolId::parse(presence.id) == Some(tool.id))
-            .and_then(|presence| presence.found)
-            .ok_or_else(|| missing_tool_lines(name, Some(tool.id), &services.tools))?;
-        match dir_state(services.dirs.as_ref(), Path::new(&project.path)) {
-            DirState::Present => {}
-            DirState::Missing => {
-                self.missing.insert(project.id);
-                return Err(vec![project_missing_line(&project.name, &project.path)].into());
+        let subject = session_subject(name, Some(&project.name));
+        let program = match self.check_start(form, project, name, services) {
+            Ok(program) => program,
+            Err(lines) => {
+                record_failed(services, ErrorAction::CreateSession, &subject, &lines);
+                return Err(StartError::Inline(lines));
             }
-            DirState::Inconclusive(error) => {
-                return Err(no_dir_lines(&project.path, Some(&error)).into());
-            }
-        }
+        };
         // The switch is only ever on while isolation was available when the form opened; the
         // gateway checks again, so a project that stopped qualifying fails here (FR-002).
         let made = if form.isolated {
@@ -3151,18 +3339,39 @@ impl App {
                 .workspaces
                 .create(&plan)
                 .map_err(StartError::Workspace)?;
-            Some(made)
+            // The time of the step, which the entry keeps whenever it is written (research R-06).
+            Some((made, services.clock.now()))
         } else {
             None
         };
-        let workspace = made.as_ref().map(|(workspace, _)| workspace);
+        let workspace = made
+            .as_ref()
+            .map(|((workspace, _), made_at)| (workspace, *made_at));
         match self.start_agent(form, program, project, name, workspace, services) {
             Ok(()) => Ok(()),
             Err(failure) => Err(StartError::Inline(match made {
-                None => failure.lines,
-                Some((workspace, ledger)) => {
+                None => {
+                    record_failed(
+                        services,
+                        ErrorAction::CreateSession,
+                        &subject,
+                        &failure.lines,
+                    );
+                    failure.lines
+                }
+                Some(((workspace, ledger), made_at)) => {
                     if failure.agent_may_run {
                         // The agent may still be using the folder: leave it, and say so.
+                        Self::record_at(
+                            services,
+                            made_at,
+                            &Entry::WorkspaceCreated {
+                                session: name.to_string(),
+                                project: project.name.clone(),
+                                branch: workspace.branch.clone(),
+                                path: workspace.path.clone(),
+                            },
+                        );
                         let mut lines = failure.lines;
                         if let Some(summary) = lines.first_mut() {
                             summary.push_str(&format!(
@@ -3170,13 +3379,51 @@ impl App {
                                 workspace.path.display()
                             ));
                         }
+                        record_failed(services, ErrorAction::CreateSession, &subject, &lines);
                         lines
                     } else {
                         let rollback = services.workspaces.rollback(&ledger);
-                        with_rollback_outcome(failure.lines, &rollback)
+                        let lines = with_rollback_outcome(failure.lines, &rollback);
+                        record_failed(services, ErrorAction::CreateSession, &subject, &lines);
+                        record_remaining(
+                            services,
+                            ErrorAction::RollbackWorkspace,
+                            &subject,
+                            &rollback.remaining,
+                        );
+                        lines
                     }
                 }
             })),
+        }
+    }
+
+    /// Steps 3 and 4 of S-03: the program of the chosen tool, and the project directory. `Err`
+    /// carries the inline lines.
+    fn check_start(
+        &mut self,
+        form: &SessionForm,
+        project: &Project,
+        name: &str,
+        services: &Services,
+    ) -> Result<PathBuf, Vec<String>> {
+        let tool = form
+            .chosen_tool()
+            .ok_or_else(|| missing_tool_lines(name, None, &services.tools))?;
+        let program = services
+            .tools
+            .installed()
+            .into_iter()
+            .find(|presence| ToolId::parse(presence.id) == Some(tool.id))
+            .and_then(|presence| presence.found)
+            .ok_or_else(|| missing_tool_lines(name, Some(tool.id), &services.tools))?;
+        match dir_state(services.dirs.as_ref(), Path::new(&project.path)) {
+            DirState::Present => Ok(program),
+            DirState::Missing => {
+                self.missing.insert(project.id);
+                Err(vec![project_missing_line(&project.name, &project.path)])
+            }
+            DirState::Inconclusive(error) => Err(no_dir_lines(&project.path, Some(&error))),
         }
     }
 
@@ -3189,9 +3436,11 @@ impl App {
         program: PathBuf,
         project: &Project,
         name: &str,
-        workspace: Option<&Workspace>,
+        workspace: Option<(&Workspace, SystemTime)>,
         services: &mut Services,
     ) -> Result<(), StartFailure> {
+        let made_workspace = workspace;
+        let workspace = workspace.map(|(workspace, _)| workspace);
         let tool = form
             .chosen_tool()
             .ok_or_else(|| StartFailure::ended(missing_tool_lines(name, None, &services.tools)))?;
@@ -3288,6 +3537,26 @@ impl App {
         }
         self.selected = Some(Selected::Session(id));
         self.mode = Mode::Browse;
+        if let Some((workspace, made_at)) = made_workspace {
+            Self::record_at(
+                services,
+                made_at,
+                &Entry::WorkspaceCreated {
+                    session: name.to_string(),
+                    project: project.name.clone(),
+                    branch: workspace.branch.clone(),
+                    path: workspace.path.clone(),
+                },
+            );
+        }
+        Self::record(
+            services,
+            &Entry::SessionCreated {
+                session: name.to_string(),
+                project: project.name.clone(),
+                tool: tool.id,
+            },
+        );
         Ok(())
     }
 
@@ -3455,11 +3724,13 @@ impl App {
             return;
         }
         let liveness = services.host.liveness();
+        let subject = session_subject(&name, None);
+        let action = failed_action(then);
         match liveness.state_of(handle) {
             AgentState::Ended => self.finish_unassigned(handle, then, &liveness, services),
             AgentState::Unknown => {
                 if let Liveness::Unknown(failure) = &liveness {
-                    self.raise_host_query(failure);
+                    self.raise_host_query_failed(services, action, &subject, failure);
                 }
             }
             AgentState::Alive(pid) => match send_signal(services.signals.as_ref(), pid, false) {
@@ -3474,11 +3745,21 @@ impl App {
                     );
                     self.unassigned_stops.insert(handle.clone(), stop);
                 }
-                Err(error) => self
-                    .notices
-                    .push(Notice::kill_failed(&name, Some(&error.to_string()))),
+                Err(error) => {
+                    let notice = Notice::kill_failed(&name, Some(&error.to_string()));
+                    self.raise_failed(services, action, &subject, notice);
+                }
             },
         }
+    }
+
+    /// The name of the project `session` belongs to, as the activity log writes it. A session
+    /// whose project is gone has none to write, so its entries carry an empty name.
+    fn project_name_of(&self, session: &Session) -> String {
+        self.projects
+            .index_of(session.project)
+            .map(|index| self.projects.projects[index].name.clone())
+            .unwrap_or_default()
     }
 
     /// The directory of the project `session` belongs to.
@@ -3530,6 +3811,7 @@ impl App {
             return;
         };
         let name = session.name.clone();
+        let subject = session_subject(&name, Some(&self.project_name_of(session)));
         if self.stopping.contains_key(&id) {
             self.notices.push(Notice::session_stopping(&name));
             return;
@@ -3542,7 +3824,12 @@ impl App {
             }
             AgentState::Unknown => {
                 if let Liveness::Unknown(failure) = &liveness {
-                    self.raise_host_query(failure);
+                    self.raise_host_query_failed(
+                        services,
+                        ErrorAction::DeleteSession,
+                        &subject,
+                        failure,
+                    );
                 }
             }
             AgentState::Alive(pid) => match send_signal(services.signals.as_ref(), pid, false) {
@@ -3559,9 +3846,10 @@ impl App {
                     self.stopping.insert(id, stopping);
                     self.discard_held_prompt(id, services);
                 }
-                Err(error) => self
-                    .notices
-                    .push(Notice::kill_failed(&name, Some(&error.to_string()))),
+                Err(error) => {
+                    let notice = Notice::kill_failed(&name, Some(&error.to_string()));
+                    self.raise_failed(services, ErrorAction::DeleteSession, &subject, notice);
+                }
             },
         }
     }
@@ -3579,6 +3867,7 @@ impl App {
             return;
         };
         let name = session.name.clone();
+        let project_label = self.project_name_of(session);
         let handle = session.handle.clone();
         let project_id = session.project;
         let tracked = session
@@ -3632,19 +3921,23 @@ impl App {
         let next = self.sessions.without(id);
         let state = SavedState::from((&self.projects, &next, &self.settings));
         if let Err(error) = services.sink.save(&state) {
-            self.sessions = self.sessions.with_displayed(&[(
-                id,
-                SessionStatus::Exited,
-                wall_seconds(services),
-            )]);
-            self.notices.push(Notice::delete_failed(
+            let changes = [(id, SessionStatus::Exited, wall_seconds(services))];
+            let shown = self.sessions.with_displayed(&changes);
+            let notice = Notice::delete_failed(
                 &name,
                 &services.location,
                 &error.source,
                 &self.settings.key_bindings,
-            ));
+            );
+            let subject = session_subject(&name, Some(&project_label));
+            self.raise_failed(services, ErrorAction::DeleteSession, &subject, notice);
+            // The row now shows Exited: that is a displayed change, written after the failure.
+            self.record_status_changes(&changes, &shown, &[], services);
+            self.sessions = shown;
             return;
         }
+        // The time the record went; its entry is written once the workspace outcome is known.
+        let deleted_at = services.clock.now();
         self.sessions = next;
         self.observations.remove(&id);
         self.held_failures.remove(&id);
@@ -3657,24 +3950,74 @@ impl App {
                     .cloned()
             });
         }
+        let mut deleted_workspace = None;
+        let mut removal_at = None;
+        let mut leftovers = Vec::new();
         if let Some((workspace, project)) = tracked {
-            if choice.removes_workspace() {
+            let outcome = if choice.removes_workspace() {
                 let report = services.workspaces.remove(
                     &project,
                     &workspace,
                     choice == DeleteChoice::DeleteEverything,
                 );
+                removal_at = Some(services.clock.now());
+                leftovers = report.remaining.clone();
                 // The session has left the list whatever the report says; nothing is retried
                 // (FR-021, FR-022).
                 self.notices
                     .extend(Notice::workspace_deleted(&name, &workspace, &report));
-            } else if choice == DeleteChoice::KeepUnchecked {
-                self.notices.push(Notice::deleted_project_missing(
-                    &name,
-                    &workspace,
-                    &project.to_string_lossy(),
-                ));
-            }
+                if report.remaining.is_empty() {
+                    WorkspaceOutcome::Removed
+                } else {
+                    WorkspaceOutcome::PartlyRemoved
+                }
+            } else {
+                if choice == DeleteChoice::KeepUnchecked {
+                    self.notices.push(Notice::deleted_project_missing(
+                        &name,
+                        &workspace,
+                        &project.to_string_lossy(),
+                    ));
+                }
+                WorkspaceOutcome::Kept
+            };
+            deleted_workspace = Some(DeletedWorkspace {
+                outcome,
+                branch: workspace.branch.clone(),
+                path: workspace.path.clone(),
+            });
+        }
+        let removed_workspace = deleted_workspace
+            .as_ref()
+            .filter(|_| removal_at.is_some())
+            .map(|workspace| (workspace.branch.clone(), workspace.path.clone()));
+        Self::record_at(
+            services,
+            deleted_at,
+            &Entry::SessionDeleted {
+                session: name.clone(),
+                project: Some(project_label.clone()),
+                workspace: deleted_workspace,
+            },
+        );
+        if let (Some((branch, path)), Some(removal_at)) = (removed_workspace, removal_at) {
+            Self::record_at(
+                services,
+                removal_at,
+                &Entry::WorkspaceRemoved {
+                    session: name.clone(),
+                    project: project_label.clone(),
+                    branch,
+                    path,
+                },
+            );
+            // One `error` for each part the removal left (D3).
+            record_remaining(
+                services,
+                ErrorAction::RemoveWorkspace,
+                &session_subject(&name, Some(&project_label)),
+                &leftovers,
+            );
         }
     }
 
@@ -3687,6 +4030,7 @@ impl App {
             return;
         };
         let name = session.name.clone();
+        let subject = session_subject(&name, Some(&self.project_name_of(session)));
         if !session.status.is_live() {
             self.notices
                 .push(Notice::session_exited(&name, &self.settings.key_bindings));
@@ -3699,13 +4043,27 @@ impl App {
         let liveness = services.host.liveness();
         match liveness.state_of(&session.handle) {
             AgentState::Ended => {
+                // Before the change to Exited, which follows the action (contract R3 and FR-010).
+                let project = self.project_name_of(session);
+                Self::record(
+                    services,
+                    &Entry::SessionStopped {
+                        session: name.clone(),
+                        project: Some(project),
+                    },
+                );
                 self.mark_exited(&[id], services);
                 self.notices
                     .push(Notice::session_exited(&name, &self.settings.key_bindings));
             }
             AgentState::Unknown => {
                 if let Liveness::Unknown(failure) = &liveness {
-                    self.raise_host_query(failure);
+                    self.raise_host_query_failed(
+                        services,
+                        ErrorAction::StopSession,
+                        &subject,
+                        failure,
+                    );
                 }
             }
             AgentState::Alive(pid) => match send_signal(services.signals.as_ref(), pid, false) {
@@ -3721,9 +4079,10 @@ impl App {
                     self.stopping.insert(id, stopping);
                     self.discard_held_prompt(id, services);
                 }
-                Err(error) => self
-                    .notices
-                    .push(Notice::kill_failed(&name, Some(&error.to_string()))),
+                Err(error) => {
+                    let notice = Notice::kill_failed(&name, Some(&error.to_string()));
+                    self.raise_failed(services, ErrorAction::StopSession, &subject, notice);
+                }
             },
         }
     }
@@ -3858,7 +4217,7 @@ impl App {
             self.observations.remove(id);
         }
         // Not an observation: no agent counts as alive here, so no held prompt is delivered.
-        self.apply_tick(&changes, removed, &Liveness::NoServer, services);
+        self.apply_tick(&changes, removed, &Liveness::NoServer, &[], services);
     }
 
     /// Shows `changes` (status and start of the time in status), records the workspaces of
@@ -3874,17 +4233,23 @@ impl App {
     /// sends nothing; the prompts stay held and are tried again at the next observation. A send
     /// that fails puts its prompt back, saves again, and says so once per prompt. A tick with no
     /// change and nothing due writes nothing.
+    ///
+    /// Every displayed change is written to the activity log, in the order of `changes`, before
+    /// the write and before any delivery, except the first change after launch of a session in
+    /// `baseline` (research R-07).
     fn apply_tick(
         &mut self,
         changes: &[(SessionId, SessionStatus, u64)],
         removed: &[SessionId],
         liveness: &Liveness,
+        baseline: &[SessionId],
         services: &mut Services,
     ) {
         let mut shown = self.sessions.with_displayed(changes);
         for id in removed {
             shown = shown.with_workspace_removed(*id);
         }
+        self.record_status_changes(changes, &shown, baseline, services);
         // A prompt that is gone (Exited, delivered, discarded) is no longer waiting for its notice.
         self.held_failures.retain(|id| {
             shown
@@ -3911,12 +4276,27 @@ impl App {
             match services.host.send_text(&due.handle, &due.prompt) {
                 Ok(()) => {
                     self.held_failures.remove(&due.id);
+                    Self::record(
+                        services,
+                        &Entry::PromptSent {
+                            session: due.name.clone(),
+                            project: due.project.clone(),
+                        },
+                    );
                     self.notices.push(Notice::held_prompt_sent(&due.name));
                 }
                 Err(failure) => {
                     failed = true;
                     self.sessions = self.sessions.with_pending(due.id, Some(due.prompt));
                     if self.held_failures.insert(due.id) {
+                        Self::record(
+                            services,
+                            &Entry::PromptFailed {
+                                session: due.name.clone(),
+                                project: due.project.clone(),
+                                reason: PromptFailure::HostRefused,
+                            },
+                        );
                         self.notices
                             .push(Notice::held_prompt_failed(&due.name, &failure));
                     }
@@ -3928,6 +4308,40 @@ impl App {
             if let Err(error) = services.sink.save(&state) {
                 self.raise_save_status_failed(services, &error.source);
             }
+        }
+    }
+
+    /// Writes a `status_changed` entry for each session of `changes` whose displayed status
+    /// differs between the list now shown and `shown`, in the order of `changes`. A session in
+    /// `baseline` is skipped: its change corrects the status of the previous run (T1 to T4).
+    fn record_status_changes(
+        &self,
+        changes: &[(SessionId, SessionStatus, u64)],
+        shown: &SessionList,
+        baseline: &[SessionId],
+        services: &mut Services,
+    ) {
+        let mut logged = Vec::new();
+        for (id, ..) in changes {
+            if baseline.contains(id) || logged.contains(id) {
+                continue;
+            }
+            let (Some(before), Some(after)) = (self.sessions.get(*id), shown.get(*id)) else {
+                continue;
+            };
+            if before.status == after.status {
+                continue;
+            }
+            logged.push(*id);
+            Self::record(
+                services,
+                &Entry::StatusChanged {
+                    session: after.name.clone(),
+                    project: self.project_name_of(after),
+                    from: before.status,
+                    to: after.status,
+                },
+            );
         }
     }
 
@@ -3956,6 +4370,7 @@ impl App {
                 Some(DuePrompt {
                     id: session.id,
                     name: session.name.clone(),
+                    project: self.project_name_of(session),
                     handle: session.handle.clone(),
                     prompt: session.pending_prompt.clone()?,
                 })
@@ -3989,6 +4404,36 @@ impl App {
         if let Err(error) = services.sink.save(&state) {
             self.raise_save_status_failed(services, &error.source);
         }
+    }
+
+    /// Shows `notice` and writes its lines as the `error` entry of `action` (research R-08).
+    fn raise_failed(
+        &mut self,
+        services: &mut Services,
+        action: ErrorAction,
+        subject: &Subject,
+        notice: Notice,
+    ) {
+        record_failed(services, action, subject, &notice.lines);
+        self.notices.push(notice);
+    }
+
+    /// [`App::raise_host_query`] for a stop or a delete whose liveness query failed: the same
+    /// lines are written as the `error` entry of `action`.
+    fn raise_host_query_failed(
+        &mut self,
+        services: &mut Services,
+        action: ErrorAction,
+        subject: &Subject,
+        failure: &HostFailure,
+    ) {
+        record_failed(
+            services,
+            action,
+            subject,
+            &Notice::host_query(failure).lines,
+        );
+        self.raise_host_query(failure);
     }
 
     /// Replaces the host-query notice, if any: at most one exists.
@@ -8033,6 +8478,7 @@ mod tests {
     mod isolation {
         use super::*;
 
+        use crate::activity::MemoryLog;
         use crate::process::{GroupSignal, RecordingSignals};
         use crate::projects::probe::fake::ScriptedProbe;
         use crate::session_host::fake::{DEFAULT_PID, HostCall, ScriptedHost, listing, unknown};
@@ -8816,6 +9262,370 @@ mod tests {
             );
         }
 
+        // ---- activity log (feature 014) ----
+
+        fn logging(rig: &mut Rig) -> MemoryLog {
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            log
+        }
+
+        fn now() -> SystemTime {
+            UNIX_EPOCH + Duration::from_secs(crate::ui::testing::NOW_SECONDS)
+        }
+
+        fn project_name(rig: &Rig) -> String {
+            rig.app.projects.projects[0].name.clone()
+        }
+
+        #[test]
+        fn activity_session_entries_carry_name_and_project() {
+            let mut rig = Rig::new();
+            let log = logging(&mut rig);
+            rig.open_form();
+            rig.press(KeyCode::Tab);
+            rig.press(KeyCode::Char(' '));
+            assert!(!rig.form().isolated);
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(
+                log.entries(),
+                [(
+                    now(),
+                    Entry::SessionCreated {
+                        session: "session-1".to_string(),
+                        project: project_name(&rig),
+                        tool: ToolId::ClaudeCode,
+                    }
+                )]
+            );
+        }
+
+        #[test]
+        fn activity_isolated_create_logs_workspace_then_session() {
+            let mut rig = Rig::new();
+            let log = logging(&mut rig);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            let (workspace, _) = made("session-1");
+            let project = project_name(&rig);
+            assert_eq!(
+                log.entries(),
+                [
+                    (
+                        now(),
+                        Entry::WorkspaceCreated {
+                            session: "session-1".to_string(),
+                            project: project.clone(),
+                            branch: "oxherd/session-1".to_string(),
+                            path: workspace.path,
+                        }
+                    ),
+                    (
+                        now(),
+                        Entry::SessionCreated {
+                            session: "session-1".to_string(),
+                            project,
+                            tool: ToolId::ClaudeCode,
+                        }
+                    ),
+                ]
+            );
+        }
+
+        #[test]
+        fn activity_create_without_workspace_logs_no_workspace_entry() {
+            let mut rig = Rig::new();
+            let log = logging(&mut rig);
+            rig.open_form();
+            rig.press(KeyCode::Tab);
+            rig.press(KeyCode::Char(' '));
+            rig.press(KeyCode::Enter);
+
+            assert!(
+                log.entries()
+                    .iter()
+                    .all(|(_, entry)| !matches!(entry, Entry::WorkspaceCreated { .. }))
+            );
+            assert_eq!(log.entries().len(), 1);
+        }
+
+        #[test]
+        fn activity_left_workspace_gets_workspace_created() {
+            // The save fails and the agent cannot be ended: the workspace stays in use (C5).
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            let log = logging(&mut rig);
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+
+            assert!(rig.rollbacks().is_empty());
+            let (workspace, _) = made("session-1");
+            // C5: the workspace is logged first; the failure that left it follows.
+            let entries = log.entries();
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            assert_eq!(
+                entries[0],
+                (
+                    now(),
+                    Entry::WorkspaceCreated {
+                        session: "session-1".to_string(),
+                        project: project_name(&rig),
+                        branch: "oxherd/session-1".to_string(),
+                        path: workspace.path,
+                    }
+                )
+            );
+            assert!(matches!(
+                entries[1].1,
+                Entry::Failed {
+                    action: ErrorAction::CreateSession,
+                    ..
+                }
+            ));
+        }
+
+        fn create_failed(action: ErrorAction, rig: &Rig, message: String) -> Entry {
+            Entry::Failed {
+                action,
+                subject: Subject {
+                    session: Some("session-1".to_string()),
+                    project: Some(project_name(rig)),
+                    ..Subject::default()
+                },
+                message,
+            }
+        }
+
+        fn rollback_part(
+            rig: &Rig,
+            branch: Option<&str>,
+            path: Option<&str>,
+            detail: &str,
+        ) -> Entry {
+            Entry::Failed {
+                action: ErrorAction::RollbackWorkspace,
+                subject: Subject {
+                    session: Some("session-1".to_string()),
+                    project: Some(project_name(rig)),
+                    branch: branch.map(str::to_string),
+                    path: path.map(PathBuf::from),
+                },
+                message: detail.to_string(),
+            }
+        }
+
+        fn kinds(log: &MemoryLog) -> Vec<Entry> {
+            log.entries().into_iter().map(|(_, entry)| entry).collect()
+        }
+
+        #[test]
+        fn activity_rolled_back_workspace_gets_no_created_entry() {
+            // C4: the save fails and the workspace is removed again (FR-003).
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            let log = logging(&mut rig);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.rollbacks().len(), 1);
+            assert!(
+                kinds(&log)
+                    .iter()
+                    .all(|entry| !matches!(entry, Entry::WorkspaceCreated { .. })),
+                "{:?}",
+                kinds(&log)
+            );
+        }
+
+        #[test]
+        fn activity_start_failure_without_a_workspace_logs_create_session() {
+            // C3: no workspace; the host cannot start the agent.
+            let mut rig = Rig::new();
+            let log = logging(&mut rig);
+            rig.host.push_create(Err(HostFailure {
+                what: "start the agent in the session host".to_string(),
+                detail: "create failed".to_string(),
+            }));
+            rig.open_form();
+            rig.press(KeyCode::Tab);
+            rig.press(KeyCode::Char(' '));
+            assert!(!rig.form().isolated);
+            rig.press(KeyCode::Enter);
+            let lines = rig.form().errors.join("\n");
+            assert!(lines.ends_with("create failed"), "{lines}");
+            assert_eq!(
+                kinds(&log),
+                [create_failed(ErrorAction::CreateSession, &rig, lines)]
+            );
+        }
+
+        #[test]
+        fn activity_rolled_back_start_logs_create_session_and_each_remaining_part() {
+            // C4: the save fails, the rollback removes the folder and leaves the branch.
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            let log = logging(&mut rig);
+            rig.workspaces = rig.workspaces.clone().with_rollback(vec![RollbackReport {
+                remaining: vec![
+                    Remaining::Folder {
+                        path: PathBuf::from("/work/api-oxherd/session-1"),
+                        detail: "Permission denied (os error 13)".to_string(),
+                    },
+                    Remaining::Branch {
+                        name: "oxherd/session-1".to_string(),
+                        checked_out_at: None,
+                        detail: "error: cannot delete branch\nhint: by hand".to_string(),
+                    },
+                ],
+            }]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            let lines = rig.form().errors.join("\n");
+            assert_eq!(
+                kinds(&log),
+                [
+                    create_failed(ErrorAction::CreateSession, &rig, lines),
+                    rollback_part(
+                        &rig,
+                        None,
+                        Some("/work/api-oxherd/session-1"),
+                        "Permission denied (os error 13)"
+                    ),
+                    rollback_part(
+                        &rig,
+                        Some("oxherd/session-1"),
+                        None,
+                        "error: cannot delete branch\nhint: by hand"
+                    ),
+                ]
+            );
+
+            // A clean rollback has the one entry.
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            let log = logging(&mut rig);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            let lines = rig.form().errors.join("\n");
+            assert_eq!(
+                kinds(&log),
+                [create_failed(ErrorAction::CreateSession, &rig, lines)]
+            );
+        }
+
+        #[test]
+        fn activity_left_workspace_is_followed_by_the_create_session_error() {
+            // C5: the workspace was left in place, so its creation is logged first.
+            let mut rig = Rig::over(MemorySink::failing(false, "disk full"));
+            let log = logging(&mut rig);
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            let (workspace, _) = made("session-1");
+            let lines = rig.form().errors.join("\n");
+            assert!(lines.contains("was left in place."), "{lines}");
+            assert_eq!(
+                kinds(&log),
+                [
+                    Entry::WorkspaceCreated {
+                        session: "session-1".to_string(),
+                        project: project_name(&rig),
+                        branch: "oxherd/session-1".to_string(),
+                        path: workspace.path,
+                    },
+                    create_failed(ErrorAction::CreateSession, &rig, lines),
+                ]
+            );
+        }
+
+        #[test]
+        fn activity_workspace_creation_failure_logs_create_workspace_and_leftovers() {
+            // C6.
+            let mut rig = Rig::new();
+            let log = logging(&mut rig);
+            let rollback = RollbackReport {
+                remaining: vec![Remaining::Branch {
+                    name: "oxherd/session-1".to_string(),
+                    checked_out_at: None,
+                    detail: "error: cannot delete branch".to_string(),
+                }],
+            };
+            failing_create(
+                &mut rig,
+                create_error(
+                    "the worktree /work/api-oxherd/session-1 could not be created",
+                    Some("fatal: boom"),
+                    rollback,
+                ),
+            );
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            let lines = failure(&rig).lines().join("\n");
+            assert!(lines.contains("fatal: boom") || lines.contains("cannot delete branch"));
+            assert_eq!(
+                kinds(&log),
+                [
+                    create_failed(ErrorAction::CreateWorkspace, &rig, lines),
+                    rollback_part(
+                        &rig,
+                        Some("oxherd/session-1"),
+                        None,
+                        "error: cannot delete branch"
+                    ),
+                ]
+            );
+
+            // A clean undo has the one entry, with git's text in the message.
+            let mut rig = Rig::new();
+            let log = logging(&mut rig);
+            failing_create(&mut rig, disk_full());
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            let lines = failure(&rig).lines().join("\n");
+            assert!(lines.ends_with("fatal: could not write: No space left on device"));
+            assert_eq!(
+                kinds(&log),
+                [create_failed(ErrorAction::CreateWorkspace, &rig, lines)]
+            );
+        }
+
+        #[test]
+        fn activity_refused_input_logs_nothing() {
+            // The name is refused.
+            let mut rig = Rig::new();
+            let log = logging(&mut rig);
+            rig.open_form();
+            for _ in 0..9 {
+                rig.press(KeyCode::Backspace);
+            }
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.form().errors.len(), 1);
+            assert!(log.entries().is_empty());
+
+            // The session limit is reached.
+            let mut rig = Rig::new();
+            let log = logging(&mut rig);
+            let rows: Vec<_> = (1..=9)
+                .map(|id| (id, 1, format!("s{id}"), SessionStatus::Working))
+                .collect();
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(id, project, name, status)| (*id, *project, name.as_str(), *status))
+                .collect();
+            rig.app.sessions = sessions(&rows);
+            rig.open_form();
+            rig.app.sessions = rig.app.sessions.with_added(crate::ui::testing::session(
+                10,
+                1,
+                "late",
+                SessionStatus::Working,
+            ));
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(log.entries().is_empty());
+        }
+
         // ---- automatic removal ----
 
         fn untouched() -> Inspection {
@@ -8891,6 +9701,43 @@ mod tests {
             let stored = &saved[0].sessions[0];
             assert_eq!(stored.status, "exited");
             assert!(stored.workspace.as_ref().unwrap().removed);
+        }
+
+        #[test]
+        fn activity_auto_removal_logs_workspace_removed_without_session_deleted() {
+            let mut rig = auto_rig();
+            let log = logging(&mut rig);
+            rig.workspaces = rig.workspaces.clone().with_inspect(vec![untouched()]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.host.script_liveness([listing(&[])]);
+
+            poll(&mut rig, SECOND);
+
+            let (workspace, _) = made("fix");
+            // The removal, then the Exited change of the same tick; no `session_deleted`.
+            assert_eq!(
+                log.entries(),
+                [
+                    (
+                        now(),
+                        Entry::WorkspaceRemoved {
+                            session: "fix".to_string(),
+                            project: project_name(&rig),
+                            branch: workspace.branch,
+                            path: workspace.path,
+                        }
+                    ),
+                    (
+                        now(),
+                        Entry::StatusChanged {
+                            session: "fix".to_string(),
+                            project: project_name(&rig),
+                            from: SessionStatus::Working,
+                            to: SessionStatus::Exited,
+                        }
+                    ),
+                ]
+            );
         }
 
         #[test]
@@ -9069,6 +9916,67 @@ mod tests {
             );
             let stored = &rig.sink.saved()[0].sessions[0];
             assert!(!stored.workspace.as_ref().unwrap().removed);
+        }
+
+        #[test]
+        fn activity_auto_removal_leftovers_log_one_error_per_remaining_part() {
+            // W2: the removal ran and left the folder and the branch.
+            let mut rig = auto_rig();
+            let log = logging(&mut rig);
+            rig.workspaces = rig
+                .workspaces
+                .clone()
+                .with_inspect(vec![untouched()])
+                .with_remove(vec![RemovalReport {
+                    remaining: vec![
+                        Remaining::Folder {
+                            path: PathBuf::from("/work/api-oxherd/fix"),
+                            detail: "fatal: cannot remove".to_string(),
+                        },
+                        Remaining::Branch {
+                            name: "oxherd/fix".to_string(),
+                            checked_out_at: None,
+                            detail: "error: not fully merged".to_string(),
+                        },
+                    ],
+                    ..RemovalReport::default()
+                }]);
+            rig.services.workspaces = Box::new(rig.workspaces.clone());
+            rig.host.script_liveness([listing(&[])]);
+
+            poll(&mut rig, SECOND);
+
+            let (workspace, _) = made("fix");
+            let project = project_name(&rig);
+            let part = |branch: Option<&str>, path: Option<&str>, detail: &str| Entry::Failed {
+                action: ErrorAction::RemoveWorkspace,
+                subject: Subject {
+                    session: Some("fix".to_string()),
+                    project: Some(project.clone()),
+                    branch: branch.map(str::to_string),
+                    path: path.map(PathBuf::from),
+                },
+                message: detail.to_string(),
+            };
+            let removal: Vec<Entry> = log
+                .entries()
+                .into_iter()
+                .map(|(_, entry)| entry)
+                .filter(|entry| !matches!(entry, Entry::StatusChanged { .. }))
+                .collect();
+            assert_eq!(
+                removal,
+                [
+                    Entry::WorkspaceRemoved {
+                        session: "fix".to_string(),
+                        project: project.clone(),
+                        branch: workspace.branch,
+                        path: workspace.path,
+                    },
+                    part(None, Some("/work/api-oxherd/fix"), "fatal: cannot remove"),
+                    part(Some("oxherd/fix"), None, "error: not fully merged"),
+                ]
+            );
         }
 
         #[test]
@@ -9752,6 +10660,7 @@ mod tests {
     mod poll {
         use super::*;
 
+        use crate::activity::MemoryLog;
         use crate::process::RecordingSignals;
         use crate::projects::probe::fake::ScriptedProbe;
         use crate::session_host::fake::{HostCall, ScriptedHost, listing, listing_named, unknown};
@@ -9882,6 +10791,115 @@ mod tests {
             rig.tick(ms(1500));
             assert_eq!(rig.status(1), SessionStatus::Idle);
             assert_eq!(rig.status(2), SessionStatus::Working);
+        }
+
+        // ---- activity log: status changes (feature 014, T1 to T3) ----
+
+        fn logging(rig: &mut Rig) -> MemoryLog {
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            log
+        }
+
+        fn changed(rig: &Rig, session: &str, from: SessionStatus, to: SessionStatus) -> Entry {
+            Entry::StatusChanged {
+                session: session.to_string(),
+                project: rig.app.projects.projects[0].name.clone(),
+                from,
+                to,
+            }
+        }
+
+        fn entries(log: &MemoryLog) -> Vec<Entry> {
+            log.entries().into_iter().map(|(_, entry)| entry).collect()
+        }
+
+        #[test]
+        fn activity_each_displayed_change_is_logged_once() {
+            let mut rig = Rig::new();
+            let log = logging(&mut rig);
+            show(&rig, "idle", "waiting");
+            rig.tick(SECOND);
+            assert!(log.entries().is_empty(), "first sighting only");
+            rig.tick(ms(1500));
+            // Both sessions changed in one tick: one entry each, in the order of the rows.
+            assert_eq!(
+                entries(&log),
+                [
+                    changed(&rig, "one", SessionStatus::Working, SessionStatus::Idle),
+                    changed(&rig, "two", SessionStatus::Working, SessionStatus::Waiting),
+                ]
+            );
+            assert!(
+                log.entries()
+                    .iter()
+                    .all(|(at, _)| *at == UNIX_EPOCH + Duration::from_secs(NOW_SECONDS))
+            );
+            // The same screens again are not news.
+            rig.tick(ms(2000));
+            rig.tick(ms(2500));
+            assert_eq!(log.entries().len(), 2);
+            // A later change is one more entry, and `from` is what the row showed.
+            show(&rig, "working", "waiting");
+            rig.tick(ms(3000));
+            rig.tick(ms(3500));
+            assert_eq!(
+                entries(&log)[2..],
+                [changed(
+                    &rig,
+                    "one",
+                    SessionStatus::Idle,
+                    SessionStatus::Working
+                )]
+            );
+        }
+
+        #[test]
+        fn activity_first_change_after_launch_is_not_logged() {
+            let mut rig = Rig::new();
+            let log = logging(&mut rig);
+            rig.app.launched_at = NOW_SECONDS;
+            rig.app.found_at_launch = BTreeSet::from([SessionId(1)]);
+            show(&rig, "idle", "working");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.status(1), SessionStatus::Idle, "the row corrected");
+            assert!(log.entries().is_empty(), "{:?}", log.entries());
+            // The launch rule is over: the next change is news.
+            show(&rig, "working", "working");
+            rig.tick(ms(2000));
+            rig.tick(ms(2500));
+            assert_eq!(
+                entries(&log),
+                [changed(
+                    &rig,
+                    "one",
+                    SessionStatus::Idle,
+                    SessionStatus::Working
+                )]
+            );
+        }
+
+        #[test]
+        fn activity_ended_after_launch_is_logged() {
+            let mut rig = Rig::new();
+            let log = logging(&mut rig);
+            rig.app.launched_at = NOW_SECONDS;
+            rig.app.found_at_launch = BTreeSet::from([SessionId(1)]);
+            // The agent of `one` is gone before any screen of it was classified.
+            rig.host.script_liveness([listing(&[(2, 8, false)])]);
+            put_screen(&rig.host, 2, "working");
+            rig.tick(SECOND);
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            assert_eq!(
+                entries(&log),
+                [changed(
+                    &rig,
+                    "one",
+                    SessionStatus::Working,
+                    SessionStatus::Exited
+                )]
+            );
         }
 
         #[test]
@@ -11011,6 +12029,131 @@ mod tests {
             rig.tick(ms(2000));
 
             assert_eq!(rig.notice_lines(), [FAILED, SENT, FAILED]);
+        }
+
+        // ---- activity log (feature 014) ----
+
+        fn logging(rig: &mut Rig) -> crate::activity::MemoryLog {
+            let log = crate::activity::MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            log
+        }
+
+        fn sent_entry(rig: &Rig) -> Entry {
+            Entry::PromptSent {
+                session: "one".to_string(),
+                project: rig.app.projects.projects[0].name.clone(),
+            }
+        }
+
+        fn refused_entry(rig: &Rig) -> Entry {
+            Entry::PromptFailed {
+                session: "one".to_string(),
+                project: rig.app.projects.projects[0].name.clone(),
+                reason: crate::activity::PromptFailure::HostRefused,
+            }
+        }
+
+        #[test]
+        fn activity_held_prompt_logged_when_delivered_not_typed() {
+            let mut rig = Rig::holding(SessionStatus::Starting);
+            let log = logging(&mut rig);
+            rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            rig.show("waiting");
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            rig.show("working");
+            rig.tick(ms(2000));
+            rig.tick(ms(2500));
+            // Held and not delivered: no `prompt_sent` is logged (the status changes are).
+            assert!(rig.sent().is_empty());
+            let not_status =
+                |entry: &(SystemTime, Entry)| !matches!(entry.1, Entry::StatusChanged { .. });
+            assert!(log.entries().iter().all(|entry| !not_status(entry)));
+
+            rig.show("idle");
+            rig.tick(ms(3000));
+            rig.tick(ms(3500));
+            assert_eq!(rig.sent(), [PROMPT]);
+            let at = UNIX_EPOCH + Duration::from_secs(crate::ui::testing::NOW_SECONDS);
+            let others: Vec<_> = log.entries().into_iter().filter(not_status).collect();
+            assert_eq!(others, [(at, sent_entry(&rig))]);
+        }
+
+        #[test]
+        fn activity_prompt_sent_for_an_initial_prompt() {
+            // An initial prompt is a held prompt from the creation save.
+            let mut rig = Rig::holding(SessionStatus::Idle);
+            let log = logging(&mut rig);
+            rig.show("idle");
+            rig.tick(SECOND);
+            assert_eq!(rig.sent(), [PROMPT]);
+            assert_eq!(log.entries().len(), 1);
+            assert_eq!(log.entries()[0].1, sent_entry(&rig));
+        }
+
+        #[test]
+        fn activity_held_failure_logged_once_per_occurrence() {
+            let mut rig = Rig::over(
+                MemorySink::default(),
+                SessionStatus::Idle,
+                [
+                    Err(send_failure("no server running")),
+                    Err(send_failure("no server running")),
+                    Ok(()),
+                    Err(send_failure("no server running")),
+                ],
+            );
+            let log = logging(&mut rig);
+            rig.show("idle");
+
+            // The first failure is logged, the retry that fails again is not.
+            rig.tick(SECOND);
+            rig.tick(ms(1500));
+            assert_eq!(rig.send_calls(), 2);
+            let refused = refused_entry(&rig);
+            assert_eq!(
+                log.entries().iter().map(|(_, e)| e).collect::<Vec<_>>(),
+                [&refused]
+            );
+
+            // Delivered: `prompt_sent`, and the failure is cleared.
+            rig.tick(ms(2000));
+            let sent = sent_entry(&rig);
+            assert_eq!(
+                log.entries().iter().map(|(_, e)| e).collect::<Vec<_>>(),
+                [&refused, &sent]
+            );
+
+            // A new prompt that fails is a new occurrence.
+            rig.app.sessions = rig
+                .app
+                .sessions
+                .with_pending(SessionId(1), Some(prompt("again")));
+            rig.tick(ms(2500));
+            assert_eq!(
+                log.entries().iter().map(|(_, e)| e).collect::<Vec<_>>(),
+                [&refused, &sent, &refused]
+            );
+        }
+
+        #[test]
+        fn activity_failed_held_delivery_never_holds_the_prompt_or_the_host_message() {
+            let mut rig = Rig::over(
+                MemorySink::default(),
+                SessionStatus::Idle,
+                [Err(send_failure("echo: run the tests"))],
+            );
+            let log = logging(&mut rig);
+            rig.show("idle");
+            rig.tick(SECOND);
+            let entries = log.entries();
+            assert_eq!(entries.len(), 1);
+            let line =
+                String::from_utf8(crate::activity::encode::encode(entries[0].0, &entries[0].1))
+                    .unwrap();
+            assert!(!line.contains("run the tests"), "{line}");
+            assert!(!line.contains("echo"), "{line}");
         }
 
         /// G5: a session that becomes Exited discards its prompt and is never sent to.
@@ -12299,6 +13442,159 @@ mod tests {
             assert_eq!(rig.notice_lines(), ["Prompt sent to \"one\"."]);
         }
 
+        // ---- activity log (feature 014) ----
+
+        fn logging(rig: &mut Rig) -> crate::activity::MemoryLog {
+            let log = crate::activity::MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            log
+        }
+
+        fn at() -> SystemTime {
+            UNIX_EPOCH + Duration::from_secs(crate::ui::testing::NOW_SECONDS)
+        }
+
+        fn project_of(rig: &Rig) -> String {
+            rig.app.projects.projects[0].name.clone()
+        }
+
+        fn failed(rig: &Rig, reason: crate::activity::PromptFailure) -> (SystemTime, Entry) {
+            (
+                at(),
+                Entry::PromptFailed {
+                    session: "one".to_string(),
+                    project: project_of(rig),
+                    reason,
+                },
+            )
+        }
+
+        #[test]
+        fn activity_prompt_sent_for_a_quick_prompt() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            let log = logging(&mut rig);
+            rig.open_with("run the tests");
+            assert!(log.entries().is_empty());
+            rig.press(KeyCode::Enter);
+
+            assert_eq!(
+                log.entries(),
+                [(
+                    at(),
+                    Entry::PromptSent {
+                        session: "one".to_string(),
+                        project: project_of(&rig),
+                    }
+                )]
+            );
+        }
+
+        #[test]
+        fn activity_prompt_failures_use_fixed_reasons() {
+            use crate::activity::PromptFailure as F;
+
+            // P2: the host refused the text.
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            let log = logging(&mut rig);
+            rig.host.push_send(Err(send_failure("no such pane")));
+            rig.open_with("hello");
+            rig.press(KeyCode::Enter);
+            assert_eq!(log.entries(), [failed(&rig, F::HostRefused)]);
+
+            // P3: a stop is under way.
+            let mut rig = Rig::over(SessionStatus::Working);
+            let log = logging(&mut rig);
+            rig.open_with("hello");
+            rig.app.stopping.insert(
+                SessionId(1),
+                Stopping::requested(
+                    SessionId(1),
+                    7,
+                    Duration::ZERO,
+                    &rig.services.timing,
+                    StopThen::MarkExited,
+                ),
+            );
+            rig.press(KeyCode::Enter);
+            assert_eq!(log.entries(), [failed(&rig, F::Stopping)]);
+
+            // P4: the pane ended, the row is Exited, or the session is gone.
+            for liveness in [Liveness::NoServer, listing(&[(2, 8, false)])] {
+                let mut rig = Rig::over(SessionStatus::Working);
+                let log = logging(&mut rig);
+                rig.open_with("hello");
+                rig.host.script_liveness([liveness]);
+                rig.press(KeyCode::Enter);
+                assert_eq!(log.entries(), [failed(&rig, F::SessionGone)]);
+            }
+            let mut rig = Rig::over(SessionStatus::Idle);
+            let log = logging(&mut rig);
+            rig.open_with("hello");
+            rig.app.sessions =
+                rig.app
+                    .sessions
+                    .with_displayed(&[(SessionId(1), SessionStatus::Exited, 9)]);
+            rig.press(KeyCode::Enter);
+            assert_eq!(log.entries(), [failed(&rig, F::SessionGone)]);
+
+            // P5: the liveness query failed.
+            let mut rig = Rig::over(SessionStatus::Working);
+            let log = logging(&mut rig);
+            rig.open_with("hello");
+            rig.host.script_liveness([unknown("tmux went away")]);
+            rig.press(KeyCode::Enter);
+            assert_eq!(log.entries(), [failed(&rig, F::HostUnreachable)]);
+
+            // P6: a prompt is already held.
+            let mut rig = Rig::over(SessionStatus::Starting);
+            rig.open_with("first");
+            rig.press(KeyCode::Enter);
+            let log = logging(&mut rig);
+            rig.open_with("second");
+            rig.press(KeyCode::Enter);
+            assert_eq!(log.entries(), [failed(&rig, F::AlreadyHeld)]);
+
+            // P7: the hold could not be saved.
+            let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+            let mut rig = Rig::over_sink(SessionStatus::Starting, sink);
+            let log = logging(&mut rig);
+            rig.open_with("hello");
+            rig.press(KeyCode::Enter);
+            assert_eq!(log.entries(), [failed(&rig, F::NotSaved)]);
+        }
+
+        #[test]
+        fn activity_prompt_failure_never_holds_the_echoed_prompt() {
+            let mut rig = Rig::over(SessionStatus::Waiting);
+            let log = logging(&mut rig);
+            rig.host.push_send(Err(send_failure(
+                "cannot send: SENTINEL-echo-5d1e is not accepted",
+            )));
+            rig.open_with("SENTINEL-echo-5d1e");
+            rig.press(KeyCode::Enter);
+
+            let entries = log.entries();
+            assert_eq!(entries.len(), 1);
+            let line =
+                String::from_utf8(crate::activity::encode::encode(entries[0].0, &entries[0].1))
+                    .unwrap();
+            assert!(!line.contains("SENTINEL"), "{line}");
+            assert!(!line.contains("accepted"), "{line}");
+            assert!(
+                line.contains("the session host refused the input"),
+                "{line}"
+            );
+        }
+
+        #[test]
+        fn activity_a_hold_logs_no_prompt_sent_until_it_is_delivered() {
+            let mut rig = Rig::over(SessionStatus::Starting);
+            let log = logging(&mut rig);
+            rig.open_with("later");
+            rig.press(KeyCode::Enter);
+            assert!(log.entries().is_empty());
+        }
+
         /// D9: a session that was Starting and is ready (Working `?`) takes a Quick prompt at once,
         /// with no selection warning, and nothing is held.
         #[test]
@@ -12425,6 +13721,7 @@ mod tests {
     mod bell {
         use super::*;
 
+        use crate::activity::MemoryLog;
         use crate::adapters::antigravity::{Antigravity, StatusMode};
         use crate::process::RecordingSignals;
         use crate::projects::probe::fake::ScriptedProbe;
@@ -13612,6 +14909,82 @@ mod tests {
                 assert_eq!(rig.tick(2000), 0, "{from:?} to {to:?}");
                 assert_eq!(rig.status(), to, "{from:?} to {to:?}");
                 assert_eq!(rig.bell.rings(), 0, "{from:?} to {to:?}");
+            }
+        }
+
+        // ---- activity log: status changes (feature 014, T3, T4, self-exit) ----
+
+        fn logging(rig: &mut Rig) -> MemoryLog {
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            log
+        }
+
+        fn changed(rig: &Rig, from: SessionStatus, to: SessionStatus) -> Entry {
+            Entry::StatusChanged {
+                session: "one".to_string(),
+                project: rig.app.projects.projects[0].name.clone(),
+                from,
+                to,
+            }
+        }
+
+        fn kinds(log: &MemoryLog) -> Vec<Entry> {
+            log.entries().into_iter().map(|(_, entry)| entry).collect()
+        }
+
+        #[test]
+        fn activity_refresh_without_change_writes_nothing() {
+            let mut rig = Rig::new();
+            let log = logging(&mut rig);
+            rig.settle("working");
+            for at in [1500, 2000, 2500, 3000] {
+                rig.tick(at);
+            }
+            assert!(log.entries().is_empty(), "{:?}", log.entries());
+        }
+
+        #[test]
+        fn activity_low_confidence_mark_is_not_a_change() {
+            let mut rig = Rig::new();
+            let log = logging(&mut rig);
+            rig.settle("working");
+            rig.show("undecidable");
+            rig.tick(1500);
+            rig.tick(2000);
+            assert!(rig.app.observations[&SessionId(1)].low_confidence);
+            rig.show("working");
+            rig.tick(2500);
+            rig.tick(3000);
+            assert!(!rig.app.observations[&SessionId(1)].low_confidence);
+            assert!(log.entries().is_empty(), "{:?}", log.entries());
+        }
+
+        #[test]
+        fn activity_self_exit_is_a_status_change_not_a_stop() {
+            let mut rig = Rig::new();
+            let log = logging(&mut rig);
+            rig.settle("working");
+            rig.show("waiting");
+            rig.tick(1500);
+            rig.tick(2000);
+            // The agent ends on its own: the listing no longer shows it.
+            rig.host.script_liveness([listing(&[])]);
+            rig.tick(2500);
+            assert_eq!(rig.status(), SessionStatus::Exited);
+            let entries = kinds(&log);
+            assert_eq!(
+                entries,
+                [
+                    changed(&rig, SessionStatus::Working, SessionStatus::Waiting),
+                    changed(&rig, SessionStatus::Waiting, SessionStatus::Exited),
+                ]
+            );
+            for entry in &entries {
+                let Entry::StatusChanged { from, to, .. } = entry else {
+                    panic!("{entry:?} is not a status change");
+                };
+                assert_ne!(from, to);
             }
         }
 
@@ -16753,6 +18126,7 @@ mod tests {
     mod stop {
         use super::*;
 
+        use crate::activity::MemoryLog;
         use crate::process::{GroupSignal, RecordingSignals, SignalOutcome};
         use crate::projects::probe::fake::ScriptedProbe;
         use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
@@ -17062,6 +18436,138 @@ mod tests {
             assert!(rig.app.notices.is_empty());
         }
 
+        fn failed(action: ErrorAction, rig: &Rig, message: String) -> Entry {
+            Entry::Failed {
+                action,
+                subject: Subject {
+                    session: Some("one".to_string()),
+                    project: Some(rig.app.projects.projects[0].name.clone()),
+                    ..Subject::default()
+                },
+                message,
+            }
+        }
+
+        fn recorded(log: &MemoryLog) -> Vec<Entry> {
+            log.entries().into_iter().map(|(_, entry)| entry).collect()
+        }
+
+        #[test]
+        fn activity_stop_errors_carry_the_lines_of_the_notice() {
+            // S3: the hang-up could not be sent.
+            let mut rig = Rig::new();
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            rig.stop();
+            assert_eq!(
+                recorded(&log),
+                [failed(
+                    ErrorAction::StopSession,
+                    &rig,
+                    format!("{KILL_FAILED}\nOperation not permitted")
+                )]
+            );
+
+            // S4: the kill could not be sent, and the kill did not end the agent in time.
+            let mut rig = Rig::new();
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.stop();
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            rig.tick(ms(5000));
+            assert_eq!(
+                recorded(&log),
+                [failed(
+                    ErrorAction::StopSession,
+                    &rig,
+                    format!("{KILL_FAILED}\nOperation not permitted")
+                )]
+            );
+            let mut rig = Rig::new();
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.stop();
+            rig.tick(ms(5000));
+            assert!(
+                log.entries().is_empty(),
+                "the kill went out and is waited for"
+            );
+            rig.tick(ms(7000));
+            assert_eq!(
+                recorded(&log),
+                [failed(
+                    ErrorAction::StopSession,
+                    &rig,
+                    KILL_FAILED.to_string()
+                )]
+            );
+
+            // S5: the host could not say whether the agent runs.
+            let mut rig = Rig::new();
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.host.script_liveness([unknown("timed out after 2s")]);
+            rig.stop();
+            assert_eq!(
+                recorded(&log),
+                [failed(ErrorAction::StopSession, &rig, rig.notice_text())]
+            );
+            assert!(rig.notice_text().ends_with("timed out after 2s"));
+        }
+
+        fn stopped(name: &str, rig: &Rig) -> Entry {
+            Entry::SessionStopped {
+                session: name.to_string(),
+                project: Some(rig.app.projects.projects[0].name.clone()),
+            }
+        }
+
+        fn exited(name: &str, rig: &Rig) -> Entry {
+            Entry::StatusChanged {
+                session: name.to_string(),
+                project: rig.app.projects.projects[0].name.clone(),
+                from: SessionStatus::Working,
+                to: SessionStatus::Exited,
+            }
+        }
+
+        #[test]
+        fn activity_stop_logs_session_stopped_when_it_finishes() {
+            // S2: not at the hang-up, but when the agent has ended.
+            let mut rig = Rig::new();
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.stop();
+            assert_eq!(rig.signals.calls(), [(101, GroupSignal::Hangup)]);
+            assert!(log.entries().is_empty());
+
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            // The Exited change follows the stop.
+            let at = UNIX_EPOCH + Duration::from_secs(crate::ui::testing::NOW_SECONDS);
+            assert_eq!(
+                log.entries(),
+                [(at, stopped("one", &rig)), (at, exited("one", &rig)),]
+            );
+        }
+
+        #[test]
+        fn activity_stop_of_an_agent_that_ended_since_s_logs_session_stopped() {
+            // S1.
+            let mut rig = Rig::new();
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.host.script_liveness([listing(&[])]);
+            rig.stop();
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            let entries: Vec<_> = log.entries().into_iter().map(|(_, entry)| entry).collect();
+            assert_eq!(entries, [stopped("one", &rig), exited("one", &rig)]);
+        }
+
         #[test]
         fn the_kill_goes_out_when_the_grace_is_over_and_not_before() {
             let mut rig = Rig::new();
@@ -17351,6 +18857,7 @@ mod tests {
         use super::stop::Rig;
         use super::*;
 
+        use crate::activity::MemoryLog;
         use crate::process::{GroupSignal, SignalOutcome};
         use crate::session_host::fake::{HostCall, listing, unknown};
         use crate::sessions::stop::StopPhase;
@@ -17378,6 +18885,106 @@ mod tests {
             fn has(&self, id: u64) -> bool {
                 self.app.sessions.get(SessionId(id)).is_some()
             }
+        }
+
+        fn failed(rig: &Rig, message: String) -> Entry {
+            Entry::Failed {
+                action: ErrorAction::DeleteSession,
+                subject: Subject {
+                    session: Some("one".to_string()),
+                    project: Some(rig.app.projects.projects[0].name.clone()),
+                    ..Subject::default()
+                },
+                message,
+            }
+        }
+
+        fn recorded(log: &MemoryLog) -> Vec<Entry> {
+            log.entries().into_iter().map(|(_, entry)| entry).collect()
+        }
+
+        #[test]
+        fn activity_delete_errors_carry_the_lines_of_the_notice() {
+            // D6: the hang-up could not be sent.
+            let mut rig = Rig::new();
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            rig.delete();
+            assert_eq!(
+                recorded(&log),
+                [failed(
+                    &rig,
+                    format!("{KILL_FAILED}\nOperation not permitted")
+                )]
+            );
+
+            // D6: the kill could not be sent after the grace.
+            let mut rig = Rig::new();
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.delete();
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            rig.tick(ms(5000));
+            assert_eq!(
+                recorded(&log),
+                [failed(
+                    &rig,
+                    format!("{KILL_FAILED}\nOperation not permitted")
+                )]
+            );
+
+            // D7: the host could not say whether the agent runs.
+            let mut rig = Rig::new();
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.host.script_liveness([unknown("timed out after 2s")]);
+            rig.delete();
+            assert_eq!(recorded(&log), [failed(&rig, rig.notice_text())]);
+            assert!(rig.notice_text().ends_with("timed out after 2s"));
+        }
+
+        #[test]
+        fn activity_delete_save_failure_logs_the_error_then_the_exited_status() {
+            // D5: the agent ended, the record could not be removed, so the row shows Exited.
+            let mut rig = Rig::over(MemorySink::failing(false, "No space left on device"));
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.delete();
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            assert_eq!(rig.status(1), SessionStatus::Exited);
+            let project = rig.app.projects.projects[0].name.clone();
+            assert_eq!(
+                recorded(&log),
+                [
+                    failed(&rig, rig.notice_text()),
+                    Entry::StatusChanged {
+                        session: "one".to_string(),
+                        project,
+                        from: SessionStatus::Working,
+                        to: SessionStatus::Exited,
+                    },
+                ]
+            );
+            assert!(rig.notice_text().contains("No space left on device"));
+
+            // An Exited row whose write fails has no displayed change to log.
+            let mut rig = Rig::over(MemorySink::failing(false, "No space left on device"));
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.select(3);
+            rig.delete();
+            assert_eq!(recorded(&log).len(), 1);
+            assert!(matches!(
+                recorded(&log)[0],
+                Entry::Failed {
+                    action: ErrorAction::DeleteSession,
+                    ..
+                }
+            ));
         }
 
         #[test]
@@ -17839,10 +19446,11 @@ mod tests {
         use super::stop::Rig;
         use super::*;
 
+        use crate::activity::{DeletedWorkspace, MemoryLog, WorkspaceOutcome};
         use crate::process::GroupSignal;
         use crate::session_host::fake::listing;
         use crate::workspace::fake::{ScriptedWorkspaces, WorkspaceCall};
-        use crate::workspace::{Inspection, ObjectId, RemovalReport};
+        use crate::workspace::{Inspection, ObjectId, Remaining, RemovalReport};
 
         const PROJECT: &str = "/work/api";
         const KILL_FAILED: &str = "Could not end the agent in \"one\". The session was left running. Try Stop again, or end the process yourself.";
@@ -18210,6 +19818,254 @@ mod tests {
             // Keep checks nothing again and calls no removal.
             assert_eq!(workspaces.calls(), [inspect_call("old")]);
             assert!(rig.app.notices.is_empty());
+        }
+
+        fn logged(rig: &mut Rig) -> MemoryLog {
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            log
+        }
+
+        fn entries(log: &MemoryLog) -> Vec<Entry> {
+            log.entries().into_iter().map(|(_, entry)| entry).collect()
+        }
+
+        fn project_of(rig: &Rig) -> String {
+            rig.app.projects.projects[0].name.clone()
+        }
+
+        fn deleted(name: &str, project: &str, outcome: Option<WorkspaceOutcome>) -> Entry {
+            let kept = workspace(name, false);
+            Entry::SessionDeleted {
+                session: name.to_string(),
+                project: Some(project.to_string()),
+                workspace: outcome.map(|outcome| DeletedWorkspace {
+                    outcome,
+                    branch: kept.branch,
+                    path: kept.path,
+                }),
+            }
+        }
+
+        fn workspace_removed(name: &str, project: &str) -> Entry {
+            let gone = workspace(name, false);
+            Entry::WorkspaceRemoved {
+                session: name.to_string(),
+                project: project.to_string(),
+                branch: gone.branch,
+                path: gone.path,
+            }
+        }
+
+        #[test]
+        fn activity_delete_states_workspace_outcome() {
+            // D1: no tracked workspace (removed already).
+            let (mut rig, _) = isolated(Vec::new());
+            let log = logged(&mut rig);
+            for session in &mut rig.app.sessions.sessions {
+                if session.id == SessionId(3) {
+                    session.workspace = Some(workspace("old", true));
+                }
+            }
+            rig.select(3);
+            ask(&mut rig, &['y']);
+            assert_eq!(entries(&log), [deleted("old", &project_of(&rig), None)]);
+
+            // D2: removed.
+            let (mut rig, _) = isolated(vec![present(0, 0), present(0, 0)]);
+            let log = logged(&mut rig);
+            rig.select(3);
+            ask(&mut rig, &['y']);
+            let project = project_of(&rig);
+            assert_eq!(
+                entries(&log),
+                [
+                    deleted("old", &project, Some(WorkspaceOutcome::Removed)),
+                    workspace_removed("old", &project),
+                ]
+            );
+
+            // D3: partly removed.
+            let (mut rig, workspaces) = isolated(vec![present(2, 1), present(2, 1)]);
+            workspaces.clone().with_remove(vec![RemovalReport {
+                remaining: vec![Remaining::Branch {
+                    name: "oxherd/old".to_string(),
+                    checked_out_at: None,
+                    detail: "error: cannot delete".to_string(),
+                }],
+                ..RemovalReport::default()
+            }]);
+            let log = logged(&mut rig);
+            rig.select(3);
+            ask(&mut rig, &['d']);
+            let project = project_of(&rig);
+            // The `error` entries of the remaining parts come with the error hooks.
+            assert_eq!(
+                entries(&log)
+                    .into_iter()
+                    .filter(|entry| !matches!(entry, Entry::Failed { .. }))
+                    .collect::<Vec<_>>(),
+                [
+                    deleted("old", &project, Some(WorkspaceOutcome::PartlyRemoved)),
+                    workspace_removed("old", &project),
+                ]
+            );
+
+            // D4: kept, by the choice and by an unchecked project.
+            let (mut rig, workspaces) = isolated(vec![present(2, 1)]);
+            let log = logged(&mut rig);
+            rig.select(3);
+            ask(&mut rig, &['k']);
+            assert!(removes(&workspaces).is_empty());
+            assert_eq!(
+                entries(&log),
+                [deleted(
+                    "old",
+                    &project_of(&rig),
+                    Some(WorkspaceOutcome::Kept)
+                )]
+            );
+
+            let (mut rig, workspaces) = isolated(Vec::new());
+            let log = logged(&mut rig);
+            rig.app.missing.insert(ProjectId(1));
+            rig.select(3);
+            ask(&mut rig, &['k']);
+            assert!(removes(&workspaces).is_empty());
+            assert_eq!(
+                entries(&log),
+                [deleted(
+                    "old",
+                    &project_of(&rig),
+                    Some(WorkspaceOutcome::Kept)
+                )]
+            );
+        }
+
+        #[test]
+        fn activity_delete_of_a_running_agent_logs_when_the_record_is_gone() {
+            let (mut rig, _) = isolated(vec![present(0, 0), present(0, 0)]);
+            let log = logged(&mut rig);
+            ask(&mut rig, &['y']);
+            assert!(log.entries().is_empty());
+
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            let project = project_of(&rig);
+            assert_eq!(
+                entries(&log),
+                [
+                    deleted("one", &project, Some(WorkspaceOutcome::Removed)),
+                    workspace_removed("one", &project),
+                ]
+            );
+        }
+
+        #[test]
+        fn activity_delete_that_changes_nothing_logs_no_deletion() {
+            // The question is asked again (more to lose than told), and a failed write.
+            let (mut rig, _) = isolated(vec![present(0, 0), present(2, 0)]);
+            let log = logged(&mut rig);
+            ask(&mut rig, &['y']);
+            rig.host.script_liveness([listing(&[(2, 102, false)])]);
+            rig.tick(ms(1000));
+            // Nothing was deleted or removed; only the Exited status of the ended agent shows.
+            assert_eq!(
+                entries(&log),
+                [Entry::StatusChanged {
+                    session: "one".to_string(),
+                    project: project_of(&rig),
+                    from: SessionStatus::Working,
+                    to: SessionStatus::Exited,
+                }]
+            );
+
+            let (mut rig, _) = rig_over(
+                MemorySink::failing(false, "No space left on device"),
+                vec![present(0, 0), present(0, 0)],
+            );
+            let log = logged(&mut rig);
+            rig.select(3);
+            ask(&mut rig, &['y']);
+            // The record stays, so only the failure is written: no `session_deleted`, no removal.
+            let recorded = entries(&log);
+            assert_eq!(recorded.len(), 1, "{recorded:?}");
+            assert!(matches!(
+                recorded[0],
+                Entry::Failed {
+                    action: ErrorAction::DeleteSession,
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn activity_same_time_entries_keep_action_order() {
+            // FixedClock: every entry has the same time, so the order is the order of the actions.
+            let (mut rig, _) = isolated(vec![present(0, 0), present(0, 0)]);
+            let log = logged(&mut rig);
+            rig.select(3);
+            ask(&mut rig, &['y']);
+            let recorded = log.entries();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0].0, recorded[1].0);
+            assert!(matches!(recorded[0].1, Entry::SessionDeleted { .. }));
+            assert!(matches!(recorded[1].1, Entry::WorkspaceRemoved { .. }));
+        }
+
+        #[test]
+        fn activity_partial_removal_logs_one_error_per_remaining_part() {
+            // D3: the folder and the branch both remain, each with its own text, verbatim.
+            let folder = PathBuf::from("/work/api-oxherd/old");
+            let report = RemovalReport {
+                remaining: vec![
+                    Remaining::Folder {
+                        path: folder.clone(),
+                        detail: "fatal: cannot remove a locked working tree\nlocked: by hand"
+                            .to_string(),
+                    },
+                    Remaining::Branch {
+                        name: "oxherd/old".to_string(),
+                        checked_out_at: Some(PathBuf::from("/work/elsewhere")),
+                        detail: "error: cannot delete branch 'oxherd/old'".to_string(),
+                    },
+                ],
+                ..RemovalReport::default()
+            };
+            let (mut rig, workspaces) = isolated(vec![present(0, 0), present(0, 0)]);
+            rig.services.workspaces = Box::new(workspaces.with_remove(vec![report]));
+            let log = logged(&mut rig);
+            rig.select(3);
+            ask(&mut rig, &['y']);
+            let project = project_of(&rig);
+            let part =
+                |branch: Option<&str>, path: Option<&PathBuf>, message: &str| Entry::Failed {
+                    action: ErrorAction::RemoveWorkspace,
+                    subject: Subject {
+                        session: Some("old".to_string()),
+                        project: Some(project.clone()),
+                        branch: branch.map(str::to_string),
+                        path: path.cloned(),
+                    },
+                    message: message.to_string(),
+                };
+            assert_eq!(
+                entries(&log),
+                [
+                    deleted("old", &project, Some(WorkspaceOutcome::PartlyRemoved)),
+                    workspace_removed("old", &project),
+                    part(
+                        None,
+                        Some(&folder),
+                        "fatal: cannot remove a locked working tree\nlocked: by hand"
+                    ),
+                    part(
+                        Some("oxherd/old"),
+                        None,
+                        "error: cannot delete branch 'oxherd/old'"
+                    ),
+                ]
+            );
         }
 
         #[test]
@@ -19571,6 +21427,7 @@ mod tests {
     mod unassigned {
         use super::*;
 
+        use crate::activity::MemoryLog;
         use crate::process::{GroupSignal, RecordingSignals};
         use crate::projects::probe::fake::ScriptedProbe;
         use crate::session_host::fake::{HostCall, ScriptedHost, listing_named, unknown};
@@ -20081,6 +21938,75 @@ mod tests {
             );
         }
 
+        fn failed(action: ErrorAction, message: String) -> Entry {
+            Entry::Failed {
+                action,
+                subject: Subject {
+                    session: Some(SCRATCH.to_string()),
+                    ..Subject::default()
+                },
+                message,
+            }
+        }
+
+        fn recorded(log: &MemoryLog) -> Vec<Entry> {
+            log.entries().into_iter().map(|(_, entry)| entry).collect()
+        }
+
+        #[test]
+        fn activity_unassigned_errors_have_no_project_and_the_action_of_the_stop() {
+            const KILL_FAILED: &str = "Could not end the agent in \"scratch\". The session was left running. Try Stop again, or end the process yourself.";
+            // U3: the hang-up could not be sent, for a stop and for a delete.
+            for (keys, action) in [
+                (['S', 'y'], ErrorAction::StopSession),
+                (['X', 'y'], ErrorAction::DeleteSession),
+            ] {
+                let mut rig = Rig::new();
+                let log = MemoryLog::default();
+                rig.services.activity = Box::new(log.clone());
+                rig.signals
+                    .push_result(Err(io::Error::other("Operation not permitted")));
+                rig.act(&keys);
+                assert_eq!(
+                    recorded(&log),
+                    [failed(
+                        action,
+                        format!("{KILL_FAILED}\nOperation not permitted")
+                    )]
+                );
+            }
+
+            // U3: the kill could not be sent after the grace.
+            let mut rig = Rig::new();
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.act(&['S', 'y']);
+            rig.signals
+                .push_result(Err(io::Error::other("Operation not permitted")));
+            rig.tick(ms(5000));
+            assert_eq!(
+                recorded(&log),
+                [failed(
+                    ErrorAction::StopSession,
+                    format!("{KILL_FAILED}\nOperation not permitted")
+                )]
+            );
+
+            // U4: the host could not say whether the agent runs.
+            for (keys, action) in [
+                (['S', 'y'], ErrorAction::StopSession),
+                (['X', 'y'], ErrorAction::DeleteSession),
+            ] {
+                let mut rig = Rig::new();
+                let log = MemoryLog::default();
+                rig.services.activity = Box::new(log.clone());
+                rig.host.script_liveness([unknown("timed out after 2s")]);
+                rig.act(&keys);
+                assert_eq!(recorded(&log), [failed(action, rig.notice_text())]);
+                assert!(rig.notice_text().ends_with("timed out after 2s"));
+            }
+        }
+
         #[test]
         fn a_row_being_stopped_refuses_attach_stop_and_delete() {
             let mut rig = Rig::new();
@@ -20153,6 +22079,72 @@ mod tests {
             assert!(rig.signals.calls().is_empty());
             // The selection moves to the next row.
             assert_eq!(rig.app.selected, Some(Selected::Unassigned(scratch())));
+        }
+
+        #[test]
+        fn activity_unassigned_stop_and_delete_have_no_project() {
+            // U1: Stop through an ended agent.
+            let mut rig = Rig::new();
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.host
+                .script_liveness([Rig::listing(&[("oxherd-1", 101)])]);
+            rig.act(&['S', 'y']);
+            let entries: Vec<_> = log.entries().into_iter().map(|(_, entry)| entry).collect();
+            assert_eq!(
+                entries,
+                [Entry::SessionStopped {
+                    session: SCRATCH.to_string(),
+                    project: None,
+                }]
+            );
+
+            // U1 again, by a stop that ran its course: nothing is logged at the hang-up.
+            let mut rig = Rig::new();
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.act(&['S', 'y']);
+            assert!(log.entries().is_empty());
+            rig.host
+                .script_liveness([Rig::listing(&[("oxherd-1", 101)])]);
+            rig.tick(POLL);
+            assert_eq!(log.entries().len(), 1);
+
+            // U2: Delete of an Exited row, and of a running one once it has ended.
+            let mut rig = Rig::new();
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.select("old-run");
+            rig.act(&['X', 'y']);
+            let entries: Vec<_> = log.entries().into_iter().map(|(_, entry)| entry).collect();
+            assert_eq!(
+                entries,
+                [Entry::SessionDeleted {
+                    session: "old-run".to_string(),
+                    project: None,
+                    workspace: None,
+                }]
+            );
+
+            let mut rig = Rig::new();
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            rig.act(&['X', 'y']);
+            assert!(log.entries().is_empty());
+            rig.host.script_liveness([listing_named(&[
+                ("oxherd-1", 101, false, None),
+                (SCRATCH, 501, true, None),
+            ])]);
+            rig.tick(POLL);
+            let entries: Vec<_> = log.entries().into_iter().map(|(_, entry)| entry).collect();
+            assert_eq!(
+                entries,
+                [Entry::SessionDeleted {
+                    session: SCRATCH.to_string(),
+                    project: None,
+                    workspace: None,
+                }]
+            );
         }
 
         #[test]
