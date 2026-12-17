@@ -9,12 +9,12 @@ This is the user-facing contract of the view. Tests assert these strings exactly
 
 | Screen | Key | Effect |
 |--------|-----|--------|
-| Browse (any browse summary state, including `BrowseEmpty`) | `i`, no modifier | Gather facts once ([diagnostics-sources.md](./diagnostics-sources.md) §1). Set `Mode::Diagnostics` with `scroll = 0`. Draw in the same event-loop turn. |
-| Browse | `i` with any modifier | Nothing new. Existing behavior. |
+| Browse (any browse summary state, including `BrowseEmpty`) | a key bound to Diagnostics (`i` by default) | Gather facts once ([diagnostics-sources.md](./diagnostics-sources.md) §1). Set `Mode::Diagnostics` with `scroll = 0`. Draw in the same event-loop turn. |
+| Browse | `i` with a modifier, when not bound | Nothing new. Existing behavior. |
 | Input, QuickPrompt, NewSession form | `i` | Typed as text, as today. |
 | ConfirmRemove, ConfirmStop, ConfirmDelete, ConfirmStopUnassigned, ConfirmDeleteUnassigned, CreateFailed | `i` | "Any other key" behavior, as today: cancel. |
 | FinalOutput | `i` | Nothing, as today. |
-| Diagnostics | `Esc` (no modifier) or `i` (no modifier) | `Mode::Browse`. `selected`, `offset`, and every project's fold state are unchanged. |
+| Diagnostics | `Esc` (no modifier) or a key bound to Diagnostics | `Mode::Browse`. `selected`, `offset`, and every project's fold state are unchanged. |
 | Diagnostics | `↑` or `k` | Scroll up one wrapped line (saturating at 0). |
 | Diagnostics | `↓` or `j` | Scroll down one wrapped line (clamped at render). |
 | Diagnostics | `PgUp` | Scroll up one page (`page` = rows of the last drawn content area). |
@@ -65,16 +65,16 @@ Value table:
 | `<count>` | `Listing(m)` | `<m.len()>` (for example `3`, or `0`) |
 | | `NoServer` | `0 (no server running)` |
 | | `Unknown(_, cause)` or host unavailable | `unknown (<reason>)` |
-| `<color>` | `Available` / `Unavailable` / `NotChecked` | `available` / `unavailable` / `not checked (oxherd draws without color)` |
+| `<color>` | `Available` / `Unavailable` / `NotChecked` | `available` / `unavailable` / `not checked (oxherd draws with 256 colors)` |
 | `<mouse>` | `On` / `Off` | `on` / `off (keyboard only)` |
 | `<theme>` | `Light` / `Dark` / `None` | `light` / `dark` / `none (using dark)` |
 | `<reason>` | closed set (FR-016) | `not found on PATH`, `timed out`, `could not be run`, `exited with code N`, `exited abnormally` |
 
-Production terminal lines (US3 scenario 4, SC-007) are always:
+Production terminal lines (US3 scenario 4, SC-007): color is always `not checked (oxherd draws with 256 colors)`. Mouse reporting follows the mouse setting when the view opens. The theme signal follows `COLORFGBG`, the signal the System theme reads. With the mouse on and no signal:
 
 ```text
-  color: not checked (oxherd draws without color)
-  mouse reporting: off (keyboard only)
+  color: not checked (oxherd draws with 256 colors)
+  mouse reporting: on
   theme signal: none (using dark)
 ```
 
@@ -95,8 +95,8 @@ Session host
   sessions: 2
 
 Terminal
-  color: not checked (oxherd draws without color)
-  mouse reporting: off (keyboard only)
+  color: not checked (oxherd draws with 256 colors)
+  mouse reporting: on
   theme signal: none (using dark)
 
 Files
@@ -119,13 +119,13 @@ Files
   and `page` is set to `max(height, 1)`.
 - A resize re-wraps at the new width and re-clamps `scroll`. Closing still returns the same
   selection (edge case "resized while open").
-- Plain text, no style. Like the rest of the manager, it draws without color.
+- Plain text. The active theme paints it like every other screen.
 
 ## 4. Bottom row (key summary)
 
 | State | Text |
 |-------|------|
-| `SummaryState::Diagnostics` | `↑↓ Scroll  PgUp PgDn Page  i Back  Esc Back` |
+| `SummaryState::Diagnostics` | `↑↓ Scroll  PgUp PgDn Page  i Back  Esc Back` (`i` is the first key bound to Diagnostics) |
 | `BrowseEmpty` | `a Add project  i Diagnostics  q Quit` |
 | `Browse` | `a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  i Diagnostics  q Quit` |
 | `BrowseRunning` | `n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  i Diagnostics  q Quit` |
@@ -135,6 +135,8 @@ Files
 
 While a session is Waiting, the five non-empty browse summaries keep the `w Next waiting  ` prefix,
 as today. All other summaries are unchanged.
+
+After the rebase onto main (spec amendment 2026-12-17), every browse summary also has `? Help` first and `s Settings` between `i Diagnostics` and `q Quit`, and each pair shows the action's first bound key. For example, `BrowseEmpty` reads `? Help  a Add project  i Diagnostics  s Settings  q Quit`.
 
 ## 5. Snapshot sizes
 

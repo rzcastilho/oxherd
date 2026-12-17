@@ -163,16 +163,18 @@ not `&Services`, so the module does not depend on `ui`.
   `interpret`. It adds a trait method to three implementations. It contradicts clarification 4,
   "through the existing `liveness` listing".
 
-## R-05 Terminal facts: one injected `fn() -> TerminalFacts`, shipped constant
+## R-05 Terminal facts: one injected `fn(MouseReporting, ThemeSignal) -> TerminalFacts`
 
 **Decision**:
 
 - `TerminalFacts { color: ColorSupport, mouse: MouseReporting, theme: ThemeSignal }`.
 - `ColorSupport` is `Available`, `Unavailable`, or `NotChecked`. `MouseReporting` is `On` or `Off`.
   `ThemeSignal` is `Light`, `Dark`, or `None`.
-- `Services.terminal_facts: fn() -> TerminalFacts`. Production uses
-  `diagnostics::shipped_terminal_facts`, which returns `NotChecked`, `Off`, and `None`.
-- Line text: color `available` / `unavailable` / `not checked (oxherd draws without color)`; mouse
+- `Services.terminal_facts: fn(MouseReporting, ThemeSignal) -> TerminalFacts`. Production uses
+  `diagnostics::shipped_terminal_facts`, which returns `NotChecked` with the mouse and theme it is
+  given. The UI reads the mouse setting and `Services.theme_signal` (amended 2026-12-17, after
+  main added the mouse setting and the System theme).
+- Line text: color `available` / `unavailable` / `not checked (oxherd draws with 256 colors)`; mouse
   `on` / `off (keyboard only)`; theme `light` / `dark` / `none (using dark)`.
 
 **Rationale**:
@@ -185,8 +187,9 @@ not `&Services`, so the module does not depend on `ui`.
 **Alternatives considered**:
 
 - *A trait object*: rejected. There is no state, and a `fn` is simpler.
-- *Reading `COLORTERM`, `TERM`, or `COLORFGBG`*: rejected. FR-007 forbids environment parsing in
-  this feature, and FR-014 forbids environment values.
+- *Reading `COLORTERM`, `TERM`, or `COLORFGBG` in `src/diagnostics.rs`*: rejected. FR-014 forbids
+  environment values there. The theme signal reaches the view through the UI's existing
+  `ThemeSignal`, which already reads `COLORFGBG`.
 
 ## R-06 File paths: from `Services.location`, with the log name exported by `activity::file`
 
@@ -214,11 +217,11 @@ not `&Services`, so the module does not depend on `ui`.
 
 - `Mode::Diagnostics(DiagnosticsView { report, scroll: usize, page: usize })`. The struct derives
   `Debug, Clone, PartialEq, Eq`, like the other mode payloads.
-- `Action::Diagnostics` is bound to plain `i` in `KeyBindings::default`, with the label
-  `Diagnostics`. Browse dispatch calls `open_diagnostics(services)`, which calls `gather` once and
+- `Action::Diagnostics` is a remappable action whose default key is `i`, with the label
+  `Diagnostics` (amended 2026-12-17: main made every action remappable). Browse dispatch calls `open_diagnostics(services)`, which calls `gather` once and
   sets the mode.
 - In `Mode::Diagnostics`, `handle_key` acts on these keys only:
-  - `Esc` or plain `i` sets `Mode::Browse`;
+  - `Esc` or a key bound to Diagnostics sets `Mode::Browse`;
   - `Up` or `k` sets `scroll -= 1`, and `Down` or `j` sets `scroll += 1`;
   - `PageUp` sets `scroll -= page`, and `PageDown` sets `scroll += page`.
   Every other key falls through to nothing. `Ctrl+C` is handled before the match, as today.

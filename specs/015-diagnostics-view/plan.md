@@ -7,6 +7,10 @@
 
 ## Summary
 
+> **Amended 2026-12-17** after the rebase onto main: Diagnostics is a remappable action with
+> default key `i` (state format 12), and the terminal facts report the mouse setting and the
+> `COLORFGBG` theme signal. See the spec's amendment. The plan below is kept as written.
+
 Pressing `i` while browsing opens a full-screen, read-only **Diagnostics** view. It shows what the
 manager sees on this machine:
 
@@ -35,8 +39,8 @@ The technical approach ([research.md](./research.md)) has these parts:
 4. **Session count** (R-04): one existing `SessionGateway::liveness()` call. It is made only when
    the probe gives `Available`. `Liveness::Unknown` gains a typed `FailureCause`, so a failed
    listing maps to a fixed reason without the raw tmux text (FR-014, FR-016).
-5. **Terminal facts** (R-05): `Services.terminal_facts: fn() -> TerminalFacts`. The shipped source
-   returns `not checked` / `off` / `none`. No terminal query is added.
+5. **Terminal facts** (R-05): `Services.terminal_facts: fn(MouseReporting, ThemeSignal) -> TerminalFacts`. The shipped source
+   returns `not checked` with the mouse and theme the UI passes in (amended). No terminal query is added.
 6. **Files** (R-06): `location.state_file`, and the new `activity::file::log_path(&location.dir)`,
    which `FileLog` uses too.
 7. **UI** (R-07, R-08):
@@ -374,6 +378,6 @@ are design choices recorded because simpler alternatives were rejected:
 | **Deviation (Principle II)**: guard and absence tests that pass when written. They are `diagnostics_reads_no_secrets_or_output`, `sessions_on_another_socket_are_not_counted`, `view_shows_no_env_values_or_agent_output`, `diagnostics_writes_no_state_and_no_activity`, and `diagnostics_ignores_other_keys`. The last one passes for the non-`i` keys only once the mode exists, so it fails at first only to compile. | Each asserts an absence (no forbidden name, no leaked value, no write, no reaction) that holds before the code that could break it exists. They guard FR-006, FR-012 to FR-014, and SC-005 against later regressions. The guard gets a negative self-check in `scanner_helpers_behave` that fails when the scanner misses a violating sample. | Dropping them: the absence requirements would have no automated check. Writing a leaking stub only so the tests fail first: it adds production code that no requirement asks for and is deleted again. |
 | `Liveness::Unknown(HostFailure, FailureCause)` (R-04, A-P1) | FR-016 needs a reason from a closed set, and FR-014 forbids raw tmux text. Only `listing::interpret` still knows the `RunError` or the exit code. | A `cause` field on `HostFailure`: 34 struct literals across create, attach, remove, screens, and output, with no consumer. Parsing `detail`: fragile, and it cannot tell OS error text from stderr. A new `SessionGateway::count()`: it duplicates `interpret`, it touches 3 implementations, and it contradicts "the existing `liveness` listing". |
 | New `Services.host_probe: Box<dyn HostProbe>` (R-03) | FR-004 requires running the launch probe again at open. `Services` has no process runner, and the probe must stay in `src/session_host/` (Principle III). | Reusing the launch result: it cannot show a host that disappeared after launch (US2 scenario 3). A probe method on `SessionGateway`: the gateway is bound to the tmux path found at launch, but the probe must search `PATH` again. |
-| New `Services.terminal_facts: fn() -> TerminalFacts` (R-05) | FR-007 requires one injected source that later features fill, and US3 scenarios 2 and 3 need injected values. | Hard-coding the three lines in the renderer: the injected-facts scenarios could not be tested, and 004/001 and 004/002 would have to change the view. |
+| New `Services.terminal_facts: fn(MouseReporting, ThemeSignal) -> TerminalFacts` (R-05, amended) | FR-007 requires one injected source that later features fill, and US3 scenarios 2 and 3 need injected values. | Hard-coding the three lines in the renderer: the injected-facts scenarios could not be tested, and 004/001 and 004/002 would have to change the view. |
 | `ToolLookup::tools()` accessor (R-02) | The mode must come from the same adapters that the lookup searches. Tests inject a reduced Antigravity through `ToolLookup::new`. | A `reduced` field on `ToolPresence`: it changes a type that the notices and the form share, for one view. `Services.adapter` by `ToolId`: it breaks injection and needs the id parsed back. |
 | Scroll state clamped in `render` (R-07, A-P4) | Only render knows the area height, which is needed for PgUp/PgDn and for clamping after a resize (FR-017). | Clamping in `handle_key` with `terminal_size()`: it duplicates the layout math (notices and summary rows) and drifts from the real area. |

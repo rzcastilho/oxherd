@@ -106,13 +106,15 @@ pub struct Services {
     // … existing fields …
     /// Runs the launch probe of the session host again, for the diagnostics view.
     pub host_probe: Box<dyn HostProbe>,
-    /// What the manager knows about the terminal (spec 015 FR-007).
-    pub terminal_facts: fn() -> TerminalFacts,
+    /// What the manager knows about the terminal, given the mouse setting and the terminal's
+    /// theme signal (spec 015 FR-007).
+    pub terminal_facts: fn(MouseReporting, ThemeSignal) -> TerminalFacts,
 }
 ```
 
 - Production values: `(deps.host_probe)(env.path.clone())` and
-  `diagnostics::shipped_terminal_facts`.
+  `diagnostics::shipped_terminal_facts`. `open_diagnostics` maps `settings.mouse_enabled` to
+  `MouseReporting` and `Services.theme_signal.read()` to `ThemeSignal`, then calls it.
 - Test builders (`src/ui/testing.rs`): `FixedProbe::available("/usr/bin/tmux")` and
   `shipped_terminal_facts`.
 - `tests/budgets.rs`: a `PathProbe` over `StdProcessRunner` with `None` as the path, and

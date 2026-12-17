@@ -2,19 +2,19 @@
 
 **Feature**: `specs/015-diagnostics-view/spec.md` | **Date**: 2026-12-17
 
-All types are in-memory only. Nothing here is saved. `state.json` keeps its format version and
-gains no field. The report exists only while `Mode::Diagnostics` is the current mode, and it is
+The report types are in-memory only. The report is never saved. `state.json` gains only the
+`diagnostics` key binding, at format 12 (spec amendment 2026-12-17). The report exists only while `Mode::Diagnostics` is the current mode, and it is
 dropped with the mode (spec Key Entities, "never saved").
 
 ## 1. `DiagnosticsReport` (`src/diagnostics.rs`)
 
-A point-in-time snapshot built once by `gather` when `i` is pressed in Browse.
+A point-in-time snapshot built once by `gather` when a Diagnostics key (`i` by default) is pressed in Browse.
 
 | Field | Type | Source | Rule |
 |-------|------|--------|------|
 | `tools` | `Vec<ToolEntry>` | `ToolLookup::tools()` zipped with `ToolLookup::lookup()` | One entry per tool, in `SESSION_TOOLS` order in production (FR-002). Never empty in production. |
 | `host` | `HostEntry` | `HostProbe::probe()`, then `SessionGateway::liveness()` only when the probe gives `Available` | FR-004, FR-005, FR-013 |
-| `terminal` | `TerminalFacts` | `Services.terminal_facts()` | FR-007 to FR-009 |
+| `terminal` | `TerminalFacts` | `Services.terminal_facts(mouse, theme)` | FR-007 to FR-009 |
 | `files` | `FileLocations` | `Services.location` | FR-010 |
 
 Derives: `Debug, Clone, PartialEq, Eq`, because it sits inside `Mode`, which derives them.
@@ -107,14 +107,15 @@ Derives: `Debug, Clone, Copy, PartialEq, Eq`. Existing readers of `Liveness::Unk
 
 | Field | Type | Variants → text |
 |-------|------|-----------------|
-| `color` | `ColorSupport` | `Available` → `available`; `Unavailable` → `unavailable`; `NotChecked` → `not checked (oxherd draws without color)` |
+| `color` | `ColorSupport` | `Available` → `available`; `Unavailable` → `unavailable`; `NotChecked` → `not checked (oxherd draws with 256 colors)` |
 | `mouse` | `MouseReporting` | `On` → `on`; `Off` → `off (keyboard only)` |
 | `theme` | `ThemeSignal` | `Light` → `light`; `Dark` → `dark`; `None` → `none (using dark)` |
 
 Derives: `Debug, Clone, Copy, PartialEq, Eq`.
 
-The production source is `shipped_terminal_facts() -> TerminalFacts`, which returns
-`{ NotChecked, Off, None }` (FR-007, US3 scenario 4). Every field is always present, so no line
+The production source is `shipped_terminal_facts(mouse, theme) -> TerminalFacts`, which returns
+`{ NotChecked, mouse, theme }` (FR-007, US3 scenario 4). The UI passes `On` or `Off` from the
+mouse setting and `Light`, `Dark`, or `None` from `Services.theme_signal`. Every field is always present, so no line
 can be omitted (FR-009).
 
 ## 7. `FileLocations`
@@ -138,14 +139,14 @@ without redaction (spec Assumptions).
 Mode transitions:
 
 ```text
-Browse ──(i, unmodified)──► Diagnostics{report: gather(..), scroll: 0, page: 1}
-Diagnostics ──(Esc | i)──► Browse            (selected, offset, folds untouched)
+Browse ──(Diagnostics key)──► Diagnostics{report: gather(..), scroll: 0, page: 1}
+Diagnostics ──(Esc | Diagnostics key)──► Browse          (selected, offset, folds untouched)
 Diagnostics ──(↑/k ↓/j PgUp PgDn)──► Diagnostics (scroll changes only)
 Diagnostics ──(Ctrl+C)──► quit                (existing force-quit, before the mode match)
 Diagnostics ──(any other key)──► Diagnostics  (no change, no notice dismissed)
 ```
 
-`i` in any other mode keeps its current meaning. It is a typed character in inputs and forms, and
+A Diagnostics key in any other mode keeps its current meaning there. It is a typed character in inputs and forms, and
 it cancels or does nothing in confirmations and the final output view, as today (FR-001).
 
 ## 9. Changed existing types
@@ -156,8 +157,9 @@ it cancels or does nothing in confirmations and the final output view, as today 
 | `session_host::Liveness` | `Unknown(HostFailure)` → `Unknown(HostFailure, FailureCause)` |
 | `session_host` | `+ trait HostProbe`, `+ struct PathProbe`; `fake.rs`: `+ FixedProbe` (`cfg(test)` or test-support, like `ScriptedHost`) |
 | `activity::file` | `+ pub fn log_path(dir: &Path) -> PathBuf`, used by `FileLog` |
-| `ui::Services` | `+ host_probe: Box<dyn HostProbe>`, `+ terminal_facts: fn() -> TerminalFacts` |
+| `ui::Services` | `+ host_probe: Box<dyn HostProbe>`, `+ terminal_facts: fn(MouseReporting, ThemeSignal) -> TerminalFacts` |
 | `launch::LaunchDeps` | `+ host_probe: fn(Option<OsString>) -> Box<dyn HostProbe>` (default `path_probe`) |
 | `ui::Mode` | `+ Diagnostics(DiagnosticsView)` |
-| `ui::keys::Action` | `+ Diagnostics` (label `Diagnostics`, bound to plain `i`) |
+| `ui::keys::Action` | `+ Diagnostics` (label `Diagnostics`, stored id `diagnostics`, default key `i`; remappable) |
+| `store` | format 11 → 12: a format-11 file gets `diagnostics` on the first free key of `i`, `I`, `F1`–`F12` |
 | `ui::keys::SummaryState` | `+ Diagnostics` |

@@ -30,13 +30,13 @@ pgrep -af 'tmux.*oxherd-(t|test)-' || true
 
 | Requirement | Check (file → test name prefix) |
 |-------------|----------------------------------|
-| FR-001 open key, empty list, summaries | `src/ui/keys.rs` → `i_is_bound_to_diagnostics`, `browse_summaries_show_diagnostics_before_quit`; `src/ui/mod.rs` rig → `diagnostics_opens_from_every_browse_state`, `diagnostics_key_is_inert_outside_browse` |
+| FR-001 open key, empty list, summaries | `src/ui/keys.rs` → `i_is_bound_to_diagnostics`, `browse_summaries_show_diagnostics_before_settings`; `src/ui/mod.rs` rig → `diagnostics_opens_from_every_browse_state`, `diagnostics_key_is_inert_outside_browse` |
 | FR-002 installed / missing via `ToolLookup` | `src/diagnostics.rs` → `gather_tools_*` (fake executables in a `TempDir` PATH, all four presence combinations, a non-executable file is missing) |
 | FR-003 full / reduced, missing tools too | `src/diagnostics.rs` → `gather_detection_mode_*` (injected `ToolLookup::new` with a reduced Antigravity) |
 | FR-004 availability from the launch probe | `src/diagnostics.rs` → `gather_host_available_*`, `gather_host_unavailable_*` (`FixedProbe`); `src/session_host/mod.rs` → `path_probe_matches_session_host_probe` (`ScriptedRunner`) |
 | FR-005 count / no server / unknown | `src/diagnostics.rs` → `gather_count_*` (`ScriptedHost` liveness for each variant and cause); `tests/diagnostics.rs` → `counts_sessions_on_the_private_socket`, `no_server_reads_zero_no_server_running` |
 | FR-006 namespace only | `tests/diagnostics.rs` → `sessions_on_another_socket_are_not_counted` |
-| FR-007 to FR-009 terminal facts | `src/diagnostics.rs` → `terminal_lines_*` (every variant), `shipped_terminal_facts_are_not_checked_off_none` |
+| FR-007 to FR-009 terminal facts | `src/diagnostics.rs` → `terminal_lines_*` (every variant), `shipped_terminal_facts_report_the_given_mouse_and_theme`; rig → `terminal_lines_show_the_mouse_setting_and_the_theme_signal` |
 | FR-010 file paths | `src/diagnostics.rs` → `file_paths_equal_sink_and_log_paths`; `src/activity/file.rs` → `file_log_writes_to_log_path` |
 | FR-011 close keeps place | rig → `diagnostics_close_keeps_selection_offset_and_folds` (with both `Esc` and `i`), `diagnostics_close_after_selected_session_removed` |
 | FR-012 only close and scroll keys act | rig → `diagnostics_ignores_other_keys`, `diagnostics_ctrl_c_quits`; `src/ui/render.rs` → `diagnostics_summary_row` |
@@ -52,7 +52,7 @@ pgrep -af 'tmux.*oxherd-(t|test)-' || true
 | SC-003 open / close sequences | `diagnostics_close_keeps_selection_offset_and_folds` table (selected session, project header, Unassigned row, empty list) |
 | SC-005 0 leaked values | `view_shows_no_env_values_or_agent_output` |
 | SC-006 identical paths | `file_paths_equal_sink_and_log_paths`, `file_log_writes_to_log_path` |
-| SC-007 exact theme line | `shipped_terminal_facts_are_not_checked_off_none`, `diagnostics_snapshot_80x24` |
+| SC-007 exact theme line | `terminal_lines_show_the_mouse_setting_and_the_theme_signal`, `diagnostics_snapshot_80x24` |
 
 ## 3. Scenarios
 
@@ -88,8 +88,9 @@ Each scenario is an automated test. The steps describe what the test does, not m
 
 1. With injected facts `{Available, On, Light}`, expect `color: available`, `mouse reporting: on`,
    and `theme signal: light`.
-2. With `shipped_terminal_facts()`, expect the three fixed lines of
-   [contracts/diagnostics-view.md](./contracts/diagnostics-view.md) §2.
+2. In the rig, set the mouse setting and a scripted theme signal, then open the view. Expect
+   `mouse reporting: on` or `off (keyboard only)`, and `theme signal: light`, `dark`, or
+   `none (using dark)` to match.
 3. With an empty state directory, the file lines equal `location.state_file` and
    `activity::file::log_path(&location.dir)`. The directory stays empty after `gather`.
 
