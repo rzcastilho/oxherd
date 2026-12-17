@@ -13,7 +13,9 @@ use oxherd::diagnostics::{
 };
 use oxherd::launch::{FixedTerminalProbe, LaunchDeps, run_launch};
 use oxherd::process::{StdForegroundRunner, StdProcessRunner};
-use oxherd::session_host::{self, CreateRequest, Handle, PathProbe, TmuxGateway};
+use oxherd::session_host::{
+    self, CreateRequest, Handle, Liveness, PathProbe, SessionGateway, TmuxGateway,
+};
 use oxherd::sessions::SessionId;
 use oxherd::ui::keys::Key;
 
@@ -97,8 +99,14 @@ fn no_server_reads_zero_no_server_running() {
     let guard = HostGuard::new();
     start_sessions(&guard, "oxherd", 1);
     guard.tmux(&["kill-server"]);
+    // `kill-server` returns before the server has gone: a listing in that window gets an error
+    // that is not "no server", so wait until tmux itself reports no server.
+    let host = gateway(&env, &guard);
+    wait_until("the killed server to be gone", || {
+        host.liveness() == Liveness::NoServer
+    });
 
-    let entry = gather_host(&probe(&env), &gateway(&env, &guard));
+    let entry = gather_host(&probe(&env), &host);
 
     assert_eq!(entry.availability, available_at(&env));
     assert_eq!(entry.count, SessionCount::NoServer);
