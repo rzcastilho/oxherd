@@ -16,7 +16,7 @@ use crate::store::StateLocation;
 pub enum ColorSupport {
     Available,
     Unavailable,
-    /// The manager draws without color and does not ask.
+    /// The manager does not ask, and draws with its fixed 256-color palette.
     NotChecked,
 }
 
@@ -25,7 +25,7 @@ impl ColorSupport {
         match self {
             Self::Available => "available",
             Self::Unavailable => "unavailable",
-            Self::NotChecked => "not checked (oxherd draws without color)",
+            Self::NotChecked => "not checked (oxherd draws with 256 colors)",
         }
     }
 }
@@ -73,13 +73,13 @@ pub struct TerminalFacts {
     pub theme: ThemeSignal,
 }
 
-/// The terminal facts of the shipped manager: it checks nothing, draws without color, and keeps
-/// the mouse off (FR-007).
-pub fn shipped_terminal_facts() -> TerminalFacts {
+/// The terminal facts of the shipped manager: it does not check color support, and it reports the
+/// mouse and theme facts the caller read from the settings and the terminal (FR-007).
+pub fn shipped_terminal_facts(mouse: MouseReporting, theme: ThemeSignal) -> TerminalFacts {
     TerminalFacts {
         color: ColorSupport::NotChecked,
-        mouse: MouseReporting::Off,
-        theme: ThemeSignal::None,
+        mouse,
+        theme,
     }
 }
 
@@ -420,7 +420,7 @@ mod tests {
         assert_eq!(ColorSupport::Unavailable.text(), "unavailable");
         assert_eq!(
             ColorSupport::NotChecked.text(),
-            "not checked (oxherd draws without color)"
+            "not checked (oxherd draws with 256 colors)"
         );
         assert_eq!(MouseReporting::On.text(), "on");
         assert_eq!(MouseReporting::Off.text(), "off (keyboard only)");
@@ -430,15 +430,19 @@ mod tests {
     }
 
     #[test]
-    fn shipped_terminal_facts_are_not_checked_off_none() {
-        assert_eq!(
-            shipped_terminal_facts(),
-            TerminalFacts {
-                color: ColorSupport::NotChecked,
-                mouse: MouseReporting::Off,
-                theme: ThemeSignal::None,
+    fn shipped_terminal_facts_report_the_given_mouse_and_theme() {
+        for mouse in [MouseReporting::On, MouseReporting::Off] {
+            for theme in [ThemeSignal::Light, ThemeSignal::Dark, ThemeSignal::None] {
+                assert_eq!(
+                    shipped_terminal_facts(mouse, theme),
+                    TerminalFacts {
+                        color: ColorSupport::NotChecked,
+                        mouse,
+                        theme,
+                    }
+                );
             }
-        );
+        }
     }
 
     // ---- tools (US1) ----
@@ -895,7 +899,7 @@ mod tests {
             (ColorSupport::Unavailable, "unavailable"),
             (
                 ColorSupport::NotChecked,
-                "not checked (oxherd draws without color)",
+                "not checked (oxherd draws with 256 colors)",
             ),
         ];
         let mice = [
@@ -947,9 +951,12 @@ mod tests {
     #[test]
     fn terminal_lines_of_the_shipped_facts_are_the_three_fixed_lines() {
         assert_eq!(
-            terminal_lines(&shipped_terminal_facts()),
+            terminal_lines(&shipped_terminal_facts(
+                MouseReporting::Off,
+                ThemeSignal::None
+            )),
             [
-                "  color: not checked (oxherd draws without color)",
+                "  color: not checked (oxherd draws with 256 colors)",
                 "  mouse reporting: off (keyboard only)",
                 "  theme signal: none (using dark)"
             ]
@@ -1015,7 +1022,7 @@ mod tests {
             dir.path(),
             &FixedProbe::available("/usr/bin/tmux"),
             &host,
-            shipped_terminal_facts(),
+            shipped_terminal_facts(MouseReporting::Off, ThemeSignal::None),
         );
         let location = StateLocation::new(dir.path().to_path_buf());
         assert_eq!(
@@ -1037,7 +1044,7 @@ mod tests {
                 "  sessions: 2".to_string(),
                 String::new(),
                 "Terminal".to_string(),
-                "  color: not checked (oxherd draws without color)".to_string(),
+                "  color: not checked (oxherd draws with 256 colors)".to_string(),
                 "  mouse reporting: off (keyboard only)".to_string(),
                 "  theme signal: none (using dark)".to_string(),
                 String::new(),
@@ -1056,13 +1063,23 @@ mod tests {
         let dir = dir_with(true, true);
         let probe = FixedProbe::available("/usr/bin/tmux");
         let host = ScriptedHost::new();
-        let _ = gather_with(dir.path(), &probe, &host, shipped_terminal_facts());
+        let _ = gather_with(
+            dir.path(),
+            &probe,
+            &host,
+            shipped_terminal_facts(MouseReporting::Off, ThemeSignal::None),
+        );
         assert_eq!(probe.calls(), 1);
         assert_eq!(host.calls(), [HostCall::Liveness]);
 
         let probe = FixedProbe::unavailable(HostUnavailableReason::NotFound);
         let host = ScriptedHost::new();
-        let report = gather_with(dir.path(), &probe, &host, shipped_terminal_facts());
+        let report = gather_with(
+            dir.path(),
+            &probe,
+            &host,
+            shipped_terminal_facts(MouseReporting::Off, ThemeSignal::None),
+        );
         assert_eq!(probe.calls(), 1);
         assert!(host.calls().is_empty());
         let lines = report.lines();
@@ -1078,7 +1095,7 @@ mod tests {
             &lookup(SESSION_TOOLS, dir.path()),
             &FixedProbe::available("/usr/bin/tmux"),
             &ScriptedHost::new(),
-            shipped_terminal_facts(),
+            shipped_terminal_facts(MouseReporting::Off, ThemeSignal::None),
             &StateLocation::new(state.path().to_path_buf()),
         );
         let _ = report.lines();

@@ -8221,8 +8221,8 @@ mod tests {
     // ---- diagnostics view (spec 015) ----
 
     use crate::diagnostics::{
-        DetectionMode, DiagnosticsReport, FileLocations, HostAvailability, HostEntry, SessionCount,
-        ToolEntry, ToolState, shipped_terminal_facts,
+        DetectionMode, DiagnosticsReport, FileLocations, HostAvailability, HostEntry,
+        MouseReporting, SessionCount, ThemeSignal, ToolEntry, ToolState, shipped_terminal_facts,
     };
     use ratatui::crossterm::event::KeyEvent;
     use std::path::PathBuf;
@@ -8247,7 +8247,7 @@ mod tests {
                 availability: HostAvailability::Available(PathBuf::from("/usr/bin/tmux")),
                 count: SessionCount::Sessions(2),
             },
-            terminal: shipped_terminal_facts(),
+            terminal: shipped_terminal_facts(MouseReporting::Off, ThemeSignal::None),
             files: FileLocations {
                 state: PathBuf::from(format!("{state_dir}/state.json")),
                 activity_log: PathBuf::from(format!("{state_dir}/activity.log")),
@@ -8322,7 +8322,7 @@ mod tests {
                 "  sessions: 2",
                 "",
                 "Terminal",
-                "  color: not checked (oxherd draws without color)",
+                "  color: not checked (oxherd draws with 256 colors)",
                 "  mouse reporting: off (keyboard only)",
                 "  theme signal: none (using dark)",
                 "",
@@ -8355,8 +8355,8 @@ mod tests {
         "  sessions: 2",
         "",
         "Terminal",
-        "  color: not checked (oxherd draws",
-        "  without color)",
+        "  color: not checked (oxherd draws with",
+        "  256 colors)",
         "  mouse reporting: off (keyboard only)",
         "  theme signal: none (using dark)",
         "",

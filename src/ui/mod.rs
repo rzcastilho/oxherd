@@ -32,7 +32,9 @@ use crate::activity::{
 };
 use crate::adapters::{AgentTool, ToolLookup, ToolPresence};
 use crate::clock::Clock;
-use crate::diagnostics::{self, DiagnosticsReport, TerminalFacts};
+use crate::diagnostics::{
+    self, DiagnosticsReport, MouseReporting, TerminalFacts, ThemeSignal as DiagnosticsThemeSignal,
+};
 use crate::process::{GroupSignals, PollTimer, SignalOutcome};
 use crate::projects::availability::{DirState, dir_state};
 use crate::projects::name::{NameError, validate_name};
@@ -1415,8 +1417,9 @@ pub struct Services {
     pub activity: Box<dyn ActivityLog>,
     /// Runs the launch probe of the session host again, for the diagnostics view (spec 015).
     pub host_probe: Box<dyn HostProbe>,
-    /// What the manager knows about the terminal (spec 015 FR-007).
-    pub terminal_facts: fn() -> TerminalFacts,
+    /// What the manager knows about the terminal, given the mouse setting and the terminal's
+    /// theme signal (spec 015 FR-007).
+    pub terminal_facts: fn(MouseReporting, DiagnosticsThemeSignal) -> TerminalFacts,
 }
 
 /// What [`App::commit`] did with a change.
@@ -2559,11 +2562,21 @@ impl App {
     /// Opens the diagnostics view over the list: gathers the facts once, and nothing else of the
     /// app changes (spec 015).
     fn open_diagnostics(&mut self, services: &Services) {
+        let mouse = if self.settings.mouse_enabled {
+            MouseReporting::On
+        } else {
+            MouseReporting::Off
+        };
+        let theme = match services.theme_signal.read() {
+            Some(theme::Brightness::Light) => DiagnosticsThemeSignal::Light,
+            Some(theme::Brightness::Dark) => DiagnosticsThemeSignal::Dark,
+            None => DiagnosticsThemeSignal::None,
+        };
         let report = diagnostics::gather(
             &services.tools,
             services.host_probe.as_ref(),
             services.host.as_ref(),
-            (services.terminal_facts)(),
+            (services.terminal_facts)(mouse, theme),
             &services.location,
         );
         self.mode = Mode::Diagnostics(DiagnosticsView {
@@ -26756,6 +26769,34 @@ mod tests {
                 Some(Selected::Unassigned(Handle::listed("old-run"))),
                 None,
             ]
+        }
+
+        #[test]
+        fn terminal_lines_show_the_mouse_setting_and_the_theme_signal() {
+            use crate::ui::testing::ScriptedSignal;
+            use theme::Brightness;
+
+            let cases = [
+                (true, Some(Brightness::Light), "on", "light"),
+                (false, Some(Brightness::Dark), "off (keyboard only)", "dark"),
+                (true, None, "on", "none (using dark)"),
+            ];
+            for (mouse_enabled, answer, mouse, signal) in cases {
+                let mut rig = Rig::new();
+                rig.services.theme_signal = Box::new(ScriptedSignal::answering(answer));
+                rig.app.settings.mouse_enabled = mouse_enabled;
+                rig.open();
+                let lines = rig.view().report.lines();
+
+                assert!(
+                    lines.contains(&format!("  mouse reporting: {mouse}")),
+                    "{lines:#?}"
+                );
+                assert!(
+                    lines.contains(&format!("  theme signal: {signal}")),
+                    "{lines:#?}"
+                );
+            }
         }
 
         #[test]

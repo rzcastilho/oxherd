@@ -8,7 +8,8 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use oxherd::diagnostics::{
-    HostAvailability, HostEntry, SessionCount, UnknownReason, gather, gather_host, host_lines,
+    HostAvailability, HostEntry, MouseReporting, SessionCount, ThemeSignal, UnknownReason, gather,
+    gather_host, host_lines,
 };
 use oxherd::launch::{FixedTerminalProbe, LaunchDeps, run_launch};
 use oxherd::process::{StdForegroundRunner, StdProcessRunner};
@@ -192,7 +193,7 @@ fn view_shows_no_env_values_or_agent_output() {
         &services.tools,
         services.host_probe.as_ref(),
         services.host.as_ref(),
-        (services.terminal_facts)(),
+        (services.terminal_facts)(MouseReporting::On, ThemeSignal::None),
         &services.location,
     );
     let text = report.lines().join("\n");
