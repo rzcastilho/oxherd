@@ -36,7 +36,7 @@ appears outside the test `TempDir`s. The `TempEnv` and project-parent drops asse
 | FR-013 | `src/store/mod.rs` → `version_12_file_loads_and_is_not_rewritten`, `version_14_is_newer`, `first_save_writes_version_13` |
 | FR-014, SC-005 | `src/store/mod.rs` → `prepare_creates_root_and_state_0700`; `tests/state_store.rs` → `fresh_home_writes_only_under_home_oxherd` |
 | FR-015 | `src/platform.rs` → `oxherd_home_ignores_xdg_state_home`, `oxherd_home_*_names_home` |
-| FR-016, SC-006 | `src/store/mod.rs` → `import_legacy_*`; `tests/state_store.rs` → `old_linux_state_is_copied_and_loaded`, `old_state_bytes_are_unchanged`, `new_state_wins_and_old_is_not_read`, `held_guard_copies_nothing` |
+| FR-016, SC-006 | `src/store/mod.rs` → `import_legacy_*`; `tests/state_store.rs` → `old_state_is_copied_and_loaded`, `old_state_bytes_are_unchanged`, `new_state_wins_and_old_is_not_read`, `held_guard_copies_nothing` |
 | FR-017, SC-007 | `src/error.rs` → `state_dir_undetermined_names_home_and_oxherd`, `state_copy_failed_message`; `tests/launch_cli.rs` → `home_unset_message_names_home` |
 | FR-018 | `tests/launch_cli.rs` → `second_launch_is_refused_by_guard_in_home_oxherd_state` |
 | FR-019 | `src/diagnostics.rs` → `file_locations_show_state_log_and_worktrees` |

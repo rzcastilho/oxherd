@@ -319,10 +319,10 @@ bytes are unchanged, and nothing was written at an old location.
       lines in order; the `worktrees` line is shown without checking the folder;
       `data-model.md` `FileLocations.worktrees`)
 - [X] T043 [P] [US4] Integration tests in `tests/state_store.rs` (scenarios D of quickstart; passes
-      on arrival except `old_linux_state_is_copied_and_loaded`, because Phase 2 (T006, T008, T009)
+      on arrival except `old_state_is_copied_and_loaded`, because Phase 2 (T006, T008, T009)
       already moves the state, and nothing copies or reads the old file yet):
       `fresh_home_writes_only_under_home_oxherd` (modes `0700`/`0600`, `worktrees` absent, nothing at
-      the old location), `old_linux_state_is_copied_and_loaded` (default and `XDG_STATE_HOME`
+      the old location), `old_state_is_copied_and_loaded` (default and `XDG_STATE_HOME`
       locations), `old_state_bytes_are_unchanged`, `new_state_wins_and_old_is_not_read`,
       `held_guard_copies_nothing`, and `XDG_STATE_HOME` is ignored for the new location
 - [X] T044 [P] [US4] Integration tests in `tests/launch_cli.rs`: `home_unset_message_names_home` (also

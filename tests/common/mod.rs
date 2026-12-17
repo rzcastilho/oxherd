@@ -82,7 +82,10 @@ fn real_oxherd_home() -> Option<(PathBuf, bool)> {
 
 /// A per-test temp directory with `bin/` (the whole `PATH`) and `home/`.
 pub struct TempEnv {
-    dir: TempDir,
+    _dir: TempDir,
+    /// The temp folder's canonical path: on macOS the temp folder sits under the `/var` symlink, and git
+    /// and the shell report `/private/var`, so every path handed out starts from this one.
+    root: PathBuf,
 }
 
 impl TempEnv {
@@ -92,13 +95,14 @@ impl TempEnv {
             .prefix("oxherd-test-")
             .tempdir()
             .unwrap();
-        fs::create_dir(dir.path().join("bin")).unwrap();
-        fs::create_dir(dir.path().join("home")).unwrap();
-        Self { dir }
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
+        fs::create_dir(root.join("home")).unwrap();
+        Self { _dir: dir, root }
     }
 
     pub fn root(&self) -> &Path {
-        self.dir.path()
+        &self.root
     }
 
     pub fn bin(&self) -> PathBuf {

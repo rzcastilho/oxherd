@@ -2482,9 +2482,14 @@ fn v12_with_two_actions_on_one_key_is_kept_aside_with_the_exact_reason() {
 const LEGACY_BYTES: &[u8] = b"{\"version\":1}";
 
 impl Fixture {
-    /// The old Linux state folder under the temp home: `$HOME/.local/state/oxherd`.
+    /// The old default state folder under the temp home: `$HOME/.local/state/oxherd` on Linux,
+    /// `$HOME/Library/Application Support/oxherd` on macOS.
     fn legacy_dir(&self) -> PathBuf {
-        self._env.home().join(".local/state/oxherd")
+        if cfg!(target_os = "macos") {
+            self._env.home().join("Library/Application Support/oxherd")
+        } else {
+            self._env.home().join(".local/state/oxherd")
+        }
     }
 
     /// An old `state.json` with `bytes` in `dir`.
@@ -2517,9 +2522,14 @@ fn fresh_home_writes_only_under_home_oxherd() {
 }
 
 #[test]
-fn old_linux_state_is_copied_and_loaded() {
-    // Default location, and `XDG_STATE_HOME` as the old rules read it.
-    for use_xdg in [false, true] {
+fn old_state_is_copied_and_loaded() {
+    // Default location, and on Linux `XDG_STATE_HOME` as the old rules read it (macOS ignores it).
+    let xdg_cases: &[bool] = if cfg!(target_os = "macos") {
+        &[false]
+    } else {
+        &[false, true]
+    };
+    for &use_xdg in xdg_cases {
         let mut fixture = Fixture::new();
         let old = if use_xdg {
             let xdg = fixture._env.root().join("xdg-state");
