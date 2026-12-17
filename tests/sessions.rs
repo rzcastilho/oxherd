@@ -1218,6 +1218,7 @@ fn form_offers_installed_tools_for_each_combination() {
 fn every_detach_key_binds_on_a_private_host() {
     use oxherd::session_host::config::{escape_arg, host_config, tmux_key_name};
     use oxherd::ui::keys::Key;
+    use oxherd::ui::theme::Theme;
     use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
     let mut keys = Vec::new();
@@ -1254,7 +1255,7 @@ fn every_detach_key_binds_on_a_private_host() {
         let text = key.describe();
         println!("{text}");
         let name = tmux_key_name(key).unwrap_or_else(|| panic!("{text} has no tmux name"));
-        let chain = host_config(key);
+        let chain = host_config(key, Theme::Dark);
         let mut args = vec!["-f", "/dev/null"];
         args.extend(chain.iter().map(String::as_str));
         if first {
@@ -1274,4 +1275,42 @@ fn every_detach_key_binds_on_a_private_host() {
         let asked = guard.tmux(&["list-keys", "-T", "root", &escape_arg(&name)]);
         assert_eq!(asked, bindings, "{text}");
     }
+}
+
+/// A theme change reaches the bar of a running session in one global option, and a push with no
+/// server running is not an error.
+#[test]
+fn the_status_style_push_restyles_a_running_host() {
+    use oxherd::session_host::SessionGateway;
+    use oxherd::session_host::config::{host_config, status_style};
+    use oxherd::ui::keys::Key;
+    use oxherd::ui::theme::Theme;
+
+    let guard = HostGuard::new();
+    let gateway = TmuxGateway::new(
+        Box::new(StdProcessRunner::new()),
+        Box::new(StdForegroundRunner),
+        real_tmux(),
+        guard.socket().to_string(),
+        Vec::new(),
+        Duration::from_secs(2),
+    );
+    // No server yet: nothing to restyle.
+    gateway.set_status_style(Theme::Light).unwrap();
+
+    let chain = host_config(Key::default_detach(), Theme::Dark);
+    let mut args = vec!["-f", "/dev/null"];
+    args.extend(chain.iter().map(String::as_str));
+    args.extend([";", "new-session", "-d", "-s", "probe", "sleep 300"]);
+    guard.tmux(&args);
+    let style = |guard: &HostGuard| {
+        guard
+            .tmux(&["show-options", "-gv", "status-style"])
+            .trim_end()
+            .to_string()
+    };
+    assert_eq!(style(&guard), status_style(Theme::Dark));
+
+    gateway.set_status_style(Theme::Light).unwrap();
+    assert_eq!(style(&guard), status_style(Theme::Light));
 }

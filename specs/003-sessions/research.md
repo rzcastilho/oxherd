@@ -183,6 +183,10 @@ it silently stops the whole chain, exit 0, nothing created); **verified** on 3.3
 chain twice against a live session. Nothing is sent to the user's
 own tmux server (different socket).
 
+*Amended 2026-12-17*: `status-style default` is now the key summary pair of the resolved theme
+(`fg=colourN,bg=colourM`), and a theme change is pushed live to the running host; see
+`specs/014-settings-screen/contracts/theme.md` §4a.
+
 `remain-on-exit off`: when the agent ends, its session disappears, so an attached client returns at
 once (FR-017) and the server exits after its last session (the normal state with zero sessions).
 `escape-time 10`: the default 500 ms delays every `Esc` the user sends to the agent; 10 ms keeps

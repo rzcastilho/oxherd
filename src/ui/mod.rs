@@ -407,6 +407,14 @@ impl Notice {
         }
     }
 
+    /// The host could not restyle the status line of the running sessions after a theme change.
+    pub fn status_style_failed(failure: &HostFailure) -> Self {
+        Self::session(with_detail_lines(
+            "Could not change the colors of the bottom bar in running sessions. Each session takes the new theme the next time you attach to it.".to_string(),
+            &failure.detail,
+        ))
+    }
+
     /// M-L-SCREENS: the host could not capture the agents' screens, so no status changed.
     pub fn screens_failed(failure: &HostFailure) -> Self {
         Self {
@@ -1567,11 +1575,28 @@ impl App {
 
     /// Puts `next` in force. The theme is resolved again only when the chosen theme changed, and
     /// the terminal signal is read only when that choice is `System` (contracts/theme.md R1).
+    ///
+    /// When the resolved theme changes, the status line of every running session takes its
+    /// colors at once, in one host call; with no session known, the host is not asked.
     fn apply_settings(&mut self, services: &Services, next: Settings) {
         if next.theme != self.settings.theme {
-            self.theme = theme::resolve(next.theme, services.theme_signal.as_ref());
+            let resolved = theme::resolve(next.theme, services.theme_signal.as_ref());
+            if resolved != self.theme {
+                self.theme = resolved;
+                self.push_status_style(services);
+            }
         }
         self.settings = next;
+    }
+
+    /// Restyles the status line of the running sessions in the colors of [`App::theme`].
+    fn push_status_style(&mut self, services: &Services) {
+        if self.sessions.sessions.is_empty() && self.unassigned.rows().is_empty() {
+            return;
+        }
+        if let Err(failure) = services.host.set_status_style(self.theme) {
+            self.notices.push(Notice::status_style_failed(&failure));
+        }
     }
 
     /// Whether anything can change by itself: a session or an Unassigned session that is not
@@ -3543,6 +3568,7 @@ impl App {
             size: (services.terminal_size)(),
             hint: hint_text(name, &project.name, self.settings.key_bindings.detach()),
             detach: self.settings.key_bindings.detach(),
+            theme: self.theme,
             env_names: services.agent_env_names.clone(),
         };
         let created = services
@@ -4826,10 +4852,12 @@ where
     screen.suspend()?;
     // A client that could not even start leaves the user on the list; the question to the host
     // below says whether the agent still runs.
-    if let Ok(mut client) = services
-        .host
-        .attach(&handle, &hint, app.settings.key_bindings.detach())
-    {
+    if let Ok(mut client) = services.host.attach(
+        &handle,
+        &hint,
+        app.settings.key_bindings.detach(),
+        app.theme,
+    ) {
         wait_for_client(client.as_mut(), app, services, &handle);
     }
     screen.resume()?;
@@ -4865,9 +4893,10 @@ where
         .get(handle)
         .is_some_and(|row| row.status == SessionStatus::Working);
     screen.suspend()?;
-    if let Ok(mut client) = services
-        .host
-        .attach(handle, &hint, app.settings.key_bindings.detach())
+    if let Ok(mut client) =
+        services
+            .host
+            .attach(handle, &hint, app.settings.key_bindings.detach(), app.theme)
     {
         wait_for_client(client.as_mut(), app, services, handle);
     }
@@ -10468,6 +10497,7 @@ mod tests {
                         handle: Handle::of(SessionId(1)),
                         hint: "Ctrl+] Detach  session-1 · api".to_string(),
                         detach: Key::default_detach(),
+                        theme: Theme::Dark,
                     },
                     HostCall::Liveness,
                 ]
@@ -11856,8 +11886,13 @@ mod tests {
                 handle: &Handle,
                 hint: &str,
                 detach: Key,
+                theme: Theme,
             ) -> Result<Box<dyn AttachClient>, HostFailure> {
-                self.inner.attach(handle, hint, detach)
+                self.inner.attach(handle, hint, detach, theme)
+            }
+
+            fn set_status_style(&self, theme: Theme) -> Result<(), HostFailure> {
+                self.inner.set_status_style(theme)
             }
 
             fn screens(&self, handles: &[Handle]) -> Screens {
@@ -17452,6 +17487,71 @@ mod tests {
             }
         }
 
+        /// Services with a scripted host the test keeps, and the terminal signal answering
+        /// `answer`; the app holds one session, so the host has a bar to restyle.
+        fn theme_rig(
+            answer: Option<Brightness>,
+        ) -> (App, Services, crate::session_host::fake::ScriptedHost) {
+            let host = crate::session_host::fake::ScriptedHost::new();
+            let (services, _signal) = services_with_signal(answer);
+            let services = Services {
+                host: Box::new(host.clone()),
+                ..services
+            };
+            let mut app = App::default();
+            app.settings.theme = ThemeChoice::Dark;
+            app.sessions = super::super::testing::sessions(&[(1, 1, "a", SessionStatus::Working)]);
+            (app, services, host)
+        }
+
+        #[test]
+        fn a_theme_change_restyles_the_bar_of_running_sessions_once() {
+            let (mut app, mut services, host) = theme_rig(Some(Brightness::Light));
+            // Dark to system, which resolves light: one push in the light colors.
+            press(&mut app, &mut services, &[KeyCode::Char('s'), ENTER]);
+            assert_eq!(app.theme, Theme::Light);
+            assert_eq!(host.status_styles(), [Theme::Light]);
+            // System to light: the resolved theme stays light, so nothing is sent.
+            press(&mut app, &mut services, &[ENTER]);
+            assert_eq!(app.settings.theme, ThemeChoice::Light);
+            assert_eq!(host.status_styles(), [Theme::Light]);
+            // Light to dark: one more push.
+            press(&mut app, &mut services, &[ENTER]);
+            assert_eq!(app.theme, Theme::Dark);
+            assert_eq!(host.status_styles(), [Theme::Light, Theme::Dark]);
+        }
+
+        #[test]
+        fn a_theme_change_with_no_session_asks_the_host_nothing() {
+            let (mut app, mut services, host) = theme_rig(Some(Brightness::Light));
+            app.sessions = SessionList::default();
+            press(&mut app, &mut services, &[KeyCode::Char('s'), ENTER]);
+            assert_eq!(app.theme, Theme::Light);
+            assert_eq!(host.status_styles(), []);
+        }
+
+        #[test]
+        fn a_failed_restyle_keeps_the_theme_and_says_so() {
+            let (mut app, mut services, host) = theme_rig(Some(Brightness::Light));
+            host.push_status_style(Err(HostFailure {
+                what: "restyle".to_string(),
+                detail: "server exited unexpectedly".to_string(),
+            }));
+            press(&mut app, &mut services, &[KeyCode::Char('s'), ENTER]);
+            assert_eq!(app.theme, Theme::Light);
+            let notice = app
+                .notices
+                .iter()
+                .find(|notice| notice.kind == NoticeKind::Session)
+                .expect("a notice for the failed restyle");
+            assert!(
+                notice.lines[0].contains("next time you attach"),
+                "{:?}",
+                notice.lines
+            );
+            assert_eq!(notice.lines[1], "server exited unexpectedly");
+        }
+
         #[test]
         fn failed_theme_save_keeps_the_theme_and_reads_nothing() {
             let sink = MemorySink::failing(false, "No space left on device (os error 28)");
@@ -21799,6 +21899,7 @@ mod tests {
                         handle: scratch(),
                         hint: "Ctrl+] Detach  scratch · Unassigned".to_string(),
                         detach: Key::default_detach(),
+                        theme: Theme::Dark,
                     },
                     HostCall::Liveness,
                 ]

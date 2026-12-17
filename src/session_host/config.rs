@@ -3,10 +3,16 @@
 
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
+use ratatui::style::Color;
+
 use crate::ui::keys::Key;
+use crate::ui::theme::{Pair, Theme};
 
 /// The word of [`CHAIN`] that stands for the tmux name of the Detach key.
 const DETACH_SLOT: &str = "<detach>";
+
+/// The word of [`CHAIN`] that stands for the status-line style of the theme.
+const STYLE_SLOT: &str = "<style>";
 
 /// The configuration applied on every create and attach, as argv entries: each element is its own
 /// argument and the commands are separated by the argument `;`. The chain has no trailing
@@ -18,7 +24,8 @@ const DETACH_SLOT: &str = "<detach>";
 /// create, every attach).
 ///
 /// After it, the only key binding is the Detach key (no prefix, no other root key), the status line
-/// shows the per-session hint, and `Esc` is not delayed.
+/// shows the per-session hint in the colors of the manager's key summary row, and `Esc` is not
+/// delayed.
 #[rustfmt::skip]
 const CHAIN: &[&str] = &[
     "set-option", "-g", "prefix", "None", ";",
@@ -40,7 +47,7 @@ const CHAIN: &[&str] = &[
     "set-option", "-s", "exit-empty", "off", ";",
     "set-option", "-g", "status", "on", ";",
     "set-option", "-g", "status-position", "bottom", ";",
-    "set-option", "-g", "status-style", "default", ";",
+    "set-option", "-g", "status-style", STYLE_SLOT, ";",
     "set-option", "-g", "status-left-length", "1000", ";",
     "set-option", "-g", "status-left", "#{@oxherd_hint}", ";",
     "set-option", "-g", "status-right", "", ";",
@@ -49,24 +56,39 @@ const CHAIN: &[&str] = &[
     "set-option", "-g", "escape-time", "10",
 ];
 
-/// The chain of every create and attach, with `detach` as the key that leaves a session. A key
-/// outside the Detach set has no tmux name and never reaches here from a valid set of bindings; it
-/// gets the default key, so the host always has a way out.
-pub fn host_config(detach: Key) -> Vec<String> {
+/// The chain of every create and attach, with `detach` as the key that leaves a session and the
+/// status line in the colors of `theme`. A key outside the Detach set has no tmux name and never
+/// reaches here from a valid set of bindings; it gets the default key, so the host always has a
+/// way out.
+pub fn host_config(detach: Key, theme: Theme) -> Vec<String> {
     let name = tmux_key_name(detach)
         .or_else(|| tmux_key_name(Key::default_detach()))
         .unwrap_or_default();
     let name = escape_arg(&name);
+    let style = status_style(theme);
     CHAIN
         .iter()
-        .map(|word| {
-            if *word == DETACH_SLOT {
-                name.clone()
-            } else {
-                (*word).to_string()
-            }
+        .map(|word| match *word {
+            DETACH_SLOT => name.clone(),
+            STYLE_SLOT => style.clone(),
+            word => word.to_string(),
         })
         .collect()
+}
+
+/// The `status-style` value of `theme`: the pair of the manager's key summary row, so the bar
+/// inside a session looks like the bar of the list.
+pub fn status_style(theme: Theme) -> String {
+    let Pair { fg, bg } = theme.palette().summary;
+    format!("fg={},bg={}", tmux_color(fg), tmux_color(bg))
+}
+
+/// The tmux name of a palette color. Every palette color is indexed; any other is `default`.
+fn tmux_color(color: Color) -> String {
+    match color {
+        Color::Indexed(index) => format!("colour{index}"),
+        _ => "default".to_string(),
+    }
 }
 
 /// The name tmux gives `key` in `bind-key` (contracts/session-host-detach.md §2), or `None` when
@@ -130,7 +152,8 @@ mod tests {
         Key::parse(text).unwrap()
     }
 
-    /// The chain as it was before the Detach key could change: one fixed key, `Ctrl+]`.
+    /// The chain as it was before the Detach key could change (one fixed key, `Ctrl+]`), with the
+    /// status line in the Dark theme's summary colors.
     #[rustfmt::skip]
     const FORMER_CHAIN: &[&str] = &[
         "set-option", "-g", "prefix", "None", ";",
@@ -151,7 +174,7 @@ mod tests {
         "set-option", "-s", "exit-empty", "off", ";",
         "set-option", "-g", "status", "on", ";",
         "set-option", "-g", "status-position", "bottom", ";",
-        "set-option", "-g", "status-style", "default", ";",
+        "set-option", "-g", "status-style", "fg=colour234,bg=colour250", ";",
         "set-option", "-g", "status-left-length", "1000", ";",
         "set-option", "-g", "status-left", "#{@oxherd_hint}", ";",
         "set-option", "-g", "status-right", "", ";",
@@ -162,7 +185,7 @@ mod tests {
 
     /// The commands of the chain for `detach`, each as its words.
     fn commands_for(detach: Key) -> Vec<Vec<String>> {
-        host_config(detach)
+        host_config(detach, Theme::Dark)
             .split(|word| word == SEPARATOR)
             .map(<[String]>::to_vec)
             .collect()
@@ -274,9 +297,33 @@ mod tests {
     }
 
     #[test]
+    fn the_status_line_takes_the_summary_colors_of_the_theme() {
+        for (theme, style) in [
+            (Theme::Dark, "fg=colour234,bg=colour250"),
+            (Theme::Light, "fg=colour255,bg=colour238"),
+        ] {
+            assert_eq!(status_style(theme), style);
+            let commands: Vec<Vec<String>> = host_config(Key::default_detach(), theme)
+                .split(|word| word == SEPARATOR)
+                .map(<[String]>::to_vec)
+                .collect();
+            assert!(commands.contains(&words(&["set-option", "-g", "status-style", style])));
+            assert!(!commands.contains(&words(&["set-option", "-g", "status-style", "default"])));
+        }
+        // Only the style differs between the themes.
+        let dark = host_config(Key::default_detach(), Theme::Dark);
+        let light = host_config(Key::default_detach(), Theme::Light);
+        let differ: Vec<usize> = (0..dark.len())
+            .filter(|&at| dark[at] != light[at])
+            .collect();
+        assert_eq!(differ.len(), 1);
+        assert_eq!(dark[differ[0] - 1], "status-style");
+    }
+
+    #[test]
     fn the_chain_has_no_trailing_or_doubled_separator() {
         assert_ne!(
-            host_config(Key::default_detach())
+            host_config(Key::default_detach(), Theme::Dark)
                 .last()
                 .map(String::as_str),
             Some(SEPARATOR)
@@ -348,7 +395,10 @@ mod tests {
 
     #[test]
     fn host_config_default_equals_the_former_chain() {
-        assert_eq!(host_config(Key::default_detach()), FORMER_CHAIN);
+        assert_eq!(
+            host_config(Key::default_detach(), Theme::Dark),
+            FORMER_CHAIN
+        );
         assert_eq!(Key::default_detach(), key("Ctrl+]"));
     }
 
@@ -377,7 +427,9 @@ mod tests {
                 "{text}"
             );
             // The former key is nowhere in the chain, unless it is the new one.
-            let former = host_config(key(text)).iter().any(|word| word == "C-]");
+            let former = host_config(key(text), Theme::Dark)
+                .iter()
+                .any(|word| word == "C-]");
             assert_eq!(former, name == "C-]", "{text}");
             // Everything else is the former chain.
             let rest = |chain: &[String]| -> Vec<String> {
@@ -388,8 +440,8 @@ mod tests {
                     .collect()
             };
             assert_eq!(
-                rest(&host_config(key(text))),
-                rest(&host_config(Key::default_detach())),
+                rest(&host_config(key(text), Theme::Dark)),
+                rest(&host_config(Key::default_detach(), Theme::Dark)),
                 "{text}"
             );
         }
@@ -517,7 +569,7 @@ mod tests {
     fn tmux_key_name_escapes_a_trailing_semicolon() {
         // The name itself is `M-;`; the argument that reaches tmux is `M-\;`.
         assert_eq!(tmux_key_name(key("Alt+;")).as_deref(), Some("M-;"));
-        let chain = host_config(key("Alt+;"));
+        let chain = host_config(key("Alt+;"), Theme::Dark);
         assert!(chain.iter().any(|word| word == "M-\\;"));
         assert!(!chain.iter().any(|word| word == "M-;"));
         // No word of the chain but the separators is a bare `;`.
@@ -529,6 +581,6 @@ mod tests {
 
     #[test]
     fn a_key_outside_the_set_falls_back_to_the_default_binding() {
-        assert_eq!(host_config(key("x")), FORMER_CHAIN);
+        assert_eq!(host_config(key("x"), Theme::Dark), FORMER_CHAIN);
     }
 }
