@@ -18,6 +18,7 @@ use oxherd::session_host::{
 };
 use oxherd::sessions::SessionId;
 use oxherd::ui::keys::Key;
+use oxherd::ui::theme::Theme;
 
 use common::{HostGuard, TempEnv, launch_env, real_tmux, serialized, wait_until};
 
@@ -187,6 +188,7 @@ fn view_shows_no_env_values_or_agent_output() {
             hint: "hint".to_string(),
             env_names: services.agent_env_names.clone(),
             detach: Key::default_detach(),
+            theme: Theme::Dark,
         })
         .unwrap();
     assert!(created.pid > 1);

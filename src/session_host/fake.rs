@@ -15,6 +15,7 @@ use crate::sessions::SessionId;
 use crate::sessions::prompt::PromptText;
 use crate::status::screen::ScreenText;
 use crate::ui::keys::Key;
+use crate::ui::theme::Theme;
 
 /// One call the code under test made.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +27,9 @@ pub enum HostCall {
         handle: Handle,
         hint: String,
         detach: Key,
+        theme: Theme,
     },
+    StatusStyle(Theme),
     Screens(Vec<Handle>),
     SendText {
         handle: Handle,
@@ -97,6 +100,8 @@ struct Script {
     final_output: VecDeque<FinalOutput>,
     /// Answers of `detach`, in order; empty: `Ok(())`.
     detach: VecDeque<Result<(), HostFailure>>,
+    /// Answers of `set_status_style`, in order; empty: `Ok(())`.
+    status_style: VecDeque<Result<(), HostFailure>>,
     calls: Vec<HostCall>,
 }
 
@@ -121,6 +126,7 @@ impl Default for ScriptedHost {
                 sent: Vec::new(),
                 final_output: VecDeque::new(),
                 detach: VecDeque::new(),
+                status_style: VecDeque::new(),
                 calls: Vec::new(),
             })),
         }
@@ -257,6 +263,22 @@ impl ScriptedHost {
         self.script.borrow_mut().detach.push_back(answer);
     }
 
+    /// Queues the answer of the next unanswered `set_status_style`; an unscripted one is `Ok(())`.
+    pub fn push_status_style(&self, answer: Result<(), HostFailure>) {
+        self.script.borrow_mut().status_style.push_back(answer);
+    }
+
+    /// The theme of every `set_status_style`, in order.
+    pub fn status_styles(&self) -> Vec<Theme> {
+        self.calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                HostCall::StatusStyle(theme) => Some(theme),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The handle and text of every `send_text` that answered `Ok`, in order.
     pub fn sent(&self) -> Vec<(Handle, String)> {
         self.script.borrow().sent.clone()
@@ -360,17 +382,25 @@ impl SessionGateway for ScriptedHost {
         script.detach.pop_front().unwrap_or(Ok(()))
     }
 
+    fn set_status_style(&self, theme: Theme) -> Result<(), HostFailure> {
+        let mut script = self.script.borrow_mut();
+        script.calls.push(HostCall::StatusStyle(theme));
+        script.status_style.pop_front().unwrap_or(Ok(()))
+    }
+
     fn attach(
         &self,
         handle: &Handle,
         hint: &str,
         detach: Key,
+        theme: Theme,
     ) -> Result<Box<dyn AttachClient>, HostFailure> {
         let mut script = self.script.borrow_mut();
         script.calls.push(HostCall::Attach {
             handle: handle.clone(),
             hint: hint.to_string(),
             detach,
+            theme,
         });
         script
             .attach
@@ -446,6 +476,7 @@ mod tests {
             size: (80, 24),
             hint: "h".to_string(),
             detach: detach(),
+            theme: Theme::Dark,
             env_names: Vec::new(),
         }
     }
@@ -580,9 +611,13 @@ mod tests {
         assert_eq!(host.create(&request()), Ok(Created { pid: DEFAULT_PID }));
         assert_eq!(host.remove(&handle(1)), Err(failure.clone()));
         assert_eq!(host.remove(&handle(1)), Ok(()));
-        assert_eq!(host.attach(&handle(1), "h", detach()).unwrap_err(), failure);
+        assert_eq!(
+            host.attach(&handle(1), "h", detach(), Theme::Dark)
+                .unwrap_err(),
+            failure
+        );
         assert!(
-            host.attach(&handle(1), "h", detach())
+            host.attach(&handle(1), "h", detach(), Theme::Dark)
                 .unwrap()
                 .try_wait()
                 .unwrap()
@@ -611,7 +646,9 @@ mod tests {
         host.liveness();
         host.create(&request()).unwrap();
         host.remove(&handle(2)).unwrap();
-        host.attach(&handle(3), "hint", detach()).unwrap();
+        host.attach(&handle(3), "hint", detach(), Theme::Light)
+            .unwrap();
+        host.set_status_style(Theme::Light).unwrap();
 
         assert_eq!(
             shared.calls(),
@@ -623,7 +660,9 @@ mod tests {
                     handle: handle(3),
                     hint: "hint".to_string(),
                     detach: detach(),
+                    theme: Theme::Light,
                 },
+                HostCall::StatusStyle(Theme::Light),
             ]
         );
         assert_eq!(shared.create_requests(), [request()]);
@@ -760,8 +799,10 @@ mod tests {
         asked.detach = key("Ctrl+\\");
 
         host.create(&asked).unwrap();
-        host.attach(&handle(1), "h", key("F5")).unwrap();
-        host.attach(&handle(2), "h", key("Alt+d")).unwrap();
+        host.attach(&handle(1), "h", key("F5"), Theme::Dark)
+            .unwrap();
+        host.attach(&handle(2), "h", key("Alt+d"), Theme::Dark)
+            .unwrap();
 
         assert_eq!(host.create_requests()[0].detach, key("Ctrl+\\"));
         assert_eq!(host.attach_keys(), [key("F5"), key("Alt+d")]);

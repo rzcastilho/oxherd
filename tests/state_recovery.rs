@@ -19,6 +19,7 @@ use oxherd::session_host::{
 };
 use oxherd::sessions::{SessionId, SessionStatus};
 use oxherd::ui::keys::Key;
+use oxherd::ui::theme::Theme;
 use oxherd::ui::{NoticeKind, Selected};
 
 use common::{
@@ -54,6 +55,7 @@ fn start(gateway: &TmuxGateway, env: &TempEnv, id: u64, program: PathBuf) -> u32
             size: (80, 24),
             hint: "hint".to_string(),
             detach: Key::default_detach(),
+            theme: Theme::Dark,
             env_names: Vec::new(),
         })
         .unwrap()
@@ -319,6 +321,7 @@ fn start_named(gateway: &TmuxGateway, env: &TempEnv, name: &str, program: PathBu
             size: (80, 24),
             hint: "hint".to_string(),
             detach: Key::default_detach(),
+            theme: Theme::Dark,
             env_names: Vec::new(),
         })
         .unwrap();

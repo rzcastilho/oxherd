@@ -84,6 +84,23 @@ Test fake `ScriptedSignal { answer: Cell<Option<Brightness>>, reads: Cell<usize>
   that sets the theme to `system`. It is never read on a timer or a draw (test counts reads).
 - R2: Settings shows the chosen value (`system`), never the resolved one.
 
+## 4a. Session host status line (amendment 2026-12-17)
+
+The tmux status line inside a session takes the `summary` pair of the resolved theme, so the bar
+of an attached session looks like the key summary row of the list.
+
+- H1: the host configuration chain of every create and attach sets
+  `status-style fg=colour<summary.fg>,bg=colour<summary.bg>` (Dark: `fg=colour234,bg=colour250`;
+  Light: `fg=colour255,bg=colour238`) in place of `status-style default`.
+- H2: when a committed Settings change alters the resolved theme, the manager sends one
+  `set-option -g status-style …` to its private host. One global option restyles every running
+  session at once; a running client redraws its bar without a re-attach.
+- H3: no call is sent when the resolved theme is unchanged (for example `system` resolving to the
+  theme already drawn), or when the manager knows no session. No server running is not an error.
+- H4: a failed push keeps the new theme and raises one session notice that the bar takes the new
+  theme at the next attach (the chain of H1 applies it then).
+- The hint text of the status line does not change.
+
 ## 5. Tests
 
 | Test | Where |
@@ -96,3 +113,6 @@ Test fake `ScriptedSignal { answer: Cell<Option<Brightness>>, reads: Cell<usize>
 | P3: one row per status, both themes, symbols and labels present | `src/ui/render.rs` unit |
 | Light/dark switch redraws at once (US2-1, US2-7) | `src/ui/mod.rs` unit through `run_with_screen` and `TestBackend` |
 | Launch with `COLORFGBG` light / dark / unset and theme `system` | `src/launch.rs` unit (env injected through `LaunchEnv`) |
+| H1: chain style per theme | `src/session_host/config.rs` unit |
+| H2–H4: one push per resolved change, none without sessions, failure notice | `src/ui/mod.rs` unit with `ScriptedHost` |
+| H2 on a real host: `show-options -gv status-style` follows the push | `tests/sessions.rs` |

@@ -24,6 +24,7 @@ use crate::search_path::find_executable;
 use crate::sessions::SessionId;
 use crate::sessions::prompt::PromptText;
 use crate::ui::keys::Key;
+use crate::ui::theme::Theme;
 
 pub use self::output::{FINAL_OUTPUT_ROWS, FinalOutput};
 pub use self::screens::Screens;
@@ -144,6 +145,8 @@ pub struct CreateRequest {
     pub hint: String,
     /// The key that leaves the session, in force at this create (the chain binds it).
     pub detach: Key,
+    /// The theme in force at this create: the status line takes its key summary colors.
+    pub theme: Theme,
     /// Names of the environment variables the agent receives from the host's client.
     pub env_names: Vec<OsString>,
 }
@@ -262,15 +265,19 @@ pub trait SessionGateway: Debug {
     fn create(&self, request: &CreateRequest) -> Result<Created, HostFailure>;
     /// `kill-session` of exactly this handle. A handle that is already gone counts as `Ok`.
     fn remove(&self, handle: &Handle) -> Result<(), HostFailure>;
-    /// The configuration chain (with `detach` as the key that leaves), the hint, and
-    /// `attach-session`, started with inherited stdio. Returns as soon as the client runs; the
-    /// caller waits for it through the handle.
+    /// The configuration chain (with `detach` as the key that leaves and the status line in the
+    /// colors of `theme`), the hint, and `attach-session`, started with inherited stdio. Returns
+    /// as soon as the client runs; the caller waits for it through the handle.
     fn attach(
         &self,
         handle: &Handle,
         hint: &str,
         detach: Key,
+        theme: Theme,
     ) -> Result<Box<dyn AttachClient>, HostFailure>;
+    /// `set-option -g status-style` in the colors of `theme`: one global option restyles the bar
+    /// of every running session at once. `Ok` also when no server runs.
+    fn set_status_style(&self, theme: Theme) -> Result<(), HostFailure>;
     /// The visible screen of each handle, in one host call. Never fails: failures are
     /// [`Screens::Failed`]. An empty `handles` returns `Captured(empty)` without running tmux.
     fn screens(&self, handles: &[Handle]) -> Screens;
@@ -290,6 +297,7 @@ pub trait SessionGateway: Debug {
 const CREATE_WHAT: &str = "start the agent in the session host";
 const REMOVE_WHAT: &str = "remove the session from the session host";
 const ATTACH_WHAT: &str = "attach to the session";
+const STYLE_WHAT: &str = "restyle the status line of the running sessions";
 
 /// Variables the host sets for its own terminals; they never travel to the agent by name.
 const HOST_OWNED_VARS: [&str; 3] = ["TERM", "TMUX", "TMUX_PANE"];
@@ -376,7 +384,7 @@ impl TmuxGateway {
             ]));
         }
         args.extend(
-            config::host_config(request.detach)
+            config::host_config(request.detach, request.theme)
                 .iter()
                 .map(OsString::from),
         );
@@ -490,14 +498,28 @@ impl SessionGateway for TmuxGateway {
         }
     }
 
+    fn set_status_style(&self, theme: Theme) -> Result<(), HostFailure> {
+        let mut args = words(&["set-option", "-g", "status-style"]);
+        args.push(OsString::from(config::status_style(theme)));
+        match self.run(&self.argv(&args)) {
+            Ok(output) if output.status.success() || no_server(&output.stderr) => Ok(()),
+            other => Err(failure_from(STYLE_WHAT, other, self.timeout)),
+        }
+    }
+
     fn attach(
         &self,
         handle: &Handle,
         hint: &str,
         detach: Key,
+        theme: Theme,
     ) -> Result<Box<dyn AttachClient>, HostFailure> {
         let mut args = words(&["-f", "/dev/null"]);
-        args.extend(config::host_config(detach).iter().map(OsString::from));
+        args.extend(
+            config::host_config(detach, theme)
+                .iter()
+                .map(OsString::from),
+        );
         args.push(OsString::from(config::SEPARATOR));
         args.extend(hint_command(handle, hint));
         args.extend(words(&[
@@ -863,6 +885,7 @@ mod tests {
             size: (120, 40),
             hint: "Ctrl+] Detach  fix-login · api".to_string(),
             detach: detach(),
+            theme: Theme::Dark,
             env_names: ["TMUX_PANE", "SENTINEL", "TERM", "PATH", "TMUX", "HOME"]
                 .iter()
                 .map(OsString::from)
@@ -877,7 +900,11 @@ mod tests {
 
     fn chain_with(prefix: &[&str], suffix: &[&str]) -> Vec<OsString> {
         let mut args = os(prefix);
-        args.extend(config::host_config(detach()).iter().map(OsString::from));
+        args.extend(
+            config::host_config(detach(), Theme::Dark)
+                .iter()
+                .map(OsString::from),
+        );
         args.extend(os(suffix));
         args
     }
@@ -1014,7 +1041,7 @@ mod tests {
         rig.gateway.remove(&Handle::of(SessionId(1))).unwrap();
         rig.gateway.liveness();
         rig.gateway
-            .attach(&Handle::of(SessionId(1)), "hint", detach())
+            .attach(&Handle::of(SessionId(1)), "hint", detach(), Theme::Dark)
             .unwrap();
         let everything: Vec<OsString> = rig
             .runner
@@ -1061,7 +1088,7 @@ mod tests {
         rig.gateway.create(&request(1)).unwrap();
         rig.gateway.remove(&Handle::of(SessionId(1))).unwrap();
         rig.gateway
-            .attach(&Handle::of(SessionId(1)), "h", detach())
+            .attach(&Handle::of(SessionId(1)), "h", detach(), Theme::Dark)
             .unwrap();
 
         let create = call(&rig, 1).1;
@@ -1205,6 +1232,7 @@ mod tests {
                 &Handle::of(SessionId(7)),
                 "Ctrl+] Detach  fix-login · api",
                 detach(),
+                Theme::Dark,
             )
             .unwrap();
         // The client is returned as it runs; the scripted one has already exited.
@@ -1243,7 +1271,7 @@ mod tests {
             );
             assert!(
                 rig.gateway
-                    .attach(&Handle::of(SessionId(1)), "h", detach())
+                    .attach(&Handle::of(SessionId(1)), "h", detach(), Theme::Dark)
                     .is_ok()
             );
         }
@@ -1257,7 +1285,7 @@ mod tests {
         );
         let failure = rig
             .gateway
-            .attach(&Handle::of(SessionId(1)), "h", detach())
+            .attach(&Handle::of(SessionId(1)), "h", detach(), Theme::Dark)
             .unwrap_err();
         assert_eq!(failure.what, "attach to the session");
         assert_eq!(failure.detail, io::Error::from_raw_os_error(2).to_string());
@@ -1299,7 +1327,7 @@ mod tests {
 
             rig.gateway.create(&request).unwrap();
 
-            let expected: Vec<OsString> = config::host_config(key(text))
+            let expected: Vec<OsString> = config::host_config(key(text), Theme::Dark)
                 .iter()
                 .map(OsString::from)
                 .collect();
@@ -1319,11 +1347,11 @@ mod tests {
             let rig = rig_with(&[(0, "", "")]);
 
             rig.gateway
-                .attach(&Handle::of(SessionId(7)), "hint", key(text))
+                .attach(&Handle::of(SessionId(7)), "hint", key(text), Theme::Dark)
                 .unwrap();
 
             let args = rig.foreground.calls()[0].1.clone();
-            let expected: Vec<OsString> = config::host_config(key(text))
+            let expected: Vec<OsString> = config::host_config(key(text), Theme::Dark)
                 .iter()
                 .map(OsString::from)
                 .collect();
@@ -1332,7 +1360,12 @@ mod tests {
         }
         let rig = rig_with(&[(0, "", "")]);
         rig.gateway
-            .attach(&Handle::of(SessionId(7)), "hint", key("Ctrl+\\"))
+            .attach(
+                &Handle::of(SessionId(7)),
+                "hint",
+                key("Ctrl+\\"),
+                Theme::Dark,
+            )
             .unwrap();
         assert!(!rig.foreground.calls()[0].1.contains(&OsString::from("C-]")));
     }
