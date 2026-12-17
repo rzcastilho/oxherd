@@ -1596,7 +1596,9 @@ fn enlarge_message_replaces_and_restores_the_list_in_the_real_terminal() {
 fn i_opens_diagnostics_and_esc_returns() {
     let env = env_with_both_tools();
     let server = TmuxTestServer::new(&env);
-    start_oxherd(&env, &server, 80, 24);
+    // 30 rows: on macOS the temp paths start with `/private/var/folders/...`, wrap to a second
+    // line each, and push the `Files` section below row 24.
+    start_oxherd(&env, &server, 80, 30);
     let on_screen = |text: &'static str| {
         let server = &server;
         move || server.capture_pane(SESSION).contains(text)
