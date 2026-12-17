@@ -9,6 +9,7 @@ oxherd is a terminal manager for one developer on Linux or macOS who runs up to 
 | Source | Waves | Covers |
 |---|---|---|
 | [oxherd/](../oxherd/) (macro-spec) | 001–005 | Full product spec: projects, sessions, live status, quick prompt, isolated workspaces, persistence, attention bell, personalization |
+| [main-session.md](../main-session.md) | 006–007 | Main session that manages the other sessions, built on the Agent Deck "conductor" model: control interface, always-on main session, events and heartbeat (plan of 2026-12-17) |
 
 ## Wave sequence
 
@@ -56,6 +57,20 @@ The manager's own log and a diagnostics view. It comes last because no job-to-be
 
 1. [001 — Local activity log](005-observability/001-activity-log.md) — size-bounded log of actions and transitions; no prompt text.
 2. [002 — Diagnostics view](005-observability/002-diagnostics-view.md) — tools, adapter modes, host, terminal capabilities, file paths.
+
+### 006 — Control interface
+
+Gives the manager a second, non-interactive entry point: `oxherd ctl` asks the running manager to list sessions, read output, send a prompt, start a session, or stop one. It comes before the main session because the main session is an agent that uses exactly these commands. It ships on its own as a scripting interface for the developer. It reverses two rules of the product spec (no scripting interface, arguments ignored), so it is a separate wave that can be reviewed alone.
+
+1. [001 — Control interface: list sessions and read output](006-control-interface/001-control-read-verbs.md) — `oxherd ctl list` and `output`; requests served by the running manager; read-only.
+2. [002 — Control interface: send prompts, start and stop sessions](006-control-interface/002-control-acting-verbs.md) — `oxherd ctl send`, `spawn`, `stop`, with the same rules as the main screen.
+
+### 007 — Main session
+
+One agent that is always there and manages the other agents, as the Agent Deck "conductor" does. The first file gives a working main session that acts when the developer talks to it. The second makes it react by itself to what the other sessions do. It comes after wave 006 because it needs every control command.
+
+1. [001 — Main session: an always-on agent that manages the others](007-main-session/001-main-session.md) — started at launch, pinned "Main" row, own folder with instructions, policy, learnings and permission list.
+2. [002 — Events and heartbeat for the main session](007-main-session/002-events-and-heartbeat.md) — status-change events, delta-only heartbeat, `NEED:` escalation cue.
 
 ## How to use this folder
 
@@ -124,6 +139,22 @@ Work through waves in order, and files in order within a wave. Open a file, copy
 | `09-assumptions-and-open-questions.md` § Open questions | Not sliced — listed below and in the files they gate |
 | `10-glossary.md` (whole file) | Not sliced — reference material; its terms are used verbatim in the prompts |
 
+### main-session.md
+
+| Source section | Covered by |
+|---|---|
+| § Context | 006-control-interface/001-control-read-verbs.md, 006-control-interface/002-control-acting-verbs.md, 007-main-session/001-main-session.md |
+| § How Agent Deck does it | 007-main-session/001-main-session.md (session, folder, instruction files, permission list), 007-main-session/002-events-and-heartbeat.md (notifier, heartbeat, reply tiers). Bridge: not sliced — left out, it needs a network service |
+| § Mapping to oxherd | 006-control-interface/001-control-read-verbs.md, 007-main-session/001-main-session.md, 007-main-session/002-events-and-heartbeat.md. Several conductors and profiles: not sliced — one global main session by decision |
+| § Design (heading only) | Not sliced — container for the four sections below |
+| § 1. Control channel | 006-control-interface/001-control-read-verbs.md (`list`, `output`, request handling, arguments), 006-control-interface/002-control-acting-verbs.md (`send`, `spawn`, `stop`) |
+| § 2. Main session | 007-main-session/001-main-session.md |
+| § 3. Events to the main session (notifier and heartbeat) | 007-main-session/002-events-and-heartbeat.md |
+| § 4. Interface | 007-main-session/001-main-session.md (pinned row, keys, `main_session` setting), 007-main-session/002-events-and-heartbeat.md (`NEED:` cue, event and heartbeat settings) |
+| § Known risks | 006-control-interface/002-control-acting-verbs.md (unsubmitted prompt, session limit), 007-main-session/001-main-session.md (`spawn` and `stop` ask), 007-main-session/002-events-and-heartbeat.md (token cost). Size of `src/ui/mod.rs`: not sliced — implementation guidance for `/speckit.plan` |
+| § Delivery: wave breakdown | Not sliced — instructions for producing this breakdown |
+| § Verification | Folded into the acceptance scenarios of all four files; the named test files and code paths are not sliced — implementation guidance for `/speckit.plan` |
+
 ## Open questions
 
 1. **Q-7** — Does Antigravity expose reliable visible cues for Waiting? This gates 003-antigravity/002-antigravity-status.md (full or reduced detection).
@@ -136,3 +167,11 @@ Work through waves in order, and files in order within a wave. Open a file, copy
 8. **Q-9** — Should old Exited sessions be cleaned up automatically? This affects 002-resilience/004-exited-session-output.md.
 9. **Q-5** — Should each project have its own default tool? This affects 004-personalization/001-settings-screen.md.
 10. **Q-8** — Should one key open the workspace in an editor or a shell? This gates no file. If yes, it becomes a new slice.
+11. **Scope reversal** — The product spec excludes "Agent-to-agent orchestration" and "Scripting interface" (A-2) and states that arguments are ignored. Waves 006 and 007 reverse all three; the product spec in `macro-spec/oxherd/` needs an amendment. This gates 006-control-interface/001-control-read-verbs.md.
+12. **Session naming on the command line** — `<project>/<session>` is assumed. This affects 006-control-interface/001-control-read-verbs.md.
+13. **Delivery check for sent prompts** — Should `send` report a prompt that stayed unsubmitted? This affects 006-control-interface/002-control-acting-verbs.md. The current choice is to report acceptance only.
+14. **Prompts to the main session from other sessions** — The current choice is to refuse them. This affects 007-main-session/001-main-session.md.
+15. **Own tool setting for the main session** — The current choice is to reuse the default tool. This affects 007-main-session/001-main-session.md.
+16. **Permission list for Antigravity** — No per-folder equivalent is known. This affects 007-main-session/001-main-session.md.
+17. **Which transitions produce events** — The current choice is Waiting, Idle and Exited. This affects 007-main-session/002-events-and-heartbeat.md.
+18. **`NEED:` detection for Antigravity** — It depends on Q-7. This affects 007-main-session/002-events-and-heartbeat.md.
