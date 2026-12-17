@@ -25,6 +25,7 @@ pub const HELP_GROUPS: [HelpGroup; 4] = [
             Action::SelectDown,
             Action::AddProject,
             Action::NextWaiting,
+            Action::Diagnostics,
             Action::Settings,
             Action::Help,
             Action::Quit,
@@ -56,6 +57,7 @@ pub fn description(action: Action) -> &'static str {
         Action::SelectDown => "Select the row below",
         Action::AddProject => "Add a project from a directory",
         Action::NextWaiting => "Select the next session that is waiting for you",
+        Action::Diagnostics => "Show or hide the diagnostics view",
         Action::Settings => "Open Settings",
         Action::Help => "Show or hide this help",
         Action::Quit => "Quit the manager; sessions keep running",
@@ -238,13 +240,14 @@ mod tests {
     use crate::ui::keys::{Key, KeyBindings};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    const CONTRACT_LINES: [&str; 30] = [
+    const CONTRACT_LINES: [&str; 31] = [
         "List",
         "Up / k    Move up               Select the row above",
         "Down / j  Move down             Select the row below",
         "a         Add project           Add a project from a directory",
         "w         Jump to next Waiting  Select the next session that is waiting for",
         "                                you",
+        "i         Diagnostics           Show or hide the diagnostics view",
         "s         Settings              Open Settings",
         "?         Help                  Show or hide this help",
         "q         Quit                  Quit the manager; sessions keep running",
@@ -414,6 +417,7 @@ mod tests {
                 Action::SelectDown,
                 Action::AddProject,
                 Action::NextWaiting,
+                Action::Diagnostics,
                 Action::Settings,
                 Action::Help,
                 Action::Quit,
@@ -446,6 +450,7 @@ mod tests {
                 Action::NextWaiting,
                 "Select the next session that is waiting for you",
             ),
+            (Action::Diagnostics, "Show or hide the diagnostics view"),
             (Action::Settings, "Open Settings"),
             (Action::Help, "Show or hide this help"),
             (Action::Quit, "Quit the manager; sessions keep running"),

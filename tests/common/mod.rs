@@ -581,10 +581,10 @@ pub fn state_json_v2(next_project_id: u64, projects: &[(u64, &str, &str, bool, b
     text
 }
 
-/// A version-11 `state.json` with no sessions and the default settings, as this build writes it
+/// A version-12 `state.json` with no sessions and the default settings, as this build writes it
 /// for projects alone. Each project is `(id, name, path, repository, folded)`.
 pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
-    state_json_v11(next_project_id, projects, 1, &[], true)
+    state_json_v12(next_project_id, projects, 1, &[], true)
 }
 
 /// The state directory the binary resolves for `env`; the launch environment sets no `XDG_STATE_HOME`.
@@ -630,7 +630,7 @@ pub const SCREEN_40X7: [&str; 7] = [
     "",
     "",
     "",
-    "? Help  a Add project  s Settings  q Qui",
+    "? Help  a Add project  i Diagnostics  s",
 ];
 
 /// The same screen at width 50: the hint starts at column `floor((50 - 22) / 2)` = 14.
@@ -641,7 +641,7 @@ pub const SCREEN_50X7: [&str; 7] = [
     "",
     "",
     "",
-    "? Help  a Add project  s Settings  q Quit",
+    "? Help  a Add project  i Diagnostics  s Settings",
 ];
 
 /// Environment with the real `tmux` plus fake `claude` and `antigravity` on `PATH`.
@@ -1477,7 +1477,7 @@ pub fn seed_sessions_of(
         .iter()
         .map(|&(id, project, name, status)| (id, project, name, status, None, None))
         .collect();
-    let text = state_json_v11(next_project, projects, next_session, &rows, true).replace(
+    let text = state_json_v12(next_project, projects, next_session, &rows, true).replace(
         "\"tool\": \"claude\"",
         &format!("\"tool\": \"{}\"", tool.id),
     );
@@ -1859,16 +1859,16 @@ pub type SessionRowV7<'a> = (
     Option<&'a str>,
 );
 
-/// A version-11 `state.json` of contracts/state-store.md, which is what every write of this build
-/// holds: the fields of [`state_json_v10`], and `key_bindings` with the fifteen default entries.
-pub fn state_json_v11(
+/// A version-12 `state.json` of contracts/state-store.md, which is what every write of this build
+/// holds: the fields of [`state_json_v10`], and `key_bindings` with the sixteen default entries.
+pub fn state_json_v12(
     next_project_id: u64,
     projects: &[(u64, &str, &str, bool, bool)],
     next_session_id: u64,
     sessions: &[SessionRowV5],
     bell_enabled: bool,
 ) -> String {
-    as_v11(&state_json_v10(
+    as_v12(&state_json_v10(
         next_project_id,
         projects,
         next_session_id,
@@ -1877,18 +1877,18 @@ pub fn state_json_v11(
     ))
 }
 
-/// The default `key_bindings` of a version-11 file as a JSON value.
+/// The default `key_bindings` of a version-12 file as a JSON value.
 pub fn default_key_bindings_value() -> serde_json::Value {
     serde_json::from_str(DEFAULT_KEY_BINDINGS).unwrap()
 }
 
-/// The default `key_bindings` object of a version-11 pretty `settings` record.
-pub const DEFAULT_KEY_BINDINGS: &str = "{\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }";
+/// The default `key_bindings` object of a version-12 pretty `settings` record.
+pub const DEFAULT_KEY_BINDINGS: &str = "{\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }";
 
-/// The version-11 form of a version-10 pretty `text`: the version number, and the default
+/// The version-12 form of a version-10 pretty `text`: the version number, and the default
 /// `key_bindings` after `session_limit`.
-pub fn as_v11(text: &str) -> String {
-    let text = text.replacen("\"version\": 10", "\"version\": 11", 1);
+pub fn as_v12(text: &str) -> String {
+    let text = text.replacen("\"version\": 10", "\"version\": 12", 1);
     let old = "\"session_limit\": 10\n  }";
     assert!(text.contains(old), "no default settings record in {text}");
     text.replacen(

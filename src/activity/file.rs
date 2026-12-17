@@ -5,7 +5,7 @@ use std::fmt::{self, Debug};
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt, PermissionsExt as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::encode::encode;
@@ -14,6 +14,12 @@ use crate::store::{WriteStep, no_hook, write_atomic};
 
 /// The name of the log file in the state directory (`Log.Location`).
 const FILE_NAME: &str = "activity.log";
+
+/// Where [`FileLog`] writes: `<dir>/activity.log`. The only place the file name is joined to a
+/// directory, so a reader of the location cannot differ from the writer.
+pub fn log_path(dir: &Path) -> PathBuf {
+    dir.join(FILE_NAME)
+}
 
 type Hook = Box<dyn FnMut(WriteStep) -> io::Result<()>>;
 
@@ -91,7 +97,7 @@ impl FileLog {
             .append(true)
             .create(true)
             .mode(0o600)
-            .open(self.dir.join(FILE_NAME))?;
+            .open(log_path(&self.dir))?;
         let metadata = file.metadata()?;
         let length = metadata.len();
 
@@ -205,6 +211,16 @@ mod tests {
             .lines()
             .map(str::to_string)
             .collect()
+    }
+
+    #[test]
+    fn file_log_writes_to_log_path() {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(log_path(dir.path()), dir.path().join("activity.log"));
+        assert!(!log_path(dir.path()).exists());
+        let mut log = FileLog::new(dir.path().to_path_buf());
+        log.record(at(1), &stopped("a"));
+        assert!(log_path(dir.path()).is_file());
     }
 
     #[test]

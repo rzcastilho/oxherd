@@ -18,8 +18,8 @@ use super::mouse::{DrawnLine, DrawnList};
 use super::settings_screen::{SettingsItem, SettingsView};
 use super::theme::PaintPlan;
 use super::{
-    App, DeleteDecision, ListRow, Mode, Notice, NoticeKind, OutputContent, OutputView, Prompt,
-    QuickPrompt, Selected, Services, confirm_clean_line, confirm_delete_line,
+    App, DeleteDecision, DiagnosticsView, ListRow, Mode, Notice, NoticeKind, OutputContent,
+    OutputView, Prompt, QuickPrompt, Selected, Services, confirm_clean_line, confirm_delete_line,
     confirm_delete_unassigned_line, confirm_remove_line, confirm_stop_line, dirty_line,
     missing_delete_lines, missing_plain_line, prompt_selection_line, unverified_lines,
     wall_seconds,
@@ -126,7 +126,8 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPla
         | Mode::Browse
         | Mode::FinalOutput(_)
         | Mode::Settings(_)
-        | Mode::Help(_) => Vec::new(),
+        | Mode::Help(_)
+        | Mode::Diagnostics(_) => Vec::new(),
     };
     let input_height = match &app.mode {
         Mode::Input(_) => u16::try_from(input_lines.len() + 1).unwrap_or(u16::MAX),
@@ -138,7 +139,11 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPla
         | Mode::CreateFailed(_)
         | Mode::NewSession(_) => u16::try_from(input_lines.len()).unwrap_or(u16::MAX),
         Mode::QuickPrompt(_) => panel.as_ref().map_or(0, |panel| panel.height),
-        Mode::Browse | Mode::FinalOutput(_) | Mode::Settings(_) | Mode::Help(_) => 0,
+        Mode::Browse
+        | Mode::FinalOutput(_)
+        | Mode::Settings(_)
+        | Mode::Help(_)
+        | Mode::Diagnostics(_) => 0,
     };
 
     let [list, notices, input, summary] = Layout::vertical([
@@ -161,6 +166,8 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPla
         };
     } else if let Mode::Help(view) = &mut app.mode {
         render_help(frame, list, view, &app.settings.key_bindings);
+    } else if let Mode::Diagnostics(view) = &mut app.mode {
+        render_diagnostics(frame, list, view);
     } else if app.projects.projects.is_empty() && app.unassigned.rows().is_empty() {
         render_hint(frame, list);
     } else {
@@ -196,7 +203,11 @@ pub fn render(frame: &mut Frame, app: &mut App, services: &Services) -> PaintPla
                 render_quick_prompt(frame, input, quick, panel);
             }
         }
-        Mode::Browse | Mode::FinalOutput(_) | Mode::Settings(_) | Mode::Help(_) => {}
+        Mode::Browse
+        | Mode::FinalOutput(_)
+        | Mode::Settings(_)
+        | Mode::Help(_)
+        | Mode::Diagnostics(_) => {}
     }
     let any_waiting = app
         .sessions
@@ -585,6 +596,7 @@ pub(super) fn summary_state(app: &App) -> SummaryState {
             None => SummaryState::Settings,
         },
         Mode::Help(_) => SummaryState::Help,
+        Mode::Diagnostics(_) => SummaryState::Diagnostics,
     }
 }
 
@@ -787,6 +799,49 @@ fn render_final_output(frame: &mut Frame, area: Rect, view: &OutputView, binding
         Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>()),
         area,
     );
+}
+
+/// The diagnostics view in place of the list: the lines of the report, each wrapped to the width
+/// and none cut, from `view.scroll` (contracts/diagnostics-view.md §3). Before drawing, `scroll`
+/// is clamped to the last page and `page` is set to the rows of the area, so the page keys move
+/// by what the user sees. Plain text, no style.
+fn render_diagnostics(frame: &mut Frame, area: Rect, view: &mut DiagnosticsView) {
+    let width = usize::from(area.width);
+    let height = usize::from(area.height);
+    let wrapped: Vec<String> = view
+        .report
+        .lines()
+        .iter()
+        .flat_map(|line| wrap_indented(line, width))
+        .collect();
+    view.scroll = view.scroll.min(wrapped.len().saturating_sub(height));
+    view.page = height.max(1);
+    frame.render_widget(
+        Paragraph::new(
+            wrapped
+                .into_iter()
+                .skip(view.scroll)
+                .take(height)
+                .map(Line::from)
+                .collect::<Vec<_>>(),
+        ),
+        area,
+    );
+}
+
+/// [`wrap`] for a line that starts with spaces: the text wraps in what is left of the width, and
+/// every piece keeps the indent. A word wider than that is split, never cut off.
+fn wrap_indented(line: &str, width: usize) -> Vec<String> {
+    let text = line.trim_start_matches(' ');
+    let indent = line.len() - text.len();
+    if indent == 0 || indent >= width {
+        return wrap(line, width);
+    }
+    let pad = " ".repeat(indent);
+    wrap(text, width - indent)
+        .into_iter()
+        .map(|piece| format!("{pad}{piece}"))
+        .collect()
 }
 
 /// Moves `app.offset` the least that shows the selected row in a window of `height` rows
@@ -1318,7 +1373,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "? Help  a Add project  s Settings  q Qui",
+                "? Help  a Add project  i Diagnostics  s",
             ],
         ));
     }
@@ -1342,7 +1397,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "? Help  a Add project  s Settings  q Quit",
+                "? Help  a Add project  i Diagnostics  s Settings",
             ],
         ));
     }
@@ -1363,7 +1418,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "? Help  a Add project  s Setti",
+                "? Help  a Add project  i Diagn",
             ],
         ));
     }
@@ -1386,7 +1441,7 @@ mod tests {
                 "",
                 "",
                 "Something is missing",
-                "? Help  a Add project  s Settings  q Qui",
+                "? Help  a Add project  i Diagnostics  s",
             ],
         ));
     }
@@ -1424,7 +1479,7 @@ mod tests {
                 "",
                 "Antigravity (agy) not found: sessions using Antigravity",
                 "cannot be created; install it and restart oxherd",
-                "? Help  a Add project  s Settings  q Quit",
+                "? Help  a Add project  i Diagnostics  s Settings  q Quit",
             ],
         ));
     }
@@ -1442,7 +1497,7 @@ mod tests {
                 "",
                 "Claude Code (claude) not found: sessions using Claude Code",
                 "cannot be created; install it and restart oxherd",
-                "? Help  a Add project  s Settings  q Quit",
+                "? Help  a Add project  i Diagnostics  s Settings  q Quit",
             ],
         ));
     }
@@ -1462,7 +1517,7 @@ mod tests {
                 "No supported agent tool found (Claude Code: claude,",
                 "Antigravity: agy): no sessions can be created; install",
                 "Claude Code or Antigravity and restart oxherd",
-                "? Help  a Add project  s Settings  q Quit",
+                "? Help  a Add project  i Diagnostics  s Settings  q Quit",
             ],
         ));
     }
@@ -1479,7 +1534,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "? Help  a Add project  s Settings  q Qui",
+                "? Help  a Add project  i Diagnostics  s",
             ],
         ));
     }
@@ -1511,7 +1566,7 @@ mod tests {
                 "expected value at line 1 column 1",
                 "Antigravity (agy) not found: sessions using Antigravity",
                 "cannot be created; install it and restart oxherd",
-                "? Help  a Add project  s Settings  q Quit",
+                "? Help  a Add project  i Diagnostics  s Settings  q Quit",
             ],
         ));
     }
@@ -1538,7 +1593,7 @@ mod tests {
                 "",
                 "",
                 "",
-                "? Help  a Add project  s Settings  q Qui",
+                "? Help  a Add project  i Diagnostics  s",
             ],
         ));
     }
@@ -1603,7 +1658,7 @@ mod tests {
                     "write",
                     "project",
                     "tools",
-                    "? Help  a Add project  s Settings  q Quit",
+                    "? Help  a Add project  i Diagnostics  s Settings  q Quit",
                 ],
             ));
         }
@@ -1643,10 +1698,9 @@ mod tests {
 
     /// The Browse summary as the 110-column screens of these tests show it: the full line is 113
     /// cells wide, so it ends at `q Qui`.
-    const SUMMARY_BROWSE: &str = "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Qui";
-    const SUMMARY_WORKING: &str = "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit";
-    const SUMMARY_EXITED: &str =
-        "? Help  n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s Settings  q Quit";
+    const SUMMARY_BROWSE: &str = "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  i Diagnostics  s";
+    const SUMMARY_WORKING: &str = "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  i Diagnostics  s Set";
+    const SUMMARY_EXITED: &str = "? Help  n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  i Diagnostics  s Settings  q Quit";
     const SUMMARY_FORM: &str = "Enter Create  Tab Next field  Esc Cancel";
 
     #[test]
@@ -2430,11 +2484,11 @@ mod tests {
         for (name, summary) in [
             (
                 "scratch",
-                "? Help  Enter Attach  S Stop  X Delete  ↑↓ Select  s Settings  q Quit",
+                "? Help  Enter Attach  S Stop  X Delete  ↑↓ Select  i Diagnostics  s Settings  q",
             ),
             (
                 "old-run",
-                "? Help  Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit",
+                "? Help  Enter Attach  X Delete  ↑↓ Select  i Diagnostics  s Settings  q Quit",
             ),
         ] {
             let app = app_with_unassigned_selected(name);
@@ -2445,7 +2499,7 @@ mod tests {
         app.sessions = sessions(&[(1, 1, "w", SessionStatus::Waiting)]);
         assert_eq!(
             top_rows(&draw(&app, 80, 8), 8)[7],
-            "? Help  w Next waiting  Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit"
+            "? Help  w Next waiting  Enter Attach  X Delete  ↑↓ Select  i Diagnostics  s Sett"
         );
     }
 
@@ -2766,7 +2820,10 @@ mod tests {
         assert_eq!(summary(&app), format!("{SUMMARY_BROWSE:<110}"));
         assert_eq!(
             summary(&App::default()),
-            format!("{:<110}", "? Help  a Add project  s Settings  q Quit")
+            format!(
+                "{:<110}",
+                "? Help  a Add project  i Diagnostics  s Settings  q Quit"
+            )
         );
     }
 
@@ -2950,12 +3007,12 @@ mod tests {
             .iter()
             .map(|line| line.trim_end().to_string())
             .collect();
-        assert_eq!(all.len(), 30);
+        assert_eq!(all.len(), 31);
         let mut seen: Vec<String> = Vec::new();
-        for step in 0..=9 {
+        for step in 0..=10 {
             let text = draw_text(&mut app, 80, 24);
             let view = help_view(&app);
-            assert_eq!((view.page, view.last, view.top), (21, 9, step));
+            assert_eq!((view.page, view.last, view.top), (21, 10, step));
             let rows = inner_rows(&text, 1, 22);
             // Each position shows the next window of the content.
             assert_eq!(rows, all[step..step + 21], "top {step}");
@@ -2964,7 +3021,7 @@ mod tests {
         }
         // One more press at the end changes nothing.
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 9);
+        assert_eq!(help_view(&app).top, 10);
         for line in &all {
             assert!(seen.contains(line), "never shown: {line:?}");
         }
@@ -2974,7 +3031,7 @@ mod tests {
         assert_eq!(help_view(&app).top, 0);
         press_in(&mut app, KeyCode::PageDown);
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 9);
+        assert_eq!(help_view(&app).top, 10);
     }
 
     #[test]
@@ -2987,7 +3044,7 @@ mod tests {
         assert_eq!(rows.len(), 24);
         assert_eq!(rows[0], format!("┌Help{}┐", "─".repeat(74)));
         let lines = help_lines(&KeyBindings::default(), 78);
-        for (row, line) in rows[1..22].iter().zip(&lines[9..]) {
+        for (row, line) in rows[1..22].iter().zip(&lines[10..]) {
             assert_eq!(*row, format!("│{line:<78}│"));
         }
         assert_eq!(
@@ -3092,15 +3149,15 @@ mod tests {
         draw_text(&mut app, 80, 24);
         press_in(&mut app, KeyCode::End);
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 9);
+        assert_eq!(help_view(&app).top, 10);
         // Two more rows: the end moves up by two, and the top with it.
         draw_text(&mut app, 80, 26);
-        assert_eq!((help_view(&app).top, help_view(&app).last), (7, 7));
+        assert_eq!((help_view(&app).top, help_view(&app).last), (8, 8));
         // Everything fits: the top returns to 0 and is not restored by shrinking again.
         draw_text(&mut app, 80, 50);
         assert_eq!((help_view(&app).top, help_view(&app).last), (0, 0));
         draw_text(&mut app, 80, 24);
-        assert_eq!((help_view(&app).top, help_view(&app).last), (0, 9));
+        assert_eq!((help_view(&app).top, help_view(&app).last), (0, 10));
         // A narrower terminal wraps more lines; the top stays inside the new range.
         press_in(&mut app, KeyCode::End);
         draw_text(&mut app, 80, 24);
@@ -3393,6 +3450,7 @@ mod tests {
             "  Jump to next Waiting  w",
             "  Stop                  S",
             "  Delete                X",
+            "  Diagnostics           i",
             "  Settings              s",
             "  Help                  ?",
             "  Quit                  q",
@@ -3414,7 +3472,7 @@ mod tests {
         let text = buffer_text(&draw(&app, 80, 24));
         let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
         assert_eq!(rows[11], "  Stop                  x");
-        assert_eq!(rows[17], "> Reset to defaults");
+        assert_eq!(rows[18], "> Reset to defaults");
     }
 
     #[test]
@@ -3438,8 +3496,8 @@ mod tests {
             (BindingsRow::Action(Action::Fold), 0),
             (BindingsRow::Action(Action::Attach), 1),
             (BindingsRow::Action(Action::Stop), 3),
-            (BindingsRow::Action(Action::Detach), 8),
-            (BindingsRow::Reset, 9),
+            (BindingsRow::Action(Action::Detach), 9),
+            (BindingsRow::Reset, 10),
         ] {
             let app = bindings_app(selected, false);
             let text = buffer_text(&draw(&app, 80, 10));
@@ -3467,10 +3525,10 @@ mod tests {
         let text = buffer_text(&draw(&app, 80, 24));
         let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
         assert_eq!(rows[2], "  Move up               Up / k");
-        assert_eq!(rows[17], "> Reset to defaults");
+        assert_eq!(rows[18], "> Reset to defaults");
     }
 
-    /// The sixteen rows as drawn with the default keys and nothing selected.
+    /// The seventeen rows as drawn with the default keys and nothing selected.
     fn bindings_rows_at_80() -> Vec<String> {
         [
             "  Move up               Up / k",
@@ -3484,6 +3542,7 @@ mod tests {
             "  Jump to next Waiting  w",
             "  Stop                  S",
             "  Delete                X",
+            "  Diagnostics           i",
             "  Settings              s",
             "  Help                  ?",
             "  Quit                  q",
@@ -3559,24 +3618,24 @@ mod tests {
         let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
         assert_eq!(rows[0], "Key bindings");
         assert_eq!(rows[11], "> Stop                  S");
-        assert_eq!(rows[17], "  Reset to defaults");
+        assert_eq!(rows[18], "  Reset to defaults");
         // A blank line, then the message wrapped to the width.
-        assert_eq!(rows[18], "");
+        assert_eq!(rows[19], "");
         assert_eq!(
-            rows[19],
+            rows[20],
             "X is used by Delete. Stop keeps S. Choose another key, or give Delete a"
         );
-        assert_eq!(rows[20], "different key first.");
-        assert_eq!(rows[21], "");
+        assert_eq!(rows[21], "different key first.");
+        assert_eq!(rows[22], "");
         assert_eq!(rows[23], BINDINGS_SUMMARY);
 
         // Narrower: more lines, all under the rows.
         let text = buffer_text(&draw(&app, 40, 24));
         let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
-        assert_eq!(rows[18], "");
-        assert_eq!(rows[19], "X is used by Delete. Stop keeps S.");
-        assert_eq!(rows[20], "Choose another key, or give Delete a");
-        assert_eq!(rows[21], "different key first.");
+        assert_eq!(rows[19], "");
+        assert_eq!(rows[20], "X is used by Delete. Stop keeps S.");
+        assert_eq!(rows[21], "Choose another key, or give Delete a");
+        assert_eq!(rows[22], "different key first.");
     }
 
     #[test]
@@ -8157,5 +8216,267 @@ mod tests {
                 "the rest of the summary is not wrapped to another row: {rows:#?}"
             );
         }
+    }
+
+    // ---- diagnostics view (spec 015) ----
+
+    use crate::diagnostics::{
+        DetectionMode, DiagnosticsReport, FileLocations, HostAvailability, HostEntry,
+        MouseReporting, SessionCount, ThemeSignal, ToolEntry, ToolState, shipped_terminal_facts,
+    };
+    use ratatui::crossterm::event::KeyEvent;
+    use std::path::PathBuf;
+
+    const DIAGNOSTICS_SUMMARY: &str = "↑↓ Scroll  PgUp PgDn Page  i Back  Esc Back";
+
+    fn report_with(state_dir: &str) -> DiagnosticsReport {
+        DiagnosticsReport {
+            tools: vec![
+                ToolEntry {
+                    display_name: "Claude Code",
+                    presence: ToolState::Installed(PathBuf::from("/home/dev/.local/bin/claude")),
+                    detection: DetectionMode::Full,
+                },
+                ToolEntry {
+                    display_name: "Antigravity",
+                    presence: ToolState::Missing { command: "agy" },
+                    detection: DetectionMode::Full,
+                },
+            ],
+            host: HostEntry {
+                availability: HostAvailability::Available(PathBuf::from("/usr/bin/tmux")),
+                count: SessionCount::Sessions(2),
+            },
+            terminal: shipped_terminal_facts(MouseReporting::Off, ThemeSignal::None),
+            files: FileLocations {
+                state: PathBuf::from(format!("{state_dir}/state.json")),
+                activity_log: PathBuf::from(format!("{state_dir}/activity.log")),
+            },
+        }
+    }
+
+    fn diagnostics_app(report: DiagnosticsReport) -> App {
+        let mut app =
+            app_with_projects(&[("/work/api", true, false), ("/work/web", true, true)], 1);
+        app.mode = Mode::Diagnostics(DiagnosticsView {
+            report,
+            scroll: 0,
+            page: 1,
+        });
+        app
+    }
+
+    fn view_of(app: &App) -> &DiagnosticsView {
+        match &app.mode {
+            Mode::Diagnostics(view) => view,
+            other => panic!("not in the diagnostics view: {other:?}"),
+        }
+    }
+
+    /// Draws `app` in place, so the clamped scroll and the page stay in it, and returns the rows
+    /// without trailing spaces.
+    fn shown(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(frame, app, &services());
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_event(
+            &Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+            &mut services(),
+        );
+    }
+
+    const STATE_DIR: &str = "/home/dev/.local/state/oxherd";
+
+    #[test]
+    fn diagnostics_snapshot_80x24() {
+        let mut app = diagnostics_app(report_with(STATE_DIR));
+        assert_eq!(
+            shown(&mut app, 80, 24),
+            [
+                "Diagnostics",
+                "",
+                "Agent tools",
+                "  Claude Code: installed at /home/dev/.local/bin/claude",
+                "    status detection: full",
+                "  Antigravity: missing (agy not found on PATH)",
+                "    status detection: full",
+                "",
+                "Session host",
+                "  availability: available at /usr/bin/tmux",
+                "  sessions: 2",
+                "",
+                "Terminal",
+                "  color: not checked (oxherd draws with 256 colors)",
+                "  mouse reporting: off (keyboard only)",
+                "  theme signal: none (using dark)",
+                "",
+                "Files",
+                "  saved state: /home/dev/.local/state/oxherd/state.json",
+                "  activity log: /home/dev/.local/state/oxherd/activity.log",
+                "",
+                "",
+                "",
+                DIAGNOSTICS_SUMMARY,
+            ]
+        );
+    }
+
+    /// The 28 wrapped lines of the report at 40 columns.
+    const WRAPPED_40: [&str; 28] = [
+        "Diagnostics",
+        "",
+        "Agent tools",
+        "  Claude Code: installed at",
+        "  /home/dev/.local/bin/claude",
+        "    status detection: full",
+        "  Antigravity: missing (agy not found on",
+        "  PATH)",
+        "    status detection: full",
+        "",
+        "Session host",
+        "  availability: available at",
+        "  /usr/bin/tmux",
+        "  sessions: 2",
+        "",
+        "Terminal",
+        "  color: not checked (oxherd draws with",
+        "  256 colors)",
+        "  mouse reporting: off (keyboard only)",
+        "  theme signal: none (using dark)",
+        "",
+        "Files",
+        "  saved state:",
+        "  /home/dev/.local/state/oxherd/state.js",
+        "  on",
+        "  activity log:",
+        "  /home/dev/.local/state/oxherd/activity",
+        "  .log",
+    ];
+
+    fn summary_40() -> &'static str {
+        // The summary is cut at the width.
+        "↑↓ Scroll  PgUp PgDn Page  i Back  Esc B"
+    }
+
+    #[test]
+    fn diagnostics_snapshot_40x10_first_page() {
+        let mut app = diagnostics_app(report_with(STATE_DIR));
+        let rows = shown(&mut app, 40, 10);
+        assert_eq!(rows[..9], WRAPPED_40[..9]);
+        assert_eq!(rows[9], summary_40());
+        assert_eq!(view_of(&app).page, 9);
+    }
+
+    #[test]
+    fn diagnostics_snapshot_40x10_after_pgdn() {
+        let mut app = diagnostics_app(report_with(STATE_DIR));
+        shown(&mut app, 40, 10);
+        press(&mut app, KeyCode::PageDown);
+        let rows = shown(&mut app, 40, 10);
+        assert_eq!(view_of(&app).scroll, 9);
+        assert_eq!(rows[..9], WRAPPED_40[9..18]);
+        assert_eq!(rows[9], summary_40());
+    }
+
+    #[test]
+    fn diagnostics_snapshot_40x10_clamped_last_page() {
+        let mut app = diagnostics_app(report_with(STATE_DIR));
+        for _ in 0..6 {
+            shown(&mut app, 40, 10);
+            press(&mut app, KeyCode::PageDown);
+        }
+        let rows = shown(&mut app, 40, 10);
+        // Every line is reachable: the last page ends on the last line.
+        assert_eq!(view_of(&app).scroll, 19);
+        assert_eq!(rows[..9], WRAPPED_40[19..]);
+        // Esc closes the view at this size, with the list back.
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Browse));
+        // The list is back, with the same project selected.
+        assert!(shown(&mut app, 40, 10)[1].starts_with("> "));
+    }
+
+    #[test]
+    fn diagnostics_scroll_clamps() {
+        let mut app = diagnostics_app(report_with(STATE_DIR));
+        if let Mode::Diagnostics(view) = &mut app.mode {
+            view.scroll = 1000;
+        }
+        shown(&mut app, 40, 10);
+        assert_eq!(view_of(&app).scroll, 19);
+        // A report that fits has nothing to scroll.
+        if let Mode::Diagnostics(view) = &mut app.mode {
+            view.scroll = 1000;
+        }
+        shown(&mut app, 80, 24);
+        assert_eq!(view_of(&app).scroll, 0);
+        // The window can be as small as one row.
+        shown(&mut app, 40, 2);
+        assert_eq!(view_of(&app).page, 1);
+    }
+
+    #[test]
+    fn diagnostics_resize_rewraps() {
+        let mut app = diagnostics_app(report_with(STATE_DIR));
+        let selected = app.selected.clone();
+        shown(&mut app, 40, 10);
+        if let Mode::Diagnostics(view) = &mut app.mode {
+            view.scroll = 2;
+        }
+        // Wider: the lines wrap again, and the same index is kept while it is valid.
+        let rows = shown(&mut app, 60, 10);
+        assert_eq!(view_of(&app).scroll, 2);
+        assert_eq!(rows[0], "Agent tools");
+        // Wide enough for the whole report: the index no longer exists.
+        shown(&mut app, 80, 24);
+        assert_eq!(view_of(&app).scroll, 0);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.selected, selected);
+    }
+
+    #[test]
+    fn a_long_path_wraps_and_is_never_cut() {
+        let dir = format!("/home/dev/{}", "deep".repeat(20));
+        let mut app = diagnostics_app(report_with(&dir));
+        let width = 30;
+        // Read the wrapped lines one row at a time, from the top.
+        let mut seen = String::new();
+        for scroll in 0..60 {
+            if let Mode::Diagnostics(view) = &mut app.mode {
+                view.scroll = scroll;
+            }
+            let rows = shown(&mut app, width, 2);
+            assert!(rows[0].chars().count() <= usize::from(width), "{}", rows[0]);
+            if scroll == view_of(&app).scroll || scroll == 0 {
+                seen.push_str(rows[0].trim());
+            }
+        }
+        assert!(seen.contains(&format!("{dir}/state.json")), "{seen}");
+        assert!(seen.contains(&format!("{dir}/activity.log")), "{seen}");
+    }
+
+    #[test]
+    fn diagnostics_summary_row() {
+        let mut app = diagnostics_app(report_with(STATE_DIR));
+        assert_eq!(shown(&mut app, 80, 24)[23], DIAGNOSTICS_SUMMARY);
+        assert_eq!(shown(&mut app, 80, 12)[11], DIAGNOSTICS_SUMMARY);
+        // Not the browse summary, whatever waits.
+        assert!(!shown(&mut app, 80, 24)[23].contains("Quit"));
     }
 }

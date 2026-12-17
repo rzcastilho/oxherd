@@ -3,12 +3,14 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use super::{
-    AttachClient, CreateRequest, Created, FinalOutput, Handle, HostFailure, Liveness, PaneInfo,
-    Screens, SessionGateway,
+    AttachClient, CreateRequest, Created, FailureCause, FinalOutput, Handle, HostFailure,
+    HostProbe, Liveness, PaneInfo, Screens, SessionGateway, SessionHostStatus,
 };
+use crate::error::HostUnavailableReason;
 use crate::sessions::SessionId;
 use crate::sessions::prompt::PromptText;
 use crate::status::screen::ScreenText;
@@ -164,12 +166,20 @@ pub fn listing_named(panes: &[(&str, u32, bool, Option<u64>)]) -> Liveness {
     )
 }
 
-/// An `Unknown` answer.
+/// An `Unknown` answer, with the cause of a command that exited 1.
 pub fn unknown(detail: &str) -> Liveness {
-    Liveness::Unknown(HostFailure {
-        what: "list the running agents".to_string(),
-        detail: detail.to_string(),
-    })
+    unknown_with_cause(detail, FailureCause::Exited(Some(1)))
+}
+
+/// An `Unknown` answer with the given cause.
+pub fn unknown_with_cause(detail: &str, cause: FailureCause) -> Liveness {
+    Liveness::Unknown(
+        HostFailure {
+            what: "list the running agents".to_string(),
+            detail: detail.to_string(),
+        },
+        cause,
+    )
 }
 
 impl ScriptedHost {
@@ -370,6 +380,50 @@ impl SessionGateway for ScriptedHost {
     }
 }
 
+/// A [`HostProbe`] that answers one fixed status and counts its calls. Clones share the count, so
+/// a test keeps one while the app owns the other.
+#[derive(Debug, Clone)]
+pub struct FixedProbe {
+    status: SessionHostStatus,
+    calls: Rc<RefCell<usize>>,
+}
+
+impl FixedProbe {
+    fn answering(status: SessionHostStatus) -> Self {
+        Self {
+            status,
+            calls: Rc::new(RefCell::new(0)),
+        }
+    }
+
+    /// A probe that finds the host at `program`.
+    pub fn available(program: &str) -> Self {
+        Self::answering(SessionHostStatus::Available {
+            program: PathBuf::from(program),
+        })
+    }
+
+    /// A probe that finds the host unusable for `reason`, with no detail.
+    pub fn unavailable(reason: HostUnavailableReason) -> Self {
+        Self::answering(SessionHostStatus::Unavailable {
+            reason,
+            detail: String::new(),
+        })
+    }
+
+    /// How many times `probe` was called, on this probe and on every clone of it.
+    pub fn calls(&self) -> usize {
+        *self.calls.borrow()
+    }
+}
+
+impl HostProbe for FixedProbe {
+    fn probe(&self) -> SessionHostStatus {
+        *self.calls.borrow_mut() += 1;
+        self.status.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,6 +452,30 @@ mod tests {
 
     fn handle(id: u64) -> Handle {
         Handle::of(SessionId(id))
+    }
+
+    #[test]
+    fn fixed_probe_counts_calls_across_clones() {
+        let probe = FixedProbe::available("/usr/bin/tmux");
+        let clone = probe.clone();
+        assert_eq!(probe.calls(), 0);
+        assert_eq!(
+            probe.probe(),
+            SessionHostStatus::Available {
+                program: PathBuf::from("/usr/bin/tmux")
+            }
+        );
+        clone.probe();
+        assert_eq!((probe.calls(), clone.calls()), (2, 2));
+        let down = FixedProbe::unavailable(HostUnavailableReason::TimedOut);
+        assert_eq!(
+            down.probe(),
+            SessionHostStatus::Unavailable {
+                reason: HostUnavailableReason::TimedOut,
+                detail: String::new()
+            }
+        );
+        assert_eq!(down.calls(), 1);
     }
 
     #[test]

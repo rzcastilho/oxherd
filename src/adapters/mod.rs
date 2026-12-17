@@ -177,6 +177,11 @@ impl ToolLookup {
         Self::new(SESSION_TOOLS, path)
     }
 
+    /// The tools this lookup searches for, in the same order as [`ToolLookup::lookup`].
+    pub fn tools(&self) -> &'static [&'static dyn AgentTool] {
+        self.tools
+    }
+
     /// Every tool, in order, with the executable found now (or `None`).
     pub fn lookup(&self) -> Vec<ToolPresence> {
         detect(self.tools, self.path.as_deref())
@@ -741,6 +746,16 @@ mod tests {
         let tool: &'static dyn AgentTool = &CUSTOM_READY;
         assert!(tool.capabilities().readiness && tool.capabilities().idle);
         assert!(!tool.is_ready(&screen(&["ready"])));
+    }
+
+    #[test]
+    fn tools_are_the_tools_lookup_reports_in_the_same_order() {
+        const BOTH: &[&dyn AgentTool] = &[&CLAUDE, &ANTIGRAVITY];
+        let lookup = ToolLookup::new(BOTH, None);
+        let ids: Vec<_> = lookup.tools().iter().map(|tool| tool.id()).collect();
+        let reported: Vec<_> = lookup.lookup().iter().map(|p| p.id).collect();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids, reported);
     }
 
     #[test]

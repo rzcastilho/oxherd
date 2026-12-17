@@ -31,7 +31,7 @@ impl UnassignedList {
     /// name is never shown as a record and as a row. Rows leave only through [`Self::without`].
     pub fn observed(&self, liveness: &Liveness, records: &SessionList, now: u64) -> UnassignedList {
         match liveness {
-            Liveness::Unknown(_) => self.clone(),
+            Liveness::Unknown(..) => self.clone(),
             Liveness::NoServer => self.mapped(|row| row.exited_at(now)),
             Liveness::Listing(panes) => {
                 let running = |name: &str| panes.get(name).filter(|pane| !pane.dead);

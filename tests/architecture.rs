@@ -398,6 +398,43 @@ fn activity_log_named_only_in_activity() {
     );
 }
 
+/// The diagnostics view cannot show a secret or agent output (spec 015 FR-012, contracts/
+/// diagnostics-sources.md §6): production code of `src/diagnostics.rs` reads no environment value,
+/// no host failure detail, no screen or prompt, and no file content.
+const DIAGNOSTICS_FORBIDDEN: [&str; 9] = [
+    "env::var",
+    "vars_os",
+    ".detail",
+    "Screens",
+    "ScreenText",
+    "PromptText",
+    "final_output",
+    "capture",
+    "read_to_string",
+];
+
+/// The forbidden items that `code` names.
+fn diagnostics_violations(code: &str) -> Vec<&'static str> {
+    DIAGNOSTICS_FORBIDDEN
+        .into_iter()
+        .filter(|item| code.contains(item))
+        .collect()
+}
+
+#[test]
+fn diagnostics_reads_no_secrets_or_output() {
+    let production = production_sources();
+    let (_, code) = production
+        .iter()
+        .find(|(rel, _)| rel == "diagnostics.rs")
+        .expect("src/diagnostics.rs exists");
+    assert_eq!(
+        diagnostics_violations(code),
+        Vec::<&str>::new(),
+        "production code of src/diagnostics.rs must not read secrets or agent output"
+    );
+}
+
 #[test]
 fn scanner_helpers_behave() {
     assert_eq!(strip_line_comments("a // b\nc"), "a \nc");
@@ -424,6 +461,15 @@ fn scanner_helpers_behave() {
             == 1
     );
     assert!(!strip_line_comments("// the \"activity.log\" file").contains("\"activity.log\""));
+    // The diagnostics guard sees each forbidden item in code, and not in a comment, so a violating
+    // source fails it.
+    for item in DIAGNOSTICS_FORBIDDEN {
+        let code = format!("fn f() {{ x.{item}(); }}");
+        assert_eq!(diagnostics_violations(&strip_line_comments(&code)), [item]);
+        let commented = format!("// x.{item}()");
+        assert!(diagnostics_violations(&strip_line_comments(&commented)).is_empty());
+    }
+    assert!(diagnostics_violations("fn gather() {}").is_empty());
     assert!(is_under("session_host/mod.rs", "session_host"));
     assert!(is_under("session_host/config.rs", "session_host"));
     assert!(!is_under("session_host.rs", "session_host"));

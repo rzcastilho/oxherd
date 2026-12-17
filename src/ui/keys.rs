@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-/// What a key press asks the manager to do: the fifteen actions the user can bind (data-model.md
+/// What a key press asks the manager to do: the sixteen actions the user can bind (data-model.md
 /// `Action`), in the row order of the Key bindings section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -19,6 +19,7 @@ pub enum Action {
     NextWaiting,
     Stop,
     Remove,
+    Diagnostics,
     Settings,
     Help,
     Quit,
@@ -27,7 +28,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in row order.
-    pub const ALL: [Action; 15] = [
+    pub const ALL: [Action; 16] = [
         Self::SelectUp,
         Self::SelectDown,
         Self::Fold,
@@ -39,6 +40,7 @@ impl Action {
         Self::NextWaiting,
         Self::Stop,
         Self::Remove,
+        Self::Diagnostics,
         Self::Settings,
         Self::Help,
         Self::Quit,
@@ -59,10 +61,11 @@ impl Action {
             Self::NextWaiting => 8,
             Self::Stop => 9,
             Self::Remove => 10,
-            Self::Settings => 11,
-            Self::Help => 12,
-            Self::Quit => 13,
-            Self::Detach => 14,
+            Self::Diagnostics => 11,
+            Self::Settings => 12,
+            Self::Help => 13,
+            Self::Quit => 14,
+            Self::Detach => 15,
         }
     }
 
@@ -80,6 +83,7 @@ impl Action {
             Self::NextWaiting => "Jump to next Waiting",
             Self::Stop => "Stop",
             Self::Remove => "Delete",
+            Self::Diagnostics => "Diagnostics",
             Self::Settings => "Settings",
             Self::Help => "Help",
             Self::Quit => "Quit",
@@ -101,6 +105,7 @@ impl Action {
             Self::NextWaiting => "next_waiting",
             Self::Stop => "stop",
             Self::Remove => "delete",
+            Self::Diagnostics => "diagnostics",
             Self::Settings => "settings",
             Self::Help => "help",
             Self::Quit => "quit",
@@ -128,6 +133,7 @@ impl Action {
             Self::Stop => "Stop",
             Self::NextWaiting => "Next waiting",
             Self::QuickPrompt => "Quick prompt",
+            Self::Diagnostics => "Diagnostics",
             Self::Settings => "Settings",
             Self::Help => "Help",
             Self::Detach => "Detach",
@@ -186,6 +192,8 @@ pub enum SummaryState {
     KeyBindingsCapture,
     /// The help overlay is open.
     Help,
+    /// The diagnostics view is open.
+    Diagnostics,
 }
 
 /// One key as the user would name it, after normalization (research KB-03).
@@ -464,11 +472,11 @@ impl Keys {
     }
 }
 
-/// The binding set: the keys of the fifteen actions, indexed by [`Action::index`]. Identical on
+/// The binding set: the keys of the sixteen actions, indexed by [`Action::index`]. Identical on
 /// Linux and macOS by default; held in `Settings` and saved with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyBindings {
-    pub keys: [Keys; 15],
+    pub keys: [Keys; 16],
 }
 
 impl Default for KeyBindings {
@@ -478,7 +486,7 @@ impl Default for KeyBindings {
             modifiers: KeyModifiers::NONE,
         };
         let ch = |c| plain(KeyCode::Char(c));
-        let mut keys = [Keys::one(ch('?')); 15];
+        let mut keys = [Keys::one(ch('?')); 16];
         let mut set = |action: Action, held: Keys| keys[action.index()] = held;
         set(Action::SelectUp, Keys::two(plain(KeyCode::Up), ch('k')));
         set(Action::SelectDown, Keys::two(plain(KeyCode::Down), ch('j')));
@@ -491,6 +499,7 @@ impl Default for KeyBindings {
         set(Action::NextWaiting, Keys::one(ch('w')));
         set(Action::Stop, Keys::one(ch('S')));
         set(Action::Remove, Keys::one(ch('X')));
+        set(Action::Diagnostics, Keys::one(ch('i')));
         set(Action::Settings, Keys::one(ch('s')));
         set(Action::Help, Keys::one(ch('?')));
         set(Action::Quit, Keys::one(ch('q')));
@@ -693,51 +702,57 @@ impl KeyBindings {
         let summary = match state {
             SummaryState::BrowseEmpty => {
                 format!(
-                    "{}  {}  {}",
+                    "{}  {}  {}  {}",
                     self.pair(Action::AddProject),
+                    self.pair(Action::Diagnostics),
                     self.pair(Action::Settings),
                     self.pair(Action::Quit)
                 )
             }
             SummaryState::Browse => format!(
-                "{}  {}  {}  {select}  {}  {}  {}  {}  {}",
+                "{}  {}  {}  {select}  {}  {}  {}  {}  {}  {}",
                 self.pair(Action::AddProject),
                 self.pair(Action::NewSession),
                 self.pair(Action::QuickPrompt),
                 self.pair(Action::Fold),
                 self.pair(Action::Rename),
                 self.pair(Action::Remove),
+                self.pair(Action::Diagnostics),
                 self.pair(Action::Settings),
                 self.pair(Action::Quit),
             ),
             SummaryState::BrowseRunning => format!(
-                "{}  {}  {}  {}  {delete}  {select}  {}  {}  {}",
+                "{}  {}  {}  {}  {delete}  {select}  {}  {}  {}  {}",
                 self.pair(Action::NewSession),
                 self.pair(Action::QuickPrompt),
                 self.pair(Action::Attach),
                 self.pair(Action::Stop),
                 self.pair(Action::Fold),
+                self.pair(Action::Diagnostics),
                 self.pair(Action::Settings),
                 self.pair(Action::Quit),
             ),
             SummaryState::BrowseExited => format!(
-                "{}  {}  {delete}  {select}  {}  {}  {}",
+                "{}  {}  {delete}  {select}  {}  {}  {}  {}",
                 self.pair(Action::NewSession),
                 self.pair(Action::Attach),
                 self.pair(Action::Fold),
+                self.pair(Action::Diagnostics),
                 self.pair(Action::Settings),
                 self.pair(Action::Quit),
             ),
             SummaryState::BrowseUnassigned => format!(
-                "{}  {}  {delete}  {select}  {}  {}",
+                "{}  {}  {delete}  {select}  {}  {}  {}",
                 self.pair(Action::Attach),
                 self.pair(Action::Stop),
+                self.pair(Action::Diagnostics),
                 self.pair(Action::Settings),
                 self.pair(Action::Quit),
             ),
             SummaryState::BrowseUnassignedExited => format!(
-                "{}  {delete}  {select}  {}  {}",
+                "{}  {delete}  {select}  {}  {}  {}",
                 self.pair(Action::Attach),
+                self.pair(Action::Diagnostics),
                 self.pair(Action::Settings),
                 self.pair(Action::Quit),
             ),
@@ -772,6 +787,10 @@ impl KeyBindings {
             SummaryState::Help => format!(
                 "↑↓ Scroll  {}/Esc Close",
                 self.first_key(Action::Help).describe()
+            ),
+            SummaryState::Diagnostics => format!(
+                "↑↓ Scroll  PgUp PgDn Page  {} Back  Esc Back",
+                self.first_key(Action::Diagnostics).describe()
             ),
         };
         format!("{help}{jump}{summary}")
@@ -985,27 +1004,27 @@ mod tests {
         let expected = [
             (
                 SummaryState::BrowseEmpty,
-                "? Help  a Add project  s Settings  q Quit",
+                "? Help  a Add project  i Diagnostics  s Settings  q Quit",
             ),
             (
                 SummaryState::Browse,
-                "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit",
+                "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  i Diagnostics  s Settings  q Quit",
             ),
             (
                 SummaryState::BrowseRunning,
-                "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit",
+                "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  i Diagnostics  s Settings  q Quit",
             ),
             (
                 SummaryState::BrowseExited,
-                "? Help  n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s Settings  q Quit",
+                "? Help  n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  i Diagnostics  s Settings  q Quit",
             ),
             (
                 SummaryState::BrowseUnassigned,
-                "? Help  Enter Attach  S Stop  X Delete  ↑↓ Select  s Settings  q Quit",
+                "? Help  Enter Attach  S Stop  X Delete  ↑↓ Select  i Diagnostics  s Settings  q Quit",
             ),
             (
                 SummaryState::BrowseUnassignedExited,
-                "? Help  Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit",
+                "? Help  Enter Attach  X Delete  ↑↓ Select  i Diagnostics  s Settings  q Quit",
             ),
         ];
         for (state, summary) in expected {
@@ -1014,7 +1033,7 @@ mod tests {
         // The Waiting variant: the Help pair comes before the jump pair.
         assert_eq!(
             bindings.summary_for(SummaryState::Browse, true),
-            "? Help  w Next waiting  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit"
+            "? Help  w Next waiting  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  i Diagnostics  s Settings  q Quit"
         );
         // The empty list has no session to wait on, so it never shows the jump pair.
         assert_eq!(
@@ -1045,27 +1064,27 @@ mod tests {
         let expected = [
             (
                 SummaryState::BrowseEmpty,
-                "? Help  a Add project  s Settings  q Quit",
+                "? Help  a Add project  i Diagnostics  s Settings  q Quit",
             ),
             (
                 SummaryState::Browse,
-                "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit",
+                "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  i Diagnostics  s Settings  q Quit",
             ),
             (
                 SummaryState::BrowseRunning,
-                "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit",
+                "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  i Diagnostics  s Settings  q Quit",
             ),
             (
                 SummaryState::BrowseExited,
-                "? Help  n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s Settings  q Quit",
+                "? Help  n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  i Diagnostics  s Settings  q Quit",
             ),
             (
                 SummaryState::BrowseUnassigned,
-                "? Help  Enter Attach  S Stop  X Delete  ↑↓ Select  s Settings  q Quit",
+                "? Help  Enter Attach  S Stop  X Delete  ↑↓ Select  i Diagnostics  s Settings  q Quit",
             ),
             (
                 SummaryState::BrowseUnassignedExited,
-                "? Help  Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit",
+                "? Help  Enter Attach  X Delete  ↑↓ Select  i Diagnostics  s Settings  q Quit",
             ),
         ];
         for (state, summary) in expected {
@@ -1103,19 +1122,19 @@ mod tests {
         let bindings = KeyBindings::default();
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseEmpty, false),
-            "? Help  a Add project  s Settings  q Quit"
+            "? Help  a Add project  i Diagnostics  s Settings  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::Browse, false),
-            "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit"
+            "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  i Diagnostics  s Settings  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseRunning, false),
-            "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  s Settings  q Quit"
+            "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  i Diagnostics  s Settings  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseExited, false),
-            "? Help  n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  s Settings  q Quit"
+            "? Help  n New session  Enter Attach  X Delete  ↑↓ Select  f Fold  i Diagnostics  s Settings  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::NewSession, false),
@@ -1152,11 +1171,11 @@ mod tests {
         let bindings = KeyBindings::default();
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseUnassigned, false),
-            "? Help  Enter Attach  S Stop  X Delete  ↑↓ Select  s Settings  q Quit"
+            "? Help  Enter Attach  S Stop  X Delete  ↑↓ Select  i Diagnostics  s Settings  q Quit"
         );
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseUnassignedExited, false),
-            "? Help  Enter Attach  X Delete  ↑↓ Select  s Settings  q Quit"
+            "? Help  Enter Attach  X Delete  ↑↓ Select  i Diagnostics  s Settings  q Quit"
         );
         for state in [
             SummaryState::BrowseUnassigned,
@@ -1260,7 +1279,7 @@ mod tests {
         }
         assert_eq!(
             bindings.summary_for(SummaryState::Browse, true),
-            "? Help  w Next waiting  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  s Settings  q Quit"
+            "? Help  w Next waiting  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  i Diagnostics  s Settings  q Quit"
         );
         // Every other state is the same whatever waits.
         for state in [
@@ -1787,7 +1806,7 @@ mod tests {
         }
     }
 
-    const ROWS: [(Action, &str, &str, &[&str]); 15] = [
+    const ROWS: [(Action, &str, &str, &[&str]); 16] = [
         (Action::SelectUp, "Move up", "move_up", &["Up", "k"]),
         (Action::SelectDown, "Move down", "move_down", &["Down", "j"]),
         (Action::Fold, "Fold", "fold", &["f"]),
@@ -1804,6 +1823,7 @@ mod tests {
         ),
         (Action::Stop, "Stop", "stop", &["S"]),
         (Action::Remove, "Delete", "delete", &["X"]),
+        (Action::Diagnostics, "Diagnostics", "diagnostics", &["i"]),
         (Action::Settings, "Settings", "settings", &["s"]),
         (Action::Help, "Help", "help", &["?"]),
         (Action::Quit, "Quit", "quit", &["q"]),
@@ -1811,8 +1831,8 @@ mod tests {
     ];
 
     #[test]
-    fn the_fifteen_actions_are_in_row_order() {
-        assert_eq!(Action::ALL.len(), 15);
+    fn the_sixteen_actions_are_in_row_order() {
+        assert_eq!(Action::ALL.len(), 16);
         for (at, (action, row_name, stored_id, _)) in ROWS.iter().enumerate() {
             assert_eq!(Action::ALL[at], *action, "{at}");
             assert_eq!(action.index(), at);
@@ -2006,27 +2026,27 @@ mod tests {
         let expected = [
             (
                 SummaryState::BrowseEmpty,
-                "? Help  A Add project  Alt+s Settings  Q Quit",
+                "? Help  A Add project  i Diagnostics  Alt+s Settings  Q Quit",
             ),
             (
                 SummaryState::Browse,
-                "? Help  A Add project  Ctrl+n New session  F2 Quick prompt  u/d Select  Tab Fold  R Rename  D Remove  Alt+s Settings  Q Quit",
+                "? Help  A Add project  Ctrl+n New session  F2 Quick prompt  u/d Select  Tab Fold  R Rename  D Remove  i Diagnostics  Alt+s Settings  Q Quit",
             ),
             (
                 SummaryState::BrowseRunning,
-                "? Help  Ctrl+n New session  F2 Quick prompt  Space Attach  Z Stop  D Delete  u/d Select  Tab Fold  Alt+s Settings  Q Quit",
+                "? Help  Ctrl+n New session  F2 Quick prompt  Space Attach  Z Stop  D Delete  u/d Select  Tab Fold  i Diagnostics  Alt+s Settings  Q Quit",
             ),
             (
                 SummaryState::BrowseExited,
-                "? Help  Ctrl+n New session  Space Attach  D Delete  u/d Select  Tab Fold  Alt+s Settings  Q Quit",
+                "? Help  Ctrl+n New session  Space Attach  D Delete  u/d Select  Tab Fold  i Diagnostics  Alt+s Settings  Q Quit",
             ),
             (
                 SummaryState::BrowseUnassigned,
-                "? Help  Space Attach  Z Stop  D Delete  u/d Select  Alt+s Settings  Q Quit",
+                "? Help  Space Attach  Z Stop  D Delete  u/d Select  i Diagnostics  Alt+s Settings  Q Quit",
             ),
             (
                 SummaryState::BrowseUnassignedExited,
-                "? Help  Space Attach  D Delete  u/d Select  Alt+s Settings  Q Quit",
+                "? Help  Space Attach  D Delete  u/d Select  i Diagnostics  Alt+s Settings  Q Quit",
             ),
             (SummaryState::FinalOutput, "Ctrl+\\ Back"),
             (SummaryState::OutputGone, "D Delete  Ctrl+\\ Back  Esc Back"),
@@ -2036,7 +2056,7 @@ mod tests {
         }
         assert_eq!(
             bindings.summary_for(SummaryState::BrowseExited, true),
-            "? Help  W Next waiting  Ctrl+n New session  Space Attach  D Delete  u/d Select  Tab Fold  Alt+s Settings  Q Quit"
+            "? Help  W Next waiting  Ctrl+n New session  Space Attach  D Delete  u/d Select  Tab Fold  i Diagnostics  Alt+s Settings  Q Quit"
         );
         // Help is the first pair of every browse summary, with the key it holds.
         let help = bindings.with(Action::Help, key("H"));
@@ -2078,7 +2098,7 @@ mod tests {
         let key = |text: &str| Key::parse(text).unwrap();
         let defaults = KeyBindings::default();
         let stored = defaults.to_stored();
-        assert_eq!(stored.len(), 15);
+        assert_eq!(stored.len(), 16);
         assert_eq!(stored["move_up"], ["Up", "k"]);
         assert_eq!(stored["detach"], ["Ctrl+]"]);
         assert_eq!(stored["delete"], ["X"]);
@@ -2180,6 +2200,63 @@ mod tests {
         assert!(
             !production.contains("cfg("),
             "keys.rs must not branch on the platform"
+        );
+    }
+
+    #[test]
+    fn i_is_bound_to_diagnostics() {
+        let bindings = KeyBindings::default();
+        assert_eq!(
+            action(KeyCode::Char('i'), KeyModifiers::NONE),
+            Some(Action::Diagnostics)
+        );
+        assert_eq!(bindings.key_for(Action::Diagnostics).as_deref(), Some("i"));
+        assert_eq!(Action::Diagnostics.label(), "Diagnostics");
+        for modifiers in [
+            KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+        ] {
+            assert_eq!(action(KeyCode::Char('i'), modifiers), None, "{modifiers:?}");
+        }
+        assert_eq!(action(KeyCode::Char('I'), KeyModifiers::NONE), None);
+    }
+
+    #[test]
+    fn browse_summaries_show_diagnostics_before_settings() {
+        let bindings = KeyBindings::default();
+        for state in [
+            SummaryState::BrowseEmpty,
+            SummaryState::Browse,
+            SummaryState::BrowseRunning,
+            SummaryState::BrowseExited,
+            SummaryState::BrowseUnassigned,
+            SummaryState::BrowseUnassignedExited,
+        ] {
+            let summary = bindings.summary_for(state, false);
+            assert!(
+                summary.ends_with("  i Diagnostics  s Settings  q Quit"),
+                "{state:?}: {summary}"
+            );
+            if state != SummaryState::BrowseEmpty {
+                assert_eq!(
+                    bindings.summary_for(state, true),
+                    summary.replacen("? Help  ", "? Help  w Next waiting  ", 1),
+                    "{state:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostics_summary_text() {
+        assert_eq!(
+            KeyBindings::default().summary_for(SummaryState::Diagnostics, false),
+            "↑↓ Scroll  PgUp PgDn Page  i Back  Esc Back"
+        );
+        assert_eq!(
+            KeyBindings::default().summary_for(SummaryState::Diagnostics, true),
+            "↑↓ Scroll  PgUp PgDn Page  i Back  Esc Back"
         );
     }
 }
