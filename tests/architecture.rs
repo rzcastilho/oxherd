@@ -362,6 +362,42 @@ fn mouse_sequences_written_only_in_ui_terminal() {
     }
 }
 
+/// The activity log cannot hold prompt text, a screen, a preview, or a host failure message
+/// (R-03, FR-006, FR-007): production code under `src/activity/` never names their types.
+#[test]
+fn activity_never_names_prompt_or_screen_types() {
+    let mut scanned = 0;
+    for (rel, code) in production_sources() {
+        if !is_under(&rel, "activity") {
+            continue;
+        }
+        scanned += 1;
+        for word in ["PromptText", "Screen", "Preview", "HostFailure"] {
+            assert!(
+                !contains_word(&code, word),
+                "`{word}` must not appear in production code of src/{rel}"
+            );
+        }
+    }
+    assert!(scanned > 0, "no source files found under src/activity/");
+}
+
+/// The log file name has one home (FR-015, plan.md Complexity Tracking): production code names the
+/// literal `"activity.log"` only in `src/activity/file.rs`.
+#[test]
+fn activity_log_named_only_in_activity() {
+    let found: Vec<String> = production_sources()
+        .into_iter()
+        .filter(|(_, code)| code.contains("\"activity.log\""))
+        .map(|(rel, _)| rel)
+        .collect();
+    assert_eq!(
+        found,
+        ["activity/file.rs"],
+        "`\"activity.log\"` may appear in production code only in src/activity/file.rs"
+    );
+}
+
 #[test]
 fn scanner_helpers_behave() {
     assert_eq!(strip_line_comments("a // b\nc"), "a \nc");
@@ -371,6 +407,23 @@ fn scanner_helpers_behave() {
     assert!(!contains_word("not_unsafe", "unsafe"));
     assert!(contains_word("fs::remove_dir(p)", "remove_dir"));
     assert!(!contains_word("fs::remove_dir_all(p)", "remove_dir"));
+    // The activity guard must see each forbidden name, and none inside a longer word.
+    for word in ["PromptText", "Screen", "Preview", "HostFailure"] {
+        let line = format!("fn f(p: {word})");
+        assert!(contains_word(&line, word), "{line}");
+        assert!(!contains_word(&format!("fn f(p: {word}Box)"), word));
+    }
+    // The log-name guard sees the literal in code, and not in a comment, so a violating source
+    // fails it.
+    let named = "const NAME: &str = \"activity.log\";";
+    assert!(strip_line_comments(named).contains("\"activity.log\""));
+    assert!(
+        strip_line_comments(&format!("{named} // \"activity.log\""))
+            .matches("activity.log")
+            .count()
+            == 1
+    );
+    assert!(!strip_line_comments("// the \"activity.log\" file").contains("\"activity.log\""));
     assert!(is_under("session_host/mod.rs", "session_host"));
     assert!(is_under("session_host/config.rs", "session_host"));
     assert!(!is_under("session_host.rs", "session_host"));

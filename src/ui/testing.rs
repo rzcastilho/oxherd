@@ -7,6 +7,7 @@ use std::io;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::activity::{MemoryLog, NoActivityLog};
 use crate::adapters::{AgentTool, Classification, ScriptedTool, ToolLookup};
 use crate::clock::{Clock, FixedClock};
 use crate::process::{PollTimer, RecordingSignals};
@@ -475,6 +476,7 @@ pub(crate) fn services_full(
         adapter: scripted_adapter,
         bell: Box::<RecordingBell>::default(),
         theme_signal: Box::<ScriptedSignal>::default(),
+        activity: Box::new(NoActivityLog),
     }
 }
 
@@ -545,6 +547,14 @@ pub(crate) fn services_with_signal(answer: Option<Brightness>) -> (Services, Scr
     (services, signal)
 }
 
+/// [`services`] recording into a clone of `log`, which the test keeps to read `entries()`.
+pub(crate) fn services_logging(log: &MemoryLog) -> Services {
+    Services {
+        activity: Box::new(log.clone()),
+        ..services()
+    }
+}
+
 /// [`services`] with a [`RecordingBell`] whose clone the test keeps to read the rings.
 pub(crate) fn services_with_bell() -> (Services, RecordingBell) {
     let bell = RecordingBell::default();
@@ -560,6 +570,19 @@ mod tests {
     use super::*;
     use crate::session_counts::{SessionCounts, StatusCounts};
     use crate::session_host::SessionGateway;
+
+    #[test]
+    fn services_logging_records_into_the_log_the_test_keeps() {
+        use crate::activity::Entry;
+        let log = MemoryLog::default();
+        let mut services = services_logging(&log);
+        let entry = Entry::SessionStopped {
+            session: "a".to_string(),
+            project: None,
+        };
+        services.activity.record(UNIX_EPOCH, &entry);
+        assert_eq!(log.entries(), vec![(UNIX_EPOCH, entry)]);
+    }
 
     #[test]
     fn services_with_bell_hands_back_a_clone_that_counts_the_rings() {

@@ -45,6 +45,22 @@ pub fn format_utc_timestamp(time: SystemTime) -> String {
     )
 }
 
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ` in UTC (RFC 3339). Milliseconds are rounded down. A time before
+/// the Unix epoch is formatted as the epoch.
+pub fn format_rfc3339_millis(time: SystemTime) -> String {
+    let elapsed = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let seconds = elapsed.as_secs();
+    let (days, second_of_day) = (seconds / 86_400, seconds % 86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        second_of_day / 3600,
+        second_of_day % 3600 / 60,
+        second_of_day % 60,
+        elapsed.subsec_millis(),
+    )
+}
+
 /// Proleptic Gregorian date of the day `days` after 1970-01-01 (days-to-civil-date algorithm).
 fn civil_from_days(days: u64) -> (u64, u64, u64) {
     // Shift the epoch to 0000-03-01 so that the leap day is the last day of a year.
@@ -115,6 +131,60 @@ mod tests {
         assert_eq!(
             format_utc_timestamp(UNIX_EPOCH - Duration::from_secs(1)),
             "19700101T000000Z"
+        );
+    }
+
+    fn at_millis(millis: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn rfc3339_millis_the_epoch() {
+        assert_eq!(
+            format_rfc3339_millis(UNIX_EPOCH),
+            "1970-01-01T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn rfc3339_millis_leap_days() {
+        // 2000-02-29T12:00:00.001Z and 2024-02-29T23:59:59.999Z
+        assert_eq!(
+            format_rfc3339_millis(at_millis(951_825_600_001)),
+            "2000-02-29T12:00:00.001Z"
+        );
+        assert_eq!(
+            format_rfc3339_millis(at_millis(1_709_251_199_999)),
+            "2024-02-29T23:59:59.999Z"
+        );
+    }
+
+    #[test]
+    fn rfc3339_millis_year_end() {
+        assert_eq!(
+            format_rfc3339_millis(at_millis(946_684_799_999)),
+            "1999-12-31T23:59:59.999Z"
+        );
+        assert_eq!(
+            format_rfc3339_millis(at_millis(946_684_800_000)),
+            "2000-01-01T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn rfc3339_millis_rounds_down() {
+        // 2026-12-14T09:08:07Z plus 123.999 ms: the sub-millisecond part is dropped.
+        let time = at(1_797_239_287) + Duration::from_micros(123_999);
+        assert_eq!(format_rfc3339_millis(time), "2026-12-14T09:08:07.123Z");
+        let time = at(1_797_239_287) + Duration::from_nanos(999_999_999);
+        assert_eq!(format_rfc3339_millis(time), "2026-12-14T09:08:07.999Z");
+    }
+
+    #[test]
+    fn rfc3339_millis_before_the_epoch_is_the_epoch() {
+        assert_eq!(
+            format_rfc3339_millis(UNIX_EPOCH - Duration::from_millis(1)),
+            "1970-01-01T00:00:00.000Z"
         );
     }
 
