@@ -6,6 +6,12 @@ SC-006…SC-009, US2 scenario 9.
 The boundary between oxherd and git. Decisions are in [research.md](../research.md) (W-01…W-19);
 types in [data-model.md](../data-model.md).
 
+> **Superseded by 019 (2026-12-17)**: every `oxherd/<n>` below is now the saved branch name
+> `oxherd/<n>-<hash>`, passed in by the caller (the gateway formats no branch name); the `<root>` and
+> `<parent>` collision inputs are `<home>/.oxherd/worktrees/<folder>-<hash>` and its siblings. The argv
+> shapes are unchanged. See the [019 contracts](../../019-workspaces-worktrees-under-oxherd-worktr/contracts/). The text below is kept
+> as history.
+
 ## Ownership rules
 
 - Only `src/workspace/` names the `"git"` program (architecture test). Processes are still

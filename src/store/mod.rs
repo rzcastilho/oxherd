@@ -19,7 +19,7 @@ use crate::sessions::prompt::PromptText;
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::settings::{SessionLimit, Settings, ThemeChoice};
 use crate::ui::keys::{Action, Key, KeyBindings};
-use crate::workspace::{ObjectId, Workspace, workspace_path};
+use crate::workspace::{ObjectId, Workspace, layout_matches};
 
 mod atomic;
 mod guard;
@@ -29,8 +29,10 @@ pub use atomic::{WriteStep, no_hook, write_atomic};
 pub use guard::InstanceGuard;
 pub use sink::{FileSink, SaveError, StateSink};
 
-/// The saved-state format this build reads and writes.
-pub const CURRENT_VERSION: u32 = 12;
+/// The saved-state format this build reads and writes. Version 13 (019) has the version-12 schema;
+/// it only marks files that may hold workspaces of the new layout, which a version-12 build would
+/// reject as damaged.
+pub const CURRENT_VERSION: u32 = 13;
 
 /// The contents of `state.json`. Fields this build does not know are ignored when loading.
 ///
@@ -43,7 +45,8 @@ pub const CURRENT_VERSION: u32 = 12;
 /// default tool, default isolation, and session limit, and a file of version 1 to 9 loads with the
 /// mouse on, a file of version 1 to 10 loads with the default key bindings, and a file of version 11
 /// loads with its key bindings plus a key for Diagnostics (contracts/state-store.md "Load
-/// classification"). `version` holds the number of the file that was read; every write is version
+/// classification"). A version-12 file loads as it is: version 13 changed where new workspaces go,
+/// not the schema, and a record of either layout is valid. `version` holds the number of the file that was read; every write is version
 /// [`CURRENT_VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedState {
@@ -316,9 +319,9 @@ impl From<&SavedState> for SessionList {
 impl SavedState {
     /// The first broken rule in array order, worded as in contracts/state-store.md "Validation
     /// reasons": the project rules first, then the session rules.
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self, worktrees: &Path) -> Result<(), String> {
         self.validate_projects()?;
-        self.validate_sessions()?;
+        self.validate_sessions(worktrees)?;
         self.validate_settings()
     }
 
@@ -414,7 +417,7 @@ impl SavedState {
     }
 
     /// The first broken rule of the session fields (versions 3 to 8).
-    fn validate_sessions(&self) -> Result<(), String> {
+    fn validate_sessions(&self, worktrees: &Path) -> Result<(), String> {
         let next = self.next_session_id;
         if next == 0 {
             return Err("\"next_session_id\" is 0".to_string());
@@ -467,7 +470,7 @@ impl SavedState {
                     session.tool
                 ));
             }
-            self.validate_isolation(i, session)?;
+            self.validate_isolation(i, session, worktrees)?;
             if session.handle != Handle::of(SessionId(id)).as_str() {
                 return Err(format!(
                     "sessions[{i}]: \"handle\" \"{}\" is not \"oxherd-{id}\"",
@@ -494,7 +497,12 @@ impl SavedState {
     /// The `isolated` and `workspace` rules of session `i`. Before version 4 a session cannot be
     /// isolated at all (the 003 reason); from version 4 on the two fields must agree and the
     /// workspace must be exactly what its project and name derive (contracts/state-store.md).
-    fn validate_isolation(&self, i: usize, session: &StoredSession) -> Result<(), String> {
+    fn validate_isolation(
+        &self,
+        i: usize,
+        session: &StoredSession,
+        worktrees: &Path,
+    ) -> Result<(), String> {
         if self.version < 4 {
             return match session.isolated {
                 true => Err(format!(
@@ -516,23 +524,23 @@ impl SavedState {
                 "sessions[{i}]: \"isolated\" is false but \"workspace\" is set"
             ));
         }
-        let expected = self
+        let matches = self
             .projects
             .iter()
             .find(|project| project.id == session.project_id)
-            .and_then(|project| workspace_path(Path::new(&project.path), &session.name))
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if workspace.path != expected {
+            .is_some_and(|project| {
+                layout_matches(
+                    Path::new(&workspace.path),
+                    &workspace.branch,
+                    worktrees,
+                    Path::new(&project.path),
+                    &session.name,
+                )
+            });
+        if !matches {
             return Err(format!(
-                "sessions[{i}]: \"workspace.path\" \"{}\" is not \"{expected}\"",
-                workspace.path
-            ));
-        }
-        if workspace.branch != format!("oxherd/{}", session.name) {
-            return Err(format!(
-                "sessions[{i}]: \"workspace.branch\" \"{}\" is not \"oxherd/{}\"",
-                workspace.branch, session.name
+                "sessions[{i}]: \"workspace\" (path \"{}\", branch \"{}\") matches neither the current nor the earlier layout",
+                workspace.path, workspace.branch
             ));
         }
         if ObjectId::parse(&workspace.base).is_none() {
@@ -578,7 +586,7 @@ pub struct LoadedState {
 }
 
 /// Read and classify `state.json`. Only this file is read: never the temp file or damaged copies.
-pub fn load(state_file: &Path) -> LoadOutcome {
+pub fn load(state_file: &Path, worktrees: &Path) -> LoadOutcome {
     let bytes = match fs::read(state_file) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return LoadOutcome::Missing,
@@ -656,7 +664,7 @@ pub fn load(state_file: &Path) -> LoadOutcome {
                 insert_new_setting_defaults(settings);
             }
             match serde_json::from_value::<SavedState>(value) {
-                Ok(state) => match state.validate() {
+                Ok(state) => match state.validate(worktrees) {
                     Ok(()) => LoadOutcome::Valid(state),
                     Err(reason) => damaged(reason),
                 },
@@ -681,7 +689,7 @@ pub fn load(state_file: &Path) -> LoadOutcome {
                 }
             }
             match serde_json::from_value::<SavedState>(value) {
-                Ok(state) => match state.validate() {
+                Ok(state) => match state.validate(worktrees) {
                     Ok(()) => LoadOutcome::Valid(state),
                     Err(reason) => damaged(reason),
                 },
@@ -699,7 +707,7 @@ pub fn load(state_file: &Path) -> LoadOutcome {
                 insert_diagnostics_key(bindings);
             }
             match serde_json::from_value::<SavedState>(value) {
-                Ok(state) => match state.validate() {
+                Ok(state) => match state.validate(worktrees) {
                     Ok(()) => LoadOutcome::Valid(state),
                     Err(reason) => damaged(reason),
                 },
@@ -707,7 +715,7 @@ pub fn load(state_file: &Path) -> LoadOutcome {
             }
         }
         _ => match serde_json::from_value::<SavedState>(value) {
-            Ok(state) => match state.validate() {
+            Ok(state) => match state.validate(worktrees) {
                 Ok(()) => LoadOutcome::Valid(state),
                 Err(reason) => damaged(reason),
             },
@@ -784,7 +792,7 @@ fn load_or_create_with(
         path: location.state_file.clone(),
         source,
     };
-    match load(&location.state_file) {
+    match load(&location.state_file, &location.worktrees) {
         LoadOutcome::Valid(state) => Ok(LoadedState {
             state,
             damaged: None,
@@ -838,35 +846,98 @@ fn write_default(location: &StateLocation) -> io::Result<()> {
     write_atomic(&location.dir, "state.json", &bytes, &mut no_hook)
 }
 
-/// Where the per-user state lives (contracts/state-store.md "Directory contents").
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StateLocation {
-    pub dir: PathBuf,
-    pub state_file: PathBuf,
-    pub temp_file: PathBuf,
-    pub lock_file: PathBuf,
+/// Copy the state of an earlier version into the new state folder, once (launch step 4a,
+/// contracts/oxherd-home.md §3).
+///
+/// Nothing happens when the new `state.json` exists (any kind of entry, even a broken link: the
+/// old folder is not read), or when the old one is absent or not a regular file. Otherwise the old
+/// bytes are copied as they are, atomically, and the old path is returned. The old files are only
+/// ever opened for reading. A failure removes a leftover `state.json.tmp` and is `StateCopyFailed`.
+pub fn import_legacy(
+    location: &StateLocation,
+    legacy_dir: Option<&Path>,
+) -> Result<Option<PathBuf>, LaunchError> {
+    import_legacy_with(location, legacy_dir, &mut no_hook)
 }
 
-impl StateLocation {
-    pub fn new(dir: PathBuf) -> Self {
-        Self {
-            state_file: dir.join("state.json"),
-            temp_file: dir.join("state.json.tmp"),
-            lock_file: dir.join("oxherd.lock"),
-            dir,
+/// [`import_legacy`] with the atomic write stopped by `hook`, so a test can fail it at a step.
+fn import_legacy_with(
+    location: &StateLocation,
+    legacy_dir: Option<&Path>,
+    hook: &mut dyn FnMut(WriteStep) -> io::Result<()>,
+) -> Result<Option<PathBuf>, LaunchError> {
+    if fs::symlink_metadata(&location.state_file).is_ok() {
+        return Ok(None);
+    }
+    let Some(legacy_dir) = legacy_dir else {
+        return Ok(None);
+    };
+    let from = legacy_dir.join("state.json");
+    // `metadata` follows a link, so a link to a regular file counts as one.
+    if !fs::metadata(&from).is_ok_and(|meta| meta.is_file()) {
+        return Ok(None);
+    }
+    let mut copy = || -> io::Result<()> {
+        let bytes = fs::read(&from)?;
+        write_atomic(&location.dir, "state.json", &bytes, hook)
+    };
+    match copy() {
+        Ok(()) => Ok(Some(from)),
+        Err(source) => {
+            let _ = fs::remove_file(&location.temp_file);
+            // A stop after the rename leaves the new file; the contract leaves none on failure.
+            let _ = fs::remove_file(&location.state_file);
+            Err(LaunchError::StateCopyFailed {
+                from,
+                to_dir: location.dir.clone(),
+                source,
+            })
         }
     }
 }
 
-/// Make the state directory exist, be private, and be usable (launch step 2).
+/// Where oxherd keeps its own files (contracts/oxherd-home.md §1): the `~/.oxherd` folder, its
+/// `state` folder with the saved state and its companions, and the `worktrees` folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateLocation {
+    /// `StateLocation.root`: `<HOME>/.oxherd`.
+    pub root: PathBuf,
+    /// `StateLocation.dir`: `root/state`.
+    pub dir: PathBuf,
+    pub state_file: PathBuf,
+    pub temp_file: PathBuf,
+    pub lock_file: PathBuf,
+    /// `StateLocation.worktrees`: `root/worktrees`. Launch does not create it.
+    pub worktrees: PathBuf,
+}
+
+impl StateLocation {
+    /// The one place that joins `state`, `worktrees`, and the file names onto `root`.
+    pub fn new(root: PathBuf) -> Self {
+        let dir = root.join("state");
+        Self {
+            state_file: dir.join("state.json"),
+            temp_file: dir.join("state.json.tmp"),
+            lock_file: dir.join("oxherd.lock"),
+            worktrees: root.join("worktrees"),
+            dir,
+            root,
+        }
+    }
+}
+
+/// Make the oxherd folder and its state folder exist, be private, and be usable (launch step 2).
 ///
-/// Missing parents get default modes. A directory created here gets mode `0700`; an existing one
-/// loses its group and other bits. Any failure is `StateDirUnusable`.
+/// Missing parents get default modes. A folder created here gets mode `0700`; an existing one
+/// loses its group and other bits. Any failure is `StateDirUnusable` naming the folder that failed.
 pub fn prepare_dir(location: &StateLocation) -> Result<(), LaunchError> {
-    prepare(&location.dir).map_err(|source| LaunchError::StateDirUnusable {
-        path: location.dir.clone(),
-        source,
-    })
+    for path in [&location.root, &location.dir] {
+        prepare(path).map_err(|source| LaunchError::StateDirUnusable {
+            path: path.clone(),
+            source,
+        })?;
+    }
+    Ok(())
 }
 
 fn prepare(dir: &Path) -> io::Result<()> {
@@ -906,49 +977,85 @@ mod tests {
 
     #[test]
     fn location_names() {
-        let loc = StateLocation::new(PathBuf::from("/s/oxherd"));
-        assert_eq!(loc.state_file, PathBuf::from("/s/oxherd/state.json"));
-        assert_eq!(loc.temp_file, PathBuf::from("/s/oxherd/state.json.tmp"));
-        assert_eq!(loc.lock_file, PathBuf::from("/s/oxherd/oxherd.lock"));
+        let loc = StateLocation::new(PathBuf::from("/h/.oxherd"));
+        assert_eq!(loc.root, PathBuf::from("/h/.oxherd"));
+        assert_eq!(loc.dir, PathBuf::from("/h/.oxherd/state"));
+        assert_eq!(loc.state_file, PathBuf::from("/h/.oxherd/state/state.json"));
+        assert_eq!(
+            loc.temp_file,
+            PathBuf::from("/h/.oxherd/state/state.json.tmp")
+        );
+        assert_eq!(loc.lock_file, PathBuf::from("/h/.oxherd/state/oxherd.lock"));
+        assert_eq!(loc.worktrees, PathBuf::from("/h/.oxherd/worktrees"));
     }
 
     #[test]
-    fn creates_missing_directory_with_mode_0700() {
+    fn prepare_creates_root_and_state_0700() {
         let tmp = tempfile::tempdir().unwrap();
-        let loc = StateLocation::new(tmp.path().join("a/b/oxherd"));
+        let loc = StateLocation::new(tmp.path().join("a/b/.oxherd"));
         prepare_dir(&loc).unwrap();
+        assert!(loc.root.is_dir());
         assert!(loc.dir.is_dir());
+        assert_eq!(mode_of(&loc.root), 0o700);
+        assert_eq!(mode_of(&loc.dir), 0o700);
+        assert!(!loc.worktrees.exists(), "worktrees is made by creation");
+    }
+
+    #[test]
+    fn existing_0755_root_and_state_become_0700() {
+        let tmp = tempfile::tempdir().unwrap();
+        let loc = StateLocation::new(tmp.path().join(".oxherd"));
+        fs::create_dir_all(&loc.dir).unwrap();
+        fs::set_permissions(&loc.root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&loc.dir, fs::Permissions::from_mode(0o750)).unwrap();
+        prepare_dir(&loc).unwrap();
+        assert_eq!(mode_of(&loc.root), 0o700);
         assert_eq!(mode_of(&loc.dir), 0o700);
     }
 
     #[test]
-    fn existing_0755_directory_becomes_0700() {
+    fn existing_private_root_and_state_are_kept() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("oxherd");
-        fs::create_dir(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        prepare_dir(&StateLocation::new(dir.clone())).unwrap();
-        assert_eq!(mode_of(&dir), 0o700);
+        let loc = StateLocation::new(tmp.path().join(".oxherd"));
+        fs::create_dir_all(&loc.dir).unwrap();
+        fs::set_permissions(&loc.root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&loc.dir, fs::Permissions::from_mode(0o700)).unwrap();
+        prepare_dir(&loc).unwrap();
+        assert_eq!(mode_of(&loc.root), 0o700);
+        assert_eq!(mode_of(&loc.dir), 0o700);
     }
 
     #[test]
-    fn existing_private_directory_is_kept() {
+    fn existing_worktrees_folder_keeps_its_mode() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("oxherd");
-        fs::create_dir(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        prepare_dir(&StateLocation::new(dir.clone())).unwrap();
-        assert_eq!(mode_of(&dir), 0o700);
+        let loc = StateLocation::new(tmp.path().join(".oxherd"));
+        fs::create_dir_all(&loc.worktrees).unwrap();
+        fs::set_permissions(&loc.worktrees, fs::Permissions::from_mode(0o755)).unwrap();
+        prepare_dir(&loc).unwrap();
+        assert_eq!(mode_of(&loc.worktrees), 0o755);
     }
 
     #[test]
-    fn file_in_place_of_directory_fails() {
+    fn file_in_place_of_root_fails_naming_root() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("oxherd");
-        fs::write(&dir, b"x").unwrap();
-        let err = prepare_dir(&StateLocation::new(dir.clone())).unwrap_err();
+        let root = tmp.path().join(".oxherd");
+        fs::write(&root, b"x").unwrap();
+        let err = prepare_dir(&StateLocation::new(root.clone())).unwrap_err();
         assert!(
-            matches!(&err, LaunchError::StateDirUnusable { path, .. } if *path == dir),
+            matches!(&err, LaunchError::StateDirUnusable { path, .. } if *path == root),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn file_in_place_of_state_fails_naming_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let loc = StateLocation::new(tmp.path().join(".oxherd"));
+        fs::create_dir(&loc.root).unwrap();
+        fs::write(&loc.dir, b"x").unwrap();
+        let err = prepare_dir(&loc).unwrap_err();
+        assert!(
+            matches!(&err, LaunchError::StateDirUnusable { path, .. } if *path == loc.dir),
             "{err:?}"
         );
     }
@@ -958,7 +1065,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let parent = tmp.path().join("home");
         fs::write(&parent, b"x").unwrap();
-        let err = prepare_dir(&StateLocation::new(parent.join("oxherd"))).unwrap_err();
+        let err = prepare_dir(&StateLocation::new(parent.join(".oxherd"))).unwrap_err();
         assert!(
             matches!(err, LaunchError::StateDirUnusable { .. }),
             "{err:?}"
@@ -973,7 +1080,7 @@ mod tests {
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
         // A user who bypasses permission checks (root) cannot produce this failure.
         let bypassed = fs::File::create(parent.join("probe")).is_ok();
-        let result = prepare_dir(&StateLocation::new(parent.join("oxherd")));
+        let result = prepare_dir(&StateLocation::new(parent.join(".oxherd")));
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
         if bypassed {
             return;
@@ -985,19 +1092,19 @@ mod tests {
     }
 
     #[test]
-    fn unwritable_existing_directory_fails() {
+    fn unwritable_existing_root_fails() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("oxherd");
-        fs::create_dir(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
-        let bypassed = fs::File::create(dir.join("probe")).is_ok();
-        let result = prepare_dir(&StateLocation::new(dir.clone()));
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = tmp.path().join(".oxherd");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+        let bypassed = fs::File::create(root.join("probe")).is_ok();
+        let result = prepare_dir(&StateLocation::new(root.clone()));
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         if bypassed {
             return;
         }
         assert!(
-            matches!(result, Err(LaunchError::StateDirUnusable { .. })),
+            matches!(&result, Err(LaunchError::StateDirUnusable { path, .. }) if *path == root),
             "{result:?}"
         );
     }
@@ -1009,11 +1116,14 @@ mod tests {
     use crate::ui::keys::{Action, Key, KeyBindings};
     use std::time::{Duration, UNIX_EPOCH};
 
+    /// The worktrees root of the launches of these tests.
+    const WORKTREES: &str = "/home/dev/.oxherd/worktrees";
+
     fn load_bytes(bytes: &[u8]) -> LoadOutcome {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("state.json");
         fs::write(&file, bytes).unwrap();
-        load(&file)
+        load(&file, Path::new(WORKTREES))
     }
 
     fn damaged_error(bytes: &[u8]) -> String {
@@ -1026,7 +1136,10 @@ mod tests {
     #[test]
     fn an_absent_file_is_missing() {
         let tmp = tempfile::tempdir().unwrap();
-        assert_eq!(load(&tmp.path().join("state.json")), LoadOutcome::Missing);
+        assert_eq!(
+            load(&tmp.path().join("state.json"), Path::new(WORKTREES)),
+            LoadOutcome::Missing
+        );
     }
 
     #[test]
@@ -1048,8 +1161,8 @@ mod tests {
     #[test]
     fn a_newer_version_is_newer_whatever_else_the_file_holds() {
         assert_eq!(
-            load_bytes(b"{\"version\":13}"),
-            LoadOutcome::Newer { found: 13 }
+            load_bytes(b"{\"version\":14}"),
+            LoadOutcome::Newer { found: 14 }
         );
         assert_eq!(
             load_bytes(b"{\"version\":99,\"x\":1}"),
@@ -1100,7 +1213,10 @@ mod tests {
         let file = tmp.path().join("state.json");
         fs::create_dir(&file).unwrap();
         let expected = io::Error::from_raw_os_error(21).to_string();
-        assert_eq!(load(&file), LoadOutcome::Damaged { error: expected });
+        assert_eq!(
+            load(&file, Path::new(WORKTREES)),
+            LoadOutcome::Damaged { error: expected }
+        );
     }
 
     #[test]
@@ -1108,7 +1224,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("state.json.tmp"), b"garbage").unwrap();
         fs::write(tmp.path().join("state.json.damaged-20260101T000000Z"), b"x").unwrap();
-        assert_eq!(load(&tmp.path().join("state.json")), LoadOutcome::Missing);
+        assert_eq!(
+            load(&tmp.path().join("state.json"), Path::new(WORKTREES)),
+            LoadOutcome::Missing
+        );
     }
 
     // ---- load_or_create ----
@@ -1116,7 +1235,7 @@ mod tests {
     const FIXED_TIMESTAMP: &str = "20261214T090807Z";
 
     /// contracts/state-store.md "Default".
-    const DEFAULT_TEXT: &str = "{\n  \"version\": 12,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n";
+    const DEFAULT_TEXT: &str = "{\n  \"version\": 13,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n";
 
     fn clock() -> FixedClock {
         FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_287))
@@ -1232,21 +1351,21 @@ mod tests {
     fn a_newer_file_fails_launch_and_stays_exactly_as_it_was() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
-        fs::write(&location.state_file, b"{\"version\":13,\"x\":1}").unwrap();
+        fs::write(&location.state_file, b"{\"version\":14,\"x\":1}").unwrap();
 
         let err = load_or_create(&location, &clock()).unwrap_err();
 
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found: 13, supported: 12 }
+                LaunchError::StateFromNewerVersion { path, found: 14, supported: 13 }
                     if *path == location.state_file
             ),
             "{err:?}"
         );
         assert_eq!(
             fs::read(&location.state_file).unwrap(),
-            b"{\"version\":13,\"x\":1}"
+            b"{\"version\":14,\"x\":1}"
         );
         let names: Vec<_> = fs::read_dir(&location.dir).unwrap().collect();
         assert_eq!(names.len(), 1, "{names:?}");
@@ -1549,7 +1668,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&list, &sessions, &Settings::default())),
             SavedState {
-                version: 12,
+                version: 13,
                 ..state
             }
         );
@@ -1578,7 +1697,7 @@ mod tests {
             &SessionList::from(&loaded),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 12);
+        assert_eq!(written.version, 13);
     }
 
     // ---- version 3 ----
@@ -1984,7 +2103,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&ProjectList::from(&state), &list, &Settings::default())),
             SavedState {
-                version: 12,
+                version: 13,
                 ..state
             }
         );
@@ -2049,7 +2168,7 @@ mod tests {
         assert_eq!(
             written,
             SavedState {
-                version: 12,
+                version: 13,
                 ..state_v5(3, state.sessions.clone())
             }
         );
@@ -2098,12 +2217,13 @@ mod tests {
             ),
             (
                 with(&|s| s.workspace.as_mut().unwrap().path = "/elsewhere/fix".to_string()),
-                "sessions[0]: \"workspace.path\" \"/elsewhere/fix\" is not \"/home/dev/code/api-oxherd/fix\""
+                "sessions[0]: \"workspace\" (path \"/elsewhere/fix\", branch \"oxherd/fix\") matches neither the current nor the earlier layout"
                     .to_string(),
             ),
             (
                 with(&|s| s.workspace.as_mut().unwrap().branch = "oxherd/Fix".to_string()),
-                "sessions[0]: \"workspace.branch\" \"oxherd/Fix\" is not \"oxherd/fix\"".to_string(),
+                "sessions[0]: \"workspace\" (path \"/home/dev/code/api-oxherd/fix\", branch \"oxherd/Fix\") matches neither the current nor the earlier layout"
+                    .to_string(),
             ),
             (
                 with(&|s| s.workspace.as_mut().unwrap().base = "ABCDEF".to_string()),
@@ -2123,8 +2243,73 @@ mod tests {
         let text = state_text_v4(2, vec![session]);
         assert_eq!(
             damaged_error(text.as_bytes()),
-            "sessions[0]: \"workspace.path\" \"/home/dev/code/api-oxherd/Fix\" is not \"/home/dev/notes-oxherd/Fix\""
+            "sessions[0]: \"workspace\" (path \"/home/dev/code/api-oxherd/Fix\", branch \"oxherd/Fix\") matches neither the current nor the earlier layout"
         );
+    }
+
+    /// An isolated session of project 1 (`/home/dev/code/api`, hash `46dad666`) in the current
+    /// layout.
+    fn current_session(id: u64, name: &str) -> StoredSession {
+        StoredSession {
+            workspace: Some(StoredWorkspace {
+                path: format!("{WORKTREES}/api-46dad666/{name}"),
+                branch: format!("oxherd/{name}-46dad666"),
+                base: BASE.to_string(),
+                removed: false,
+            }),
+            ..isolated_session(id, name)
+        }
+    }
+
+    // data-model.md `Workspace.path` and `Workspace.branch`; contracts/state-store.md §2.
+    #[test]
+    fn workspace_record_accepts_current_and_earlier_layouts() {
+        let sessions = vec![
+            current_session(1, "fix-login"),
+            isolated_session(2, "fix-login-old"),
+        ];
+        for text in [
+            state_text_v4(3, sessions.clone()),
+            state_text_v5(3, sessions.clone()),
+        ] {
+            let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+                panic!("expected Valid");
+            };
+            assert_eq!(state.sessions, sessions);
+        }
+    }
+
+    #[test]
+    fn mixed_or_foreign_workspace_record_is_damaged() {
+        let reason = |path: &str, branch: &str| {
+            format!(
+                "sessions[0]: \"workspace\" (path \"{path}\", branch \"{branch}\") matches neither the current nor the earlier layout"
+            )
+        };
+        let current_path = format!("{WORKTREES}/api-46dad666/fix");
+        let cases = [
+            // An earlier path with the current branch, and the other way round.
+            ("/home/dev/code/api-oxherd/fix", "oxherd/fix-46dad666"),
+            (current_path.as_str(), "oxherd/fix"),
+            // A branch of another name or another hash.
+            (current_path.as_str(), "oxherd/other-46dad666"),
+            (current_path.as_str(), "oxherd/fix-70467eff"),
+            // The current layout under another `HOME` text.
+            (
+                "/home/link/.oxherd/worktrees/api-46dad666/fix",
+                "oxherd/fix-46dad666",
+            ),
+        ];
+        for (path, branch) in cases {
+            let mut session = isolated_session(1, "fix");
+            let workspace = session.workspace.as_mut().unwrap();
+            workspace.path = path.to_string();
+            workspace.branch = branch.to_string();
+            assert_eq!(
+                damaged_error(state_text_v4(2, vec![session]).as_bytes()),
+                reason(path, branch)
+            );
+        }
     }
 
     #[test]
@@ -2253,14 +2438,6 @@ mod tests {
     }
 
     #[test]
-    fn a_version_13_file_is_newer() {
-        assert_eq!(
-            load_bytes(b"{\"version\":13,\"x\":1}"),
-            LoadOutcome::Newer { found: 13 }
-        );
-    }
-
-    #[test]
     fn the_base_must_be_a_full_lower_case_hexadecimal_id() {
         for base in [
             "a".repeat(39),
@@ -2350,7 +2527,7 @@ mod tests {
     #[test]
     fn the_default_state_carries_the_bell_on() {
         let state = SavedState::default();
-        assert_eq!(state.version, 12);
+        assert_eq!(state.version, 13);
         assert!(state.settings.bell_enabled);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
     }
@@ -2364,7 +2541,7 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 12);
+            assert_eq!(state.version, 13);
             assert_eq!(state.settings.bell_enabled, bell_enabled);
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -2482,7 +2659,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&ProjectList::from(&loaded), &list, &Settings::default())),
             SavedState {
-                version: 12,
+                version: 13,
                 ..loaded
             }
         );
@@ -2545,7 +2722,7 @@ mod tests {
             &SessionList::from(&loaded.state),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 12);
+        assert_eq!(written.version, 13);
     }
 
     #[test]
@@ -2581,7 +2758,7 @@ mod tests {
             &sessions,
             &Settings::default(),
         ));
-        assert_eq!(state.version, 12);
+        assert_eq!(state.version, 13);
         assert_eq!(state.sessions[0].pending_prompt.as_deref(), Some("hello"));
         let text = serde_json::to_string(&state.sessions[0]).unwrap();
         let created = text.find("\"created_at\"").unwrap();
@@ -2794,7 +2971,7 @@ mod tests {
     fn every_write_carries_all_five_settings() {
         let settings = Settings::from(&non_default_settings());
         let state = SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-        assert_eq!(state.version, 12);
+        assert_eq!(state.version, 13);
         assert_eq!(state.settings, non_default_settings());
         assert_eq!(Settings::from(&state.settings), settings);
     }
@@ -2802,7 +2979,7 @@ mod tests {
     #[test]
     fn the_default_state_carries_the_five_defaults() {
         let state = SavedState::default();
-        assert_eq!(state.version, 12);
+        assert_eq!(state.version, 13);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
         assert_eq!(state.settings.theme, "system");
         assert_eq!(state.settings.default_tool, None);
@@ -3153,9 +3330,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_state_is_version_12_with_mouse_on() {
+    fn the_default_state_is_version_13_with_mouse_on() {
         let state = SavedState::default();
-        assert_eq!(state.version, 12);
+        assert_eq!(state.version, 13);
         assert!(state.settings.mouse_enabled);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
     }
@@ -3169,7 +3346,7 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 12);
+            assert_eq!(state.version, 13);
             assert_eq!(state.settings.mouse_enabled, mouse_enabled);
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -3353,9 +3530,9 @@ mod tests {
     }
 
     #[test]
-    fn default_text_is_version_12() {
+    fn default_text_is_version_13() {
         let state = SavedState::default();
-        assert_eq!(state.version, 12);
+        assert_eq!(state.version, 13);
         assert_eq!(
             state.settings.key_bindings,
             KeyBindings::default().to_stored()
@@ -3367,9 +3544,9 @@ mod tests {
     }
 
     #[test]
-    fn v12_round_trips_a_remapped_stop_byte_stable() {
+    fn v13_round_trips_a_remapped_stop_byte_stable() {
         let state = state_with(remapped_stop());
-        assert_eq!(state.version, 12);
+        assert_eq!(state.version, 13);
         assert_eq!(state.settings.key_bindings["stop"], ["Z"]);
         let text = serde_json::to_string_pretty(&state).unwrap();
 
@@ -3394,7 +3571,7 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 12);
+            assert_eq!(state.version, 13);
             assert_eq!(state.settings.key_bindings, key_bindings.to_stored());
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -3616,25 +3793,28 @@ mod tests {
     }
 
     #[test]
-    fn newer_than_12_is_left_untouched() {
+    fn version_14_is_newer() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
-        fs::write(&location.state_file, b"{\"version\":13}").unwrap();
+        fs::write(&location.state_file, b"{\"version\":14}").unwrap();
 
-        assert_eq!(load(&location.state_file), LoadOutcome::Newer { found: 13 });
+        assert_eq!(
+            load(&location.state_file, &location.worktrees),
+            LoadOutcome::Newer { found: 14 }
+        );
         let result = load_or_create(&location, &clock());
         assert!(
             matches!(
                 result,
                 Err(LaunchError::StateFromNewerVersion {
-                    found: 13,
-                    supported: 12,
+                    found: 14,
+                    supported: 13,
                     ..
                 })
             ),
             "{result:?}"
         );
-        assert_eq!(fs::read(&location.state_file).unwrap(), b"{\"version\":13}");
+        assert_eq!(fs::read(&location.state_file).unwrap(), b"{\"version\":14}");
     }
 
     /// A version-11 file: the current form without the Diagnostics binding.
@@ -3693,5 +3873,212 @@ mod tests {
             diagnostics(&|b| b["diagnostics"] = serde_json::json!(["d"])),
             ["d"]
         );
+    }
+
+    // ---- version 13 (019): the layout of workspaces changed, the schema did not ----
+
+    /// The file the previous build wrote: the default state, numbered 12.
+    fn v12_text() -> String {
+        DEFAULT_TEXT.replacen("\"version\": 13", "\"version\": 12", 1)
+    }
+
+    #[test]
+    fn version_12_file_loads_and_is_not_rewritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let location = location(&tmp);
+        let text = v12_text();
+        fs::write(&location.state_file, &text).unwrap();
+
+        let loaded = load_or_create(&location, &clock()).unwrap();
+
+        assert_eq!(loaded.damaged, None);
+        assert_eq!(loaded.state.version, 12);
+        assert_eq!(fs::read_to_string(&location.state_file).unwrap(), text);
+        let names: Vec<_> = fs::read_dir(&location.dir).unwrap().collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+    }
+
+    #[test]
+    fn first_save_writes_version_13() {
+        let tmp = tempfile::tempdir().unwrap();
+        let location = location(&tmp);
+        fs::write(&location.state_file, v12_text()).unwrap();
+        let loaded = load_or_create(&location, &clock()).unwrap().state;
+
+        let saved = SavedState::from((
+            &ProjectList::from(&loaded),
+            &SessionList::from(&loaded),
+            &Settings::from(&loaded.settings),
+        ));
+        FileSink::new(location.clone()).save(&saved).unwrap();
+
+        assert_eq!(saved.version, 13);
+        assert_eq!(
+            fs::read_to_string(&location.state_file).unwrap(),
+            DEFAULT_TEXT
+        );
+    }
+
+    // ---- import_legacy (feature 019, US4) ----
+
+    /// A prepared location under `tmp`, and an old folder beside it.
+    fn legacy_setup(tmp: &Path) -> (StateLocation, PathBuf) {
+        let location = StateLocation::new(tmp.join("home/.oxherd"));
+        prepare_dir(&location).unwrap();
+        let old = tmp.join("old");
+        fs::create_dir_all(&old).unwrap();
+        (location, old)
+    }
+
+    const OLD_BYTES: &[u8] = b"{\"version\":12,\"marker\":\"old\"}";
+
+    #[test]
+    fn import_legacy_copies_a_regular_file_as_it_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (location, old) = legacy_setup(tmp.path());
+        fs::write(old.join("state.json"), OLD_BYTES).unwrap();
+
+        let from = import_legacy(&location, Some(&old)).unwrap();
+
+        assert_eq!(from, Some(old.join("state.json")));
+        assert_eq!(fs::read(&location.state_file).unwrap(), OLD_BYTES);
+        assert_eq!(mode_of(&location.state_file), 0o600);
+        assert_eq!(fs::read(old.join("state.json")).unwrap(), OLD_BYTES);
+        assert!(!location.temp_file.exists());
+    }
+
+    #[test]
+    fn import_legacy_copies_through_a_link_to_a_regular_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (location, old) = legacy_setup(tmp.path());
+        let target = tmp.path().join("elsewhere.json");
+        fs::write(&target, OLD_BYTES).unwrap();
+        std::os::unix::fs::symlink(&target, old.join("state.json")).unwrap();
+
+        let from = import_legacy(&location, Some(&old)).unwrap();
+
+        assert_eq!(from, Some(old.join("state.json")));
+        assert_eq!(fs::read(&location.state_file).unwrap(), OLD_BYTES);
+        assert!(
+            !fs::symlink_metadata(&location.state_file)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn import_legacy_copies_bytes_without_parsing_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (location, old) = legacy_setup(tmp.path());
+        fs::write(old.join("state.json"), b"not json at all").unwrap();
+
+        import_legacy(&location, Some(&old)).unwrap();
+
+        assert_eq!(fs::read(&location.state_file).unwrap(), b"not json at all");
+    }
+
+    #[test]
+    fn import_legacy_is_a_no_op_when_the_new_state_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (location, old) = legacy_setup(tmp.path());
+        fs::write(&location.state_file, b"new").unwrap();
+        fs::write(old.join("state.json"), OLD_BYTES).unwrap();
+
+        assert_eq!(import_legacy(&location, Some(&old)).unwrap(), None);
+        assert_eq!(fs::read(&location.state_file).unwrap(), b"new");
+    }
+
+    #[test]
+    fn import_legacy_is_a_no_op_when_the_new_state_is_a_broken_link_and_the_old_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (location, old) = legacy_setup(tmp.path());
+        std::os::unix::fs::symlink(tmp.path().join("gone"), &location.state_file).unwrap();
+        // A folder that cannot be read at all: reading it would be an error, not a no-op.
+        let unreadable = tmp.path().join("no-such-old-folder");
+
+        assert_eq!(import_legacy(&location, Some(&unreadable)).unwrap(), None);
+        assert_eq!(import_legacy(&location, Some(&old)).unwrap(), None);
+        assert!(
+            fs::symlink_metadata(&location.state_file)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn import_legacy_is_a_no_op_when_the_old_file_is_absent_or_not_a_regular_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (location, old) = legacy_setup(tmp.path());
+
+        assert_eq!(import_legacy(&location, None).unwrap(), None);
+        assert_eq!(import_legacy(&location, Some(&old)).unwrap(), None);
+
+        fs::create_dir(old.join("state.json")).unwrap();
+        assert_eq!(import_legacy(&location, Some(&old)).unwrap(), None);
+        fs::remove_dir(old.join("state.json")).unwrap();
+
+        std::os::unix::fs::symlink(tmp.path().join("gone"), old.join("state.json")).unwrap();
+        assert_eq!(import_legacy(&location, Some(&old)).unwrap(), None);
+
+        assert!(!location.state_file.exists());
+        assert!(!location.temp_file.exists());
+    }
+
+    #[test]
+    fn import_legacy_never_reads_the_other_old_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (location, old) = legacy_setup(tmp.path());
+        fs::write(old.join("state.json"), OLD_BYTES).unwrap();
+        for name in [
+            "activity.log",
+            "oxherd.lock",
+            "state.json.damaged-20260101T000000Z",
+        ] {
+            fs::write(old.join(name), b"other").unwrap();
+        }
+
+        import_legacy(&location, Some(&old)).unwrap();
+
+        let mut names: Vec<_> = fs::read_dir(&location.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["state.json"]);
+        assert_eq!(fs::read(old.join("activity.log")).unwrap(), b"other");
+    }
+
+    #[test]
+    fn import_legacy_failure_leaves_no_state_and_no_temp_and_the_old_bytes() {
+        for stop_after in [WriteStep::TempWritten, WriteStep::TempFlushed] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (location, old) = legacy_setup(tmp.path());
+            fs::write(old.join("state.json"), OLD_BYTES).unwrap();
+
+            let err = import_legacy_with(&location, Some(&old), &mut |step| {
+                if step == stop_after {
+                    Err(io::Error::other("disk full"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+
+            assert!(
+                matches!(
+                    &err,
+                    LaunchError::StateCopyFailed { from, to_dir, source }
+                        if *from == old.join("state.json")
+                            && *to_dir == location.dir
+                            && source.to_string() == "disk full"
+                ),
+                "{err:?}"
+            );
+            assert!(!location.state_file.exists(), "{stop_after:?}");
+            assert!(!location.temp_file.exists(), "{stop_after:?}");
+            assert_eq!(fs::read(old.join("state.json")).unwrap(), OLD_BYTES);
+        }
     }
 }

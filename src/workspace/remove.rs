@@ -2,10 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
+use super::Workspace;
 use super::collision::canonical_matches;
 use super::fs::{EntryKind, WorkspaceFs};
 use super::git::{Git, GitOp};
-use super::{Workspace, branch_name};
 
 /// What a removal did and what it could not do.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,8 +34,8 @@ pub enum Remaining {
     },
 }
 
-/// Removes the worktree of `workspace`, then its branch. Nothing is retried and `--force` is used
-/// only when `force` is set (FR-022).
+/// Removes the worktree of `workspace`, then its branch, both as saved. Nothing is retried and
+/// `--force` is used only when `force` is set (FR-022).
 pub fn remove(
     git: &Git,
     fs: &dyn WorkspaceFs,
@@ -44,7 +44,7 @@ pub fn remove(
     force: bool,
 ) -> RemovalReport {
     let mut report = RemovalReport::default();
-    let name = workspace.session_name();
+    let branch = workspace.branch.as_str();
     let folder = &workspace.path;
 
     // The folder, or its stale registration.
@@ -90,10 +90,9 @@ pub fn remove(
     }
 
     // The branch.
-    let branch = branch_name(name);
     match git.branches(project) {
         Ok(branches) if branches.iter().any(|listed| listed.name == branch) => {
-            if let Err(detail) = git.run_ok(&GitOp::DeleteBranch { project, name }) {
+            if let Err(detail) = git.run_ok(&GitOp::DeleteBranch { project, branch }) {
                 let checked_out_at = git.worktrees(project).ok().and_then(|records| {
                     let refname = format!("refs/heads/{branch}");
                     records
@@ -102,7 +101,7 @@ pub fn remove(
                         .map(|record| record.path)
                 });
                 report.remaining.push(Remaining::Branch {
-                    name: branch,
+                    name: branch.to_string(),
                     checked_out_at,
                     detail,
                 });
@@ -110,7 +109,7 @@ pub fn remove(
         }
         Ok(_) => report.branch_already_gone = true,
         Err(detail) => report.remaining.push(Remaining::Branch {
-            name: branch,
+            name: branch.to_string(),
             checked_out_at: None,
             detail,
         }),
@@ -190,6 +189,88 @@ mod tests {
             .iter()
             .map(|call| call[2..].join(" "))
             .collect()
+    }
+
+    /// The record of a session created since 019: path under the worktrees root, hashed branch.
+    fn new_layout(setup: &Setup) -> Workspace {
+        Workspace {
+            path: setup.tmp.path().join(".oxherd/worktrees/api-70467eff/fix"),
+            branch: "oxherd/fix-70467eff".to_string(),
+            ..setup.workspace.clone()
+        }
+    }
+
+    #[test]
+    fn a_legacy_record_and_a_new_record_each_remove_their_own_saved_branch() {
+        for (branch, workspace) in [
+            ("oxherd/fix", setup(true).workspace),
+            ("oxherd/fix-70467eff", new_layout(&setup(true))),
+        ] {
+            let setup = setup(true);
+            let workspace = Workspace {
+                path: setup.workspace.path.clone(),
+                ..workspace
+            };
+            let (git, runner) = git_for(
+                &setup,
+                vec![
+                    Answer::ok(""),
+                    // The other layout's branch is listed too, and is left alone.
+                    branches(&["main", "oxherd/fix", "oxherd/fix-70467eff"]),
+                    Answer::ok(""),
+                ],
+            );
+            let report = remove(&git, &StdWorkspaceFs, &setup.project, &workspace, false);
+            assert_eq!(report, RemovalReport::default(), "{branch}");
+            assert_eq!(
+                subcommands(&runner)[2],
+                format!("branch -D {branch}"),
+                "{branch}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_record_whose_branch_is_gone_is_reported_gone_while_a_legacy_branch_stays() {
+        let setup = setup(true);
+        let workspace = Workspace {
+            path: setup.workspace.path.clone(),
+            ..new_layout(&setup)
+        };
+        let (git, runner) = git_for(
+            &setup,
+            vec![Answer::ok(""), branches(&["main", "oxherd/fix"])],
+        );
+        let report = remove(&git, &StdWorkspaceFs, &setup.project, &workspace, false);
+        assert!(report.branch_already_gone);
+        assert_eq!(subcommands(&runner).len(), 2);
+    }
+
+    #[test]
+    fn remaining_branch_names_the_saved_branch_of_a_new_record() {
+        let setup = setup(true);
+        let workspace = Workspace {
+            path: setup.workspace.path.clone(),
+            ..new_layout(&setup)
+        };
+        let (git, _) = git_for(
+            &setup,
+            vec![
+                Answer::ok(""),
+                branches(&["oxherd/fix-70467eff"]),
+                Answer::exits(1, "", "error: branch is checked out\n"),
+                Answer::ok(""),
+            ],
+        );
+        let report = remove(&git, &StdWorkspaceFs, &setup.project, &workspace, false);
+        assert_eq!(
+            report.remaining,
+            [Remaining::Branch {
+                name: "oxherd/fix-70467eff".to_string(),
+                checked_out_at: None,
+                detail: "error: branch is checked out".to_string(),
+            }]
+        );
     }
 
     #[test]

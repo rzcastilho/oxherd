@@ -7,6 +7,7 @@ pub mod git;
 pub mod inspect;
 pub mod parse;
 pub mod remove;
+mod sha256;
 
 use std::ffi::OsString;
 use std::fmt::Debug;
@@ -21,17 +22,20 @@ pub use remove::{Remaining, RemovalReport};
 use fs::{StdWorkspaceFs, WorkspaceFs, same_directory};
 use git::{Git, GitOp};
 
-/// The suffix of the shared folder that holds every workspace of a project.
-const ROOT_SUFFIX: &str = "-oxherd";
+/// The suffix of the shared folder that holds every workspace of a project in the earlier layout.
+const LEGACY_ROOT_SUFFIX: &str = "-oxherd";
 /// The prefix of the branch of every workspace.
 const BRANCH_PREFIX: &str = "oxherd/";
 
 /// The isolated copy of the project for one session (data-model.md `Workspace`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workspace {
-    /// `Workspace.path`: `<parent of project>/<final component of project>-oxherd/<session name>`.
+    /// `Workspace.path`: `<worktrees>/<project folder name>-<hash>/<session name>`, or in the
+    /// earlier layout `<parent of project>/<project folder name>-oxherd/<session name>`. Read as
+    /// saved, never rebuilt.
     pub path: PathBuf,
-    /// `Workspace.branch`: `oxherd/<session name>`.
+    /// `Workspace.branch`: `oxherd/<session name>-<hash>`, or in the earlier layout
+    /// `oxherd/<session name>`. Read as saved, never rebuilt.
     pub branch: String,
     /// `Workspace.base`: the commit the branch started at.
     pub base: ObjectId,
@@ -40,18 +44,10 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// Whether path and branch are exactly what `project_path` and session `name` derive
-    /// (`Workspace.path`, `Workspace.branch`); load validation uses it.
-    pub fn matches(&self, project_path: &Path, name: &str) -> bool {
-        workspace_path(project_path, name).as_deref() == Some(self.path.as_path())
-            && self.branch == branch_name(name)
-    }
-
-    /// The session name: the branch without its `oxherd/` prefix.
-    pub fn session_name(&self) -> &str {
-        self.branch
-            .strip_prefix(BRANCH_PREFIX)
-            .unwrap_or(&self.branch)
+    /// Whether path and branch are exactly one of the two layouts that `project_path` and session
+    /// `name` derive (`Workspace.path`, `Workspace.branch`); see [`layout_matches`].
+    pub fn matches(&self, worktrees: &Path, project_path: &Path, name: &str) -> bool {
+        layout_matches(&self.path, &self.branch, worktrees, project_path, name)
     }
 }
 
@@ -80,23 +76,86 @@ impl std::fmt::Display for ObjectId {
     }
 }
 
-/// `<parent>/<final component>-oxherd` of `project_path`; `None` when the path has no parent or
-/// no final component (the `NoParent` reason).
-pub fn workspace_root(project_path: &Path) -> Option<PathBuf> {
-    let parent = project_path.parent()?;
-    let mut dirname: OsString = project_path.file_name()?.to_owned();
-    dirname.push(ROOT_SUFFIX);
-    Some(parent.join(dirname))
+/// The 8-character lower-case hexadecimal identifier of a project path (data-model.md
+/// `ProjectHash`): the first 4 bytes of the SHA-256 of the lower-cased path. It tells apart two
+/// folders or clones of one repository that share a final folder name and a session name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectHash(String);
+
+impl ProjectHash {
+    /// The hash of `project`, the saved `Project.path`.
+    pub fn of(project: &Path) -> Self {
+        let digest = sha256::digest(project.to_string_lossy().to_lowercase().as_bytes());
+        Self(
+            digest
+                .iter()
+                .take(4)
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    }
 }
 
-/// `workspace_root(..)/<name>`.
-pub fn workspace_path(project_path: &Path, name: &str) -> Option<PathBuf> {
-    Some(workspace_root(project_path)?.join(name))
+impl std::fmt::Display for ProjectHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
-/// `oxherd/<name>`, in the typed case of the name.
-pub fn branch_name(name: &str) -> String {
+/// `<final component of project>` of `project`, or empty for `/`.
+fn folder_name(project: &Path) -> OsString {
+    project.file_name().map(OsString::from).unwrap_or_default()
+}
+
+/// `<worktrees>/<final component of project>-<hash>`: the folder of the worktrees of a project.
+pub fn project_folder(worktrees: &Path, project: &Path) -> PathBuf {
+    let mut folder = folder_name(project);
+    folder.push(format!("-{}", ProjectHash::of(project)));
+    worktrees.join(folder)
+}
+
+/// `project_folder(..)/<name>`.
+pub fn worktree_path(worktrees: &Path, project: &Path, name: &str) -> PathBuf {
+    project_folder(worktrees, project).join(name)
+}
+
+/// `oxherd/<name>-<hash>`, in the typed case of the name. The only place that formats a branch.
+pub fn branch_name(name: &str, hash: &ProjectHash) -> String {
+    format!("{BRANCH_PREFIX}{name}-{hash}")
+}
+
+/// The path of a session of the earlier layout: `<parent>/<final component>-oxherd/<name>`; `None`
+/// when the project has no parent or no final component.
+fn legacy_path(project: &Path, name: &str) -> Option<PathBuf> {
+    let parent = project.parent()?;
+    let mut dirname: OsString = project.file_name()?.to_owned();
+    dirname.push(LEGACY_ROOT_SUFFIX);
+    Some(parent.join(dirname).join(name))
+}
+
+/// The branch of a session of the earlier layout: `oxherd/<name>`.
+fn legacy_branch(name: &str) -> String {
     format!("{BRANCH_PREFIX}{name}")
+}
+
+/// Whether `path` and `branch` are, as exact text, the workspace of session `name` of `project`
+/// in the current layout or in the earlier one (contracts/state-store.md §2). A record that
+/// mixes the two, or names anything else, matches neither. Load validation uses it.
+pub fn layout_matches(
+    path: &Path,
+    branch: &str,
+    worktrees: &Path,
+    project: &Path,
+    name: &str,
+) -> bool {
+    let current = worktree_path(worktrees, project, name);
+    if path.as_os_str() == current.as_os_str()
+        && branch == branch_name(name, &ProjectHash::of(project))
+    {
+        return true;
+    }
+    legacy_path(project, name).is_some_and(|earlier| path.as_os_str() == earlier.as_os_str())
+        && branch == legacy_branch(name)
 }
 
 /// Whether a session can get a workspace now (data-model.md "Isolation availability"). Derived at
@@ -113,7 +172,6 @@ pub enum Unavailable {
     GitMissing,
     NotTopFolder,
     NoCommits,
-    NoParent,
 }
 
 impl Unavailable {
@@ -130,10 +188,6 @@ impl Unavailable {
             Self::NoCommits => {
                 "Isolation unavailable: the repository has no commits yet.".to_string()
             }
-            Self::NoParent => format!(
-                "Isolation unavailable: {} has no parent folder for the workspace folder.",
-                path.display()
-            ),
         }
     }
 }
@@ -220,7 +274,7 @@ impl WorkspaceGateway for GitWorkspaces {
 }
 
 /// The checks of research W-04, in order; the first that fails is the answer: git is found, the
-/// repository's top folder is `project` itself, a commit is checked out, `project` has a parent.
+/// repository's top folder is `project` itself, a commit is checked out.
 fn check_availability(git: &Git, project: &Path) -> Availability {
     if git.executable().is_none() {
         return Availability::Unavailable(Unavailable::GitMissing);
@@ -242,9 +296,6 @@ fn check_availability(git: &Git, project: &Path) -> Availability {
     let Ok(base) = git.head(project) else {
         return Availability::Unavailable(Unavailable::NoCommits);
     };
-    if workspace_root(project).is_none() {
-        return Availability::Unavailable(Unavailable::NoParent);
-    }
     Availability::Available { base }
 }
 
@@ -258,62 +309,162 @@ mod tests {
     const SHA1: &str = "55100d24a492c8a038d7c2018ce0d40b09876d31";
 
     #[test]
-    fn paths_and_branch_are_derived_from_the_project_path_and_the_typed_name() {
-        let project = Path::new("/home/dev/Code/My-Api");
+    fn project_hash_reference_values() {
+        for (project, hash) in [
+            ("/work/app", "70467eff"),
+            ("/Work/App", "70467eff"),
+            ("/home/dev/code/api", "46dad666"),
+        ] {
+            assert_eq!(ProjectHash::of(Path::new(project)).to_string(), hash);
+        }
+        for project in ["/", "/a", "/Ärger/ÖL", "/work/app with spaces", "/x/y/z"] {
+            let hash = ProjectHash::of(Path::new(project)).to_string();
+            assert_eq!(hash.len(), 8, "{project}");
+            assert!(
+                hash.bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "{project}: {hash}"
+            );
+        }
+    }
+
+    const WORKTREES: &str = "/home/u/.oxherd/worktrees";
+
+    #[test]
+    fn the_builders_give_the_names_of_contracts_workspace_naming_section_2() {
+        let worktrees = Path::new(WORKTREES);
+        let project = Path::new("/work/app");
+        let hash = ProjectHash::of(project);
         assert_eq!(
-            workspace_root(project),
-            Some(PathBuf::from("/home/dev/Code/My-Api-oxherd"))
+            project_folder(worktrees, project),
+            PathBuf::from("/home/u/.oxherd/worktrees/app-70467eff")
         );
         assert_eq!(
-            workspace_path(project, "Fix-Login"),
-            Some(PathBuf::from("/home/dev/Code/My-Api-oxherd/Fix-Login"))
+            worktree_path(worktrees, project, "Fix-Login"),
+            PathBuf::from("/home/u/.oxherd/worktrees/app-70467eff/Fix-Login")
         );
-        assert_eq!(branch_name("Fix-Login"), "oxherd/Fix-Login");
+        // The session name keeps its typed case; the hash is lower-case.
+        assert_eq!(branch_name("Fix-Login", &hash), "oxherd/Fix-Login-70467eff");
     }
 
     #[test]
-    fn a_path_without_a_parent_has_no_workspace_root() {
-        assert_eq!(workspace_root(Path::new("/")), None);
-        assert_eq!(workspace_path(Path::new("/"), "a"), None);
-    }
-
-    #[test]
-    fn a_top_level_folder_has_the_filesystem_root_as_parent() {
+    fn a_project_at_the_filesystem_root_has_a_folder_that_starts_with_the_hash_separator() {
+        let worktrees = Path::new(WORKTREES);
+        let root = Path::new("/");
+        let hash = ProjectHash::of(root);
         assert_eq!(
-            workspace_path(Path::new("/api"), "a"),
-            Some(PathBuf::from("/api-oxherd/a"))
+            project_folder(worktrees, root),
+            worktrees.join(format!("-{hash}"))
+        );
+        assert_eq!(
+            worktree_path(worktrees, root, "a"),
+            worktrees.join(format!("-{hash}")).join("a")
         );
     }
 
     fn workspace() -> Workspace {
         Workspace {
-            path: PathBuf::from("/home/dev/api-oxherd/fix-login"),
-            branch: "oxherd/fix-login".to_string(),
+            path: PathBuf::from("/home/u/.oxherd/worktrees/app-70467eff/fix-login"),
+            branch: "oxherd/fix-login-70467eff".to_string(),
             base: ObjectId::parse(SHA1).unwrap(),
             removed: false,
         }
     }
 
+    fn matches(path: &str, branch: &str) -> bool {
+        layout_matches(
+            Path::new(path),
+            branch,
+            Path::new(WORKTREES),
+            Path::new("/work/app"),
+            "fix-login",
+        )
+    }
+
+    // data-model.md `Workspace.path` and `Workspace.branch`; the rows of contracts/state-store.md §4.
     #[test]
-    fn matches_is_true_when_path_and_branch_are_the_derived_values() {
-        assert!(workspace().matches(Path::new("/home/dev/api"), "fix-login"));
+    fn layout_matches_the_current_layout() {
+        assert!(matches(
+            "/home/u/.oxherd/worktrees/app-70467eff/fix-login",
+            "oxherd/fix-login-70467eff"
+        ));
     }
 
     #[test]
-    fn matches_is_false_per_field() {
-        let project = Path::new("/home/dev/api");
-        let wrong_path = Workspace {
-            path: PathBuf::from("/home/dev/api-oxherd/other"),
+    fn layout_matches_the_earlier_layout() {
+        assert!(matches("/work/app-oxherd/fix-login", "oxherd/fix-login"));
+    }
+
+    #[test]
+    fn layout_matches_no_mixed_record() {
+        assert!(!matches(
+            "/work/app-oxherd/fix-login",
+            "oxherd/fix-login-70467eff"
+        ));
+        assert!(!matches(
+            "/home/u/.oxherd/worktrees/app-70467eff/fix-login",
+            "oxherd/fix-login"
+        ));
+    }
+
+    #[test]
+    fn layout_matches_no_foreign_record() {
+        assert!(!matches(
+            "/home/u/.oxherd/worktrees/app-70467eff/fix-login",
+            "oxherd/other-70467eff"
+        ));
+        assert!(!matches("/elsewhere/fix-login", "oxherd/fix-login"));
+    }
+
+    #[test]
+    fn layout_matches_nothing_written_under_another_home_text() {
+        assert!(!matches(
+            "/home/link/.oxherd/worktrees/app-70467eff/fix-login",
+            "oxherd/fix-login-70467eff"
+        ));
+    }
+
+    #[test]
+    fn layout_matches_compares_exact_text() {
+        assert!(!matches(
+            "/home/u/.oxherd/worktrees/app-70467eff/fix-login/",
+            "oxherd/fix-login-70467eff"
+        ));
+        assert!(!matches(
+            "/home/u/.oxherd/worktrees/app-70467eff/Fix-Login",
+            "oxherd/fix-login-70467eff"
+        ));
+        assert!(!matches(
+            "/home/u/.oxherd/worktrees/app-70467EFF/fix-login",
+            "oxherd/fix-login-70467EFF"
+        ));
+    }
+
+    #[test]
+    fn the_earlier_layout_needs_a_parent_and_a_final_component() {
+        let worktrees = Path::new(WORKTREES);
+        assert!(!layout_matches(
+            Path::new("-oxherd/a"),
+            "oxherd/a",
+            worktrees,
+            Path::new("/"),
+            "a"
+        ));
+    }
+
+    #[test]
+    fn workspace_matches_delegates_to_the_layout_check() {
+        let worktrees = Path::new(WORKTREES);
+        let project = Path::new("/work/app");
+        assert!(workspace().matches(worktrees, project, "fix-login"));
+        assert!(!workspace().matches(worktrees, project, "other"));
+        assert!(!workspace().matches(worktrees, Path::new("/work/app2"), "fix-login"));
+        let legacy = Workspace {
+            path: PathBuf::from("/work/app-oxherd/fix-login"),
+            branch: "oxherd/fix-login".to_string(),
             ..workspace()
         };
-        let wrong_branch = Workspace {
-            branch: "oxherd/Fix-Login".to_string(),
-            ..workspace()
-        };
-        assert!(!wrong_path.matches(project, "fix-login"));
-        assert!(!wrong_branch.matches(project, "fix-login"));
-        assert!(!workspace().matches(Path::new("/home/dev/api2"), "fix-login"));
-        assert!(!workspace().matches(Path::new("/"), "fix-login"));
+        assert!(legacy.matches(worktrees, project, "fix-login"));
     }
 
     #[test]
@@ -349,10 +500,6 @@ mod tests {
         assert_eq!(
             Unavailable::NoCommits.reason_line(path),
             "Isolation unavailable: the repository has no commits yet."
-        );
-        assert_eq!(
-            Unavailable::NoParent.reason_line(Path::new("/")),
-            "Isolation unavailable: / has no parent folder for the workspace folder."
         );
     }
 
@@ -459,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn no_commit_is_the_third_reason_and_comes_before_no_parent() {
+    fn no_commit_is_the_third_reason() {
         let (_tmp, project) = project();
         let none = Availability::Unavailable(Unavailable::NoCommits);
         assert_eq!(
@@ -480,11 +627,17 @@ mod tests {
         );
     }
 
+    // FR-007: the worktrees live under the home folder, so a project needs no parent folder.
     #[test]
-    fn a_top_folder_without_a_parent_has_no_place_for_the_workspace_folder() {
+    fn a_repository_at_the_filesystem_root_is_available() {
         assert_eq!(
             unavailable(vec![top(Path::new("/")), head()], Path::new("/")),
-            (Availability::Unavailable(Unavailable::NoParent), 2)
+            (
+                Availability::Available {
+                    base: ObjectId::parse(SHA1).unwrap()
+                },
+                2
+            )
         );
     }
 

@@ -1,4 +1,4 @@
-//! Operating system detection and the per-user state directory.
+//! Operating system detection and the folders oxherd keeps its own files in.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -40,10 +40,18 @@ fn absolute_var(name: &str, value: Option<&OsStr>) -> Result<PathBuf, String> {
     }
 }
 
-/// The per-user state directory (contracts/state-store.md "Location").
+/// The folder of everything oxherd owns: `$HOME/.oxherd`, the same on Linux and macOS
+/// (contracts/oxherd-home.md §1). `XDG_STATE_HOME` has no effect on it.
 ///
-/// The `Err` text names the variable that was unset, empty, or relative.
-pub fn state_dir_for(os: Os, env: &LaunchEnv) -> Result<PathBuf, String> {
+/// The `Err` text names `HOME` when it is unset, empty, or relative.
+pub fn oxherd_home(env: &LaunchEnv) -> Result<PathBuf, String> {
+    Ok(absolute_var("HOME", env.home.as_deref())?.join(".oxherd"))
+}
+
+/// The state directory of earlier versions, read once to copy old state (contracts/oxherd-home.md
+/// §3). `None` when no base applies.
+pub fn legacy_state_dir(os: Os, env: &LaunchEnv) -> Option<PathBuf> {
+    let home = || absolute_var("HOME", env.home.as_deref()).ok();
     match os {
         Os::Linux => {
             let xdg = env
@@ -51,17 +59,11 @@ pub fn state_dir_for(os: Os, env: &LaunchEnv) -> Result<PathBuf, String> {
                 .as_deref()
                 .and_then(|v| absolute_var("XDG_STATE_HOME", Some(v)).ok());
             match xdg {
-                Some(dir) => Ok(dir.join("oxherd")),
-                None => {
-                    let home = absolute_var("HOME", env.home.as_deref())?;
-                    Ok(home.join(".local/state/oxherd"))
-                }
+                Some(dir) => Some(dir.join("oxherd")),
+                None => home().map(|home| home.join(".local/state/oxherd")),
             }
         }
-        Os::MacOs => {
-            let home = absolute_var("HOME", env.home.as_deref())?;
-            Ok(home.join("Library/Application Support/oxherd"))
-        }
+        Os::MacOs => home().map(|home| home.join("Library/Application Support/oxherd")),
     }
 }
 
@@ -80,91 +82,107 @@ mod tests {
     }
 
     #[test]
-    fn linux_uses_xdg_state_home_when_absolute() {
-        let dir = state_dir_for(Os::Linux, &env(Some("/home/u"), Some("/x/state")));
-        assert_eq!(dir, Ok(PathBuf::from("/x/state/oxherd")));
+    fn oxherd_home_is_dot_oxherd_under_home() {
+        let dir = oxherd_home(&env(Some("/home/u"), None));
+        assert_eq!(dir, Ok(PathBuf::from("/home/u/.oxherd")));
     }
 
     #[test]
-    fn linux_xdg_needs_no_home() {
-        let dir = state_dir_for(Os::Linux, &env(None, Some("/x/state")));
-        assert_eq!(dir, Ok(PathBuf::from("/x/state/oxherd")));
+    fn oxherd_home_ignores_xdg_state_home() {
+        let dir = oxherd_home(&env(Some("/home/u"), Some("/x/state")));
+        assert_eq!(dir, Ok(PathBuf::from("/home/u/.oxherd")));
     }
 
     #[test]
-    fn linux_empty_xdg_falls_back_to_home() {
-        let dir = state_dir_for(Os::Linux, &env(Some("/home/u"), Some("")));
-        assert_eq!(dir, Ok(PathBuf::from("/home/u/.local/state/oxherd")));
-    }
-
-    #[test]
-    fn linux_relative_xdg_falls_back_to_home() {
-        let dir = state_dir_for(Os::Linux, &env(Some("/home/u"), Some("state")));
-        assert_eq!(dir, Ok(PathBuf::from("/home/u/.local/state/oxherd")));
-    }
-
-    #[test]
-    fn linux_absent_xdg_falls_back_to_home() {
-        let dir = state_dir_for(Os::Linux, &env(Some("/home/u"), None));
-        assert_eq!(dir, Ok(PathBuf::from("/home/u/.local/state/oxherd")));
-    }
-
-    #[test]
-    fn linux_home_unset_names_home() {
-        let err = state_dir_for(Os::Linux, &env(None, None)).unwrap_err();
-        assert_eq!(err, "HOME is not set");
-    }
-
-    #[test]
-    fn linux_home_empty_names_home() {
-        let err = state_dir_for(Os::Linux, &env(Some(""), None)).unwrap_err();
-        assert_eq!(err, "HOME is empty");
-    }
-
-    #[test]
-    fn linux_home_relative_names_home() {
-        let err = state_dir_for(Os::Linux, &env(Some("rel/home"), None)).unwrap_err();
-        assert_eq!(err, "HOME is not an absolute path: rel/home");
-    }
-
-    #[test]
-    fn linux_invalid_xdg_and_invalid_home_reports_home() {
-        let err = state_dir_for(Os::Linux, &env(Some("rel"), Some(""))).unwrap_err();
-        assert!(err.starts_with("HOME "), "{err}");
-    }
-
-    #[test]
-    fn macos_uses_home_library_with_space() {
-        let dir = state_dir_for(Os::MacOs, &env(Some("/Users/u"), None));
+    fn oxherd_home_unset_names_home() {
         assert_eq!(
-            dir,
-            Ok(PathBuf::from("/Users/u/Library/Application Support/oxherd"))
-        );
-    }
-
-    #[test]
-    fn macos_ignores_xdg_state_home() {
-        let dir = state_dir_for(Os::MacOs, &env(Some("/Users/u"), Some("/x/state")));
-        assert_eq!(
-            dir,
-            Ok(PathBuf::from("/Users/u/Library/Application Support/oxherd"))
-        );
-    }
-
-    #[test]
-    fn macos_home_problems_name_home() {
-        assert_eq!(
-            state_dir_for(Os::MacOs, &env(None, None)).unwrap_err(),
+            oxherd_home(&env(None, Some("/x/state"))).unwrap_err(),
             "HOME is not set"
         );
+    }
+
+    #[test]
+    fn oxherd_home_empty_names_home() {
         assert_eq!(
-            state_dir_for(Os::MacOs, &env(Some(""), None)).unwrap_err(),
+            oxherd_home(&env(Some(""), None)).unwrap_err(),
             "HOME is empty"
         );
+    }
+
+    #[test]
+    fn oxherd_home_relative_names_home() {
         assert_eq!(
-            state_dir_for(Os::MacOs, &env(Some("rel"), None)).unwrap_err(),
-            "HOME is not an absolute path: rel"
+            oxherd_home(&env(Some("rel/home"), None)).unwrap_err(),
+            "HOME is not an absolute path: rel/home"
         );
+    }
+
+    #[test]
+    fn legacy_linux_uses_xdg_state_home_when_absolute() {
+        let dir = legacy_state_dir(Os::Linux, &env(Some("/home/u"), Some("/x/state")));
+        assert_eq!(dir, Some(PathBuf::from("/x/state/oxherd")));
+    }
+
+    #[test]
+    fn legacy_linux_xdg_needs_no_home() {
+        let dir = legacy_state_dir(Os::Linux, &env(None, Some("/x/state")));
+        assert_eq!(dir, Some(PathBuf::from("/x/state/oxherd")));
+    }
+
+    #[test]
+    fn legacy_linux_empty_xdg_falls_back_to_home() {
+        let dir = legacy_state_dir(Os::Linux, &env(Some("/home/u"), Some("")));
+        assert_eq!(dir, Some(PathBuf::from("/home/u/.local/state/oxherd")));
+    }
+
+    #[test]
+    fn legacy_linux_relative_xdg_falls_back_to_home() {
+        let dir = legacy_state_dir(Os::Linux, &env(Some("/home/u"), Some("state")));
+        assert_eq!(dir, Some(PathBuf::from("/home/u/.local/state/oxherd")));
+    }
+
+    #[test]
+    fn legacy_linux_absent_xdg_falls_back_to_home() {
+        let dir = legacy_state_dir(Os::Linux, &env(Some("/home/u"), None));
+        assert_eq!(dir, Some(PathBuf::from("/home/u/.local/state/oxherd")));
+    }
+
+    #[test]
+    fn legacy_linux_without_any_base_is_none() {
+        assert_eq!(legacy_state_dir(Os::Linux, &env(None, None)), None);
+        assert_eq!(legacy_state_dir(Os::Linux, &env(Some(""), None)), None);
+        assert_eq!(
+            legacy_state_dir(Os::Linux, &env(Some("rel"), Some(""))),
+            None
+        );
+    }
+
+    #[test]
+    fn legacy_macos_uses_home_library_with_space() {
+        let dir = legacy_state_dir(Os::MacOs, &env(Some("/Users/u"), None));
+        assert_eq!(
+            dir,
+            Some(PathBuf::from("/Users/u/Library/Application Support/oxherd"))
+        );
+    }
+
+    #[test]
+    fn legacy_macos_ignores_xdg_state_home() {
+        let dir = legacy_state_dir(Os::MacOs, &env(Some("/Users/u"), Some("/x/state")));
+        assert_eq!(
+            dir,
+            Some(PathBuf::from("/Users/u/Library/Application Support/oxherd"))
+        );
+    }
+
+    #[test]
+    fn legacy_macos_without_usable_home_is_none() {
+        assert_eq!(
+            legacy_state_dir(Os::MacOs, &env(None, Some("/x/state"))),
+            None
+        );
+        assert_eq!(legacy_state_dir(Os::MacOs, &env(Some(""), None)), None);
+        assert_eq!(legacy_state_dir(Os::MacOs, &env(Some("rel"), None)), None);
     }
 
     #[test]

@@ -6,6 +6,13 @@ Decisions referenced as `W-xx` are in [research.md](./research.md).
 
 ## Workspace (`src/workspace/mod.rs`) — stored
 
+> **Superseded by 019 (2026-12-17)**: `Workspace.path`, `Workspace.branch`, and the derived helpers below changed.
+> New records: `path` = `<home>/.oxherd/worktrees/<project folder name>-<hash>/<session name>`, `branch` =
+> `oxherd/<session name>-<hash>`, built by one builder in `src/workspace/mod.rs`; `workspace_root` and
+> `NoParent` no longer exist (no parent folder is needed). Records in the layout below still load as valid
+> (`Workspace::matches` accepts the old or the new layout exactly). See the
+> [019 data model](../019-workspaces-worktrees-under-oxherd-worktr/data-model.md). The text below is kept as history.
+
 The isolated copy of the project for one session.
 
 | Field | Type | Rule |

@@ -50,7 +50,7 @@ fn screen(launched: &mut Launched) -> Vec<String> {
 /// The `settings` record of `state.json`.
 fn saved_settings(env: &TempEnv) -> serde_json::Value {
     let state: serde_json::Value = serde_json::from_slice(&read_state(env)).unwrap();
-    assert_eq!(state["version"], 12);
+    assert_eq!(state["version"], 13);
     state["settings"].clone()
 }
 

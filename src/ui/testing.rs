@@ -432,7 +432,7 @@ pub(crate) fn select_index(app: &mut App, index: usize) {
 
 /// The state location the messages of the tests name.
 pub(crate) fn location() -> StateLocation {
-    StateLocation::new("/s/oxherd".into())
+    StateLocation::new("/s/.oxherd".into())
 }
 
 /// Services over `sink` and `probe`, a scripted host with no server, recording signals, a fake

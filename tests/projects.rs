@@ -1561,7 +1561,9 @@ fn a_write_stopped_after_any_step_leaves_a_loadable_file_and_a_consistent_list()
 
             operation(&mut rig);
 
-            let LoadOutcome::Valid(on_disk) = store::load(&location.state_file) else {
+            let LoadOutcome::Valid(on_disk) =
+                store::load(&location.state_file, &location.worktrees)
+            else {
                 panic!("state.json is not Valid: {context}");
             };
             let unconfirmed = Notice::save_unconfirmed(&location, &io::Error::other("injected"));

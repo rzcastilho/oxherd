@@ -6,6 +6,13 @@
 
 **Status**: Draft
 
+> **Superseded by 019 (2026-12-17)**: the saved-state location below (FR-013, the 2026-12-14 location
+> clarification, User Story 4 scenario 1, and the "conventional per-user location" assumption) no longer
+> holds. Since [019](../019-workspaces-worktrees-under-oxherd-worktr/spec.md) the manager uses
+> `<user home>/.oxherd/state` on Linux and macOS (`HOME` only; `XDG_STATE_HOME` is read once, to find the
+> old location for the copy at upgrade). The directory and file modes (`0700` / `0600`) and the rule that
+> path resolution lives in the single platform module are unchanged. The old text is kept below as history.
+
 **Input**: User description: "Implement the feature specified in specs/autonomous/breakdown/001-mvp/001-walking-skeleton.md (id 001, walking-skeleton). Use SPECIFY_FEATURE_DIRECTORY=specs/001-walking-skeleton. Use GIT_BRANCH_NAME=feature/001-walking-skeleton — that branch already exists and is checked out: reuse it (allow existing branch); never create or switch to another branch. Follow the constitution."
 
 ## Clarifications
@@ -138,7 +145,7 @@ On first launch the manager creates its saved-state location in the conventional
 - **FR-010**: When neither supported agent tool is installed, the manager MUST still open the main screen. A notice MUST state "No supported agent tool found", name both tools with their commands, state "no sessions can be created", and give the next action. When both are installed, no tool notice is shown.
 - **FR-011**: The manager MUST ensure only one instance controls the session set per per-user state directory. A second instance MUST write to standard error that one is already running, that nothing was changed, and what to do next, then exit with status 1 without affecting the first.
 - **FR-012**: The single-instance guard MUST be an exclusive, non-blocking, operating-system-level advisory lock on `oxherd.lock` in the state directory. It MUST be released automatically when the owning process ends for any reason. A leftover lock file without a held lock MUST NOT block launch. A failure to establish the guard for any reason other than "already held" MUST be reported as its own error, not as "already running".
-- **FR-013**: The manager MUST use the saved-state directory `$XDG_STATE_HOME/oxherd` on Linux (falling back to `~/.local/state/oxherd` when `XDG_STATE_HOME` is unset, empty, or not absolute) and `~/Library/Application Support/oxherd` on macOS. It MUST create the directory with mode `0700` and every file it writes there with mode `0600`. It MUST remove group and other permission bits from an existing directory. Path resolution MUST live in the single platform module.
+- **FR-013** *(location superseded by 019, 2026-12-17: now `<user home>/.oxherd/state`; modes and single platform module unchanged)*: The manager MUST use the saved-state directory `$XDG_STATE_HOME/oxherd` on Linux (falling back to `~/.local/state/oxherd` when `XDG_STATE_HOME` is unset, empty, or not absolute) and `~/Library/Application Support/oxherd` on macOS. It MUST create the directory with mode `0700` and every file it writes there with mode `0600`. It MUST remove group and other permission bits from an existing directory. Path resolution MUST live in the single platform module.
 - **FR-014**: Saved state MUST be written atomically: write a temporary file in the same directory, flush it to disk, rename it over the state file, then flush the directory. An interrupted write MUST always leave the previous valid state readable. A leftover temporary file MUST be ignored on load.
 - **FR-015**: When the state file cannot be read, is empty, cannot be parsed, or has no version marker, the manager MUST rename it to `<state-file-name>.damaged-<UTC YYYYMMDDTHHMMSSZ>` in the same directory, adding `-2`, `-3`, … if needed, so no earlier damaged copy is overwritten. It MUST then write default state and show a notice on the main screen once. The notice states that saved state could not be read and that defaults were loaded, gives the full path of the preserved copy, and shows the underlying error verbatim beneath. The notice disappears at the next key press other than Quit.
 - **FR-015a**: When the state file's version marker is newer than this build supports, the manager MUST leave the file unchanged, write the three-part message to standard error, and exit with status 1.

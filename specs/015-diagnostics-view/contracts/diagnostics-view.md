@@ -5,6 +5,12 @@ FR-011, FR-012, FR-017, and US1 to US4.
 
 This is the user-facing contract of the view. Tests assert these strings exactly.
 
+> **Superseded by 019 (2026-12-17)**: the state paths move to `<home>/.oxherd/state/`, and the `Files` block gets a
+> third line after the activity log: `  worktrees: <home>/.oxherd/worktrees` (built from the same location the
+> code uses; not opened or checked; shown even if the folder does not exist yet). Example below, now:
+> `saved state: /home/dev/.oxherd/state/state.json`, `activity log: /home/dev/.oxherd/state/activity.log`,
+> `worktrees: /home/dev/.oxherd/worktrees`. The text below is kept as history.
+
 ## 1. Opening and closing
 
 | Screen | Key | Effect |

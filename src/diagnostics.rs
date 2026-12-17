@@ -271,11 +271,12 @@ pub fn host_lines(host: &HostEntry) -> Vec<String> {
     ]
 }
 
-/// Where the manager keeps its files. Neither is checked on disk.
+/// Where the manager keeps its files. None is checked on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileLocations {
     pub state: PathBuf,
     pub activity_log: PathBuf,
+    pub worktrees: PathBuf,
 }
 
 /// The terminal lines of the report: one per fact, none left out (FR-009).
@@ -287,20 +288,22 @@ pub fn terminal_lines(facts: &TerminalFacts) -> Vec<String> {
     ]
 }
 
-/// The two file paths, built from the same location the store and the log use. Neither file is
-/// opened or checked (FR-010).
+/// The three paths, built from the same location the store and the log use. None is opened,
+/// created, or checked (FR-010).
 pub fn file_locations(location: &StateLocation) -> FileLocations {
     FileLocations {
         state: location.state_file.clone(),
         activity_log: activity::file::log_path(&location.dir),
+        worktrees: location.worktrees.clone(),
     }
 }
 
-/// The file lines of the report: the saved state, then the activity log.
+/// The file lines of the report: the saved state, the activity log, then the worktrees folder.
 pub fn file_lines(files: &FileLocations) -> Vec<String> {
     vec![
         format!("  saved state: {}", files.state.display()),
         format!("  activity log: {}", files.activity_log.display()),
+        format!("  worktrees: {}", files.worktrees.display()),
     ]
 }
 
@@ -966,7 +969,7 @@ mod tests {
     #[test]
     fn file_paths_equal_sink_and_log_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let location = StateLocation::new(dir.path().to_path_buf());
+        let location = StateLocation::new(dir.path().join(".oxherd"));
         let files = file_locations(&location);
         assert_eq!(files.state, location.state_file);
         assert_eq!(
@@ -981,14 +984,33 @@ mod tests {
                     "  activity log: {}",
                     crate::activity::file::log_path(&location.dir).display()
                 ),
+                format!("  worktrees: {}", location.worktrees.display()),
             ]
         );
     }
 
     #[test]
+    fn file_locations_show_state_log_and_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = StateLocation::new(dir.path().join(".oxherd"));
+        let lines = file_lines(&file_locations(&location));
+        let root = location.root.display();
+        assert_eq!(
+            lines,
+            [
+                format!("  saved state: {root}/state/state.json"),
+                format!("  activity log: {root}/state/activity.log"),
+                format!("  worktrees: {root}/worktrees"),
+            ]
+        );
+        // Shown without checking the folder.
+        assert!(!location.worktrees.exists());
+    }
+
+    #[test]
     fn file_locations_leave_the_state_directory_empty() {
         let dir = tempfile::tempdir().unwrap();
-        let location = StateLocation::new(dir.path().to_path_buf());
+        let location = StateLocation::new(dir.path().join(".oxherd"));
         let files = file_locations(&location);
         let _ = file_lines(&files);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -1009,7 +1031,7 @@ mod tests {
             probe,
             host,
             facts,
-            &StateLocation::new(dir.to_path_buf()),
+            &StateLocation::new(dir.join(".oxherd")),
         )
     }
 
@@ -1024,7 +1046,7 @@ mod tests {
             &host,
             shipped_terminal_facts(MouseReporting::Off, ThemeSignal::None),
         );
-        let location = StateLocation::new(dir.path().to_path_buf());
+        let location = StateLocation::new(dir.path().join(".oxherd"));
         assert_eq!(
             report.lines(),
             [
@@ -1054,6 +1076,7 @@ mod tests {
                     "  activity log: {}",
                     crate::activity::file::log_path(&location.dir).display()
                 ),
+                format!("  worktrees: {}", location.worktrees.display()),
             ]
         );
     }
@@ -1096,7 +1119,7 @@ mod tests {
             &FixedProbe::available("/usr/bin/tmux"),
             &ScriptedHost::new(),
             shipped_terminal_facts(MouseReporting::Off, ThemeSignal::None),
-            &StateLocation::new(state.path().to_path_buf()),
+            &StateLocation::new(state.path().join(".oxherd")),
         );
         let _ = report.lines();
         assert_eq!(fs::read_dir(state.path()).unwrap().count(), 0);

@@ -64,7 +64,9 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn location_in(tmp: &tempfile::TempDir) -> StateLocation {
-        StateLocation::new(tmp.path().to_path_buf())
+        let location = StateLocation::new(tmp.path().join(".oxherd"));
+        fs::create_dir_all(&location.dir).unwrap();
+        location
     }
 
     #[test]

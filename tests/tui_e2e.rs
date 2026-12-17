@@ -148,13 +148,9 @@ fn a_second_instance_is_refused_and_the_first_is_unaffected() {
 
 // ---- saved state (US4) ----
 
-/// The state directory the binary resolves for `env` (no `XDG_STATE_HOME` is set).
+/// The state directory the binary resolves for `env`: `$HOME/.oxherd/state`.
 fn state_dir(env: &TempEnv) -> std::path::PathBuf {
-    if cfg!(target_os = "macos") {
-        env.home().join("Library/Application Support/oxherd")
-    } else {
-        env.home().join(".local/state/oxherd")
-    }
+    common::state_dir(env)
 }
 
 /// The preserved copies of `state.json` in the state directory.
@@ -267,7 +263,7 @@ fn the_state_file_exists_with_version_12_before_quitting() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 12,
+            "version": 13,
             "next_project_id": 1,
             "projects": [],
             "next_session_id": 1,
@@ -940,7 +936,7 @@ fn outer_pane_mouse_flags_follow_the_setting() {
     assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
     let state = fs::read(state_dir(&run.env).join("state.json")).unwrap();
     let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
-    assert_eq!(state["version"], 12);
+    assert_eq!(state["version"], 13);
     assert_eq!(state["settings"]["mouse_enabled"], false);
     run.server.tmux(&["kill-session", "-t", SESSION]);
     fs::remove_file(exit_file(&run.env)).unwrap();
@@ -1376,7 +1372,7 @@ fn remapping_stop_to_x_is_in_force_saved_and_kept_after_a_restart() {
     assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(state_dir(&run.env).join("state.json")).unwrap()).unwrap();
-    assert_eq!(state["version"], 12);
+    assert_eq!(state["version"], 13);
     assert_eq!(
         state["settings"]["key_bindings"]["stop"],
         serde_json::json!(["x"])
@@ -1394,7 +1390,7 @@ fn remapping_stop_to_x_is_in_force_saved_and_kept_after_a_restart() {
 /// `(stored action id, key text)` of `edits`, before the binary starts.
 fn rebind_in_state(run: &AttachRun, edits: &[(&str, &str)]) {
     let project = canonical(&run.env.home().join("api"));
-    let text = common::state_json_v12(
+    let text = common::state_json_v13(
         2,
         &[(1, "api", &project.to_string_lossy(), false, false)],
         1,
@@ -1600,7 +1596,9 @@ fn enlarge_message_replaces_and_restores_the_list_in_the_real_terminal() {
 fn i_opens_diagnostics_and_esc_returns() {
     let env = env_with_both_tools();
     let server = TmuxTestServer::new(&env);
-    start_oxherd(&env, &server, 80, 24);
+    // 30 rows: on macOS the temp paths start with `/private/var/folders/...`, wrap to a second
+    // line each, and push the `Files` section below row 24.
+    start_oxherd(&env, &server, 80, 30);
     let on_screen = |text: &'static str| {
         let server = &server;
         move || server.capture_pane(SESSION).contains(text)

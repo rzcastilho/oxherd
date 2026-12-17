@@ -7,6 +7,18 @@ with users.
 
 ## Location
 
+> **Superseded by 019 (2026-12-17)**: the old location is replaced. The directory is
+> `$HOME/.oxherd/state` on Linux and macOS; `XDG_STATE_HOME` is no longer honored and `~/.oxherd`
+> (created `0700`) holds the worktrees folder too. See
+> [019 data-model](../../019-workspaces-worktrees-under-oxherd-worktr/data-model.md). The rest of this
+> contract (contents, modes, format) is unchanged. The old table ("Before 019") is kept as history.
+
+| Platform | Directory (current, since 019) |
+|---|---|
+| Linux, macOS | `$HOME/.oxherd/state` |
+
+Before 019:
+
 | Platform | Directory |
 |---|---|
 | Linux | `$XDG_STATE_HOME/oxherd` when `XDG_STATE_HOME` is set, non-empty, and absolute; otherwise `$HOME/.local/state/oxherd` |

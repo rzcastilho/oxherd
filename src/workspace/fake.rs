@@ -620,6 +620,7 @@ mod tests {
         let ledger = Ledger::for_plan(&CreatePlan {
             project: project.to_path_buf(),
             name: "fix".to_string(),
+            worktrees: PathBuf::from("/home/u/.oxherd/worktrees"),
         });
         assert!(gateway.rollback(&ledger).is_clean());
         assert_eq!(
