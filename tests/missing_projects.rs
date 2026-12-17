@@ -261,8 +261,9 @@ fn finished_isolated_session() -> IsolatedRig {
 fn delete_in_missing_project_leaves_worktree_and_branch() {
     let mut rig = finished_isolated_session();
     let workspace = rig.workspace_path("session-1");
+    let branch = rig.branch("session-1");
     assert!(workspace.exists());
-    assert_eq!(oxherd_branches(&rig.project), ["oxherd/session-1"]);
+    assert_eq!(oxherd_branches(&rig.project), std::slice::from_ref(&branch));
 
     fs::rename(&rig.project, moved(&rig)).unwrap();
     pass(&mut rig);
@@ -280,7 +281,7 @@ fn delete_in_missing_project_leaves_worktree_and_branch() {
     let path = rig.project.display().to_string();
     let folder = workspace.display().to_string();
     let question = format!(
-        "Could not check \"session-1\" for uncommitted changes or unmerged commits, because the project directory {path} is missing. Deleting removes the session from the list and leaves its workspace folder {folder} and branch oxherd/session-1 in place."
+        "Could not check \"session-1\" for uncommitted changes or unmerged commits, because the project directory {path} is missing. Deleting removes the session from the list and leaves its workspace folder {folder} and branch {branch} in place."
     );
     assert!(rows.contains(&question), "{rows:#?}");
     assert_eq!(
@@ -305,14 +306,14 @@ fn delete_in_missing_project_leaves_worktree_and_branch() {
         .collect();
     assert!(
         notices.contains(&format!(
-            "Deleted session \"session-1\". Its workspace folder {folder} and branch oxherd/session-1 were not cleaned up because the project directory {path} is missing; remove them yourself if you no longer need them."
+            "Deleted session \"session-1\". Its workspace folder {folder} and branch {branch} were not cleaned up because the project directory {path} is missing; remove them yourself if you no longer need them."
         )),
         "{notices:#?}"
     );
     // The worktree folder, the repository and the branch are as they were, and git saw nothing.
     assert_eq!(snapshot_dir(&workspace), workspace_before);
     assert_eq!(snapshot_dir(&moved(&rig)), repository_before);
-    assert_eq!(oxherd_branches(&moved(&rig)), ["oxherd/session-1"]);
+    assert_eq!(oxherd_branches(&moved(&rig)), std::slice::from_ref(&branch));
     assert_eq!(git_log_calls(&rig.git_log).len(), git_before);
     // The project stays in the list, still marked.
     assert_eq!(

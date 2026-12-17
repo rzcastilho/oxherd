@@ -64,13 +64,13 @@ fn look(
     project: &Path,
     workspace: &Workspace,
 ) -> Result<Inspection, String> {
-    let name = workspace.session_name();
+    let branch = workspace.branch.as_str();
     let folder = &workspace.path;
     let branch_tip = git
         .branches(project)?
         .into_iter()
-        .find(|branch| branch.name == workspace.branch)
-        .map(|branch| branch.tip);
+        .find(|listed| listed.name == branch)
+        .map(|listed| listed.tip);
     let kind = fs.entry_kind(folder).map_err(|error| error.to_string())?;
 
     if kind == EntryKind::Absent {
@@ -80,7 +80,7 @@ fn look(
             .iter()
             .any(|record| canonical_matches(&fs.canonical_location(&record.path), &target));
         let unmerged = match &branch_tip {
-            Some(tip) => git.unmerged(project, std::slice::from_ref(tip), name)?,
+            Some(tip) => git.unmerged(project, std::slice::from_ref(tip), branch)?,
             None => 0,
         };
         return Ok(Inspection::FolderGone {
@@ -93,7 +93,7 @@ fn look(
     let head = git.head(folder)?;
     let changed = git.changed(folder)?;
     let tips: Vec<ObjectId> = branch_tip.iter().cloned().chain([head.clone()]).collect();
-    let unmerged = git.unmerged(project, &tips, name)?;
+    let unmerged = git.unmerged(project, &tips, branch)?;
     Ok(Inspection::Present {
         changed,
         unmerged,
@@ -164,6 +164,68 @@ mod tests {
 
     fn oid(text: &str) -> ObjectId {
         ObjectId::parse(text).unwrap()
+    }
+
+    #[test]
+    fn the_unmerged_count_uses_the_saved_branch_of_a_legacy_and_of_a_new_record() {
+        for branch in ["oxherd/fix", "oxherd/fix-70467eff"] {
+            let legacy = setup(true);
+            let setup = Setup {
+                workspace: Workspace {
+                    branch: branch.to_string(),
+                    ..legacy.workspace.clone()
+                },
+                ..legacy
+            };
+            let listed = format!("{BASE} refs/heads/{branch}\n");
+            let (found, runner) = run(
+                &setup,
+                &StdWorkspaceFs,
+                vec![
+                    Answer::ok(&listed),
+                    Answer::ok(&format!("{MOVED}\n")),
+                    Answer::ok(""),
+                    Answer::ok("3\n"),
+                ],
+            );
+            assert!(
+                matches!(found, Inspection::Present { unmerged: 3, .. }),
+                "{found:?}"
+            );
+            let calls = runner.calls();
+            assert!(
+                calls[3].contains(&format!("--exclude={branch}")),
+                "{:?}",
+                calls[3]
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_gone_counts_unmerged_commits_of_the_saved_branch() {
+        let legacy = setup(false);
+        let setup = Setup {
+            workspace: Workspace {
+                branch: "oxherd/fix-70467eff".to_string(),
+                ..legacy.workspace.clone()
+            },
+            ..legacy
+        };
+        let listed = format!("{BASE} refs/heads/oxherd/fix-70467eff\n");
+        let (found, runner) = run(
+            &setup,
+            &StdWorkspaceFs,
+            vec![Answer::ok(&listed), Answer::ok(""), Answer::ok("2\n")],
+        );
+        assert!(
+            matches!(found, Inspection::FolderGone { unmerged: 2, .. }),
+            "{found:?}"
+        );
+        assert!(
+            runner.calls()[2].contains(&"--exclude=oxherd/fix-70467eff".to_string()),
+            "{:?}",
+            runner.calls()[2]
+        );
     }
 
     #[test]

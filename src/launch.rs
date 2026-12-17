@@ -41,9 +41,10 @@ use crate::workspace::GitWorkspaces;
 pub struct LaunchEnv {
     /// `PATH`; unset means no executable is found.
     pub path: Option<OsString>,
-    /// `HOME`; must be absolute and non-empty to resolve the state directory.
+    /// `HOME`; must be absolute and non-empty to resolve the `~/.oxherd` folder.
     pub home: Option<OsString>,
-    /// `XDG_STATE_HOME`; Linux only, used when non-empty and absolute.
+    /// `XDG_STATE_HOME`; Linux only, used when non-empty and absolute, and only to find the state
+    /// of earlier versions (it does not move `~/.oxherd`).
     pub xdg_state_home: Option<OsString>,
     /// The directory the process started in; relative project paths resolve against it (P-19).
     pub launch_dir: Option<PathBuf>,
@@ -248,9 +249,10 @@ pub struct Launched {
 /// Run the launch steps in order and stop at the first failure (FR-006):
 ///
 /// 1. probe the session host
-/// 2. resolve and prepare the state directory
+/// 2. resolve `~/.oxherd` and prepare it and its state folder
 /// 3. acquire the instance guard
 /// 4. require an interactive terminal
+///    4a. copy the state of an earlier version into the new folder, once
 /// 5. load or create saved state
 ///    5a. re-check each project's repository flag, and save once if any changed
 ///    5b. ask the session host once which agents run; live sessions whose agent ended become
@@ -276,9 +278,9 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
     };
 
     // Step 2.
-    let dir = platform::state_dir_for(Os::current(), env)
+    let root = platform::oxherd_home(env)
         .map_err(|detail| LaunchError::StateDirUndetermined { detail })?;
-    let location = StateLocation::new(dir);
+    let location = StateLocation::new(root);
     store::prepare_dir(&location)?;
 
     // Step 3: held in `Launched`, so until the process ends.
@@ -293,6 +295,13 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
             stdout_is_tty,
         });
     }
+
+    // Step 4a: after the guard and the terminal check, so that a held guard or a non-terminal
+    // launch copies nothing. The old files are only read, and only while the new state is absent.
+    store::import_legacy(
+        &location,
+        platform::legacy_state_dir(Os::current(), env).as_deref(),
+    )?;
 
     // Step 5: after the terminal check, so that a launch that stops there never reads saved state.
     let loaded = store::load_or_create(&location, deps.clock.as_ref())?;
@@ -528,8 +537,12 @@ mod tests {
             Self { tmp, env }
         }
 
+        fn oxherd_home(&self) -> std::path::PathBuf {
+            platform::oxherd_home(&self.env).unwrap()
+        }
+
         fn state_dir(&self) -> std::path::PathBuf {
-            platform::state_dir_for(Os::current(), &self.env).unwrap()
+            self.oxherd_home().join("state")
         }
 
         fn home(&self) -> std::path::PathBuf {
@@ -583,8 +596,11 @@ mod tests {
         let launched = run_launch(&machine.env, &interactive()).unwrap();
         let expected = machine.state_dir();
         assert_eq!(launched.location.dir, expected);
-        let mode = fs::metadata(&expected).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
+        assert_eq!(launched.location.root, machine.oxherd_home());
+        for dir in [&launched.location.root, &expected] {
+            let mode = fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", dir.display());
+        }
     }
 
     #[test]
@@ -1205,7 +1221,7 @@ mod tests {
         let state = fs::read_to_string(launched.location.state_file).unwrap();
         assert_eq!(
             state,
-            "{\n  \"version\": 12,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n"
+            "{\n  \"version\": 13,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n"
         );
     }
 
@@ -1232,7 +1248,7 @@ mod tests {
     #[test]
     fn a_state_from_a_newer_version_stops_launch_at_step_5() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":13}");
+        write_state(&machine, b"{\"version\":14}");
 
         let err = run_launch(&machine.env, &interactive()).unwrap_err();
 
@@ -1240,8 +1256,8 @@ mod tests {
             matches!(
                 err,
                 LaunchError::StateFromNewerVersion {
-                    found: 13,
-                    supported: 12,
+                    found: 14,
+                    supported: 13,
                     ..
                 }
             ),
@@ -1271,7 +1287,7 @@ mod tests {
         // Step 3: another instance holds the guard.
         let machine = both_tools();
         write_state(&machine, damaged);
-        let location = StateLocation::new(machine.state_dir());
+        let location = StateLocation::new(machine.oxherd_home());
         let _held = InstanceGuard::acquire(&location).unwrap();
         let err = run_launch(&machine.env, &interactive()).unwrap_err();
         assert!(matches!(err, LaunchError::AlreadyRunning { .. }), "{err:?}");
@@ -1735,18 +1751,18 @@ mod tests {
     #[test]
     fn newer_state_lists_no_unassigned() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":13}");
+        write_state(&machine, b"{\"version\":14}");
         let (deps, host) = reconcile_deps([listing_named(&[("scratch", 8, false, None)])], None);
 
         let err = run_launch(&machine.env, &deps).unwrap_err();
 
         assert!(
-            matches!(err, LaunchError::StateFromNewerVersion { found: 13, .. }),
+            matches!(err, LaunchError::StateFromNewerVersion { found: 14, .. }),
             "{err:?}"
         );
         // The launch stopped before it asked the host, and the file is as it was.
         assert!(host.calls().is_empty());
-        assert_untouched(&machine, b"{\"version\":13}");
+        assert_untouched(&machine, b"{\"version\":14}");
     }
 
     #[test]

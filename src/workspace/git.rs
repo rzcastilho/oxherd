@@ -8,11 +8,11 @@ use std::time::Duration;
 use crate::process::{ChildEnv, ProcessOutput, ProcessRunner, RunError};
 use crate::search_path::find_executable;
 
+use super::ObjectId;
 use super::parse::{
     Branch, WorktreeRecord, count_changed, parse_branches, parse_count, parse_object_id,
     parse_worktrees,
 };
-use super::{ObjectId, branch_name};
 
 /// The deadline of every git command (research W-19).
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,7 +33,7 @@ const LOCATION_VARIABLES: [&str; 7] = [
 
 /// Every git operation the manager runs, and nothing else (contracts/git-gateway.md "Allowed
 /// operations"). There is no way to run another argv. `project` is the project directory, `dir`
-/// and `worktree` the folder named, `name` the session name.
+/// and `worktree` the folder named, `branch` the saved branch of the workspace.
 #[derive(Debug, Clone, Copy)]
 pub enum GitOp<'a> {
     TopLevel {
@@ -54,17 +54,17 @@ pub enum GitOp<'a> {
     UnmergedCount {
         project: &'a Path,
         tips: &'a [ObjectId],
-        name: &'a str,
+        branch: &'a str,
     },
     CreateBranch {
         project: &'a Path,
-        name: &'a str,
+        branch: &'a str,
         base: &'a ObjectId,
     },
     AddWorktree {
         project: &'a Path,
         worktree: &'a Path,
-        name: &'a str,
+        branch: &'a str,
     },
     RemoveWorktree {
         project: &'a Path,
@@ -73,7 +73,7 @@ pub enum GitOp<'a> {
     },
     DeleteBranch {
         project: &'a Path,
-        name: &'a str,
+        branch: &'a str,
     },
 }
 
@@ -110,33 +110,33 @@ impl GitOp<'_> {
             Self::UnmergedCount {
                 project,
                 tips,
-                name,
+                branch,
             } => {
                 let mut rest = words(&["rev-list", "--count"]);
                 rest.extend(tips.iter().map(|tip| OsString::from(tip.as_str())));
                 rest.extend(words(&["--not"]));
-                rest.push(format!("--exclude={}", branch_name(name)).into());
+                rest.push(format!("--exclude={branch}").into());
                 rest.extend(words(&["--branches", "--remotes"]));
                 (project, rest)
             }
             Self::CreateBranch {
                 project,
-                name,
+                branch,
                 base,
             } => {
                 let mut rest = words(&["branch", "--no-track"]);
-                rest.push(branch_name(name).into());
+                rest.push(branch.into());
                 rest.push(base.as_str().into());
                 (project, rest)
             }
             Self::AddWorktree {
                 project,
                 worktree,
-                name,
+                branch,
             } => {
                 let mut rest = words(&["worktree", "add"]);
                 rest.push(worktree.into());
-                rest.push(branch_name(name).into());
+                rest.push(branch.into());
                 (project, rest)
             }
             Self::RemoveWorktree {
@@ -151,9 +151,9 @@ impl GitOp<'_> {
                 rest.push(worktree.into());
                 (project, rest)
             }
-            Self::DeleteBranch { project, name } => {
+            Self::DeleteBranch { project, branch } => {
                 let mut rest = words(&["branch", "-D"]);
-                rest.push(branch_name(name).into());
+                rest.push(branch.into());
                 (project, rest)
             }
         };
@@ -294,11 +294,11 @@ impl Git {
     }
 
     /// How many commits reachable from `tips` no other branch holds (research W-09).
-    pub fn unmerged(&self, project: &Path, tips: &[ObjectId], name: &str) -> Result<u64, String> {
+    pub fn unmerged(&self, project: &Path, tips: &[ObjectId], branch: &str) -> Result<u64, String> {
         parse_count(&self.run_ok(&GitOp::UnmergedCount {
             project,
             tips,
-            name,
+            branch,
         })?)
     }
 }
@@ -370,7 +370,7 @@ mod tests {
                 GitOp::UnmergedCount {
                     project: p,
                     tips: &both,
-                    name: "fix",
+                    branch: "oxherd/fix-70467eff",
                 },
                 vec![
                     "-C",
@@ -380,7 +380,7 @@ mod tests {
                     BASE,
                     &tip_text,
                     "--not",
-                    "--exclude=oxherd/fix",
+                    "--exclude=oxherd/fix-70467eff",
                     "--branches",
                     "--remotes",
                 ],
@@ -389,7 +389,7 @@ mod tests {
                 GitOp::UnmergedCount {
                     project: p,
                     tips: &only_tip,
-                    name: "Fix-Login",
+                    branch: "oxherd/Fix-Login-46dad666",
                 },
                 vec![
                     "-C",
@@ -398,7 +398,7 @@ mod tests {
                     "--count",
                     &tip_text,
                     "--not",
-                    "--exclude=oxherd/Fix-Login",
+                    "--exclude=oxherd/Fix-Login-46dad666",
                     "--branches",
                     "--remotes",
                 ],
@@ -406,18 +406,18 @@ mod tests {
             (
                 GitOp::CreateBranch {
                     project: p,
-                    name: "fix",
+                    branch: "oxherd/fix-70467eff",
                     base: &base,
                 },
-                vec!["-C", P, "branch", "--no-track", "oxherd/fix", BASE],
+                vec!["-C", P, "branch", "--no-track", "oxherd/fix-70467eff", BASE],
             ),
             (
                 GitOp::AddWorktree {
                     project: p,
                     worktree: w,
-                    name: "fix",
+                    branch: "oxherd/fix-70467eff",
                 },
-                vec!["-C", P, "worktree", "add", W, "oxherd/fix"],
+                vec!["-C", P, "worktree", "add", W, "oxherd/fix-70467eff"],
             ),
             (
                 GitOp::RemoveWorktree {
@@ -438,9 +438,9 @@ mod tests {
             (
                 GitOp::DeleteBranch {
                     project: p,
-                    name: "fix",
+                    branch: "oxherd/fix-70467eff",
                 },
-                vec!["-C", P, "branch", "-D", "oxherd/fix"],
+                vec!["-C", P, "branch", "-D", "oxherd/fix-70467eff"],
             ),
         ];
         for (op, expected) in table {
@@ -461,17 +461,17 @@ mod tests {
             GitOp::UnmergedCount {
                 project: p,
                 tips: std::slice::from_ref(&base),
-                name: "fix",
+                branch: "oxherd/fix-70467eff",
             },
             GitOp::CreateBranch {
                 project: p,
-                name: "fix",
+                branch: "oxherd/fix-70467eff",
                 base: &base,
             },
             GitOp::AddWorktree {
                 project: p,
                 worktree: w,
-                name: "fix",
+                branch: "oxherd/fix-70467eff",
             },
             GitOp::RemoveWorktree {
                 project: p,
@@ -480,7 +480,7 @@ mod tests {
             },
             GitOp::DeleteBranch {
                 project: p,
-                name: "fix",
+                branch: "oxherd/fix-70467eff",
             },
         ];
         for op in ops {
@@ -502,7 +502,7 @@ mod tests {
         assert_eq!(
             GitOp::DeleteBranch {
                 project: p,
-                name: "x"
+                branch: "x"
             }
             .subcommand(),
             "branch"

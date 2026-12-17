@@ -12,15 +12,17 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use oxherd::projects::ProjectId;
 use oxherd::session_host::{AgentState, Handle};
 use oxherd::sessions::stop::SessionTiming;
 use oxherd::sessions::{SessionId, SessionStatus};
-use oxherd::ui::Mode;
+use oxherd::ui::{Mode, Selected};
 use ratatui::crossterm::event::KeyCode;
 
 use common::{
-    GitOnPath, IsolatedRig, ProjectKind, ToolCase, assert_git_log_allowed, git_detached_commit,
-    git_head, git_output, git_repo, repo_snapshot, snapshot_dir, wait_until, without_time,
+    CLAUDE_CODE, GitOnPath, IsolatedRig, ProjectKind, SecondKind, ToolCase, assert_git_log_allowed,
+    expected_branch, expected_worktree, git_detached_commit, git_head, git_output, git_repo,
+    project_hash, repo_snapshot, snapshot_dir, wait_until, without_time,
 };
 
 /// Polls fast, so a test that ticks the app does not wait seconds for the first listing.
@@ -116,37 +118,38 @@ fn isolated_session_runs_in_its_worktree(tool: ToolCase) {
     rig.create_default();
 
     let workspace = rig.workspace_path("session-1");
+    let branch = rig.branch("session-1");
     assert_eq!(rig.launched.app.mode, Mode::Browse);
     assert_eq!(wait_for_text(&out), workspace.display().to_string());
     // The branch starts at the commit that was checked out, and the worktree holds it.
     assert_eq!(
-        git_output(&rig.project, &["rev-parse", "oxherd/session-1"]).trim(),
+        git_output(&rig.project, &["rev-parse", &rig.branch("session-1")]).trim(),
         head
     );
     assert_eq!(git_head(&workspace), head);
     assert_eq!(
         git_output(&workspace, &["branch", "--show-current"]).trim(),
-        "oxherd/session-1"
+        branch
     );
     assert!(worktree_paths(&rig.project).contains(&workspace.display().to_string()));
     // The row shows the branch in place of `project dir`.
     assert_eq!(
         session_rows_with(&mut rig, "session-1"),
         [format!(
-            ">     ◌ Starting  session-1  {}  oxherd/session-1",
+            ">     ◌ Starting  session-1  {}  {branch}",
             tool.display
         )]
     );
     // Saved state holds the workspace.
     let state = rig.state();
     let session = &state["sessions"][0];
-    assert_eq!(state["version"], 12);
+    assert_eq!(state["version"], 13);
     assert_eq!(session["isolated"], true);
     assert_eq!(
         session["workspace"]["path"],
         workspace.display().to_string()
     );
-    assert_eq!(session["workspace"]["branch"], "oxherd/session-1");
+    assert_eq!(session["workspace"]["branch"], branch);
     assert_eq!(session["workspace"]["base"], head);
     assert_eq!(session["workspace"]["removed"], false);
     // The project itself is as it was.
@@ -202,7 +205,7 @@ fn detached_head_is_the_base(tool: ToolCase) {
     wait_for_text(&out);
     let workspace = rig.workspace_path("session-1");
     assert_eq!(
-        git_output(&rig.project, &["rev-parse", "oxherd/session-1"]).trim(),
+        git_output(&rig.project, &["rev-parse", &rig.branch("session-1")]).trim(),
         detached
     );
     assert_eq!(git_head(&workspace), detached);
@@ -236,7 +239,7 @@ fn two_isolated_agents_never_see_each_others_files(tool: ToolCase) {
     assert!(!rig.project.join("marker-session-2").exists());
     assert_eq!(
         oxherd_branches(&rig.project),
-        ["oxherd/session-1", "oxherd/session-2"]
+        [rig.branch("session-1"), rig.branch("session-2")]
     );
     assert_git_log_allowed(&rig.git_log);
 }
@@ -303,11 +306,12 @@ fn agent_that_writes_and_exits_keeps_its_workspace(tool: ToolCase) {
         fs::read_to_string(workspace.join("new.txt")).unwrap(),
         "changed\n"
     );
-    assert_eq!(oxherd_branches(&rig.project), ["oxherd/session-1"]);
+    let branch = rig.branch("session-1");
+    assert_eq!(oxherd_branches(&rig.project), std::slice::from_ref(&branch));
     assert_eq!(
         session_rows_with(&mut rig, "session-1"),
         [format!(
-            ">     ○ Exited  session-1  {}  oxherd/session-1",
+            ">     ○ Exited  session-1  {}  {branch}",
             tool.display
         )]
     );
@@ -346,7 +350,7 @@ fn git_dir_in_environment_cannot_redirect(tool: ToolCase) {
             .display()
             .to_string()
     );
-    assert_eq!(oxherd_branches(&rig.project), ["oxherd/session-1"]);
+    assert_eq!(oxherd_branches(&rig.project), [rig.branch("session-1")]);
     assert!(oxherd_branches(&other).is_empty());
     assert_eq!(snapshot_dir(&other), before);
     assert_git_log_allowed(&rig.git_log);
@@ -459,10 +463,11 @@ fn clean_delete_removes_worktree_and_branch(tool: ToolCase) {
 
     let rows = ask_to_delete(&mut rig);
     assert!(
-        rows.contains(
-            &"Delete \"session-1\"? Its workspace and branch oxherd/session-1 will be removed."
-                .to_string()
-        )
+        rows.contains(&format!(
+            "Delete \"session-1\"? Its workspace and branch {} will be removed.",
+            rig.branch("session-1")
+        )),
+        "{rows:#?}"
     );
     assert_eq!(rows.last().unwrap(), SUMMARY_CLEAN);
     rig.press_char('y');
@@ -492,7 +497,6 @@ fn delete_dialog_counts_changed(tool: ToolCase) {
 
 fn delete_dialog_counts_unmerged(tool: ToolCase) {
     let counted = "\"session-1\" has 1 unmerged commit that exist nowhere else.";
-    let clean = "Delete \"session-1\"? Its workspace and branch oxherd/session-1 will be removed.";
     // (what else holds the commit, whether it is counted)
     type Protect = fn(&Path, &Path);
     let cases: [(&str, Protect, bool); 6] = [
@@ -524,11 +528,12 @@ fn delete_dialog_counts_unmerged(tool: ToolCase) {
         ),
         (
             "nothing but a detached HEAD",
-            |_, workspace| {
+            |project, workspace| {
                 // The branch goes back to the base; the commit is only the worktree's HEAD.
                 let tip = git_head(workspace);
+                let branch = common::expected_branch(project, "session-1");
                 git_output(workspace, &["checkout", "-q", "--detach", &tip]);
-                git_output(workspace, &["branch", "-f", "oxherd/session-1", "HEAD~1"]);
+                git_output(workspace, &["branch", "-f", &branch, "HEAD~1"]);
             },
             true,
         ),
@@ -538,12 +543,16 @@ fn delete_dialog_counts_unmerged(tool: ToolCase) {
             commit_in_workspace(workspace);
             protect(project, workspace);
         });
+        let clean = format!(
+            "Delete \"session-1\"? Its workspace and branch {} will be removed.",
+            rig.branch("session-1")
+        );
         let rows = ask_to_delete(&mut rig);
         if is_counted {
             assert!(rows.contains(&counted.to_string()), "{held_by}: {rows:#?}");
             assert_eq!(rows.last().unwrap(), SUMMARY_DIRTY, "{held_by}");
         } else {
-            assert!(rows.contains(&clean.to_string()), "{held_by}: {rows:#?}");
+            assert!(rows.contains(&clean), "{held_by}: {rows:#?}");
             assert_eq!(rows.last().unwrap(), SUMMARY_CLEAN, "{held_by}");
         }
         assert_git_log_allowed(&rig.git_log);
@@ -570,7 +579,7 @@ fn keep_releases_workspace_untouched(tool: ToolCase) {
     let mut rig = finished_session(tool, SIX_FILES, make_six_changes);
     let workspace = rig.workspace_path("session-1");
     let files_before = snapshot_dir(&workspace);
-    let branch_before = git_output(&rig.project, &["rev-parse", "oxherd/session-1"]);
+    let branch_before = git_output(&rig.project, &["rev-parse", &rig.branch("session-1")]);
 
     ask_to_delete(&mut rig);
     rig.press_char('k');
@@ -580,7 +589,7 @@ fn keep_releases_workspace_untouched(tool: ToolCase) {
     assert!(rig.state()["sessions"].as_array().unwrap().is_empty());
     assert_eq!(snapshot_dir(&workspace), files_before);
     assert_eq!(
-        git_output(&rig.project, &["rev-parse", "oxherd/session-1"]),
+        git_output(&rig.project, &["rev-parse", &rig.branch("session-1")]),
         branch_before
     );
     assert!(worktree_paths(&rig.project).contains(&workspace.display().to_string()));
@@ -636,8 +645,10 @@ fn delete_running_agent_ends_then_rechecks(tool: ToolCase) {
     let rows = ask_to_delete(&mut rig);
     assert!(
         rows.contains(
-            &"Delete \"session-1\"? Its agent is still running and will be ended first. Its workspace and branch oxherd/session-1 will be removed."
-                .to_string()
+            &format!(
+                "Delete \"session-1\"? Its agent is still running and will be ended first. Its workspace and branch {} will be removed.",
+                rig.branch("session-1")
+            )
         ),
         "{rows:#?}"
     );
@@ -651,7 +662,7 @@ fn delete_running_agent_ends_then_rechecks(tool: ToolCase) {
         fs::read_to_string(workspace.join("late.txt")).unwrap(),
         "late\n"
     );
-    assert_eq!(oxherd_branches(&rig.project), ["oxherd/session-1"]);
+    assert_eq!(oxherd_branches(&rig.project), [rig.branch("session-1")]);
     assert!(rig.launched.app.sessions.get(SessionId(1)).is_some());
     let rows = screen_rows(&mut rig);
     assert!(
@@ -683,7 +694,7 @@ fn default_keys_delete_nothing(tool: ToolCase) {
 
     // SC-005: no key but `k` and `d` did anything.
     assert_eq!(snapshot_dir(&workspace), files_before);
-    assert_eq!(oxherd_branches(&rig.project), ["oxherd/session-1"]);
+    assert_eq!(oxherd_branches(&rig.project), [rig.branch("session-1")]);
     assert_eq!(rig.state(), state_before);
     assert!(rig.launched.app.sessions.get(SessionId(1)).is_some());
     assert!(!removal_logged(&rig));
@@ -738,7 +749,7 @@ fn assert_switch_disabled(tool: ToolCase, kind: ProjectKind, git: GitOnPath, rea
         )]
     );
     assert_eq!(project_files(&rig.project), project_before);
-    assert!(!rig.parent.path().join("api-oxherd").exists());
+    assert!(!rig.project_folder().exists());
     assert_eq!(rig.state()["sessions"][0]["isolated"], false);
     assert_eq!(
         rig.state()["sessions"][0]["workspace"],
@@ -758,7 +769,7 @@ fn switch_disabled_plain_dir(tool: ToolCase) {
         switch_rows(&mut rig),
         ["  Isolated workspace: off", reason.as_str()]
     );
-    assert!(!rig.parent.path().join("api-oxherd").exists());
+    assert!(!rig.project_folder().exists());
     assert_git_log_allowed(&rig.git_log);
 }
 
@@ -782,7 +793,7 @@ fn switch_disabled_subdirectory(tool: ToolCase) {
         switch_rows(&mut rig),
         ["  Isolated workspace: off", reason.as_str()]
     );
-    assert!(!rig.parent.path().join("api-oxherd").exists());
+    assert!(!rig.project_folder().exists());
     assert_git_log_allowed(&rig.git_log);
 }
 
@@ -823,7 +834,7 @@ fn switch_off_runs_in_project_dir_without_branch(tool: ToolCase) {
     );
     assert!(oxherd_branches(&rig.project).is_empty());
     assert_eq!(worktree_paths(&rig.project), worktrees_before);
-    assert!(!rig.parent.path().join("api-oxherd").exists());
+    assert!(!rig.project_folder().exists());
     assert_eq!(git_head(&rig.project), head);
     assert_eq!(
         git_output(&rig.project, &["branch", "--show-current"]),
@@ -848,7 +859,7 @@ fn no_git_still_creates_project_dir_sessions(tool: ToolCase) {
     assert_eq!(rig.launched.app.sessions.sessions.len(), 2);
     assert_eq!(rig.launched.app.mode, Mode::Browse);
     assert!(oxherd_branches(&rig.project).is_empty());
-    assert!(!rig.parent.path().join("api-oxherd").exists());
+    assert!(!rig.project_folder().exists());
     assert!(
         rig.launched
             .app
@@ -907,12 +918,20 @@ fn type_name(rig: &mut IsolatedRig, name: &str) {
 
 /// Whether the log holds a call that creates a branch or a worktree.
 fn creation_logged(rig: &IsolatedRig) -> bool {
-    common::git_log_calls(&rig.git_log).iter().any(|call| {
-        call.iter().any(|arg| arg == "--no-track")
-            || call
-                .windows(2)
-                .any(|pair| pair[0] == "worktree" && pair[1] == "add")
-    })
+    creation_calls(rig) > 0
+}
+
+/// How many logged git calls create a branch or a worktree.
+fn creation_calls(rig: &IsolatedRig) -> usize {
+    common::git_log_calls(&rig.git_log)
+        .iter()
+        .filter(|call| {
+            call.iter().any(|arg| arg == "--no-track")
+                || call
+                    .windows(2)
+                    .any(|pair| pair[0] == "worktree" && pair[1] == "add")
+        })
+        .count()
 }
 
 /// Confirms the form and asserts the dialog shows `what` (and `os` lines) with nothing written:
@@ -937,17 +956,18 @@ fn assert_creation_refused(
 
 fn collision_branch(tool: ToolCase) {
     let mut rig = IsolatedRig::new_for(tool);
-    git_output(&rig.project, &["branch", "oxherd/session-1"]);
+    let branch = rig.branch("session-1");
+    git_output(&rig.project, &["branch", &branch]);
     let before = repo_snapshot(&rig.project);
     rig.open_form();
     assert_creation_refused(
         &mut rig,
         "session-1",
-        "branch oxherd/session-1 already exists",
+        &format!("branch {branch} already exists"),
         &[],
         &before,
     );
-    assert!(!rig.parent.path().join("api-oxherd").exists());
+    assert!(!rig.project_folder().exists());
 }
 
 fn collision_folder(tool: ToolCase) {
@@ -969,14 +989,16 @@ fn collision_folder(tool: ToolCase) {
 
 fn collision_case_only(tool: ToolCase) {
     let mut rig = IsolatedRig::new_for(tool);
-    git_output(&rig.project, &["branch", "oxherd/Fix-Login"]);
+    // The same name in another letter case, on the branch the typed name would get.
+    let existing = rig.branch("Fix-Login");
+    git_output(&rig.project, &["branch", &existing]);
     let before = repo_snapshot(&rig.project);
     rig.open_form();
     type_name(&mut rig, "fix-login");
     assert_creation_refused(
         &mut rig,
         "fix-login",
-        "branch oxherd/Fix-Login already exists",
+        &format!("branch {existing} already exists"),
         &[],
         &before,
     );
@@ -1025,12 +1047,13 @@ fn collision_registered_worktree(tool: ToolCase) {
         &[],
         &before,
     );
-    assert!(!oxherd_branches(&rig.project).contains(&"oxherd/session-1".to_string()));
+    assert!(!oxherd_branches(&rig.project).contains(&rig.branch("session-1")));
 }
 
 fn collision_root_is_file(tool: ToolCase) {
     let mut rig = IsolatedRig::new_for(tool);
-    let root = rig.parent.path().join("api-oxherd");
+    let root = rig.project_folder();
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
     fs::write(&root, "not a folder\n").unwrap();
     let before = repo_snapshot(&rig.project);
     rig.open_form();
@@ -1046,11 +1069,13 @@ fn collision_root_is_file(tool: ToolCase) {
 
 fn collision_root_case_only(tool: ToolCase) {
     let mut rig = IsolatedRig::new_for(tool);
-    let sibling = rig.parent.path().join("API-oxherd");
-    fs::create_dir(&sibling).unwrap();
-    if rig.parent.path().join("api-oxherd").exists() {
+    let folder = rig.project_folder();
+    let sibling =
+        folder.with_file_name(folder.file_name().unwrap().to_string_lossy().to_uppercase());
+    fs::create_dir_all(&sibling).unwrap();
+    if folder.exists() {
         println!(
-            "skipped: the temporary volume is case-insensitive, so API-oxherd is the shared folder and is reused"
+            "skipped: the temporary volume is case-insensitive, so the capital-letter folder is the project folder and is reused"
         );
         return;
     }
@@ -1063,7 +1088,7 @@ fn collision_root_case_only(tool: ToolCase) {
         &[],
         &before,
     );
-    assert!(!rig.parent.path().join("api-oxherd").exists());
+    assert!(!rig.project_folder().exists());
 }
 
 /// A rig whose git fails for `subcommand` with the shim's disk-full text.
@@ -1084,15 +1109,18 @@ const DISK_FULL: &str = "fatal: could not write: No space left on device";
 fn disk_full_at_branch_leaves_repository_unchanged(tool: ToolCase) {
     let mut rig = rig_failing_git(tool, "branch");
     let before = repo_snapshot(&rig.project);
+    let branch = rig.branch("session-1");
     rig.open_form();
     assert_creation_refused(
         &mut rig,
         "session-1",
-        "the branch oxherd/session-1 could not be created",
+        &format!("the branch {branch} could not be created"),
         &[DISK_FULL],
         &before,
     );
-    assert!(!rig.parent.path().join("api-oxherd").exists());
+    // SC-007: the folders this attempt made are gone, the worktrees root included.
+    assert!(!rig.project_folder().exists());
+    assert!(!rig.project_folder().parent().unwrap().exists());
 }
 
 fn disk_full_at_worktree_leaves_repository_unchanged(tool: ToolCase) {
@@ -1108,7 +1136,8 @@ fn disk_full_at_worktree_leaves_repository_unchanged(tool: ToolCase) {
         &before,
     );
     assert!(oxherd_branches(&rig.project).is_empty());
-    assert!(!rig.parent.path().join("api-oxherd").exists());
+    assert!(!rig.project_folder().exists());
+    assert!(!rig.project_folder().parent().unwrap().exists());
 }
 
 fn read_only_parent_leaves_repository_unchanged(tool: ToolCase) {
@@ -1121,14 +1150,15 @@ fn read_only_parent_leaves_repository_unchanged(tool: ToolCase) {
         return;
     }
     let mut rig = IsolatedRig::new_for(tool);
-    let parent = rig.parent.path().to_path_buf();
+    // `~/.oxherd` is where the worktrees root is made.
+    let home = common::oxherd_dir(&rig.env);
     let before = repo_snapshot(&rig.project);
     rig.open_form();
-    fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o555)).unwrap();
     rig.confirm();
-    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let root = parent.join("api-oxherd");
+    let root = home.join("worktrees");
     let rows = failure_rows(&mut rig);
     assert_eq!(
         rows[0],
@@ -1141,6 +1171,7 @@ fn read_only_parent_leaves_repository_unchanged(tool: ToolCase) {
     assert!(rows[1].contains("Permission denied"), "{}", rows[1]);
     assert_eq!(rows[2], SUMMARY_FAILED);
     assert_eq!(repo_snapshot(&rig.project), before);
+    assert!(!root.exists());
     assert!(rig.launched.app.sessions.sessions.is_empty());
     assert_git_log_allowed(&rig.git_log);
 }
@@ -1149,7 +1180,7 @@ fn run_in_project_dir_after_collision(tool: ToolCase) {
     let mut rig = IsolatedRig::new_for(tool);
     let out = rig.env.root().join("pwd.txt");
     rig.agents.fake_agent_pwd(&out);
-    git_output(&rig.project, &["branch", "oxherd/session-1"]);
+    git_output(&rig.project, &["branch", &rig.branch("session-1")]);
     let before = repo_snapshot(&rig.project);
     rig.open_form();
     rig.confirm();
@@ -1179,7 +1210,7 @@ fn different_name_after_collision_creates_nothing_until_confirmed(tool: ToolCase
     let mut rig = IsolatedRig::new_for(tool);
     let out = rig.env.root().join("pwd.txt");
     rig.agents.fake_agent_pwd(&out);
-    git_output(&rig.project, &["branch", "oxherd/session-1"]);
+    git_output(&rig.project, &["branch", &rig.branch("session-1")]);
     let before = repo_snapshot(&rig.project);
     rig.open_form();
     rig.confirm();
@@ -1213,7 +1244,7 @@ fn different_name_after_collision_creates_nothing_until_confirmed(tool: ToolCase
         wait_for_text(&out),
         rig.workspace_path("session-12").display().to_string()
     );
-    assert!(oxherd_branches(&rig.project).contains(&"oxherd/session-12".to_string()));
+    assert!(oxherd_branches(&rig.project).contains(&rig.branch("session-12")));
     assert_git_log_allowed(&rig.git_log);
 }
 
@@ -1255,8 +1286,9 @@ fn delete_after_folder_removed_cleans_registration_and_branch(tool: ToolCase) {
     assert_eq!(
         notice_lines(&rig),
         [format!(
-            "Deleted \"session-1\". Its workspace folder {} was already gone; removed the stale registration and the leftover branch oxherd/session-1.",
-            workspace.display()
+            "Deleted \"session-1\". Its workspace folder {} was already gone; removed the stale registration and the leftover branch {}.",
+            workspace.display(),
+            rig.branch("session-1")
         )]
     );
     // SC-009: the list and the disk agree.
@@ -1274,7 +1306,7 @@ fn folder_gone_with_unmerged_commits_asks_first(tool: ToolCase) {
         commit_in_workspace(workspace);
         remove_folder_by_hand(project, workspace);
     });
-    let tip = git_output(&rig.project, &["rev-parse", "oxherd/session-1"]);
+    let tip = git_output(&rig.project, &["rev-parse", &rig.branch("session-1")]);
 
     let rows = ask_to_delete(&mut rig);
     // Only the commits are counted: there is no folder to hold changed files.
@@ -1289,7 +1321,7 @@ fn folder_gone_with_unmerged_commits_asks_first(tool: ToolCase) {
     assert_eq!(rig.launched.app.mode, Mode::Browse);
     assert!(rig.launched.app.sessions.get(SessionId(1)).is_some());
     assert_eq!(
-        git_output(&rig.project, &["rev-parse", "oxherd/session-1"]),
+        git_output(&rig.project, &["rev-parse", &rig.branch("session-1")]),
         tip
     );
     assert!(!removal_logged(&rig));
@@ -1311,7 +1343,7 @@ fn branch_checked_out_elsewhere_is_reported(tool: ToolCase) {
                 "add",
                 "-q",
                 &second.display().to_string(),
-                "oxherd/session-1",
+                &common::expected_branch(project, "session-1"),
             ],
         );
         *elsewhere.borrow_mut() = Some(fs::canonicalize(second).unwrap());
@@ -1327,7 +1359,8 @@ fn branch_checked_out_elsewhere_is_reported(tool: ToolCase) {
     assert_eq!(
         lines[0],
         format!(
-            "Deleted \"session-1\", but part of its workspace could not be removed. Still on disk: branch oxherd/session-1 (checked out at {}). Nothing else was changed. Remove them yourself when you no longer need them.",
+            "Deleted \"session-1\", but part of its workspace could not be removed. Still on disk: branch {} (checked out at {}). Nothing else was changed. Remove them yourself when you no longer need them.",
+            rig.branch("session-1"),
             second.display()
         )
     );
@@ -1336,12 +1369,12 @@ fn branch_checked_out_elsewhere_is_reported(tool: ToolCase) {
     assert!(
         lines[1..]
             .iter()
-            .any(|line| line.contains("oxherd/session-1"))
+            .any(|line| line.contains(&rig.branch("session-1")))
     );
 
     // SC-009: the list holds no session and the disk holds exactly what was reported.
     assert!(rig.state()["sessions"].as_array().unwrap().is_empty());
-    assert_eq!(oxherd_branches(&rig.project), ["oxherd/session-1"]);
+    assert_eq!(oxherd_branches(&rig.project), [rig.branch("session-1")]);
     assert!(second.exists());
     assert!(!workspace.exists());
     let listed = worktree_paths(&rig.project);
@@ -1367,8 +1400,9 @@ fn locked_worktree_is_reported(tool: ToolCase) {
     assert_eq!(
         lines[0],
         format!(
-            "Deleted \"session-1\", but part of its workspace could not be removed. Still on disk: folder {0}, branch oxherd/session-1 (checked out at {0}). Nothing else was changed. Remove them yourself when you no longer need them.",
-            workspace.display()
+            "Deleted \"session-1\", but part of its workspace could not be removed. Still on disk: folder {0}, branch {1} (checked out at {0}). Nothing else was changed. Remove them yourself when you no longer need them.",
+            workspace.display(),
+            rig.branch("session-1")
         )
     );
     assert!(
@@ -1379,7 +1413,7 @@ fn locked_worktree_is_reported(tool: ToolCase) {
     // Nothing was forced: the folder, its registration, and the branch are all still there.
     assert!(rig.state()["sessions"].as_array().unwrap().is_empty());
     assert!(workspace.exists());
-    assert_eq!(oxherd_branches(&rig.project), ["oxherd/session-1"]);
+    assert_eq!(oxherd_branches(&rig.project), [rig.branch("session-1")]);
     assert!(worktree_paths(&rig.project).contains(&workspace.display().to_string()));
     assert_git_log_allowed(&rig.git_log);
 }
@@ -1392,13 +1426,13 @@ fn project_dir_gone_offers_only_keep(tool: ToolCase) {
     let files_before = snapshot_dir(&workspace);
 
     let rows = ask_to_delete(&mut rig);
-    assert!(
-        rows.iter().any(|row| row.starts_with(&format!(
-            "Could not verify the workspace of \"session-1\", so it will not be deleted. Its folder {} and branch oxherd/session-1 are left as they are.",
-            workspace.display()
-        ))),
-        "{rows:#?}"
+    // The question is wrapped at the screen width, which the longer folder path now reaches.
+    let question = format!(
+        "Could not verify the workspace of \"session-1\", so it will not be deleted. Its folder {} and branch {} are left as they are.",
+        workspace.display(),
+        rig.branch("session-1")
     );
+    assert!(rows.join(" ").contains(&question), "{rows:#?}");
     assert_eq!(
         rows.last().unwrap(),
         "k Remove session, keep workspace  any other key Cancel"
@@ -1481,3 +1515,605 @@ for_both_tools!(
     project_dir_gone_offers_only_keep,
     create_and_delete_leave_no_residue_outside_the_temp_parent,
 );
+
+// ---- scenario A of 019: the same session name in two folders of one repository ----
+
+/// Moves the selection to the header of project `id`.
+fn select_project(rig: &mut IsolatedRig, id: u64) {
+    for _ in 0..8 {
+        if rig.launched.app.selected == Some(Selected::Project(ProjectId(id))) {
+            return;
+        }
+        rig.press_code(KeyCode::Down);
+    }
+    panic!(
+        "project {id} was not reached: {:?}",
+        rig.launched.app.selected
+    );
+}
+
+/// Creates the proposed session in project 1 and in project 2, and returns project 2.
+fn create_in_both_projects(rig: &mut IsolatedRig) -> std::path::PathBuf {
+    let second = rig.second.as_ref().unwrap().project.clone();
+    select_project(rig, 1);
+    rig.create_default();
+    assert_eq!(rig.launched.app.mode, Mode::Browse);
+    select_project(rig, 2);
+    rig.create_default();
+    assert_eq!(rig.launched.app.mode, Mode::Browse);
+    second
+}
+
+/// The branch is at the oracle's name, and the worktree is where the oracle says, on that branch.
+fn assert_created_at_oracle(rig: &IsolatedRig, project: &Path, name: &str) {
+    let branch = expected_branch(project, name);
+    let worktree = expected_worktree(&rig.env, project, name);
+    assert_eq!(
+        git_output(project, &["rev-parse", "--verify", &branch]).trim(),
+        git_head(project)
+    );
+    assert_eq!(
+        git_output(&worktree, &["branch", "--show-current"]).trim(),
+        branch
+    );
+    assert!(worktree_paths(project).contains(&worktree.display().to_string()));
+}
+
+fn same_name_in_two_folders_of_one_repository(tool: ToolCase) {
+    let mut rig = IsolatedRig::with_second_project(tool, SecondKind::Checkout);
+    let second = create_in_both_projects(&mut rig);
+    let first = rig.project.clone();
+
+    assert_created_at_oracle(&rig, &first, "session-1");
+    assert_created_at_oracle(&rig, &second, "session-1");
+    // One repository holds both branches, and they differ.
+    let one = expected_branch(&first, "session-1");
+    let two = expected_branch(&second, "session-1");
+    assert_ne!(one, two);
+    let mut expected = vec![one.clone(), two.clone()];
+    expected.sort();
+    assert_eq!(oxherd_branches(&first), expected);
+    // Both records are saved with their own values.
+    let state = rig.state();
+    let sessions = state["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    for (session, project, branch) in [(&sessions[0], &first, &one), (&sessions[1], &second, &two)]
+    {
+        assert_eq!(session["name"], "session-1");
+        assert_eq!(session["workspace"]["branch"], branch.as_str());
+        assert_eq!(
+            session["workspace"]["path"],
+            expected_worktree(&rig.env, project, "session-1")
+                .display()
+                .to_string()
+        );
+    }
+    assert_git_log_allowed(&rig.git_log);
+}
+
+fn same_name_in_two_clones(tool: ToolCase) {
+    let mut rig = IsolatedRig::with_second_project(tool, SecondKind::Clone);
+    let second = create_in_both_projects(&mut rig);
+    let first = rig.project.clone();
+
+    assert_created_at_oracle(&rig, &first, "session-1");
+    assert_created_at_oracle(&rig, &second, "session-1");
+    // Each clone has its own branch only.
+    assert_eq!(
+        oxherd_branches(&first),
+        [expected_branch(&first, "session-1")]
+    );
+    assert_eq!(
+        oxherd_branches(&second),
+        [expected_branch(&second, "session-1")]
+    );
+    assert_ne!(
+        expected_worktree(&rig.env, &first, "session-1"),
+        expected_worktree(&rig.env, &second, "session-1")
+    );
+    assert_git_log_allowed(&rig.git_log);
+}
+
+fn a_duplicate_name_in_one_project_is_refused_as_before_and_nothing_is_created(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
+    rig.create_default();
+    assert_eq!(rig.launched.app.mode, Mode::Browse);
+    let branches = oxherd_branches(&rig.project);
+    let worktrees = worktree_paths(&rig.project);
+    let created = creation_calls(&rig);
+
+    rig.open_form();
+    type_name(&mut rig, "session-1");
+    rig.confirm();
+
+    assert!(
+        matches!(rig.launched.app.mode, Mode::NewSession(_)),
+        "{:?}",
+        rig.launched.app.mode
+    );
+    assert_eq!(rig.launched.app.sessions.sessions.len(), 1);
+    assert_eq!(oxherd_branches(&rig.project), branches);
+    assert_eq!(worktree_paths(&rig.project), worktrees);
+    assert_eq!(creation_calls(&rig), created);
+    assert_eq!(
+        fs::read_dir(rig.project_folder())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>(),
+        ["session-1"]
+    );
+}
+
+fn a_typed_name_keeps_its_case_in_the_branch_and_the_hash_is_lower_case(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
+    rig.open_form();
+    type_name(&mut rig, "Fix-Login");
+    rig.confirm();
+    assert_eq!(rig.launched.app.mode, Mode::Browse);
+
+    let hash = project_hash(&rig.project);
+    assert_eq!(hash.len(), 8);
+    assert_eq!(hash, hash.to_lowercase());
+    let branch = format!("oxherd/Fix-Login-{hash}");
+    assert_eq!(oxherd_branches(&rig.project), std::slice::from_ref(&branch));
+    assert_eq!(rig.branch("Fix-Login"), branch);
+    let worktree = expected_worktree(&rig.env, &rig.project, "Fix-Login");
+    assert!(worktree.ends_with(format!("api-{hash}/Fix-Login")));
+    assert_eq!(
+        git_output(&worktree, &["branch", "--show-current"]).trim(),
+        branch
+    );
+    assert_eq!(rig.state()["sessions"][0]["workspace"]["branch"], branch);
+    assert_git_log_allowed(&rig.git_log);
+}
+
+for_both_tools!(
+    same_name_in_two_folders_of_one_repository,
+    same_name_in_two_clones,
+    a_duplicate_name_in_one_project_is_refused_as_before_and_nothing_is_created,
+    a_typed_name_keeps_its_case_in_the_branch_and_the_hash_is_lower_case,
+);
+
+// ---- scenario B of 019: all worktrees in one predictable place ----
+
+fn worktree_is_created_under_home_oxherd_worktrees(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
+    let out = rig.env.root().join("pwd.txt");
+    rig.agents.fake_agent_pwd(&out);
+
+    rig.create_default();
+
+    let hash = project_hash(&rig.project);
+    let workspace = common::oxherd_dir(&rig.env)
+        .join("worktrees")
+        .join(format!("api-{hash}"))
+        .join("session-1");
+    assert_eq!(rig.workspace_path("session-1"), workspace);
+    // The agent starts in the worktree: its working directory is that path.
+    assert_eq!(wait_for_text(&out), workspace.display().to_string());
+    assert!(worktree_paths(&rig.project).contains(&workspace.display().to_string()));
+    assert_git_log_allowed(&rig.git_log);
+}
+
+fn nothing_is_created_beside_the_project(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
+    let parent = rig.parent.path().to_path_buf();
+
+    rig.create_default();
+
+    assert_eq!(rig.launched.app.mode, Mode::Browse);
+    // The project's parent holds the project and nothing else (no `api-oxherd` folder).
+    let beside: Vec<_> = fs::read_dir(&parent)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(beside, ["api"]);
+    assert!(rig.workspace_path("session-1").is_dir());
+}
+
+fn delete_leaves_project_folder_and_root(tool: ToolCase) {
+    let mut rig = finished_session(tool, &[], |_, _| {});
+    let workspace = rig.workspace_path("session-1");
+    let project_folder = rig.project_folder();
+    let worktrees = project_folder.parent().unwrap().to_path_buf();
+    assert!(workspace.exists());
+
+    ask_to_delete(&mut rig);
+    rig.press_char('y');
+    wait_for_deletion(&mut rig);
+
+    assert!(!workspace.exists());
+    assert!(oxherd_branches(&rig.project).is_empty());
+    // Only the worktree goes: its project folder, the worktrees root, and `~/.oxherd` stay.
+    assert!(project_folder.is_dir());
+    assert!(worktrees.is_dir());
+    assert!(common::oxherd_dir(&rig.env).is_dir());
+    assert!(rig.project.is_dir());
+    assert_git_log_allowed(&rig.git_log);
+}
+
+fn a_refused_registration_collision_leaves_no_project_folder(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
+    let target = rig.workspace_path("session-1");
+    let project_folder = rig.project_folder();
+    // A registration at the target whose folders were then removed by hand: git still lists it.
+    git_output(
+        &rig.project,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "elsewhere",
+            target.to_str().unwrap(),
+        ],
+    );
+    fs::remove_dir_all(&project_folder).unwrap();
+    let before = repo_snapshot(&rig.project);
+
+    rig.open_form();
+    assert_creation_refused(
+        &mut rig,
+        "session-1",
+        &format!(
+            "git already has a worktree registered at {}",
+            target.display()
+        ),
+        &[],
+        &before,
+    );
+
+    assert!(
+        !project_folder.exists(),
+        "the refused attempt left its project folder"
+    );
+    assert!(!oxherd_branches(&rig.project).contains(&rig.branch("session-1")));
+}
+
+for_both_tools!(
+    worktree_is_created_under_home_oxherd_worktrees,
+    nothing_is_created_beside_the_project,
+    delete_leaves_project_folder_and_root,
+    a_refused_registration_collision_leaves_no_project_folder,
+);
+
+// ---- scenario C of 019: sessions saved by the build before it keep working ----
+
+/// Where the earlier layout puts the worktree of session `name`: `<parent>/api-oxherd/<name>`.
+fn earlier_workspace(rig: &IsolatedRig, name: &str) -> std::path::PathBuf {
+    rig.project.parent().unwrap().join("api-oxherd").join(name)
+}
+
+/// Moves the selection to session `id`.
+fn select_session(rig: &mut IsolatedRig, id: u64) {
+    for key in [KeyCode::Up, KeyCode::Down] {
+        for _ in 0..8 {
+            if rig.launched.app.selected == Some(Selected::Session(SessionId(id))) {
+                return;
+            }
+            rig.press_code(key);
+        }
+    }
+    panic!(
+        "session {id} was not reached: {:?}",
+        rig.launched.app.selected
+    );
+}
+
+/// The saved workspace of session `id`, as loaded.
+fn saved_workspace(rig: &IsolatedRig, id: u64) -> oxherd::workspace::Workspace {
+    rig.launched
+        .app
+        .sessions
+        .get(SessionId(id))
+        .and_then(|session| session.workspace.clone())
+        .unwrap_or_else(|| panic!("session {id} has no workspace"))
+}
+
+/// The earlier-layout session `fix-login` is loaded as saved, and the rest of the rig agrees with
+/// it: its worktree and branch are the ones of the saved record, and nothing was rewritten.
+fn assert_earlier_session_loaded(rig: &IsolatedRig) -> std::path::PathBuf {
+    let folder = earlier_workspace(rig, "fix-login");
+    let workspace = saved_workspace(rig, 1);
+    assert_eq!(workspace.path, folder);
+    assert_eq!(workspace.branch, "oxherd/fix-login");
+    assert!(folder.is_dir());
+    assert_eq!(oxherd_branches(&rig.project), ["oxherd/fix-login"]);
+    // A load changes nothing on disk: the file keeps the number it was saved with.
+    assert_eq!(rig.state()["version"], 12);
+    folder
+}
+
+fn legacy_delete_flow() {
+    let mut rig = IsolatedRig::with_earlier_sessions(CLAUDE_CODE, &["fix-login"]);
+    let folder = assert_earlier_session_loaded(&rig);
+
+    // The question names the saved branch, not one derived from the project hash.
+    select_session(&mut rig, 1);
+    let rows = ask_to_delete(&mut rig);
+    assert!(
+        rows.contains(
+            &"Delete \"fix-login\"? Its workspace and branch oxherd/fix-login will be removed."
+                .to_string()
+        ),
+        "{rows:#?}"
+    );
+    assert_eq!(rows.last().unwrap(), SUMMARY_CLEAN);
+    rig.press_char('y');
+    wait_for_deletion(&mut rig);
+
+    assert!(!folder.exists());
+    assert!(oxherd_branches(&rig.project).is_empty());
+    assert_eq!(
+        worktree_paths(&rig.project),
+        [rig.project.display().to_string()]
+    );
+    assert!(rig.state()["sessions"].as_array().unwrap().is_empty());
+    assert_git_log_allowed(&rig.git_log);
+}
+
+fn legacy_stale_registration_flow() {
+    let mut rig = IsolatedRig::with_earlier_sessions(CLAUDE_CODE, &["fix-login"]);
+    let folder = assert_earlier_session_loaded(&rig);
+    // The folder is removed by hand; git keeps its registration and the branch.
+    fs::remove_dir_all(&folder).unwrap();
+
+    select_session(&mut rig, 1);
+    let rows = ask_to_delete(&mut rig);
+    assert_eq!(rows.last().unwrap(), SUMMARY_CLEAN, "{rows:#?}");
+    rig.press_char('y');
+    wait_for_deletion(&mut rig);
+
+    assert_eq!(
+        notice_lines(&rig),
+        [format!(
+            "Deleted \"fix-login\". Its workspace folder {} was already gone; removed the stale registration and the leftover branch oxherd/fix-login.",
+            folder.display()
+        )]
+    );
+    assert!(oxherd_branches(&rig.project).is_empty());
+    assert_eq!(
+        worktree_paths(&rig.project),
+        [rig.project.display().to_string()]
+    );
+    assert!(rig.state()["sessions"].as_array().unwrap().is_empty());
+    assert_git_log_allowed(&rig.git_log);
+}
+
+fn legacy_keep_flow() {
+    let mut rig = IsolatedRig::with_earlier_sessions(CLAUDE_CODE, &["fix-login"]);
+    let folder = assert_earlier_session_loaded(&rig);
+    // One commit that no other branch holds, so the question offers Keep.
+    commit_in_workspace(&folder);
+    let files_before = snapshot_dir(&folder);
+    let tip = git_output(&rig.project, &["rev-parse", "oxherd/fix-login"]);
+
+    select_session(&mut rig, 1);
+    let rows = ask_to_delete(&mut rig);
+    assert!(
+        rows.contains(&"\"fix-login\" has 1 unmerged commit that exist nowhere else.".to_string()),
+        "{rows:#?}"
+    );
+    assert_eq!(rows.last().unwrap(), SUMMARY_DIRTY);
+    rig.press_char('k');
+    wait_for_deletion(&mut rig);
+
+    // The session is gone; the folder, its registration, and the saved branch stay as they were.
+    assert!(rig.state()["sessions"].as_array().unwrap().is_empty());
+    assert_eq!(snapshot_dir(&folder), files_before);
+    assert_eq!(
+        git_output(&rig.project, &["rev-parse", "oxherd/fix-login"]),
+        tip
+    );
+    assert!(worktree_paths(&rig.project).contains(&folder.display().to_string()));
+    assert!(!removal_logged(&rig));
+    assert_git_log_allowed(&rig.git_log);
+}
+
+#[test]
+fn legacy_session_loads_shows_branch_and_deletes() {
+    legacy_delete_flow();
+    legacy_stale_registration_flow();
+    legacy_keep_flow();
+}
+
+#[test]
+fn legacy_and_new_sessions_coexist_in_one_project() {
+    let mut rig = IsolatedRig::with_earlier_sessions(CLAUDE_CODE, &["fix-login"]);
+    let folder = assert_earlier_session_loaded(&rig);
+
+    // A new session beside it gets the new layout, whatever the earlier one used.
+    select_project(&mut rig, 1);
+    rig.create_default();
+    assert_eq!(rig.launched.app.mode, Mode::Browse);
+    let created = rig.launched.app.sessions.get(SessionId(2)).unwrap().clone();
+    let name = created.name.clone();
+    assert_ne!(name, "fix-login");
+    assert_created_at_oracle(&rig, &rig.project, &name);
+    let new_folder = expected_worktree(&rig.env, &rig.project, &name);
+    let new_branch = expected_branch(&rig.project, &name);
+    let created = created.workspace.unwrap();
+    assert_eq!(created.path, new_folder);
+    assert_eq!(created.branch, new_branch);
+
+    // Both records are saved as they are, each in its own layout.
+    let state = rig.state();
+    let saved: Vec<(String, String)> = state["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|session| {
+            (
+                session["workspace"]["path"].as_str().unwrap().to_string(),
+                session["workspace"]["branch"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        saved,
+        [
+            (folder.display().to_string(), "oxherd/fix-login".to_string()),
+            (new_folder.display().to_string(), new_branch.clone()),
+        ]
+    );
+    assert_eq!(state["version"], 13);
+    let mut branches = oxherd_branches(&rig.project);
+    branches.sort();
+    let mut both = vec!["oxherd/fix-login".to_string(), new_branch.clone()];
+    both.sort();
+    assert_eq!(branches, both);
+
+    // Deleting the earlier one leaves the new one alone.
+    select_session(&mut rig, 1);
+    ask_to_delete(&mut rig);
+    rig.press_char('y');
+    rig.tick_until("the earlier session to leave the list", |app| {
+        app.sessions.get(SessionId(1)).is_none()
+    });
+    assert!(!folder.exists());
+    assert_eq!(oxherd_branches(&rig.project), [new_branch]);
+    assert!(new_folder.is_dir());
+    assert_git_log_allowed(&rig.git_log);
+}
+
+#[test]
+fn a_record_in_neither_layout_is_kept_aside_and_the_agent_is_rediscovered() {
+    let rig = IsolatedRig::with_unmatched_session(CLAUDE_CODE, "fix-login");
+    let state_dir = common::state_dir(&rig.env);
+    let notices = &rig.launched.app.notices;
+
+    // The file is moved aside whole, with a notice, and defaults are loaded.
+    let copies: Vec<_> = fs::read_dir(&state_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("state.json.damaged-"))
+        .collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    let kept: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir.join(&copies[0])).unwrap()).unwrap();
+    assert_eq!(kept["version"], 12);
+    assert_eq!(kept["sessions"][0]["name"], "fix-login");
+    assert!(
+        notices.iter().any(|notice| notice
+            .lines
+            .iter()
+            .any(|line| line.contains("matches neither the current nor the earlier layout"))),
+        "{notices:?}"
+    );
+    assert!(rig.launched.app.sessions.get(SessionId(1)).is_none());
+    assert_eq!(rig.launched.app.projects.projects.len(), 0);
+
+    // The running agent has no record any more, so it is listed as Unassigned.
+    let unassigned: Vec<_> = rig
+        .launched
+        .app
+        .unassigned
+        .rows()
+        .iter()
+        .map(|row| row.handle.as_str().to_string())
+        .collect();
+    assert_eq!(unassigned, ["oxherd-1"]);
+    // Nothing on disk was touched: only the repository's own files and the worktrees it had.
+    assert_eq!(
+        worktree_paths(&rig.project),
+        [rig.project.display().to_string()]
+    );
+}
+
+// ---- scenario F of 019: every created branch is `oxherd/<name>-<hash>` ----
+
+/// Asserts that every branch under `refs/heads/oxherd/` in each repository of `projects` is
+/// `oxherd/<name>-<hex8>`, with `hex8` the oracle hash of one of the folders given for that
+/// repository, and returns how many branches were checked.
+fn assert_branches_match_name_and_hash(projects: &[&Path]) -> usize {
+    let hashes: Vec<String> = projects
+        .iter()
+        .map(|project| project_hash(project))
+        .collect();
+    let mut checked = 0;
+    for project in projects {
+        for branch in oxherd_branches(project) {
+            let rest = branch
+                .strip_prefix("oxherd/")
+                .unwrap_or_else(|| panic!("{branch} is not under oxherd/"));
+            let (name, hash) = rest
+                .rsplit_once('-')
+                .unwrap_or_else(|| panic!("{branch} has no `-<hash>` suffix"));
+            assert!(!name.is_empty(), "{branch} has no name");
+            assert_eq!(hash.len(), 8, "{branch}");
+            assert!(
+                hash.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+                "{branch}"
+            );
+            assert!(
+                hashes.iter().any(|expected| expected == hash),
+                "{branch} carries {hash}, expected one of {hashes:?}"
+            );
+            checked += 1;
+        }
+    }
+    checked
+}
+
+fn a_form_created_branch_has_the_name_and_hash(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
+    rig.create_default();
+    assert_eq!(rig.launched.app.mode, Mode::Browse);
+    assert_eq!(assert_branches_match_name_and_hash(&[&rig.project]), 1);
+    assert_eq!(
+        oxherd_branches(&rig.project),
+        [expected_branch(&rig.project, "session-1")]
+    );
+}
+
+fn a_branch_after_a_failed_attempt_has_the_name_and_hash(tool: ToolCase) {
+    let mut rig = IsolatedRig::new_for(tool);
+    // The first attempt is refused: its branch name is already taken.
+    git_output(&rig.project, &["branch", &rig.branch("session-1")]);
+    rig.open_form();
+    rig.confirm();
+    assert!(matches!(rig.launched.app.mode, Mode::CreateFailed(_)));
+    assert_eq!(assert_branches_match_name_and_hash(&[&rig.project]), 1);
+
+    // The retry under a free name creates the second branch.
+    rig.open_form();
+    rig.press_char('2');
+    rig.confirm();
+    assert_eq!(rig.launched.app.mode, Mode::Browse);
+    assert_eq!(assert_branches_match_name_and_hash(&[&rig.project]), 2);
+    assert!(oxherd_branches(&rig.project).contains(&rig.branch("session-12")));
+}
+
+fn a_branch_of_each_of_two_same_named_projects_has_the_name_and_hash(tool: ToolCase) {
+    let mut rig = IsolatedRig::with_second_project(tool, SecondKind::Clone);
+    let second = create_in_both_projects(&mut rig);
+    // Both folders are named `api`, in different parents: each repository holds its own branch.
+    assert_eq!(rig.project.file_name(), second.file_name());
+    assert_eq!(assert_branches_match_name_and_hash(&[&rig.project]), 1);
+    assert_eq!(assert_branches_match_name_and_hash(&[&second]), 1);
+}
+
+fn a_branch_of_each_of_two_folders_of_one_repository_has_the_name_and_hash(tool: ToolCase) {
+    let mut rig = IsolatedRig::with_second_project(tool, SecondKind::Checkout);
+    let second = create_in_both_projects(&mut rig);
+    // One repository holds both branches; each carries the hash of the folder it came from.
+    assert_eq!(
+        assert_branches_match_name_and_hash(&[&rig.project, &second]),
+        4,
+        "both folders list the same two branches"
+    );
+    assert_eq!(oxherd_branches(&rig.project), oxherd_branches(&second));
+    assert_eq!(oxherd_branches(&rig.project).len(), 2);
+}
+
+/// FR-001, FR-003, SC-002: after each way of creating a branch (the form, a failed attempt and a
+/// retry, two projects whose folders share a name, two folders of one repository), every branch
+/// under `refs/heads/oxherd/` is `oxherd/<name>-<hex8>` with the hash from the `sha2` oracle.
+fn every_created_branch_matches_the_name_and_hash(tool: ToolCase) {
+    a_form_created_branch_has_the_name_and_hash(tool);
+    a_branch_after_a_failed_attempt_has_the_name_and_hash(tool);
+    a_branch_of_each_of_two_same_named_projects_has_the_name_and_hash(tool);
+    a_branch_of_each_of_two_folders_of_one_repository_has_the_name_and_hash(tool);
+}
+
+for_both_tools!(every_created_branch_matches_the_name_and_hash);

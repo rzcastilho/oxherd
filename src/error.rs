@@ -32,6 +32,12 @@ pub enum LaunchError {
         path: PathBuf,
         source: io::Error,
     },
+    /// The one-time copy of the old `state.json` into the new state folder failed.
+    StateCopyFailed {
+        from: PathBuf,
+        to_dir: PathBuf,
+        source: io::Error,
+    },
     AlreadyRunning {
         lock_path: PathBuf,
     },
@@ -127,17 +133,38 @@ impl LaunchError {
                 }
             }
             Self::StateDirUndetermined { detail } => UserMessage {
-                failed: "cannot determine the per-user state directory".to_string(),
+                failed: "cannot determine the oxherd folder ~/.oxherd".to_string(),
                 unchanged: "nothing was created or changed".to_string(),
                 next: "set HOME to your home directory (an absolute path), then run oxherd again"
                     .to_string(),
                 detail: Some(detail.clone()),
             },
             Self::StateDirUnusable { path, source } => UserMessage {
-                failed: format!("cannot use the state directory {}", path.display()),
+                failed: format!("cannot use the oxherd folder {}", path.display()),
                 unchanged: "nothing else was created or changed".to_string(),
                 next: "check that the directory can be created and written by your user, then run oxherd again"
                     .to_string(),
+                detail: Some(source.to_string()),
+            },
+            Self::StateCopyFailed {
+                from,
+                to_dir,
+                source,
+            } => UserMessage {
+                failed: format!(
+                    "cannot copy the saved state from {} to {}",
+                    from.display(),
+                    to_dir.display()
+                ),
+                unchanged: format!(
+                    "{} was not changed and no saved state was written to {}",
+                    from.display(),
+                    to_dir.display()
+                ),
+                next: format!(
+                    "check that {} can be written and has free space, then run oxherd again",
+                    to_dir.display()
+                ),
                 detail: Some(source.to_string()),
             },
             Self::AlreadyRunning { lock_path } => UserMessage {
@@ -218,6 +245,7 @@ impl std::error::Error for LaunchError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::StateDirUnusable { source, .. }
+            | Self::StateCopyFailed { source, .. }
             | Self::GuardFailed { source, .. }
             | Self::StateUnusable { source, .. } => Some(source),
             _ => None,
@@ -346,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn state_dir_undetermined() {
+    fn state_dir_undetermined_names_home_and_oxherd() {
         let m = LaunchError::StateDirUndetermined {
             detail: "HOME is not set".to_string(),
         }
@@ -354,25 +382,26 @@ mod tests {
         assert_eq!(
             three_lines(&m),
             [
-                "error: cannot determine the per-user state directory",
+                "error: cannot determine the oxherd folder ~/.oxherd",
                 "unchanged: nothing was created or changed",
                 "next: set HOME to your home directory (an absolute path), then run oxherd again"
             ]
         );
         assert!(m.render().ends_with("detail:\nHOME is not set\n"));
+        assert!(!m.render().contains("XDG_STATE_HOME"));
     }
 
     #[test]
     fn state_dir_unusable() {
         let m = LaunchError::StateDirUnusable {
-            path: PathBuf::from("/h/.local/state/oxherd"),
+            path: PathBuf::from("/h/.oxherd/state"),
             source: io_err("Permission denied (os error 13)"),
         }
         .user_message();
         assert_eq!(
             three_lines(&m),
             [
-                "error: cannot use the state directory /h/.local/state/oxherd",
+                "error: cannot use the oxherd folder /h/.oxherd/state",
                 "unchanged: nothing else was created or changed",
                 "next: check that the directory can be created and written by your user, then run oxherd again"
             ]
@@ -381,6 +410,35 @@ mod tests {
             m.render()
                 .ends_with("detail:\nPermission denied (os error 13)\n")
         );
+        assert!(!m.render().contains("XDG_STATE_HOME"));
+    }
+
+    #[test]
+    fn state_copy_failed_message() {
+        let error = LaunchError::StateCopyFailed {
+            from: PathBuf::from("/h/.local/state/oxherd/state.json"),
+            to_dir: PathBuf::from("/h/.oxherd/state"),
+            source: io_err("No space left on device (os error 28)"),
+        };
+        let m = error.user_message();
+        assert_eq!(
+            three_lines(&m),
+            [
+                "error: cannot copy the saved state from /h/.local/state/oxherd/state.json to /h/.oxherd/state",
+                "unchanged: /h/.local/state/oxherd/state.json was not changed and no saved state was written to /h/.oxherd/state",
+                "next: check that /h/.oxherd/state can be written and has free space, then run oxherd again"
+            ]
+        );
+        assert_eq!(
+            m.detail.as_deref(),
+            Some("No space left on device (os error 28)")
+        );
+        assert_eq!(
+            std::error::Error::source(&error).unwrap().to_string(),
+            "No space left on device (os error 28)"
+        );
+        assert_eq!(error.to_string(), m.failed);
+        assert!(!m.render().contains("XDG_STATE_HOME"));
     }
 
     #[test]

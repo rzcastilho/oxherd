@@ -11,12 +11,12 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use oxherd::launch::{FixedTerminalProbe, LaunchDeps, LaunchEnv, Launched, run_launch};
-use oxherd::platform::{Os, state_dir_for};
+use oxherd::platform::oxherd_home;
 use oxherd::projects::ProjectId;
 use oxherd::session_host::Handle;
 use oxherd::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
@@ -28,6 +28,7 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::Span;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 /// Held while a process is spawned by tests that need their spawns in one order. Scripts are
@@ -64,6 +65,21 @@ pub fn write_executable(path: &Path, body: impl AsRef<[u8]>, mode: u32) {
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const LIVENESS_DEADLINE: Duration = Duration::from_secs(10);
 
+/// The real `$HOME/.oxherd` of the test process, when it existed before the first test environment
+/// was made. A test that leaves `HOME` unset would create it; the residue check tells that apart
+/// from a folder a person keeps there.
+fn real_oxherd_home() -> Option<(PathBuf, bool)> {
+    static AT_START: OnceLock<Option<(PathBuf, bool)>> = OnceLock::new();
+    AT_START
+        .get_or_init(|| {
+            let home = std::env::var_os("HOME").map(PathBuf::from)?;
+            let folder = home.join(".oxherd");
+            let existed = folder.exists();
+            Some((folder, existed))
+        })
+        .clone()
+}
+
 /// A per-test temp directory with `bin/` (the whole `PATH`) and `home/`.
 pub struct TempEnv {
     dir: TempDir,
@@ -71,6 +87,7 @@ pub struct TempEnv {
 
 impl TempEnv {
     pub fn new() -> Self {
+        let _ = real_oxherd_home();
         let dir = tempfile::Builder::new()
             .prefix("oxherd-test-")
             .tempdir()
@@ -581,14 +598,14 @@ pub fn state_json_v2(next_project_id: u64, projects: &[(u64, &str, &str, bool, b
     text
 }
 
-/// A version-12 `state.json` with no sessions and the default settings, as this build writes it
+/// A version-13 `state.json` with no sessions and the default settings, as this build writes it
 /// for projects alone. Each project is `(id, name, path, repository, folded)`.
 pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
-    state_json_v12(next_project_id, projects, 1, &[], true)
+    state_json_v13(next_project_id, projects, 1, &[], true)
 }
 
-/// The state directory the binary resolves for `env`; the launch environment sets no `XDG_STATE_HOME`.
-pub fn state_dir(env: &TempEnv) -> PathBuf {
+/// The `~/.oxherd` folder the binary resolves for `env`.
+pub fn oxherd_dir(env: &TempEnv) -> PathBuf {
     let launch_env = LaunchEnv {
         path: Some(env.path_value()),
         home: Some(env.home_value()),
@@ -596,7 +613,13 @@ pub fn state_dir(env: &TempEnv) -> PathBuf {
         launch_dir: None,
         agent_env: Vec::new(),
     };
-    state_dir_for(Os::current(), &launch_env).unwrap()
+    oxherd_home(&launch_env).unwrap()
+}
+
+/// The state directory the binary resolves for `env`: `$HOME/.oxherd/state`. The launch
+/// environment sets no `XDG_STATE_HOME`.
+pub fn state_dir(env: &TempEnv) -> PathBuf {
+    oxherd_dir(env).join("state")
 }
 
 /// Creates the state directory (mode `0700`) and writes `text` as `state.json` (mode `0600`).
@@ -1484,6 +1507,54 @@ pub fn seed_sessions_of(
     seed_state(env, &text);
 }
 
+// ---- the layout of workspaces since 019: `~/.oxherd/worktrees/<folder>-<hash>/<name>` ----
+
+/// The project hash of `project`, from the `sha2` crate over the lower-cased path: the oracle of
+/// FR-020. It never calls the crate's own code.
+pub fn project_hash(project: &Path) -> String {
+    let digest = Sha256::digest(project.to_string_lossy().to_lowercase().as_bytes());
+    digest
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The branch a new isolated session `name` of `project` gets: `oxherd/<name>-<hash>`.
+pub fn expected_branch(project: &Path, name: &str) -> String {
+    format!("oxherd/{name}-{}", project_hash(project))
+}
+
+/// The worktree a new isolated session `name` of `project` gets for `env`:
+/// `$HOME/.oxherd/worktrees/<project folder>-<hash>/<name>`.
+pub fn expected_worktree(env: &TempEnv, project: &Path, name: &str) -> PathBuf {
+    let folder = project
+        .file_name()
+        .map(|folder| folder.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    oxherd_dir(env)
+        .join("worktrees")
+        .join(format!("{folder}-{}", project_hash(project)))
+        .join(name)
+}
+
+/// A clone of the repository at `repo`, at `dir`.
+pub fn git_clone(repo: &Path, dir: &Path) {
+    git(
+        repo,
+        &["clone", "-q", repo.to_str().unwrap(), dir.to_str().unwrap()],
+    );
+}
+
+/// A second checkout of the repository at `repo`, at `dir`: a linked worktree on a detached
+/// `HEAD`, which is the top folder of its own working tree.
+pub fn git_second_checkout(repo: &Path, dir: &Path) {
+    git(
+        repo,
+        &["worktree", "add", "-q", "--detach", dir.to_str().unwrap()],
+    );
+}
+
 // ---- isolated-workspace helpers (004): real git repositories, the recording git shim, saved state v4 ----
 
 /// A repository `<parent>/<name>` with `commits` commits (none when 0), each changing `file.txt`.
@@ -1859,8 +1930,31 @@ pub type SessionRowV7<'a> = (
     Option<&'a str>,
 );
 
-/// A version-12 `state.json` of contracts/state-store.md, which is what every write of this build
-/// holds: the fields of [`state_json_v10`], and `key_bindings` with the sixteen default entries.
+/// A version-13 `state.json` of contracts/state-store.md, which is what every write of this build
+/// holds: the version-12 file with the number raised (the schema did not change).
+pub fn state_json_v13(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[SessionRowV5],
+    bell_enabled: bool,
+) -> String {
+    as_v13(&state_json_v12(
+        next_project_id,
+        projects,
+        next_session_id,
+        sessions,
+        bell_enabled,
+    ))
+}
+
+/// The version-13 form of a version-12 pretty `text`: only the version number differs.
+pub fn as_v13(text: &str) -> String {
+    text.replacen("\"version\": 12", "\"version\": 13", 1)
+}
+
+/// A version-12 `state.json` of contracts/state-store.md, the previous format: the fields of
+/// [`state_json_v10`], and `key_bindings` with the sixteen default entries.
 pub fn state_json_v12(
     next_project_id: u64,
     projects: &[(u64, &str, &str, bool, bool)],
@@ -2136,16 +2230,9 @@ fn state_json_with_settings(
     text
 }
 
-/// Seeds a version-4 state holding project 1 (`project`, a repository) and isolated session 1
-/// named `name` with `status`, and creates its workspace with git: the branch `oxherd/<name>` at
-/// `HEAD` and the worktree `<parent>/<project folder>-oxherd/<name>`. Returns the saved row.
-/// A test that needs the folder gone removes it afterwards.
-pub fn seed_isolated_session(
-    env: &TempEnv,
-    project: &Path,
-    name: &str,
-    status: &str,
-) -> WorkspaceRow {
+/// The workspace of an isolated session `name` in the layout before 019, made with git: the branch
+/// `oxherd/<name>` at `HEAD` and the worktree `<parent>/<project folder>-oxherd/<name>`.
+pub fn create_earlier_workspace(project: &Path, name: &str) -> WorkspaceRow {
     let folder = project.file_name().unwrap().to_string_lossy().into_owned();
     let root = project.parent().unwrap().join(format!("{folder}-oxherd"));
     let row = WorkspaceRow {
@@ -2157,6 +2244,21 @@ pub fn seed_isolated_session(
     fs::create_dir_all(&root).unwrap();
     git(project, &["branch", "--no-track", &row.branch, &row.base]);
     git(project, &["worktree", "add", "-q", &row.path, &row.branch]);
+    row
+}
+
+/// Seeds a version-4 state holding project 1 (`project`, a repository) and isolated session 1
+/// named `name` with `status`, and creates its workspace with git: the branch `oxherd/<name>` at
+/// `HEAD` and the worktree `<parent>/<project folder>-oxherd/<name>`. Returns the saved row.
+/// A test that needs the folder gone removes it afterwards.
+pub fn seed_isolated_session(
+    env: &TempEnv,
+    project: &Path,
+    name: &str,
+    status: &str,
+) -> WorkspaceRow {
+    let folder = project.file_name().unwrap().to_string_lossy().into_owned();
+    let row = create_earlier_workspace(project, name);
     let path = project.to_string_lossy();
     seed_state(
         env,
@@ -2220,6 +2322,47 @@ pub struct IsolatedRig {
     pub git_log: PathBuf,
     /// The session tool the rig's fake agent stands for, and the form picks.
     pub tool: ToolCase,
+    /// The second project `api` of [`IsolatedRig::with_second_project`], in its own temp parent.
+    pub second: Option<SecondProject>,
+    /// Whether the rig was seeded with sessions of the layout before 019, whose folder
+    /// `<parent>/api-oxherd` stays beside the project.
+    earlier: bool,
+}
+
+/// Another folder of the repository of an [`IsolatedRig`], registered as project 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondKind {
+    /// A linked worktree of the same repository (`git worktree add --detach`).
+    Checkout,
+    /// A clone of the repository.
+    Clone,
+}
+
+/// What an [`IsolatedRig`] holds before it launches, besides project 1 (019).
+#[derive(Debug, Clone, Copy, Default)]
+pub enum Seeded<'a> {
+    /// Nothing: an empty list.
+    #[default]
+    Nothing,
+    /// One isolated session of the layout before 019 for each name (ids from 1), each with its real
+    /// worktree and branch, in a version-12 state file.
+    Earlier(&'a [&'a str]),
+    /// One isolated session `name` whose saved workspace is in neither layout, in a version-12
+    /// state file, and a running agent `oxherd-1` on the host.
+    Unmatched(&'a str),
+}
+
+/// The options of [`IsolatedRig::assemble_with`] that most rigs leave at their default.
+#[derive(Debug, Clone, Copy, Default)]
+struct Extras<'a> {
+    second: Option<SecondKind>,
+    seeded: Seeded<'a>,
+}
+
+/// The second project of an [`IsolatedRig`]: `<parent>/api`, which has its own temp parent.
+pub struct SecondProject {
+    pub parent: TempDir,
+    pub project: PathBuf,
 }
 
 impl IsolatedRig {
@@ -2283,6 +2426,57 @@ impl IsolatedRig {
         )
     }
 
+    /// A repository with one commit as project 1, and a second folder of it (a checkout or a
+    /// clone, with a temp parent of its own) as project 2.
+    pub fn with_second_project(tool: ToolCase, kind: SecondKind) -> Self {
+        Self::assemble_with(
+            tool,
+            ProjectKind::Repository,
+            GitOnPath::Yes,
+            &[],
+            &[],
+            oxherd::sessions::stop::SessionTiming::default(),
+            Extras {
+                second: Some(kind),
+                ..Extras::default()
+            },
+        )
+    }
+
+    /// A repository with one commit and one isolated session of the layout before 019 for each of
+    /// `names`, saved in a version-12 file and backed by real worktrees and branches.
+    pub fn with_earlier_sessions(tool: ToolCase, names: &[&str]) -> Self {
+        Self::assemble_with(
+            tool,
+            ProjectKind::Repository,
+            GitOnPath::Yes,
+            &[],
+            &[],
+            oxherd::sessions::stop::SessionTiming::default(),
+            Extras {
+                seeded: Seeded::Earlier(names),
+                ..Extras::default()
+            },
+        )
+    }
+
+    /// A repository with one commit, a saved isolated session `name` whose workspace is in neither
+    /// layout, and a running agent `oxherd-1` on the host.
+    pub fn with_unmatched_session(tool: ToolCase, name: &str) -> Self {
+        Self::assemble_with(
+            tool,
+            ProjectKind::Repository,
+            GitOnPath::Yes,
+            &[],
+            &[],
+            oxherd::sessions::stop::SessionTiming::default(),
+            Extras {
+                seeded: Seeded::Unmatched(name),
+                ..Extras::default()
+            },
+        )
+    }
+
     fn assemble(
         tool: ToolCase,
         kind: ProjectKind,
@@ -2290,6 +2484,26 @@ impl IsolatedRig {
         extra_files: &[(&str, &str)],
         agent_env: &[(OsString, OsString)],
         timing: oxherd::sessions::stop::SessionTiming,
+    ) -> Self {
+        Self::assemble_with(
+            tool,
+            kind,
+            on_path,
+            extra_files,
+            agent_env,
+            timing,
+            Extras::default(),
+        )
+    }
+
+    fn assemble_with(
+        tool: ToolCase,
+        kind: ProjectKind,
+        on_path: GitOnPath,
+        extra_files: &[(&str, &str)],
+        agent_env: &[(OsString, OsString)],
+        timing: oxherd::sessions::stop::SessionTiming,
+        extras: Extras,
     ) -> Self {
         let env = TempEnv::new();
         let agents = FakeAgentDir::for_tool(tool);
@@ -2340,11 +2554,76 @@ impl IsolatedRig {
             }
         };
         let repository = kind != ProjectKind::PlainDir;
-        seed_sessions(
-            &env,
-            &[(1, "api", project.to_str().unwrap(), repository, false)],
-            &[],
-        );
+        let second = extras.second.map(|second_kind| {
+            let parent = tempfile::Builder::new()
+                .tempdir_in(canonical(Path::new("/tmp")))
+                .unwrap();
+            let dir = parent.path().join("api");
+            match second_kind {
+                SecondKind::Checkout => git_second_checkout(&project, &dir),
+                SecondKind::Clone => git_clone(&project, &dir),
+            }
+            SecondProject {
+                project: canonical(&dir),
+                parent,
+            }
+        });
+        let mut projects = vec![(1, "api", project.to_str().unwrap(), repository, false)];
+        if let Some(second) = &second {
+            projects.push((2, "api-two", second.project.to_str().unwrap(), true, false));
+        }
+        match extras.seeded {
+            Seeded::Nothing => seed_sessions(&env, &projects, &[]),
+            Seeded::Earlier(names) => {
+                let rows: Vec<SessionRowV5> = names
+                    .iter()
+                    .zip(1..)
+                    .map(|(name, id)| {
+                        let row = create_earlier_workspace(&project, name);
+                        (id, 1, *name, "exited", None, Some(row))
+                    })
+                    .collect();
+                let next_session = rows.len() as u64 + 1;
+                seed_state(
+                    &env,
+                    &state_json_v12(2, &projects, next_session, &rows, true),
+                );
+            }
+            Seeded::Unmatched(name) => {
+                let elsewhere = parent.path().join("elsewhere").join(name);
+                let row = WorkspaceRow {
+                    path: elsewhere.to_string_lossy().into_owned(),
+                    branch: format!("oxherd/{name}"),
+                    base: git_head(&project),
+                    removed: false,
+                };
+                seed_state(
+                    &env,
+                    &state_json_v12(
+                        2,
+                        &projects,
+                        2,
+                        &[(1, 1, name, "working", None, Some(row))],
+                        true,
+                    ),
+                );
+                let program = agents.claude();
+                guard.tmux(&[
+                    "new-session",
+                    "-d",
+                    "-s",
+                    "oxherd-1",
+                    "-x",
+                    "80",
+                    "-y",
+                    "24",
+                    "-c",
+                    &env.home().to_string_lossy(),
+                    &program.to_string_lossy(),
+                ]);
+            }
+        }
+        let earlier = matches!(extras.seeded, Seeded::Earlier(_));
         let launched = Self::launch(&env, &guard, &agents, &shim, on_path, agent_env, timing);
         Self {
             launched,
@@ -2356,6 +2635,8 @@ impl IsolatedRig {
             project,
             git_log,
             tool,
+            second,
+            earlier,
         }
     }
 
@@ -2399,9 +2680,19 @@ impl IsolatedRig {
         serialized(|| run_launch(&launch, &deps)).unwrap()
     }
 
-    /// `<parent>/api-oxherd/<name>`.
+    /// `$HOME/.oxherd/worktrees/api-<hash>/<name>`.
     pub fn workspace_path(&self, name: &str) -> PathBuf {
-        self.parent.path().join("api-oxherd").join(name)
+        expected_worktree(&self.env, &self.project, name)
+    }
+
+    /// `oxherd/<name>-<hash>`.
+    pub fn branch(&self, name: &str) -> String {
+        expected_branch(&self.project, name)
+    }
+
+    /// The folder that holds the worktrees of the project: `$HOME/.oxherd/worktrees/api-<hash>`.
+    pub fn project_folder(&self) -> PathBuf {
+        self.workspace_path("x").parent().unwrap().to_path_buf()
     }
 
     /// A key press, with process spawns (git, tmux) serialized against script writes in other
@@ -2476,9 +2767,9 @@ impl IsolatedRig {
 }
 
 impl IsolatedRig {
-    /// Panics on residue (SC-008): a `*-oxherd` folder outside the project's temp parent, an entry
-    /// in that parent beyond the project and its workspaces folder, or a shim log outside the shim's
-    /// own `TempDir`.
+    /// Panics on residue (SC-008): a `*-oxherd` or `.oxherd` folder outside the test's own
+    /// `TempDir`s, an entry in the project's temp parent beside the project, or a shim log outside
+    /// the shim's own `TempDir`.
     pub fn assert_no_residue(&self) {
         let parent = self.parent.path();
         if let Some(outside) = parent.parent() {
@@ -2486,6 +2777,17 @@ impl IsolatedRig {
                 !outside.join("api-oxherd").exists(),
                 "a workspaces folder was left outside the project's temp parent: {:?}",
                 outside.join("api-oxherd")
+            );
+            assert!(
+                !outside.join(".oxherd").exists(),
+                "an oxherd folder was left outside the test's temp directory: {:?}",
+                outside.join(".oxherd")
+            );
+        }
+        if let Some((folder, existed)) = real_oxherd_home() {
+            assert!(
+                existed || !folder.exists(),
+                "a test created the real oxherd folder: {folder:?}"
             );
         }
         let mut entries: Vec<String> = fs::read_dir(parent)
@@ -2496,8 +2798,8 @@ impl IsolatedRig {
         assert!(
             entries
                 .iter()
-                .all(|name| name == "api" || name.to_lowercase() == "api-oxherd"),
-            "the project's temp parent holds more than the project and its workspaces: {entries:?}"
+                .all(|name| name == "api" || (self.earlier && name == "api-oxherd")),
+            "the project's temp parent holds more than the project: {entries:?}"
         );
         assert!(
             self.git_log.starts_with(self.shim.path()),

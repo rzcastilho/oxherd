@@ -159,14 +159,10 @@ fn every_tmux_invocation_is_the_version_probe_or_in_the_oxherd_namespace() {
 
 // ---- step 3: the instance guard (US3) ----
 
-/// The state directory the binary resolves for `env` on Linux: `$HOME/.local/state/oxherd`.
-/// The launch environment sets no `XDG_STATE_HOME`.
+/// The state directory the binary resolves for `env`: `$HOME/.oxherd/state`. The launch
+/// environment sets no `XDG_STATE_HOME`.
 fn state_dir(env: &TempEnv) -> PathBuf {
-    if cfg!(target_os = "macos") {
-        env.home().join("Library/Application Support/oxherd")
-    } else {
-        env.home().join(".local/state/oxherd")
-    }
+    common::state_dir(env)
 }
 
 #[test]
@@ -321,7 +317,7 @@ fn assert_step_2_failure(run: &BinaryRun, error: &str, unchanged: &str, next: &s
     lines[4..].iter().map(|line| line.to_string()).collect()
 }
 
-const UNDETERMINED_ERROR: &str = "cannot determine the per-user state directory";
+const UNDETERMINED_ERROR: &str = "cannot determine the oxherd folder ~/.oxherd";
 const UNDETERMINED_UNCHANGED: &str = "nothing was created or changed";
 const UNDETERMINED_NEXT: &str =
     "set HOME to your home directory (an absolute path), then run oxherd again";
@@ -336,17 +332,13 @@ fn a_home_that_is_a_file_is_an_unusable_state_directory() {
     command.env("HOME", &home);
     // Creating a directory below a regular file fails with ENOTDIR.
     let os_error = std::io::Error::from_raw_os_error(20).to_string();
-    let dir = home.join(if cfg!(target_os = "macos") {
-        "Library/Application Support/oxherd"
-    } else {
-        ".local/state/oxherd"
-    });
+    let dir = home.join(".oxherd");
 
     let run = common::run_command(command);
 
     let detail = assert_step_2_failure(
         &run,
-        &format!("cannot use the state directory {}", dir.display()),
+        &format!("cannot use the oxherd folder {}", dir.display()),
         "nothing else was created or changed",
         "check that the directory can be created and written by your user, then run oxherd again",
     );
@@ -389,6 +381,73 @@ fn an_unset_home_is_an_undetermined_state_directory() {
     assert_eq!(detail, ["HOME is not set"]);
     // Nothing was created in the temp home either.
     assert_eq!(snapshot_dir(&env.home()).len(), 0);
+}
+
+/// Unset, empty, and relative `HOME` each name `HOME` in the message, exit 1, and create nothing.
+#[test]
+fn home_unset_message_names_home() {
+    let cases: [(Option<&str>, &str); 3] = [
+        (None, "HOME is not set"),
+        (Some(""), "HOME is empty"),
+        (Some("rel/home"), "HOME is not an absolute path: rel/home"),
+    ];
+    for (home, detail) in cases {
+        let env = TempEnv::new();
+        env.fake_tmux_ok();
+        let mut command = env.binary_command();
+        match home {
+            Some(value) => command.env("HOME", value),
+            None => command.env_remove("HOME"),
+        };
+        // `XDG_STATE_HOME` must not rescue the launch.
+        command.env("XDG_STATE_HOME", env.xdg_state_home_value());
+
+        let run = common::run_command(command);
+
+        assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr);
+        assert_eq!(run.stdout, "");
+        assert!(
+            run.stderr
+                .starts_with("error: cannot determine the oxherd folder ~/.oxherd\n"),
+            "{}",
+            run.stderr
+        );
+        assert!(!run.stderr.contains("XDG_STATE_HOME"), "{}", run.stderr);
+        let lines: Vec<&str> = run.stderr.lines().collect();
+        assert_eq!(lines[3], "detail:");
+        assert_eq!(lines[4], detail);
+        assert_eq!(snapshot_dir(&env.home()).len(), 0, "{home:?}");
+        assert!(!env.root().join("xdg-state").exists(), "{home:?}");
+        assert!(!std::path::Path::new("rel").join("home").exists());
+    }
+}
+
+/// The guard moved with the state: a second launch is refused by `$HOME/.oxherd/state/oxherd.lock`.
+#[test]
+fn second_launch_is_refused_by_guard_in_home_oxherd_state() {
+    let env = TempEnv::new();
+    env.fake_tmux_ok();
+    let lock_path = env.home().join(".oxherd/state/oxherd.lock");
+    fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let held = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    held.try_lock().unwrap();
+
+    let run = env.run_binary();
+
+    assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr);
+    assert_eq!(
+        run.stderr.lines().next().unwrap(),
+        format!(
+            "error: another oxherd is already running for this user (lock {})",
+            lock_path.display()
+        )
+    );
 }
 
 // ---- 004: git is only needed when a workspace is asked for ----

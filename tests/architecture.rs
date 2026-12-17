@@ -435,6 +435,46 @@ fn diagnostics_reads_no_secrets_or_output() {
     );
 }
 
+/// `file:line` of every line of `code` that holds `needle`.
+fn lines_containing(rel: &str, code: &str, needle: &str) -> Vec<String> {
+    code.lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains(needle))
+        .map(|(at, _)| format!("src/{rel}:{}", at + 1))
+        .collect()
+}
+
+/// Production code outside `allowed` that holds `needle`, as `file:line`.
+fn production_violations(needle: &str, allowed: &str) -> Vec<String> {
+    production_sources()
+        .into_iter()
+        .filter(|(rel, _)| rel != allowed)
+        .flat_map(|(rel, code)| lines_containing(&rel, &code, needle))
+        .collect()
+}
+
+/// The branch name has one home (019 FR-020): production code spells the prefix `oxherd/` only in
+/// `src/workspace/mod.rs`, so no second place can format a branch.
+#[test]
+fn branch_prefix_spelled_only_in_workspace_mod() {
+    let found = production_violations("oxherd/", "workspace/mod.rs");
+    assert!(
+        found.is_empty(),
+        "`oxherd/` may appear in production code only in src/workspace/mod.rs, found at: {found:?}"
+    );
+}
+
+/// The folder that holds everything of oxherd's own is named in one place (019 FR-020): production
+/// code spells `".oxherd"` only in `src/platform.rs`.
+#[test]
+fn oxherd_home_named_only_in_platform() {
+    let found = production_violations("\".oxherd\"", "platform.rs");
+    assert!(
+        found.is_empty(),
+        "`\".oxherd\"` may appear in production code only in src/platform.rs, found at: {found:?}"
+    );
+}
+
 #[test]
 fn scanner_helpers_behave() {
     assert_eq!(strip_line_comments("a // b\nc"), "a \nc");
@@ -470,6 +510,26 @@ fn scanner_helpers_behave() {
         assert!(diagnostics_violations(&strip_line_comments(&commented)).is_empty());
     }
     assert!(diagnostics_violations("fn gather() {}").is_empty());
+    // The branch-prefix and home-folder guards flag a violating source with its `file:line`, and
+    // not a mention in a comment or in the file that owns the name.
+    let violating = "fn f() {\n    format!(\"oxherd/{name}\")\n}";
+    assert_eq!(
+        lines_containing("ui/x.rs", &strip_line_comments(violating), "oxherd/"),
+        ["src/ui/x.rs:2"]
+    );
+    let home = "fn g() { dir.join(\".oxherd\") }";
+    assert_eq!(
+        lines_containing("ui/x.rs", &strip_line_comments(home), "\".oxherd\""),
+        ["src/ui/x.rs:1"]
+    );
+    assert!(
+        lines_containing(
+            "ui/x.rs",
+            &strip_line_comments("// branch oxherd/<name>\n// \".oxherd\""),
+            "oxherd/"
+        )
+        .is_empty()
+    );
     assert!(is_under("session_host/mod.rs", "session_host"));
     assert!(is_under("session_host/config.rs", "session_host"));
     assert!(!is_under("session_host.rs", "session_host"));

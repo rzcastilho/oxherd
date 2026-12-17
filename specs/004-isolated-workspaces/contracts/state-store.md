@@ -7,6 +7,11 @@ Delta over [003 state-store contract](../../003-sessions/contracts/state-store.m
 modes (`0700` / `0600`), atomic write protocol, commit point, damaged-copy naming, and instance
 guard are unchanged. The format stays internal.
 
+> **Superseded by 019 (2026-12-17)**: for `workspace.path` and `workspace.branch` the validation below accepts
+> the layout shown (old) or the 019 layout (`<home>/.oxherd/worktrees/<project folder name>-<hash>/<name>`
+> and `oxherd/<name>-<hash>`); anything else is damaged state. The saved-state version is raised by 019.
+> See the [019 state-store contract](../../019-workspaces-worktrees-under-oxherd-worktr/contracts/). The text below is kept as history.
+
 ## `state.json` format (version 4)
 
 Fields in this order; each session gains `workspace` after `isolated`:

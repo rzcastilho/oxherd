@@ -74,11 +74,11 @@ fn q_sets_quit_within_100_milliseconds() {
     let state_dir = tempfile::tempdir().unwrap();
     let mut services = Services {
         sink: Box::new(FileSink::new(StateLocation::new(
-            state_dir.path().to_path_buf(),
+            state_dir.path().join(".oxherd"),
         ))),
         dirs: Box::new(StdDirProbe),
         paths: PathContext::default(),
-        location: StateLocation::new(state_dir.path().to_path_buf()),
+        location: StateLocation::new(state_dir.path().join(".oxherd")),
         host: Box::new(TmuxGateway::new(
             Box::new(StdProcessRunner::new()),
             Box::new(StdForegroundRunner),

@@ -870,16 +870,15 @@ pub fn confirm_delete_line(name: &str, running: bool) -> String {
 }
 
 /// M-W-CONFIRM-CLEAN, or M-W-CONFIRM-CLEAN-RUNNING while the agent still runs: the question shown
-/// when the workspace holds nothing that exists nowhere else.
-pub fn confirm_clean_line(name: &str, running: bool) -> String {
+/// when the workspace holds nothing that exists nowhere else. `branch` is the saved branch of the
+/// workspace.
+pub fn confirm_clean_line(name: &str, branch: &str, running: bool) -> String {
     let ended_first = if running {
         " Its agent is still running and will be ended first."
     } else {
         ""
     };
-    format!(
-        "Delete \"{name}\"?{ended_first} Its workspace and branch oxherd/{name} will be removed."
-    )
+    format!("Delete \"{name}\"?{ended_first} Its workspace and branch {branch} will be removed.")
 }
 
 /// M-W-DIRTY: what would be lost, with the clause of a zero count left out, and the note that
@@ -3437,6 +3436,7 @@ impl App {
             let plan = CreatePlan {
                 project: PathBuf::from(&project.path),
                 name: name.to_string(),
+                worktrees: services.location.worktrees.clone(),
             };
             let made = services
                 .workspaces
@@ -5006,7 +5006,7 @@ mod tests {
 
     fn damaged_copy(error: &str) -> DamagedCopy {
         DamagedCopy {
-            path: std::path::PathBuf::from("/s/oxherd/state.json.damaged-20261214T090807Z"),
+            path: std::path::PathBuf::from("/s/.oxherd/state/state.json.damaged-20261214T090807Z"),
             error: error.to_string(),
         }
     }
@@ -5019,7 +5019,7 @@ mod tests {
         assert_eq!(
             notice.lines,
             [
-                "Saved state could not be read, so defaults were loaded and no projects are listed. The damaged file was kept unchanged at /s/oxherd/state.json.damaged-20261214T090807Z. Running agents with no record are listed under Unassigned; add your projects again with a.",
+                "Saved state could not be read, so defaults were loaded and no projects are listed. The damaged file was kept unchanged at /s/.oxherd/state/state.json.damaged-20261214T090807Z. Running agents with no record are listed under Unassigned; add your projects again with a.",
                 "expected value at line 1 column 1",
             ]
         );
@@ -5489,7 +5489,7 @@ mod tests {
         assert_eq!(
             notice.lines,
             [
-                "Could not save the project list to /s/oxherd/state.json. The project list was left unchanged. Free disk space or fix permissions on /s/oxherd, then try again.",
+                "Could not save the project list to /s/.oxherd/state/state.json. The project list was left unchanged. Free disk space or fix permissions on /s/.oxherd/state, then try again.",
                 "Disk full",
                 "second line",
             ]
@@ -5505,7 +5505,7 @@ mod tests {
         assert_eq!(
             notice.lines,
             [
-                "The project list was saved to /s/oxherd/state.json, but the save could not be confirmed on disk. The change is shown, but may be lost if the machine stops before the next save. Check free space and permissions on /s/oxherd.",
+                "The project list was saved to /s/.oxherd/state/state.json, but the save could not be confirmed on disk. The change is shown, but may be lost if the machine stops before the next save. Check free space and permissions on /s/.oxherd/state.",
                 "Disk full",
                 "second line",
             ]
@@ -5520,7 +5520,7 @@ mod tests {
         assert_eq!(
             notice.lines,
             [
-                "Could not save updated repository flags to /s/oxherd/state.json. Saved state was left unchanged; the updated flags are used for this run only. Free disk space or fix permissions on /s/oxherd, then restart oxherd.",
+                "Could not save updated repository flags to /s/.oxherd/state/state.json. Saved state was left unchanged; the updated flags are used for this run only. Free disk space or fix permissions on /s/.oxherd/state, then restart oxherd.",
                 "Disk full",
                 "second line",
             ]
@@ -7772,7 +7772,7 @@ mod tests {
             assert_eq!(
                 rig.form().errors,
                 [
-                    "Could not create session \"session-1\": saved state could not be written to /s/oxherd/state.json. Nothing was created and no agent is left running. Free disk space or fix permissions on /s/oxherd, then press Enter again.",
+                    "Could not create session \"session-1\": saved state could not be written to /s/.oxherd/state/state.json. Nothing was created and no agent is left running. Free disk space or fix permissions on /s/.oxherd/state, then press Enter again.",
                     "disk full",
                 ]
             );
@@ -7795,7 +7795,7 @@ mod tests {
             assert_eq!(
                 rig.form().errors,
                 [
-                    "Could not create session \"session-1\": saved state could not be written to /s/oxherd/state.json, and the agent that was started could not be ended. Nothing was saved; the agent may still be running in the session host. Quit oxherd and end the process yourself.",
+                    "Could not create session \"session-1\": saved state could not be written to /s/.oxherd/state/state.json, and the agent that was started could not be ended. Nothing was saved; the agent may still be running in the session host. Quit oxherd and end the process yourself.",
                     "Operation not permitted (os error 1)",
                     "disk full",
                 ]
@@ -8617,6 +8617,7 @@ mod tests {
             CreatePlan {
                 project: PathBuf::from("/work/api"),
                 name: name.to_string(),
+                worktrees: PathBuf::from("/s/.oxherd/worktrees"),
             }
         }
 
@@ -9317,7 +9318,7 @@ mod tests {
             assert_eq!(
                 errors[0],
                 format!(
-                    "Could not create session \"session-1\": saved state could not be written to /s/oxherd/state.json. Nothing was created and no agent is left running. Free disk space or fix permissions on /s/oxherd, then press Enter again.{REMOVED_AGAIN}"
+                    "Could not create session \"session-1\": saved state could not be written to /s/.oxherd/state/state.json. Nothing was created and no agent is left running. Free disk space or fix permissions on /s/.oxherd/state, then press Enter again.{REMOVED_AGAIN}"
                 )
             );
             assert_eq!(errors[1], "disk full");
@@ -10099,7 +10100,7 @@ mod tests {
 
         // ---- choosing isolation, with limits (US3) ----
 
-        const REASONS: [(Unavailable, &str); 4] = [
+        const REASONS: [(Unavailable, &str); 3] = [
             (
                 Unavailable::GitMissing,
                 "Isolation unavailable: git was not found on the search path.",
@@ -10111,10 +10112,6 @@ mod tests {
             (
                 Unavailable::NoCommits,
                 "Isolation unavailable: the repository has no commits yet.",
-            ),
-            (
-                Unavailable::NoParent,
-                "Isolation unavailable: /work/api has no parent folder for the workspace folder.",
             ),
         ];
 
@@ -10443,7 +10440,7 @@ mod tests {
             assert_eq!(
                 rig.app.notices[0].lines,
                 [
-                    "Could not save session statuses to /s/oxherd/state.json. The new statuses are shown, but saved state was left unchanged; they are saved with the next change. Free disk space or fix permissions on /s/oxherd.",
+                    "Could not save session statuses to /s/.oxherd/state/state.json. The new statuses are shown, but saved state was left unchanged; they are saved with the next change. Free disk space or fix permissions on /s/.oxherd/state.",
                     "disk full",
                 ]
             );
@@ -16896,7 +16893,7 @@ mod tests {
             assert_eq!(
                 app.notices[0].lines,
                 [
-                    "Could not save the mouse setting to /s/oxherd/state.json. Nothing was changed: mouse stays on. Free disk space or fix permissions on /s/oxherd, then try again.",
+                    "Could not save the mouse setting to /s/.oxherd/state/state.json. Nothing was changed: mouse stays on. Free disk space or fix permissions on /s/.oxherd/state, then try again.",
                     "No space left on device (os error 28)",
                 ]
             );
@@ -16944,7 +16941,7 @@ mod tests {
             assert_eq!(
                 app.notices[0].lines,
                 [
-                    "Could not save the bell setting to /s/oxherd/state.json. Nothing was changed: bell stays on. Free disk space or fix permissions on /s/oxherd, then try again.",
+                    "Could not save the bell setting to /s/.oxherd/state/state.json. Nothing was changed: bell stays on. Free disk space or fix permissions on /s/.oxherd/state, then try again.",
                     "No space left on device (os error 28)",
                 ]
             );
@@ -16978,7 +16975,7 @@ mod tests {
                 let line = &app.notices[0].lines[0];
                 assert!(
                     line.contains(&format!(
-                        "Could not save the {item} setting to /s/oxherd/state.json. Nothing was changed: {item} stays {old}. "
+                        "Could not save the {item} setting to /s/.oxherd/state/state.json. Nothing was changed: {item} stays {old}. "
                     )),
                     "{line}"
                 );
@@ -17217,7 +17214,7 @@ mod tests {
             assert_eq!(
                 app.notices[0].lines,
                 [
-                    "Could not save the session limit setting to /s/oxherd/state.json. Nothing was changed: session limit stays 10. Free disk space or fix permissions on /s/oxherd, then try again.",
+                    "Could not save the session limit setting to /s/.oxherd/state/state.json. Nothing was changed: session limit stays 10. Free disk space or fix permissions on /s/.oxherd/state, then try again.",
                     "No space left on device (os error 28)",
                 ]
             );
@@ -17589,7 +17586,7 @@ mod tests {
         use super::stop::Rig as StopRig;
         use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
 
-        const SAVE_FAILED: &str = "Could not save the key bindings to /s/oxherd/state.json. Nothing was changed: the previous key bindings stay in force. Free disk space or fix permissions on /s/oxherd, then try again.";
+        const SAVE_FAILED: &str = "Could not save the key bindings to /s/.oxherd/state/state.json. Nothing was changed: the previous key bindings stay in force. Free disk space or fix permissions on /s/.oxherd/state, then try again.";
 
         /// Settings, Key bindings, the row of `action`, Enter: a capture is open on it.
         fn start_capture(rig: &mut StopRig, action: Action) {
@@ -19805,11 +19802,16 @@ mod tests {
         #[test]
         fn the_texts_are_the_contract_texts() {
             assert_eq!(
-                confirm_clean_line("fix-login", false),
+                confirm_clean_line("fix-login", "oxherd/fix-login", false),
                 "Delete \"fix-login\"? Its workspace and branch oxherd/fix-login will be removed."
             );
+            // The branch is the saved one, whatever the layout.
             assert_eq!(
-                confirm_clean_line("fix-login", true),
+                confirm_clean_line("fix-login", "oxherd/fix-login-70467eff", false),
+                "Delete \"fix-login\"? Its workspace and branch oxherd/fix-login-70467eff will be removed."
+            );
+            assert_eq!(
+                confirm_clean_line("fix-login", "oxherd/fix-login", true),
                 "Delete \"fix-login\"? Its agent is still running and will be ended first. Its workspace and branch oxherd/fix-login will be removed."
             );
             let cases = [
@@ -25213,12 +25215,7 @@ mod tests {
         const OLD_KEYS: [&str; 5] = ["s", "n", "Enter", "X", "Ctrl+]"];
 
         fn location() -> StateLocation {
-            StateLocation {
-                dir: PathBuf::from("/s/oxherd"),
-                state_file: PathBuf::from("/s/oxherd/state.json"),
-                temp_file: PathBuf::from("/s/oxherd/state.json.tmp"),
-                lock_file: PathBuf::from("/s/oxherd/lock"),
-            }
+            StateLocation::new(PathBuf::from("/s/.oxherd"))
         }
 
         fn remains() -> RemovalReport {
@@ -25334,14 +25331,14 @@ mod tests {
             let failure = io::Error::other("No space left on device");
             let failed = Notice::delete_failed("old", &location(), &failure, &bindings);
             assert!(
-                failed.lines[0].ends_with("/s/oxherd, then press F9 again."),
+                failed.lines[0].ends_with("/s/.oxherd/state, then press F9 again."),
                 "{:?}",
                 failed.lines
             );
             let default_failed =
                 Notice::delete_failed("old", &location(), &failure, &KeyBindings::default());
             assert!(
-                default_failed.lines[0].ends_with("/s/oxherd, then press X again."),
+                default_failed.lines[0].ends_with("/s/.oxherd/state, then press X again."),
                 "{:?}",
                 default_failed.lines
             );

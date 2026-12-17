@@ -111,7 +111,10 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             interrupted_write(tmp.path(), stop_after);
 
-            let outcome = load(&tmp.path().join("state.json"));
+            let outcome = load(
+                &tmp.path().join("state.json"),
+                &tmp.path().join("worktrees"),
+            );
 
             assert!(
                 matches!(outcome, LoadOutcome::Valid(_)),

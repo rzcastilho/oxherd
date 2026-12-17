@@ -8,15 +8,17 @@ use super::fs::{EntryKind, WorkspaceFs};
 use super::git::{Git, GitOp};
 use super::remove::Remaining;
 use super::{
-    Availability, ObjectId, Workspace, branch_name, check_availability, workspace_path,
-    workspace_root,
+    Availability, ObjectId, ProjectHash, Workspace, branch_name, check_availability,
+    project_folder, worktree_path,
 };
 
-/// What to create: a workspace named `name` for the project at `project`.
+/// What to create: a workspace named `name` for the project at `project`, under the worktrees
+/// root `worktrees` (`StateLocation.worktrees`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatePlan {
     pub project: PathBuf,
     pub name: String,
+    pub worktrees: PathBuf,
 }
 
 /// What an attempt has made so far, and what it needs to undo it.
@@ -24,13 +26,17 @@ pub struct CreatePlan {
 pub struct Ledger {
     pub project: PathBuf,
     pub name: String,
-    /// `<parent>/<dirname>-oxherd`.
+    /// The worktrees root, `~/.oxherd/worktrees`. It is made on demand.
+    pub worktrees: PathBuf,
+    /// This attempt created the worktrees root.
+    pub worktrees_created: bool,
+    /// `<worktrees>/<dirname>-<hash>`: the folder of the project.
     pub root: PathBuf,
     /// `<root>/<name>`.
     pub target: PathBuf,
-    /// `oxherd/<name>`.
+    /// `oxherd/<name>-<hash>`, computed once here and used by every later step.
     pub branch: String,
-    /// This attempt created the shared folder.
+    /// This attempt created the project folder.
     pub root_created: bool,
     /// The target folder existed before the worktree was added. `true` until proven otherwise, so
     /// that nothing is deleted on a guess.
@@ -40,14 +46,17 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// The ledger of an attempt that has made nothing yet.
+    /// The ledger of an attempt that has made nothing yet. The only place that computes the hash,
+    /// the folders, and the branch of a new workspace.
     pub fn for_plan(plan: &CreatePlan) -> Self {
         Self {
             project: plan.project.clone(),
             name: plan.name.clone(),
-            root: workspace_root(&plan.project).unwrap_or_default(),
-            target: workspace_path(&plan.project, &plan.name).unwrap_or_default(),
-            branch: branch_name(&plan.name),
+            worktrees: plan.worktrees.clone(),
+            worktrees_created: false,
+            root: project_folder(&plan.worktrees, &plan.project),
+            target: worktree_path(&plan.worktrees, &plan.project, &plan.name),
+            branch: branch_name(&plan.name, &ProjectHash::of(&plan.project)),
             root_created: false,
             target_existed: true,
             branch_created: false,
@@ -61,7 +70,7 @@ impl Ledger {
 pub enum CreateStep {
     Availability,
     Collision,
-    SharedFolder,
+    ProjectFolder,
     Branch,
     Worktree,
 }
@@ -108,8 +117,8 @@ impl StepFailure {
     }
 }
 
-/// Creates branch `oxherd/<name>` at the commit checked out in the project and a worktree for it,
-/// in the order availability, collision pre-check, shared folder, branch, worktree. A failure
+/// Creates branch `oxherd/<name>-<hash>` at the commit checked out in the project and a worktree
+/// for it, in the order availability, collision pre-check, project folder, branch, worktree. A failure
 /// rolls back what was made and returns the error with the ledger and the rollback's result.
 pub fn create(
     git: &Git,
@@ -146,7 +155,9 @@ fn attempt(
     plan: &CreatePlan,
     ledger: &mut Ledger,
 ) -> Result<ObjectId, StepFailure> {
-    use CreateStep::{Availability as AvailabilityStep, Branch, Collision, SharedFolder, Worktree};
+    use CreateStep::{
+        Availability as AvailabilityStep, Branch, Collision, ProjectFolder, Worktree,
+    };
     let project = plan.project.as_path();
 
     let base = match check_availability(git, project) {
@@ -165,8 +176,10 @@ fn attempt(
         }
     };
 
+    let worktrees_root = ledger.worktrees.clone();
     let root = ledger.root.clone();
     let target = ledger.target.clone();
+    let branch = ledger.branch.clone();
     let unreadable = |detail: String| {
         StepFailure::new(Collision, "the repository could not be read", Some(detail))
     };
@@ -190,10 +203,16 @@ fn attempt(
     let root_state = fs
         .entry_kind(&root)
         .map_err(|error| folder_unreadable(&root, error))?;
-    let parent = root.parent().unwrap_or(&root);
-    let parent_entries = fs
-        .entries(parent)
-        .map_err(|error| folder_unreadable(parent, error))?;
+    let worktrees_state = fs
+        .entry_kind(&worktrees_root)
+        .map_err(|error| folder_unreadable(&worktrees_root, error))?;
+    // The worktrees root is empty while it is absent: rule 4 then has nothing to check.
+    let parent_entries = match worktrees_state {
+        EntryKind::Absent => Vec::new(),
+        _ => fs
+            .entries(&worktrees_root)
+            .map_err(|error| folder_unreadable(&worktrees_root, error))?,
+    };
     let entries = if root_state == EntryKind::Folder {
         fs.entries(&root)
             .map_err(|error| folder_unreadable(&root, error))?
@@ -202,6 +221,7 @@ fn attempt(
     };
     if let Some(what) = find_collision(
         &plan.name,
+        &branch,
         &branches,
         &worktrees,
         root_state,
@@ -212,26 +232,34 @@ fn attempt(
         return Err(StepFailure::new(Collision, what, None));
     }
 
-    if root_state == EntryKind::Absent {
-        fs.create_dir(&root).map_err(|error| {
+    // `~/.oxherd` exists from launch, so each folder is one level and is recorded when made.
+    let make = |path: &Path| {
+        fs.create_dir(path).map_err(|error| {
             StepFailure::new(
-                SharedFolder,
-                format!("the folder {} could not be created", root.display()),
+                ProjectFolder,
+                format!("the folder {} could not be created", path.display()),
                 Some(error.to_string()),
             )
-        })?;
+        })
+    };
+    if worktrees_state == EntryKind::Absent {
+        make(&worktrees_root)?;
+        ledger.worktrees_created = true;
+    }
+    if root_state == EntryKind::Absent {
+        make(&root)?;
         ledger.root_created = true;
     }
 
     git.run_ok(&GitOp::CreateBranch {
         project,
-        name: &plan.name,
+        branch: &branch,
         base: &base,
     })
     .map_err(|detail| {
         StepFailure::new(
             Branch,
-            format!("the branch {} could not be created", ledger.branch),
+            format!("the branch {branch} could not be created"),
             Some(detail),
         )
     })?;
@@ -242,7 +270,7 @@ fn attempt(
     git.run_ok(&GitOp::AddWorktree {
         project,
         worktree: &target,
-        name: &plan.name,
+        branch: &branch,
     })
     .map_err(|detail| {
         StepFailure::new(
@@ -256,7 +284,7 @@ fn attempt(
 }
 
 /// Undoes what `ledger` says an attempt made, in reverse order: the worktree, a partial folder,
-/// the branch, the shared folder. Every step is attempted even after an earlier one failed; each
+/// the branch, the project folder, the worktrees root. Every step is attempted even after an earlier one failed; each
 /// failure is reported with its verbatim text.
 pub fn rollback(git: &Git, fs: &dyn WorkspaceFs, ledger: &Ledger) -> RollbackReport {
     let mut remaining = Vec::new();
@@ -308,7 +336,7 @@ pub fn rollback(git: &Git, fs: &dyn WorkspaceFs, ledger: &Ledger) -> RollbackRep
     if ledger.branch_created
         && let Err(detail) = git.run_ok(&GitOp::DeleteBranch {
             project,
-            name: &ledger.name,
+            branch: &ledger.branch,
         })
     {
         remaining.push(Remaining::Branch {
@@ -318,12 +346,22 @@ pub fn rollback(git: &Git, fs: &dyn WorkspaceFs, ledger: &Ledger) -> RollbackRep
         });
     }
 
-    // 4. The shared folder, only when this attempt made it.
+    // 4. The project folder, only when this attempt made it.
     if ledger.root_created
         && let Err(error) = fs.remove_empty_dir(&ledger.root)
     {
         remaining.push(Remaining::Folder {
             path: ledger.root.clone(),
+            detail: error.to_string(),
+        });
+    }
+
+    // 5. The worktrees root, only when this attempt made it.
+    if ledger.worktrees_created
+        && let Err(error) = fs.remove_empty_dir(&ledger.worktrees)
+    {
+        remaining.push(Remaining::Folder {
+            path: ledger.worktrees.clone(),
             detail: error.to_string(),
         });
     }
@@ -336,6 +374,7 @@ mod tests {
     use super::*;
     use crate::workspace::fake::{Answer, FakeGitDir, FaultyFs, FsCall, ScriptedGitRunner};
     use crate::workspace::fs::StdWorkspaceFs;
+    use crate::workspace::{ProjectHash, project_folder};
     use std::ffi::OsString;
     use std::io::ErrorKind;
 
@@ -349,16 +388,47 @@ mod tests {
         plan: CreatePlan,
     }
 
-    /// An existing project `<tmp>/api`; nothing else exists yet.
+    impl Setup {
+        /// The worktrees root; it does not exist until a creation makes it.
+        fn worktrees(&self) -> &Path {
+            &self.plan.worktrees
+        }
+
+        /// The folder of the project under the worktrees root.
+        fn folder(&self) -> PathBuf {
+            project_folder(self.worktrees(), &self.plan.project)
+        }
+
+        /// The folder of the project in the worktrees root, in capital letters.
+        fn folder_upper(&self) -> PathBuf {
+            let name = self
+                .folder()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_uppercase();
+            self.worktrees().join(name)
+        }
+
+        /// The branch of session `fix`.
+        fn branch(&self) -> String {
+            branch_name("fix", &ProjectHash::of(&self.plan.project))
+        }
+    }
+
+    /// An existing project `<tmp>/api` and an existing `<tmp>/.oxherd` (as after a launch); the
+    /// worktrees root `<tmp>/.oxherd/worktrees` does not exist yet.
     fn setup() -> Setup {
         let tmp = tempfile::tempdir().unwrap();
         let real = std::fs::canonicalize(tmp.path()).unwrap();
         std::fs::create_dir(real.join("api")).unwrap();
+        std::fs::create_dir(real.join(".oxherd")).unwrap();
         Setup {
             git_dir: FakeGitDir::new(),
             plan: CreatePlan {
                 project: real.join("api"),
                 name: "fix".to_string(),
+                worktrees: real.join(".oxherd").join("worktrees"),
             },
             real,
             _tmp: tmp,
@@ -429,32 +499,99 @@ mod tests {
         let setup = setup();
         let (git, runner) = git_for(&setup, script(&setup, vec![Answer::ok(""), Answer::ok("")]));
         let (workspace, ledger) = create(&git, &StdWorkspaceFs, &setup.plan).unwrap();
-        let root = setup.real.join("api-oxherd");
+        let folder = setup.folder();
+        let branch = setup.branch();
         assert_eq!(
             workspace,
             Workspace {
-                path: root.join("fix"),
-                branch: "oxherd/fix".to_string(),
+                path: folder.join("fix"),
+                branch: branch.clone(),
                 base: ObjectId::parse(BASE).unwrap(),
                 removed: false,
             }
         );
-        assert!(root.is_dir());
-        assert!(ledger.root_created && ledger.branch_created && ledger.worktree_added);
+        assert!(folder.is_dir());
+        assert!(ledger.worktrees_created && ledger.root_created);
+        assert!(ledger.branch_created && ledger.worktree_added);
         assert!(!ledger.target_existed);
         let calls = subcommands(&runner);
-        assert_eq!(calls[4], format!("branch --no-track oxherd/fix {BASE}"));
+        assert_eq!(calls[4], format!("branch --no-track {branch} {BASE}"));
         assert_eq!(
             calls[5],
-            format!("worktree add {} oxherd/fix", root.join("fix").display())
+            format!("worktree add {} {branch}", folder.join("fix").display())
         );
         assert_eq!(calls.len(), 6);
     }
 
+    // data-model.md `Ledger.worktrees`, `Ledger.root`, `Ledger.target`, `Ledger.branch`.
     #[test]
-    fn an_existing_shared_folder_is_reused_and_never_removed() {
+    fn the_ledger_computes_branch_and_path_once_from_plan() {
+        let plan = CreatePlan {
+            project: PathBuf::from("/work/app"),
+            name: "Fix-Login".to_string(),
+            worktrees: PathBuf::from("/home/u/.oxherd/worktrees"),
+        };
+        let ledger = Ledger::for_plan(&plan);
+        assert_eq!(ledger.worktrees, PathBuf::from("/home/u/.oxherd/worktrees"));
+        assert_eq!(
+            ledger.root,
+            PathBuf::from("/home/u/.oxherd/worktrees/app-70467eff")
+        );
+        assert_eq!(
+            ledger.target,
+            PathBuf::from("/home/u/.oxherd/worktrees/app-70467eff/Fix-Login")
+        );
+        assert_eq!(ledger.branch, "oxherd/Fix-Login-70467eff");
+        assert!(!ledger.worktrees_created && !ledger.root_created);
+        assert!(ledger.target_existed && !ledger.branch_created && !ledger.worktree_added);
+    }
+
+    #[test]
+    fn the_step_project_folder_creates_the_worktrees_root_then_the_project_folder() {
         let setup = setup();
-        std::fs::create_dir(setup.real.join("api-oxherd")).unwrap();
+        let (git, _) = git_for(&setup, script(&setup, vec![Answer::ok(""), Answer::ok("")]));
+        let fs = FaultyFs::new();
+        let (_, ledger) = create(&git, &fs, &setup.plan).unwrap();
+        assert!(ledger.worktrees_created && ledger.root_created);
+        assert_eq!(ledger.worktrees, setup.worktrees());
+        assert_eq!(ledger.root, setup.folder());
+        let made: Vec<String> = fs
+            .calls()
+            .into_iter()
+            .filter(|call| call.starts_with("create_dir"))
+            .collect();
+        assert_eq!(
+            made,
+            [
+                format!("create_dir {}", setup.worktrees().display()),
+                format!("create_dir {}", setup.folder().display()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_workspace_holds_the_path_and_the_branch_of_the_ledger() {
+        let setup = setup();
+        let (git, _) = git_for(&setup, script(&setup, vec![Answer::ok(""), Answer::ok("")]));
+        let (workspace, ledger) = create(&git, &StdWorkspaceFs, &setup.plan).unwrap();
+        assert_eq!(workspace.path, ledger.target);
+        assert_eq!(workspace.branch, ledger.branch);
+        assert_eq!(workspace.path, setup.folder().join("fix"));
+    }
+
+    #[test]
+    fn an_existing_worktrees_root_and_project_folder_are_used_and_not_recorded_as_made() {
+        let setup = setup();
+        std::fs::create_dir_all(setup.folder()).unwrap();
+        let (git, _) = git_for(&setup, script(&setup, vec![Answer::ok(""), Answer::ok("")]));
+        let (_, ledger) = create(&git, &StdWorkspaceFs, &setup.plan).unwrap();
+        assert!(!ledger.worktrees_created && !ledger.root_created);
+    }
+
+    #[test]
+    fn an_existing_project_folder_is_reused_and_never_removed() {
+        let setup = setup();
+        std::fs::create_dir_all(setup.folder()).unwrap();
         let answers = script(
             &setup,
             vec![Answer::ok(""), fail(), Answer::ok(""), Answer::ok("")],
@@ -462,8 +599,8 @@ mod tests {
         let (git, _) = git_for(&setup, answers);
         let error = create(&git, &StdWorkspaceFs, &setup.plan).unwrap_err();
         assert_eq!(error.step, CreateStep::Worktree);
-        assert!(!error.ledger.root_created);
-        assert!(setup.real.join("api-oxherd").is_dir());
+        assert!(!error.ledger.root_created && !error.ledger.worktrees_created);
+        assert!(setup.folder().is_dir());
     }
 
     #[test]
@@ -528,27 +665,29 @@ mod tests {
     fn a_collision_stops_before_any_write() {
         let setup = setup();
         let mut answers = available(&setup);
-        answers.push(branches(&["main", "oxherd/Fix"]));
+        let upper = setup.branch().to_uppercase().replace("OXHERD/", "oxherd/");
+        answers.push(branches(&["main", &upper]));
         answers.push(Answer::ok(""));
         let (git, runner) = git_for(&setup, answers);
         let fs = FaultyFs::new();
         let error = create(&git, &fs, &setup.plan).unwrap_err();
         assert_eq!(error.step, CreateStep::Collision);
-        assert_eq!(error.what, "branch oxherd/Fix already exists");
+        assert_eq!(error.what, format!("branch {upper} already exists"));
         assert_eq!(error.detail, None);
         assert!(error.rollback.is_clean());
         assert!(!fs.calls().iter().any(|call| call.starts_with("create_dir")));
-        assert!(!setup.real.join("api-oxherd").exists());
+        assert!(!setup.worktrees().exists());
         assert_eq!(runner.calls().len(), 4);
     }
 
     #[test]
-    fn a_parent_entry_that_differs_from_the_shared_folder_only_by_case_is_a_collision() {
+    fn a_worktrees_entry_that_differs_from_the_project_folder_only_by_case_is_a_collision() {
         let setup = setup();
-        std::fs::create_dir(setup.real.join("API-oxherd")).unwrap();
-        // On a case-insensitive volume (macOS) `API-oxherd` is the shared folder itself, which
-        // rule 4 of `find_collision` accepts; the collision exists on a case-sensitive one only.
-        if setup.real.join("api-oxherd").exists() {
+        std::fs::create_dir_all(setup.folder_upper()).unwrap();
+        // On a case-insensitive volume (macOS) the capital-letter folder is the project folder
+        // itself, which rule 4 of `find_collision` accepts; the collision exists on a
+        // case-sensitive one only.
+        if setup.folder().exists() {
             eprintln!("skipped: the volume of the temp folder ignores letter case");
             return;
         }
@@ -558,10 +697,7 @@ mod tests {
         assert_eq!(error.step, CreateStep::Collision);
         assert_eq!(
             error.what,
-            format!(
-                "folder {} already exists",
-                setup.real.join("API-oxherd").display()
-            )
+            format!("folder {} already exists", setup.folder_upper().display())
         );
         assert!(!fs.calls().iter().any(|call| call.starts_with("create_dir")));
         assert!(
@@ -569,7 +705,7 @@ mod tests {
                 .iter()
                 .any(|call| call.starts_with("branch"))
         );
-        assert!(!setup.real.join("api-oxherd").exists());
+        assert!(!setup.folder().exists());
     }
 
     #[test]
@@ -578,7 +714,7 @@ mod tests {
         let setup = setup();
         let mapped = format!("/private{}", setup.real.display());
         let fs = FaultyFs::new().mapping(setup.real.to_str().unwrap(), &mapped);
-        let listed = Path::new(&mapped).join("api-oxherd").join("fix");
+        let listed = PathBuf::from(format!("/private{}", setup.folder().join("fix").display()));
         let mut answers = available(&setup);
         answers.push(branches(&["main"]));
         answers.push(Answer::ok(&worktree_record(&listed, Some("refs/heads/x"))));
@@ -602,7 +738,10 @@ mod tests {
         let (git, runner) = git_for(
             &setup,
             vec![
-                Answer::ok(&worktree_record(&listed, Some("refs/heads/oxherd/fix"))),
+                Answer::ok(&worktree_record(
+                    &listed,
+                    Some(&format!("refs/heads/{}", setup.branch())),
+                )),
                 Answer::ok(""),
                 Answer::ok(""),
             ],
@@ -616,18 +755,19 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_folder_failure_rolls_back_nothing_and_names_the_os_text() {
+    fn a_project_folder_failure_rolls_back_nothing_and_names_the_os_text() {
         for kind in [ErrorKind::StorageFull, ErrorKind::PermissionDenied] {
             let setup = setup();
             let (git, runner) = git_for(&setup, script(&setup, Vec::new()));
             let fs = FaultyFs::new().failing(FsCall::CreateDir, kind);
             let error = create(&git, &fs, &setup.plan).unwrap_err();
-            assert_eq!(error.step, CreateStep::SharedFolder);
+            assert_eq!(error.step, CreateStep::ProjectFolder);
+            // The worktrees root is the first folder to make.
             assert_eq!(
                 error.what,
                 format!(
                     "the folder {} could not be created",
-                    setup.real.join("api-oxherd").display()
+                    setup.worktrees().display()
                 )
             );
             let expected = match kind {
@@ -637,22 +777,44 @@ mod tests {
             assert_eq!(error.detail.as_deref(), Some(expected));
             assert!(error.rollback.is_clean());
             assert_eq!(runner.calls().len(), 4);
-            assert!(!setup.real.join("api-oxherd").exists());
+            assert!(!setup.worktrees().exists());
         }
     }
 
     #[test]
-    fn a_branch_failure_removes_only_the_shared_folder_it_made() {
+    fn a_project_folder_failure_under_an_existing_root_names_the_project_folder() {
+        let setup = setup();
+        std::fs::create_dir(setup.worktrees()).unwrap();
+        let (git, _) = git_for(&setup, script(&setup, Vec::new()));
+        let fs = FaultyFs::new().failing(FsCall::CreateDir, ErrorKind::PermissionDenied);
+        let error = create(&git, &fs, &setup.plan).unwrap_err();
+        assert_eq!(error.step, CreateStep::ProjectFolder);
+        assert_eq!(
+            error.what,
+            format!(
+                "the folder {} could not be created",
+                setup.folder().display()
+            )
+        );
+        assert!(error.rollback.is_clean());
+        assert!(setup.worktrees().is_dir());
+    }
+
+    #[test]
+    fn a_branch_failure_removes_only_the_folders_it_made() {
         let setup = setup();
         let (git, runner) = git_for(&setup, script(&setup, vec![fail()]));
         let fs = FaultyFs::new();
         let error = create(&git, &fs, &setup.plan).unwrap_err();
         assert_eq!(error.step, CreateStep::Branch);
-        assert_eq!(error.what, "the branch oxherd/fix could not be created");
+        assert_eq!(
+            error.what,
+            format!("the branch {} could not be created", setup.branch())
+        );
         assert_eq!(error.detail.as_deref(), Some(FULL));
         assert!(error.rollback.is_clean());
         assert_eq!(runner.calls().len(), 5);
-        assert!(!setup.real.join("api-oxherd").exists());
+        assert!(!setup.worktrees().exists());
         assert!(
             fs.calls()
                 .iter()
@@ -666,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_failure_removes_the_branch_and_the_shared_folder() {
+    fn a_worktree_failure_removes_the_branch_and_the_folders() {
         let setup = setup();
         // create-branch ok, add-worktree fails, rollback: list, delete branch.
         let answers = script(
@@ -680,25 +842,26 @@ mod tests {
             error.what,
             format!(
                 "the worktree {} could not be created",
-                setup.real.join("api-oxherd").join("fix").display()
+                setup.folder().join("fix").display()
             )
         );
         assert_eq!(error.detail.as_deref(), Some(FULL));
         assert!(error.rollback.is_clean());
         let calls = subcommands(&runner);
         assert_eq!(calls[6], "worktree list --porcelain -z");
-        assert_eq!(calls[7], "branch -D oxherd/fix");
+        assert_eq!(calls[7], format!("branch -D {}", setup.branch()));
         assert_eq!(calls.len(), 8);
-        assert!(!setup.real.join("api-oxherd").exists());
+        assert!(!setup.worktrees().exists());
     }
 
     #[test]
     fn a_partial_worktree_is_removed_by_its_listed_path_and_a_leftover_folder_by_the_ledger() {
         let setup = setup();
-        let root = setup.real.join("api-oxherd");
+        let root = setup.folder();
         let target = root.join("fix");
         std::fs::create_dir_all(target.join("half")).unwrap();
         let ledger = Ledger {
+            worktrees_created: true,
             root_created: true,
             target_existed: false,
             branch_created: true,
@@ -708,7 +871,10 @@ mod tests {
         let (git, runner) = git_for(
             &setup,
             vec![
-                Answer::ok(&worktree_record(&target, Some("refs/heads/oxherd/fix"))),
+                Answer::ok(&worktree_record(
+                    &target,
+                    Some(&format!("refs/heads/{}", setup.branch())),
+                )),
                 Answer::ok(""),
                 Answer::ok(""),
             ],
@@ -721,7 +887,7 @@ mod tests {
             [
                 "worktree list --porcelain -z".to_string(),
                 format!("worktree remove --force {}", target.display()),
-                "branch -D oxherd/fix".to_string(),
+                format!("branch -D {}", setup.branch()),
             ]
         );
         // The scripted git removed nothing, so the folder is still there for the ledger rule.
@@ -731,15 +897,16 @@ mod tests {
                 format!("entry_kind {}", target.display()),
                 format!("remove_created_tree {}", target.display()),
                 format!("remove_empty_dir {}", root.display()),
+                format!("remove_empty_dir {}", setup.worktrees().display()),
             ]
         );
-        assert!(!root.exists());
+        assert!(!root.exists() && !setup.worktrees().exists());
     }
 
     #[test]
     fn a_folder_that_existed_before_is_never_removed_by_rollback() {
         let setup = setup();
-        let target = setup.real.join("api-oxherd").join("fix");
+        let target = setup.folder().join("fix");
         std::fs::create_dir_all(&target).unwrap();
         let ledger = Ledger {
             target_existed: true,
@@ -750,16 +917,91 @@ mod tests {
         let report = rollback(&git, &StdWorkspaceFs, &ledger);
         assert!(report.is_clean());
         assert!(target.is_dir());
-        assert!(setup.real.join("api-oxherd").is_dir());
+        assert!(setup.folder().is_dir());
+    }
+
+    // FR-007: nothing is created, listed, or probed beside the project.
+    #[test]
+    fn creation_touches_no_path_beside_the_project() {
+        let setup = setup();
+        let (git, _) = git_for(&setup, script(&setup, vec![Answer::ok(""), Answer::ok("")]));
+        let fs = FaultyFs::new();
+        create(&git, &fs, &setup.plan).unwrap();
+        let parent = setup.plan.project.parent().unwrap();
+        let beside: Vec<String> = fs
+            .calls()
+            .into_iter()
+            .filter(|call| {
+                call.split_once(' ')
+                    .is_some_and(|(_, path)| Path::new(path).parent() == Some(parent))
+                    || call.ends_with(&format!(" {}", parent.display()))
+            })
+            .collect();
+        assert!(beside.is_empty(), "{beside:?}");
+    }
+
+    // data-model.md `Ledger.root_created` and `Ledger.worktrees_created`.
+    fn made_by_this_attempt(setup: &Setup, root: bool, worktrees: bool) -> Ledger {
+        std::fs::create_dir_all(setup.folder()).unwrap();
+        Ledger {
+            root_created: root,
+            worktrees_created: worktrees,
+            ..Ledger::for_plan(&setup.plan)
+        }
+    }
+
+    #[test]
+    fn rollback_removes_a_project_folder_it_created() {
+        let setup = setup();
+        let ledger = made_by_this_attempt(&setup, true, false);
+        let (git, _) = git_for(&setup, Vec::new());
+        let report = rollback(&git, &StdWorkspaceFs, &ledger);
+        assert!(report.is_clean(), "{report:?}");
+        assert!(!setup.folder().exists());
+        assert!(setup.worktrees().is_dir());
+    }
+
+    #[test]
+    fn rollback_keeps_a_project_folder_that_existed() {
+        let setup = setup();
+        let ledger = made_by_this_attempt(&setup, false, false);
+        let (git, _) = git_for(&setup, Vec::new());
+        let report = rollback(&git, &StdWorkspaceFs, &ledger);
+        assert!(report.is_clean(), "{report:?}");
+        assert!(setup.folder().is_dir());
+    }
+
+    #[test]
+    fn rollback_removes_a_worktrees_root_it_created() {
+        let setup = setup();
+        let ledger = made_by_this_attempt(&setup, true, true);
+        let (git, _) = git_for(&setup, Vec::new());
+        let report = rollback(&git, &StdWorkspaceFs, &ledger);
+        assert!(report.is_clean(), "{report:?}");
+        assert!(!setup.folder().exists() && !setup.worktrees().exists());
+        // The home folder above it stays.
+        assert!(setup.real.join(".oxherd").is_dir());
+    }
+
+    #[test]
+    fn rollback_keeps_a_worktrees_root_that_existed() {
+        let setup = setup();
+        let ledger = made_by_this_attempt(&setup, true, false);
+        let (git, _) = git_for(&setup, Vec::new());
+        let report = rollback(&git, &StdWorkspaceFs, &ledger);
+        assert!(report.is_clean(), "{report:?}");
+        assert!(!setup.folder().exists());
+        assert!(setup.worktrees().is_dir());
     }
 
     #[test]
     fn a_failed_rollback_step_still_runs_the_next_ones_and_reports_each_failure() {
         let setup = setup();
-        let root = setup.real.join("api-oxherd");
+        let root = setup.folder();
         let target = root.join("fix");
         std::fs::create_dir_all(&target).unwrap();
         let ledger = Ledger {
+            worktrees_created: true,
             root_created: true,
             target_existed: false,
             branch_created: true,
@@ -769,7 +1011,10 @@ mod tests {
         let (git, runner) = git_for(
             &setup,
             vec![
-                Answer::ok(&worktree_record(&target, Some("refs/heads/oxherd/fix"))),
+                Answer::ok(&worktree_record(
+                    &target,
+                    Some(&format!("refs/heads/{}", setup.branch())),
+                )),
                 Answer::exits(128, "", "fatal: cannot remove\n"),
                 Answer::exits(1, "", "error: branch is checked out\n"),
             ],
@@ -789,18 +1034,24 @@ mod tests {
                     detail: "Permission denied (os error 13)".to_string()
                 },
                 Remaining::Branch {
-                    name: "oxherd/fix".to_string(),
+                    name: setup.branch(),
                     checked_out_at: None,
                     detail: "error: branch is checked out".to_string()
                 },
             ]
         );
-        // The leftover folder keeps the shared folder from being empty.
+        // The leftover folder keeps the project folder, then the worktrees root, from being
+        // empty.
         assert!(matches!(
             report.remaining.get(3),
             Some(Remaining::Folder { path, detail }) if *path == root && !detail.is_empty()
         ));
-        assert_eq!(report.remaining.len(), 4);
+        assert!(matches!(
+            report.remaining.get(4),
+            Some(Remaining::Folder { path, detail })
+                if path == setup.worktrees() && !detail.is_empty()
+        ));
+        assert_eq!(report.remaining.len(), 5);
     }
 
     #[test]
@@ -819,7 +1070,10 @@ mod tests {
                 detail: FULL.to_string()
             }]
         );
-        assert_eq!(subcommands(&runner)[1], "branch -D oxherd/fix");
+        assert_eq!(
+            subcommands(&runner)[1],
+            format!("branch -D {}", setup.branch())
+        );
     }
 
     #[test]
@@ -842,7 +1096,7 @@ mod tests {
             Some("git worktree did not finish within 30 seconds and was stopped.")
         );
         assert!(error.rollback.is_clean());
-        assert!(!setup.real.join("api-oxherd").exists());
+        assert!(!setup.worktrees().exists());
     }
 
     #[test]

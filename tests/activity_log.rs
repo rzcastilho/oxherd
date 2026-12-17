@@ -103,6 +103,7 @@ fn create_stop_delete_isolated_session_logs_each_action_in_order() {
     let mut rig = IsolatedRig::build(&[], &[], fast());
     ready_agent(&rig);
     let workspace = rig.workspace_path("fix-login");
+    let branch = rig.branch("fix-login");
 
     rig.open_form();
     type_name(&mut rig, "fix-login");
@@ -156,13 +157,13 @@ fn create_stop_delete_isolated_session_logs_each_action_in_order() {
     for line in &acted {
         assert_eq!(text(line, "session"), "fix-login", "{line}");
     }
-    assert_eq!(text(acted[0], "branch"), "oxherd/fix-login");
+    assert_eq!(text(acted[0], "branch"), branch);
     assert_eq!(text(acted[0], "path"), workspace.to_str().unwrap());
     assert_eq!(text(acted[1], "tool"), "claude");
     assert_eq!(text(acted[1], "project"), "api");
     assert_eq!(text(acted[3], "workspace"), "removed");
-    assert_eq!(text(acted[3], "branch"), "oxherd/fix-login");
-    assert_eq!(text(acted[4], "branch"), "oxherd/fix-login");
+    assert_eq!(text(acted[3], "branch"), branch);
+    assert_eq!(text(acted[4], "branch"), branch);
 
     // Unfiltered, the status changes of scenario A sit between the actions: from Starting before
     // the stop, and to Exited after it.
@@ -211,6 +212,7 @@ fn create_stop_delete_isolated_session_logs_each_action_in_order() {
 fn failed_branch_deletion_logs_gits_message() {
     let mut rig = IsolatedRig::build(&[], &[], fast());
     let workspace = rig.workspace_path("fix-login");
+    let branch = rig.branch("fix-login");
 
     rig.open_form();
     type_name(&mut rig, "fix-login");
@@ -237,7 +239,7 @@ fn failed_branch_deletion_logs_gits_message() {
             "add",
             "-q",
             &second.display().to_string(),
-            "oxherd/fix-login",
+            &branch,
         ],
     );
 
@@ -252,7 +254,7 @@ fn failed_branch_deletion_logs_gits_message() {
         std::process::Command::new("git")
             .arg("-C")
             .arg(&rig.project)
-            .args(["branch", "-D", "oxherd/fix-login"])
+            .args(["branch", "-D", &branch])
             .output()
             .unwrap()
     });
@@ -287,11 +289,11 @@ fn failed_branch_deletion_logs_gits_message() {
     assert_eq!(text(error, "action"), "remove_workspace");
     assert_eq!(text(error, "session"), "fix-login");
     assert_eq!(text(error, "project"), "api");
-    assert_eq!(text(error, "branch"), "oxherd/fix-login");
+    assert_eq!(text(error, "branch"), branch);
     assert!(error.get("path").is_none(), "{error}");
     assert_eq!(text(error, "message").trim_end(), gits.trim_end());
     // The git text names the branch.
-    assert!(text(error, "message").contains("oxherd/fix-login"));
+    assert!(text(error, "message").contains(&branch));
 }
 
 /// FR-019, SC-007: a manager with nothing happening writes no entry, with and without a session.

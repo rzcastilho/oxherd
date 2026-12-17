@@ -418,7 +418,13 @@ fn wrapped_delete_lines(app: &App, decision: &DeleteDecision, width: u16) -> Vec
     let name = session.name.as_str();
     match decision {
         DeleteDecision::Plain { .. } => wrap(&confirm_delete_line(name, running), width),
-        DeleteDecision::Clean { .. } => wrap(&confirm_clean_line(name, running), width),
+        DeleteDecision::Clean { .. } => {
+            let branch = session
+                .workspace
+                .as_ref()
+                .map_or("", |workspace| workspace.branch.as_str());
+            wrap(&confirm_clean_line(name, branch, running), width)
+        }
         DeleteDecision::Dirty {
             changed, unmerged, ..
         } => wrap(&dirty_line(name, *changed, *unmerged, running), width),
@@ -4577,10 +4583,6 @@ mod tests {
                 Unavailable::NoCommits,
                 "Isolation unavailable: the repository has no commits yet.",
             ),
-            (
-                Unavailable::NoParent,
-                "Isolation unavailable: /home/dev/code/api has no parent folder for the workspace folder.",
-            ),
         ];
         for (reason, line) in lines {
             let app = unavailable_form(reason, false);
@@ -4600,7 +4602,7 @@ mod tests {
 
     #[test]
     fn the_reason_lines_wrap_at_40_columns() {
-        let cases: [(Unavailable, &[&str]); 4] = [
+        let cases: [(Unavailable, &[&str]); 3] = [
             (
                 Unavailable::GitMissing,
                 &[
@@ -4621,14 +4623,6 @@ mod tests {
                 &[
                     "Isolation unavailable: the repository",
                     "has no commits yet.",
-                ],
-            ),
-            (
-                Unavailable::NoParent,
-                &[
-                    "Isolation unavailable:",
-                    "/home/dev/code/api has no parent folder",
-                    "for the workspace folder.",
                 ],
             ),
         ];
@@ -8251,6 +8245,7 @@ mod tests {
             files: FileLocations {
                 state: PathBuf::from(format!("{state_dir}/state.json")),
                 activity_log: PathBuf::from(format!("{state_dir}/activity.log")),
+                worktrees: PathBuf::from(state_dir).with_file_name("worktrees"),
             },
         }
     }
@@ -8301,7 +8296,7 @@ mod tests {
         );
     }
 
-    const STATE_DIR: &str = "/home/dev/.local/state/oxherd";
+    const STATE_DIR: &str = "/home/dev/.oxherd/state";
 
     #[test]
     fn diagnostics_snapshot_80x24() {
@@ -8327,9 +8322,9 @@ mod tests {
                 "  theme signal: none (using dark)",
                 "",
                 "Files",
-                "  saved state: /home/dev/.local/state/oxherd/state.json",
-                "  activity log: /home/dev/.local/state/oxherd/activity.log",
-                "",
+                "  saved state: /home/dev/.oxherd/state/state.json",
+                "  activity log: /home/dev/.oxherd/state/activity.log",
+                "  worktrees: /home/dev/.oxherd/worktrees",
                 "",
                 "",
                 DIAGNOSTICS_SUMMARY,
@@ -8337,8 +8332,8 @@ mod tests {
         );
     }
 
-    /// The 28 wrapped lines of the report at 40 columns.
-    const WRAPPED_40: [&str; 28] = [
+    /// The 27 wrapped lines of the report at 40 columns.
+    const WRAPPED_40: [&str; 27] = [
         "Diagnostics",
         "",
         "Agent tools",
@@ -8362,11 +8357,10 @@ mod tests {
         "",
         "Files",
         "  saved state:",
-        "  /home/dev/.local/state/oxherd/state.js",
-        "  on",
+        "  /home/dev/.oxherd/state/state.json",
         "  activity log:",
-        "  /home/dev/.local/state/oxherd/activity",
-        "  .log",
+        "  /home/dev/.oxherd/state/activity.log",
+        "  worktrees: /home/dev/.oxherd/worktrees",
     ];
 
     fn summary_40() -> &'static str {
@@ -8403,8 +8397,8 @@ mod tests {
         }
         let rows = shown(&mut app, 40, 10);
         // Every line is reachable: the last page ends on the last line.
-        assert_eq!(view_of(&app).scroll, 19);
-        assert_eq!(rows[..9], WRAPPED_40[19..]);
+        assert_eq!(view_of(&app).scroll, 18);
+        assert_eq!(rows[..9], WRAPPED_40[18..]);
         // Esc closes the view at this size, with the list back.
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.mode, Mode::Browse));
@@ -8419,7 +8413,7 @@ mod tests {
             view.scroll = 1000;
         }
         shown(&mut app, 40, 10);
-        assert_eq!(view_of(&app).scroll, 19);
+        assert_eq!(view_of(&app).scroll, 18);
         // A report that fits has nothing to scroll.
         if let Mode::Diagnostics(view) = &mut app.mode {
             view.scroll = 1000;
@@ -8469,6 +8463,7 @@ mod tests {
         }
         assert!(seen.contains(&format!("{dir}/state.json")), "{seen}");
         assert!(seen.contains(&format!("{dir}/activity.log")), "{seen}");
+        assert!(seen.contains("/worktrees"), "{seen}");
     }
 
     #[test]

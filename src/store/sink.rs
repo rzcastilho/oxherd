@@ -123,7 +123,8 @@ mod tests {
     /// A location in a fresh temp dir whose `state.json` holds `old_state()`.
     fn seeded() -> (tempfile::TempDir, StateLocation) {
         let tmp = tempfile::tempdir().unwrap();
-        let location = StateLocation::new(tmp.path().to_path_buf());
+        let location = StateLocation::new(tmp.path().join(".oxherd"));
+        fs::create_dir_all(&location.dir).unwrap();
         fs::write(&location.state_file, pretty(&old_state())).unwrap();
         (tmp, location)
     }
@@ -172,7 +173,10 @@ mod tests {
                 fs::read(&location.state_file).unwrap(),
                 pretty(&old_state())
             );
-            assert!(matches!(load(&location.state_file), LoadOutcome::Valid(_)));
+            assert!(matches!(
+                load(&location.state_file, &location.worktrees),
+                LoadOutcome::Valid(_)
+            ));
         }
     }
 
@@ -209,7 +213,10 @@ mod tests {
                 fs::read(&location.state_file).unwrap(),
                 pretty(&new_state())
             );
-            assert!(matches!(load(&location.state_file), LoadOutcome::Valid(_)));
+            assert!(matches!(
+                load(&location.state_file, &location.worktrees),
+                LoadOutcome::Valid(_)
+            ));
         }
     }
 
