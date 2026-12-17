@@ -69,10 +69,10 @@ use self::form::{FormFocus, FormIsolation, SessionForm, ToolChoice};
 use self::help_screen::{HelpKey, HelpView};
 use self::input::TextInput;
 use self::keys::{Action, Key, KeyBindings, is_force_quit};
-use self::mouse::{ClickPair, DOUBLE_CLICK, DrawnLine, DrawnList, MouseIntent};
+use self::mouse::{ClickPair, DOUBLE_CLICK, DrawnLine, DrawnList, DrawnPanes, MouseIntent};
 use self::settings_screen::{SettingsItem, SettingsKey, SettingsView};
 use self::terminal::{BellOutput, CrosstermControl, NoScreen, Screen, TerminalSession};
-use self::theme::{Theme, ThemeSignal};
+use self::theme::{ColorDepth, ResolvedPalette, Theme, ThemeSignal};
 
 /// What a notice reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +89,27 @@ pub enum NoticeKind {
     Session,
     /// A duplicate add or a refused removal.
     Project,
+}
+
+/// How serious a notice is, from its kind; picks the icon and the color of its toast (data-model.md §9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeLevel {
+    Error,
+    Warning,
+    Info,
+}
+
+impl NoticeKind {
+    /// The level of a notice of this kind.
+    pub fn level(self) -> NoticeLevel {
+        match self {
+            Self::DamagedState | Self::HostLost | Self::StateWrite | Self::HostQuery => {
+                NoticeLevel::Error
+            }
+            Self::MissingTools => NoticeLevel::Warning,
+            Self::Session | Self::Project => NoticeLevel::Info,
+        }
+    }
 }
 
 /// When a notice leaves the screen.
@@ -1351,6 +1372,10 @@ pub struct App {
     pub settings: Settings,
     /// The theme the manager draws with, resolved from `settings.theme`; never saved (W3).
     pub theme: Theme,
+    /// The color depth chosen once at launch; never changes during a run (FR-002).
+    pub depth: ColorDepth,
+    /// The role colors of `theme` at `depth`; rebuilt when `theme` changes.
+    pub palette: ResolvedPalette,
     /// What the attention bell remembers between ticks; never saved.
     pub bell: BellState,
     /// The sessions whose held prompt already got its one failure notice (FR-013). A session
@@ -1378,6 +1403,17 @@ pub struct App {
     /// What the last draw put in the list area, so a mouse press is matched to what the user saw;
     /// written by `render`, never saved (data-model.md `DrawnList`).
     pub drawn: DrawnList,
+    /// What the last two-pane draw put on the screen; `None` after any other draw. Never saved.
+    pub drawn_panes: Option<DrawnPanes>,
+    /// Index of the first drawn row of the Projects pane; never saved.
+    pub sidebar_offset: usize,
+    /// Index of the first drawn row (two per card) of the Sessions pane; never saved.
+    pub card_offset: usize,
+    /// Whether the last draw used the two-pane layout; a change re-derives the offsets from the
+    /// selection (FR-024). Never saved.
+    pub layout_was_two_pane: bool,
+    /// Set while `render_content` draws: the Starting spinner stays off. Never saved.
+    pub plain_draw: bool,
     /// The first press of a possible double-click; never saved (data-model.md `ClickPair`).
     pub click: Option<ClickPair>,
     /// Whether the last draw showed the enlarge message instead of the list (window below the
@@ -1581,11 +1617,22 @@ impl App {
         if next.theme != self.settings.theme {
             let resolved = theme::resolve(next.theme, services.theme_signal.as_ref());
             if resolved != self.theme {
-                self.theme = resolved;
+                self.set_theme(resolved);
                 self.push_status_style(services);
             }
         }
         self.settings = next;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_settings_for_test(&mut self, services: &Services, next: Settings) {
+        self.apply_settings(services, next);
+    }
+
+    /// Makes `theme` the one drawn with and rebuilds the palette for it at the launch depth.
+    pub(crate) fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+        self.palette = ResolvedPalette::new(theme, self.depth);
     }
 
     /// Restyles the status line of the running sessions in the colors of [`App::theme`].
@@ -2319,17 +2366,30 @@ impl App {
             return;
         }
         match mouse::intent(event) {
-            MouseIntent::LeftPress { row } => self.left_press(row, services),
+            MouseIntent::LeftPress { column, row } => self.left_press(column, row, services),
             MouseIntent::OtherPress => self.click = None,
-            MouseIntent::Wheel { down } => self.wheel(down),
+            MouseIntent::Wheel { down, column, row } => self.wheel(down, column, row),
             MouseIntent::Inert => {}
         }
     }
 
-    /// One wheel notch: scrolls the list by [`mouse::WHEEL_STEP`] rows and, when that pushes the
-    /// selected row out of view, selects the nearest row still in view. The pointer position does
-    /// not matter, and a pending double-click stays. A notch that moves nothing changes nothing.
-    fn wheel(&mut self, down: bool) {
+    /// One wheel notch with the pointer at `column`, `row`. Compact layout: scrolls the list by
+    /// [`mouse::WHEEL_STEP`] rows wherever the pointer is. Framed: only over the list content.
+    /// Two panes: only the pane under the pointer. When that pushes the selected row out of view,
+    /// the nearest row still in view is selected. A pending double-click stays; a notch that moves
+    /// nothing changes nothing.
+    fn wheel(&mut self, down: bool, column: u16, row: u16) {
+        if let Some(panes) = self.drawn_panes.clone() {
+            if panes.sidebar.contains(column, row) {
+                self.wheel_sidebar(&panes, down);
+            } else if panes.cards.contains(column, row) {
+                self.wheel_cards(&panes, down);
+            }
+            return;
+        }
+        if !self.drawn.contains(column, row) && self.drawn.width > 0 {
+            return;
+        }
         let rows = self.display_rows();
         let scrolled = mouse::scroll(
             self.offset,
@@ -2348,13 +2408,82 @@ impl App {
         }
     }
 
-    /// A left press on frame row `row`. A selectable row is selected and a project header also
+    /// One notch over the Projects pane: the pane scrolls and, when the project that holds the
+    /// selection leaves its window, the nearest project row in the window is selected.
+    fn wheel_sidebar(&mut self, panes: &DrawnPanes, down: bool) {
+        let entries = render::sidebar_entries(self);
+        let height = usize::from(panes.sidebar.height);
+        let Some(next) = mouse::scroll_window(self.sidebar_offset, entries.len(), height, down)
+        else {
+            return;
+        };
+        self.dismiss_notices();
+        self.sidebar_offset = next;
+        let window = next..next + height;
+        let Some(holder) = render::sidebar_holder(self, &entries) else {
+            return;
+        };
+        if window.contains(&holder) {
+            return;
+        }
+        let in_view = entries[window].iter();
+        let pick = if holder < next {
+            in_view.flatten().next()
+        } else {
+            in_view.rev().flatten().next()
+        };
+        if let Some(id) = pick {
+            self.selected = Some(Selected::Project(*id));
+        }
+    }
+
+    /// One notch over the Sessions pane: the cards scroll by rows and, when the selected card has
+    /// not both rows in the window any more, the nearest card that has is selected.
+    fn wheel_cards(&mut self, panes: &DrawnPanes, down: bool) {
+        let cards = render::pane_cards(self);
+        let height = usize::from(panes.cards.height);
+        let Some(next) = mouse::scroll_window(self.card_offset, cards.len() * 2, height, down)
+        else {
+            return;
+        };
+        self.dismiss_notices();
+        self.card_offset = next;
+        let Some(index) = self
+            .selected
+            .as_ref()
+            .and_then(|selected| cards.iter().position(|card| card == selected))
+        else {
+            return;
+        };
+        let whole = |card: usize| 2 * card >= next && 2 * card + 2 <= next + height;
+        if whole(index) {
+            return;
+        }
+        let mut visible = (0..cards.len()).filter(|card| whole(*card));
+        let pick = if 2 * index < next {
+            visible.next()
+        } else {
+            visible.next_back()
+        };
+        if let Some(card) = pick {
+            self.selected = Some(cards[card].clone());
+        }
+    }
+
+    /// A left press at `column`, `row`. A selectable row is selected and a project header also
     /// folds or unfolds; the second press on the same row within [`DOUBLE_CLICK`] attaches to a
     /// session as Enter does. A press anywhere else does nothing and ends the pending pair.
-    fn left_press(&mut self, row: u16, services: &mut Services) {
-        let target = match mouse::hit(&self.drawn, row) {
-            Some(DrawnLine::Row(row)) => row.selection(),
-            Some(DrawnLine::Preview) | None => None,
+    fn left_press(&mut self, column: u16, row: u16, services: &mut Services) {
+        let target = match &self.drawn_panes {
+            Some(panes) => match mouse::hit(&panes.sidebar, column, row) {
+                Some(DrawnLine::Row(ListRow::Project(id))) => Some(Selected::Project(*id)),
+                Some(_) => None,
+                None => panes.cards.hit(column, row).map(|card| card.target.clone()),
+            },
+            None => match mouse::hit(&self.drawn, column, row) {
+                Some(DrawnLine::Row(row)) => row.selection(),
+                Some(DrawnLine::Preview) | None => None,
+            },
         };
         let Some(target) = target else {
             self.click = None;
@@ -4754,7 +4883,10 @@ where
             .draw(|frame| {
                 let plan = render::render(frame, app, services);
                 let area = frame.area();
-                theme::paint(frame.buffer_mut(), area, &plan, app.theme.palette());
+                if app.palette.theme != app.theme {
+                    app.palette = ResolvedPalette::new(app.theme, app.depth);
+                }
+                theme::paint(frame.buffer_mut(), area, &plan, &app.palette);
             })
             .map_err(io::Error::other)?;
         let timeout = app.next_wake(services.timer.now());
@@ -5392,7 +5524,7 @@ mod tests {
                 " ".repeat(40),
                 " ".repeat(40),
                 " ".repeat(40),
-                format!("{:<40}", "? Help  a Add project  i Diagnostics  s"),
+                format!("{:<40}", " BROWSE  ? Help  a Add project  i Diagno"),
             ]
         );
         // Every style is a pair of the palette the screen is drawn with (P1).
@@ -8299,7 +8431,7 @@ mod tests {
                 let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
                 terminal
                     .draw(|frame| {
-                        let _ = render::render(frame, &mut rig.app, &rig.services);
+                        let _ = render::render_content(frame, &mut rig.app, &rig.services);
                     })
                     .unwrap();
             }
@@ -12970,7 +13102,8 @@ mod tests {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal
                     .draw(|frame| {
-                        let _ = crate::ui::render::render(frame, &mut self.app, &self.services);
+                        let _ =
+                            crate::ui::render::render_content(frame, &mut self.app, &self.services);
                     })
                     .unwrap();
                 let buffer = terminal.backend().buffer();
@@ -14620,7 +14753,7 @@ mod tests {
             let mut app = rig.app.clone();
             terminal
                 .draw(|frame| {
-                    let _ = crate::ui::render::render(frame, &mut app, &rig.services);
+                    let _ = crate::ui::render::render_content(frame, &mut app, &rig.services);
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer();
@@ -15446,7 +15579,7 @@ mod tests {
             let mut app = fleet.app.clone();
             terminal
                 .draw(|frame| {
-                    let _ = crate::ui::render::render(frame, &mut app, &fleet.services);
+                    let _ = crate::ui::render::render_content(frame, &mut app, &fleet.services);
                 })
                 .unwrap();
             terminal.backend().buffer().clone()
@@ -15990,7 +16123,7 @@ mod tests {
             let mut app = rig.app.clone();
             terminal
                 .draw(|frame| {
-                    let _ = crate::ui::render::render(frame, &mut app, &rig.services);
+                    let _ = crate::ui::render::render_content(frame, &mut app, &rig.services);
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer().clone();
@@ -16747,7 +16880,7 @@ mod tests {
             let mut app = app.clone();
             terminal
                 .draw(|frame| {
-                    let _ = render::render(frame, &mut app, services);
+                    let _ = render::render_content(frame, &mut app, services);
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer().clone();
@@ -16912,7 +17045,7 @@ mod tests {
             press(
                 &mut app,
                 &mut services,
-                &[DOWN, DOWN, DOWN, DOWN, KeyCode::Char(' ')],
+                &[DOWN, DOWN, DOWN, DOWN, DOWN, KeyCode::Char(' ')],
             );
             assert!(!app.settings.default_isolation);
             assert_eq!(app.settings.session_limit, SessionLimit::default());
@@ -16962,7 +17095,7 @@ mod tests {
                 (vec![DOWN, ENTER], "mouse", "on"),
                 (vec![DOWN, DOWN, ENTER], "bell", "on"),
                 (
-                    vec![DOWN, DOWN, DOWN, DOWN, ENTER],
+                    vec![DOWN, DOWN, DOWN, DOWN, DOWN, ENTER],
                     "default isolation",
                     "on",
                 ),
@@ -17085,7 +17218,16 @@ mod tests {
         /// Opens Settings, types `digits` into the Session limit entry, confirms, and closes
         /// Settings.
         fn set_limit(rig: &mut FormRig, digits: &str) {
-            for code in [KeyCode::Char('s'), DOWN, DOWN, DOWN, DOWN, DOWN, ENTER] {
+            for code in [
+                KeyCode::Char('s'),
+                DOWN,
+                DOWN,
+                DOWN,
+                DOWN,
+                DOWN,
+                DOWN,
+                ENTER,
+            ] {
                 rig.press(code);
             }
             // More than any limit has digits: the entry is empty afterwards.
@@ -17201,7 +17343,16 @@ mod tests {
             press(
                 &mut app,
                 &mut services,
-                &[KeyCode::Char('s'), DOWN, DOWN, DOWN, DOWN, DOWN, ENTER],
+                &[
+                    KeyCode::Char('s'),
+                    DOWN,
+                    DOWN,
+                    DOWN,
+                    DOWN,
+                    DOWN,
+                    DOWN,
+                    ENTER,
+                ],
             );
             press(&mut app, &mut services, &[KeyCode::Backspace; 2]);
             press(&mut app, &mut services, &[KeyCode::Char('3'), ENTER]);
@@ -17231,7 +17382,16 @@ mod tests {
                 press(
                     &mut app,
                     &mut services,
-                    &[KeyCode::Char('s'), DOWN, DOWN, DOWN, DOWN, DOWN, ENTER],
+                    &[
+                        KeyCode::Char('s'),
+                        DOWN,
+                        DOWN,
+                        DOWN,
+                        DOWN,
+                        DOWN,
+                        DOWN,
+                        ENTER,
+                    ],
                 );
                 press(&mut app, &mut services, &[KeyCode::Backspace; 3]);
                 for c in text.chars() {
@@ -17250,7 +17410,7 @@ mod tests {
                 // The message is drawn under the items.
                 let rows = drawn(&app, &services, 80, 24);
                 assert!(
-                    rows[10].starts_with("Session limit must be a whole number"),
+                    rows[11].starts_with("Session limit must be a whole number"),
                     "{rows:?}"
                 );
                 press(&mut app, &mut services, &[KeyCode::Esc, KeyCode::Esc]);
@@ -17326,8 +17486,8 @@ mod tests {
             let mut rig = FormRig::new();
             rig.press(KeyCode::Char('s'));
             rig.install("agy");
-            // Theme, Mouse, Bell, then Default tool.
-            for code in [DOWN, DOWN, DOWN, ENTER] {
+            // Theme, Mouse, Bell, Animation, then Default tool.
+            for code in [DOWN, DOWN, DOWN, DOWN, ENTER] {
                 rig.press(code);
             }
             let Mode::Settings(view) = &rig.app.mode else {
@@ -17346,7 +17506,7 @@ mod tests {
             );
             rig.press(KeyCode::Char('s'));
             rig.install("agy");
-            for code in [DOWN, DOWN, DOWN, ENTER] {
+            for code in [DOWN, DOWN, DOWN, DOWN, ENTER] {
                 rig.press(code);
             }
             let Mode::Settings(view) = &rig.app.mode else {
@@ -17437,6 +17597,50 @@ mod tests {
             let row: String = (0..40).map(|x| buffer[(x, 2)].symbol()).collect();
             assert!(row.starts_with("> Theme"), "{row:?}");
             assert!(row.contains("light"), "{row:?}");
+        }
+
+        #[test]
+        fn a_committed_theme_change_rebuilds_the_palette_and_the_next_draw_uses_it() {
+            use crate::ui::theme::{ColorDepth, ResolvedPalette, Role};
+            for depth in [ColorDepth::Rgb, ColorDepth::Indexed256] {
+                let host = crate::session_host::fake::ScriptedHost::new();
+                let (services, _signal) = services_with_signal(None);
+                let mut services = Services {
+                    host: Box::new(host.clone()),
+                    ..services
+                };
+                let mut app = App::default();
+                app.settings.theme = ThemeChoice::Dark;
+                app.depth = depth;
+                app.set_theme(Theme::Dark);
+                app.sessions = crate::ui::testing::sessions(&[(1, 1, "a", SessionStatus::Idle)]);
+                let mut terminal = Terminal::new(TestBackend::new(40, 9)).unwrap();
+                let mut events = VecDeque::from([char_key('s')]);
+                let _ = run(&mut app, &mut services, &mut events, &mut terminal);
+                let dark = ResolvedPalette::new(Theme::Dark, depth);
+                let bg = terminal.backend().buffer()[(0, 0)].bg;
+                assert_eq!(bg, dark.color(Role::Background), "{depth:?}");
+
+                // Enter on Theme twice: dark to system (no signal: dark), then light.
+                for _ in 0..2 {
+                    let mut events = VecDeque::from([key(KeyCode::Enter, KeyModifiers::NONE)]);
+                    let _ = run(&mut app, &mut services, &mut events, &mut terminal);
+                }
+                assert_eq!(app.theme, Theme::Light);
+                let light = ResolvedPalette::new(Theme::Light, depth);
+                assert_eq!(app.palette, light, "{depth:?}");
+                let buffer = terminal.backend().buffer();
+                assert_eq!(
+                    buffer[(0, 0)].bg,
+                    light.color(Role::Background),
+                    "{depth:?}"
+                );
+                assert_eq!(buffer[(0, 0)].fg, light.color(Role::Text), "{depth:?}");
+                // The status line of the running session follows in the same change.
+                assert_eq!(host.status_styles(), [Theme::Light]);
+                // The depth never changed.
+                assert_eq!(app.depth, depth);
+            }
         }
 
         #[test]
@@ -17591,7 +17795,7 @@ mod tests {
         /// Settings, Key bindings, the row of `action`, Enter: a capture is open on it.
         fn start_capture(rig: &mut StopRig, action: Action) {
             rig.press(KeyCode::Char('s'));
-            for _ in 0..6 {
+            for _ in 0..7 {
                 rig.press(DOWN);
             }
             rig.press(ENTER);
@@ -17703,7 +17907,7 @@ mod tests {
         /// Settings, Key bindings, the Reset row, Enter.
         fn press_reset(rig: &mut StopRig) {
             rig.press(KeyCode::Char('s'));
-            for _ in 0..6 {
+            for _ in 0..7 {
                 rig.press(DOWN);
             }
             rig.press(ENTER);
@@ -17812,7 +18016,7 @@ mod tests {
         fn mouse_and_paste_do_nothing_in_key_bindings() {
             let mut rig = StopRig::new();
             rig.press(KeyCode::Char('s'));
-            for _ in 0..6 {
+            for _ in 0..7 {
                 rig.press(DOWN);
             }
             rig.press(ENTER);
@@ -17852,6 +18056,7 @@ mod tests {
                 &mut keys,
                 &[
                     KeyCode::Char('s'),
+                    DOWN,
                     DOWN,
                     DOWN,
                     DOWN,
@@ -17899,7 +18104,7 @@ mod tests {
             let host_before = host.calls();
 
             press(&mut app, &mut services, &[KeyCode::Char('s')]);
-            press(&mut app, &mut services, &[DOWN; 6]);
+            press(&mut app, &mut services, &[DOWN; 7]);
             press(&mut app, &mut services, &[ENTER]);
             // Every row: a capture that binds a free key, a capture that is cancelled, Reset.
             for code in [
@@ -18010,7 +18215,7 @@ mod tests {
         fn ctrl_c_outside_capture_does_nothing_in_section() {
             let mut rig = StopRig::new();
             rig.press(KeyCode::Char('s'));
-            for _ in 0..6 {
+            for _ in 0..7 {
                 rig.press(DOWN);
             }
             rig.press(ENTER);
@@ -19017,7 +19222,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
             terminal
                 .draw(|frame| {
-                    let _ = render::render(frame, &mut rig.app, &rig.services);
+                    let _ = render::render_content(frame, &mut rig.app, &rig.services);
                 })
                 .unwrap();
         }
@@ -19612,7 +19817,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
             terminal
                 .draw(|frame| {
-                    let _ = render::render(frame, &mut rig.app, &rig.services);
+                    let _ = render::render_content(frame, &mut rig.app, &rig.services);
                 })
                 .unwrap();
         }
@@ -24086,6 +24291,318 @@ mod tests {
         }
     }
 
+    /// Notice levels and the mouse on the framed and two-pane screens (feature 020).
+    mod framed_mouse {
+        use super::*;
+
+        use crate::ui::testing::{sessions, unassigned_rows};
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        struct Screen {
+            app: App,
+            services: Services,
+            terminal: Terminal<TestBackend>,
+        }
+
+        impl Screen {
+            /// Project `/work/api` with `one` and `two` Working and `old` Exited, selected: the
+            /// project; plus project `/work/web`, empty.
+            fn new(width: u16, height: u16) -> Self {
+                let mut app = app_over(&["/work/api", "/work/web"]);
+                app.sessions = sessions(&[
+                    (1, 1, "one", SessionStatus::Working),
+                    (2, 1, "two", SessionStatus::Working),
+                    (3, 1, "old", SessionStatus::Exited),
+                ]);
+                app.selected = Some(Selected::Project(ProjectId(1)));
+                Self {
+                    app,
+                    services: services(),
+                    terminal: Terminal::new(TestBackend::new(width, height)).unwrap(),
+                }
+            }
+
+            fn draw(&mut self) {
+                let (app, services) = (&mut self.app, &self.services);
+                self.terminal
+                    .draw(|frame| {
+                        let _ = render::render(frame, app, services);
+                    })
+                    .unwrap();
+            }
+
+            fn mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
+                self.draw();
+                self.app.handle_event(
+                    &Event::Mouse(MouseEvent {
+                        kind,
+                        column,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    &mut self.services,
+                );
+            }
+
+            fn press(&mut self, column: u16, row: u16) {
+                self.mouse(MouseEventKind::Down(MouseButton::Left), column, row);
+            }
+        }
+
+        #[test]
+        fn notice_levels_follow_the_kind() {
+            for (kind, level) in [
+                (NoticeKind::DamagedState, NoticeLevel::Error),
+                (NoticeKind::HostLost, NoticeLevel::Error),
+                (NoticeKind::StateWrite, NoticeLevel::Error),
+                (NoticeKind::HostQuery, NoticeLevel::Error),
+                (NoticeKind::MissingTools, NoticeLevel::Warning),
+                (NoticeKind::Session, NoticeLevel::Info),
+                (NoticeKind::Project, NoticeLevel::Info),
+            ] {
+                assert_eq!(kind.level(), level, "{kind:?}");
+            }
+        }
+
+        /// SC-005: a press on every drawn row of the one pane selects what is drawn there, at the
+        /// two widths below the two-pane layout.
+        #[test]
+        fn a_press_on_every_drawn_row_selects_it_at_80x24_and_60x12() {
+            for (width, height) in [(80, 24), (60, 12)] {
+                let mut probe = Screen::new(width, height);
+                probe.draw();
+                let lines = probe.app.drawn.lines.clone();
+                let (top, left) = (probe.app.drawn.top, probe.app.drawn.left);
+                assert!(top >= 2 && left >= 1, "framed content rect");
+                assert!(lines.len() >= 4);
+                for (index, line) in lines.iter().enumerate() {
+                    let mut screen = Screen::new(width, height);
+                    let before = screen.app.selected.clone();
+                    screen.press(left + 2, top + u16::try_from(index).unwrap());
+                    match line {
+                        DrawnLine::Row(row) => {
+                            assert_eq!(
+                                screen.app.selected,
+                                row.selection(),
+                                "{width}x{height} row {index}"
+                            );
+                        }
+                        DrawnLine::Preview => assert_eq!(screen.app.selected, before),
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_press_on_the_border_header_or_footer_hits_nothing_and_ends_a_pair() {
+            let mut screen = Screen::new(80, 24);
+            screen.draw();
+            let (top, left) = (screen.app.drawn.top, screen.app.drawn.left);
+            let width = screen.app.drawn.width;
+            for (column, row) in [
+                (0, 0),
+                (40, 0),
+                (0, top),
+                (left - 1, top + 1),
+                (left + width, top + 1),
+                (3, 23),
+                (3, 1),
+            ] {
+                screen.press(left + 2, top + 1);
+                assert!(screen.app.click.is_some());
+                screen.press(column, row);
+                assert!(screen.app.click.is_none(), "({column}, {row})");
+                assert_eq!(
+                    screen.app.selected,
+                    Some(Selected::Session(SessionId(1))),
+                    "({column}, {row})"
+                );
+                assert_eq!(screen.app.effect, None);
+            }
+        }
+
+        #[test]
+        fn a_double_click_on_a_framed_session_row_attaches() {
+            let mut screen = Screen::new(80, 24);
+            screen.draw();
+            let (top, left) = (screen.app.drawn.top, screen.app.drawn.left);
+            screen.press(left + 3, top + 1);
+            assert_eq!(screen.app.effect, None);
+            screen.press(left + 3, top + 1);
+            assert_eq!(screen.app.effect, Some(Effect::Attach(SessionId(1))));
+        }
+
+        #[test]
+        fn a_modal_swallows_every_mouse_event_and_ends_a_pending_double_click() {
+            let mut screen = Screen::new(80, 24);
+            screen.draw();
+            let (top, left) = (screen.app.drawn.top, screen.app.drawn.left);
+            screen.press(left + 3, top + 1);
+            assert!(screen.app.click.is_some());
+            screen.app.mode = Mode::Help(HelpView::new());
+            screen.draw();
+            assert_eq!(screen.app.drawn, DrawnList::default());
+            assert_eq!(screen.app.drawn_panes, None);
+            let selected = screen.app.selected.clone();
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::ScrollDown,
+                MouseEventKind::Down(MouseButton::Right),
+            ] {
+                screen.mouse(kind, left + 3, top + 1);
+                assert_eq!(screen.app.selected, selected);
+            }
+            assert!(screen.app.click.is_none());
+            assert_eq!(screen.app.offset, 0);
+        }
+
+        #[test]
+        fn the_wheel_acts_only_over_the_list_content_when_framed() {
+            let mut screen = Screen::new(80, 12);
+            // Many sessions, a window of 7 rows.
+            screen.app.sessions = sessions(
+                &(1..=20)
+                    .map(|id| (id, 1, "s", SessionStatus::Working))
+                    .collect::<Vec<_>>(),
+            );
+            screen.draw();
+            let (top, left) = (screen.app.drawn.top, screen.app.drawn.left);
+            screen.mouse(MouseEventKind::ScrollDown, 0, 0);
+            assert_eq!(screen.app.offset, 0);
+            screen.mouse(MouseEventKind::ScrollDown, left + 2, top + 1);
+            assert_eq!(screen.app.offset, 3);
+        }
+
+        /// Wide enough for two panes; the Unassigned group has one running session.
+        fn wide() -> Screen {
+            let mut screen = Screen::new(120, 30);
+            screen.app.unassigned = unassigned_rows(&[("scratch", 4242, true)]);
+            screen
+        }
+
+        #[test]
+        fn us3_4_a_press_on_every_sidebar_row_and_card_row_selects_the_drawn_target() {
+            let mut probe = wide();
+            probe.draw();
+            let panes = probe.app.drawn_panes.clone().expect("two panes");
+            assert_eq!(panes.sidebar.lines.len(), 3, "api, web, Unassigned");
+            for (index, line) in panes.sidebar.lines.iter().enumerate() {
+                let mut screen = wide();
+                screen.draw();
+                let before = screen.app.selected.clone();
+                screen.press(
+                    panes.sidebar.left + 2,
+                    panes.sidebar.top + u16::try_from(index).unwrap(),
+                );
+                match line {
+                    DrawnLine::Row(ListRow::Project(id)) => {
+                        assert_eq!(screen.app.selected, Some(Selected::Project(*id)));
+                    }
+                    _ => assert_eq!(screen.app.selected, before, "Unassigned selects nothing"),
+                }
+            }
+            // The Sessions pane shows the three cards of api: two rows each.
+            assert_eq!(panes.cards.rows.len(), 6);
+            for (index, card) in panes.cards.rows.iter().enumerate() {
+                let mut screen = wide();
+                screen.draw();
+                screen.press(
+                    panes.cards.left + 3,
+                    panes.cards.top + u16::try_from(index).unwrap(),
+                );
+                assert_eq!(
+                    screen.app.selected,
+                    Some(card.target.clone()),
+                    "card row {index}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_double_click_on_a_card_attaches() {
+            let mut screen = wide();
+            screen.draw();
+            let cards = screen.app.drawn_panes.clone().unwrap().cards;
+            screen.press(cards.left + 3, cards.top + 2);
+            screen.press(cards.left + 3, cards.top + 3);
+            assert_eq!(screen.app.effect, Some(Effect::Attach(SessionId(2))));
+        }
+
+        #[test]
+        fn a_press_on_the_border_or_the_title_of_a_pane_hits_nothing() {
+            let mut screen = wide();
+            screen.draw();
+            let panes = screen.app.drawn_panes.clone().unwrap();
+            let before = screen.app.selected.clone();
+            for (column, row) in [
+                (0, 1),
+                (5, 1),
+                (panes.cards.left - 1, panes.cards.top),
+                (panes.cards.left + 3, panes.cards.top + 20),
+            ] {
+                screen.press(column, row);
+                assert_eq!(screen.app.selected, before, "({column}, {row})");
+                assert!(screen.app.click.is_none());
+            }
+        }
+
+        #[test]
+        fn us3_3_down_from_the_last_session_selects_the_next_project() {
+            let mut screen = wide();
+            screen.app.selected = Some(Selected::Session(SessionId(3)));
+            screen.draw();
+            screen.app.handle_event(
+                &key(KeyCode::Down, KeyModifiers::NONE),
+                &mut screen.services,
+            );
+            assert_eq!(screen.app.selected, Some(Selected::Project(ProjectId(2))));
+            screen.draw();
+            let panes = screen.app.drawn_panes.clone().unwrap();
+            assert!(panes.cards.rows.is_empty(), "web has no sessions");
+        }
+
+        #[test]
+        fn us3_9_a_wheel_notch_scrolls_only_the_pane_under_the_pointer() {
+            let mut screen = Screen::new(120, 16);
+            let projects: Vec<String> = (0..20).map(|n| format!("/work/p{n:02}")).collect();
+            screen.app = app_over(&projects.iter().map(String::as_str).collect::<Vec<_>>());
+            screen.app.sessions = sessions(
+                &(1..=12)
+                    .map(|id| (id, 1, "s", SessionStatus::Working))
+                    .collect::<Vec<_>>(),
+            );
+            screen.app.selected = Some(Selected::Project(ProjectId(1)));
+            screen.draw();
+            let panes = screen.app.drawn_panes.clone().unwrap();
+            // Over the Projects pane: it scrolls by 3, the Sessions pane stays, the selection
+            // moves to the nearest project row in view because its row left the window.
+            screen.mouse(
+                MouseEventKind::ScrollDown,
+                panes.sidebar.left + 2,
+                panes.sidebar.top + 1,
+            );
+            assert_eq!(screen.app.sidebar_offset, 3);
+            assert_eq!(screen.app.card_offset, 0);
+            assert_eq!(screen.app.selected, Some(Selected::Project(ProjectId(4))));
+            // Over the Sessions pane: the cards scroll, the Projects pane stays.
+            screen.app.selected = Some(Selected::Project(ProjectId(1)));
+            screen.app.sidebar_offset = 0;
+            screen.draw();
+            let panes = screen.app.drawn_panes.clone().unwrap();
+            screen.mouse(
+                MouseEventKind::ScrollDown,
+                panes.cards.left + 2,
+                panes.cards.top + 1,
+            );
+            assert_eq!(screen.app.card_offset, 3);
+            assert_eq!(screen.app.sidebar_offset, 0);
+            assert_eq!(screen.app.selected, Some(Selected::Project(ProjectId(1))));
+            // Elsewhere nothing.
+            screen.mouse(MouseEventKind::ScrollDown, 0, 0);
+            assert_eq!(screen.app.card_offset, 3);
+        }
+    }
+
     /// Mouse presses on the list, matched to what the last draw put on screen.
     mod click {
         use super::*;
@@ -24144,7 +24661,7 @@ mod tests {
                 let (app, services) = (&mut self.app, &self.services);
                 self.terminal
                     .draw(|frame| {
-                        let _ = render::render(frame, app, services);
+                        let _ = render::render_content(frame, app, services);
                     })
                     .unwrap();
             }
@@ -24551,7 +25068,7 @@ mod tests {
                 let (app, services) = (&mut self.app, &self.services);
                 self.terminal
                     .draw(|frame| {
-                        let _ = render::render(frame, app, services);
+                        let _ = render::render_content(frame, app, services);
                     })
                     .unwrap();
             }
@@ -25088,7 +25605,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
             terminal
                 .draw(|frame| {
-                    let _ = render::render(frame, &mut rig.app, &rig.services);
+                    let _ = render::render_content(frame, &mut rig.app, &rig.services);
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer().clone();
@@ -25240,7 +25757,7 @@ mod tests {
             let mut app = app.clone();
             terminal
                 .draw(|frame| {
-                    let _ = render::render(frame, &mut app, services);
+                    let _ = render::render_content(frame, &mut app, services);
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer().clone();
@@ -25567,7 +26084,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
             terminal
                 .draw(|frame| {
-                    let _ = render::render(frame, app, services);
+                    let _ = render::render_content(frame, app, services);
                 })
                 .unwrap();
         }
@@ -25918,7 +26435,7 @@ mod tests {
         /// list: the remap is saved and in force.
         fn remap(rig: &mut StopRig, action: Action, pressed: KeyCode) {
             rig.press(KeyCode::Char('s'));
-            for _ in 0..6 {
+            for _ in 0..7 {
                 rig.press(KeyCode::Down);
             }
             rig.press(KeyCode::Enter);
@@ -25937,7 +26454,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(100, 36)).unwrap();
             terminal
                 .draw(|frame| {
-                    let _ = render::render(frame, &mut rig.app, &rig.services);
+                    let _ = render::render_content(frame, &mut rig.app, &rig.services);
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer().clone();
@@ -26184,7 +26701,7 @@ mod tests {
                 let (app, services) = (&mut self.app, &self.services);
                 self.terminal
                     .draw(|frame| {
-                        let _ = render::render(frame, app, services);
+                        let _ = render::render_content(frame, app, services);
                     })
                     .unwrap();
             }
@@ -26495,7 +27012,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
                 .draw(|frame| {
-                    let _ = render::render(frame, app, services);
+                    let _ = render::render_content(frame, app, services);
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer().clone();
@@ -26712,7 +27229,7 @@ mod tests {
                 let (app, services) = (&mut rig.app, &rig.services);
                 terminal
                     .draw(|frame| {
-                        let _ = render::render(frame, app, services);
+                        let _ = render::render_content(frame, app, services);
                     })
                     .unwrap();
                 assert_eq!(rig.app.too_small, width == 1);
@@ -27128,11 +27645,82 @@ mod tests {
                 .chunks(80)
                 .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
                 .collect();
-            assert_eq!(rows[0].trim_end(), "Diagnostics");
+            // A modal over the dimmed list: the title sits in its top edge.
+            assert!(rows.iter().any(|row| row.contains("╭ Diagnostics ")));
             assert_eq!(
                 rows[23].trim_end(),
-                "↑↓ Scroll  PgUp PgDn Page  i Back  Esc Back"
+                " DIAGNOSTICS  ↑↓ Scroll  PgUp PgDn Page  i Back  Esc Back"
             );
+        }
+    }
+
+    /// The `animation` setting (020 US3-8, SC-008).
+    mod animation {
+        use super::*;
+
+        use crate::store::{FileSink, StateLocation, load_or_create, prepare_dir};
+        use crate::ui::settings_screen::SettingsItem;
+        use crate::ui::testing::{FakeTimer, sessions};
+
+        fn press(app: &mut App, services: &mut Services, codes: &[KeyCode]) {
+            for code in codes {
+                app.handle_event(&key(*code, KeyModifiers::NONE), services);
+            }
+        }
+
+        #[test]
+        fn us3_8_the_toggle_is_saved_with_a_file_sink_and_reloads_off() {
+            let tmp = tempfile::tempdir().unwrap();
+            let location = StateLocation::new(tmp.path().join(".oxherd"));
+            prepare_dir(&location).unwrap();
+            let loaded = load_or_create(&location, &crate::clock::SystemClock).unwrap();
+            let mut app = App::with_projects(Vec::new(), ProjectList::default());
+            app.settings = crate::settings::Settings::from(&loaded.state.settings);
+            assert!(app.settings.animation);
+            let mut services = services_with(MemorySink::default());
+            services.sink = Box::new(FileSink::new(location.clone()));
+
+            // `s`, Down x3 to Animation, Space.
+            press(
+                &mut app,
+                &mut services,
+                &[
+                    KeyCode::Char('s'),
+                    KeyCode::Down,
+                    KeyCode::Down,
+                    KeyCode::Down,
+                ],
+            );
+            let Mode::Settings(view) = &app.mode else {
+                panic!("Settings is not open");
+            };
+            assert_eq!(view.selected, SettingsItem::Animation);
+            press(&mut app, &mut services, &[KeyCode::Char(' ')]);
+            assert!(!app.settings.animation);
+
+            let reloaded = load_or_create(&location, &crate::clock::SystemClock).unwrap();
+            assert!(!reloaded.state.settings.animation);
+            assert!(!crate::settings::Settings::from(&reloaded.state.settings).animation);
+
+            // A second toggle turns it back on and saves that.
+            press(&mut app, &mut services, &[KeyCode::Char(' ')]);
+            let reloaded = load_or_create(&location, &crate::clock::SystemClock).unwrap();
+            assert!(reloaded.state.settings.animation);
+        }
+
+        #[test]
+        fn sc_008_the_spinner_adds_no_wake_up() {
+            let timer = FakeTimer::default();
+            for millis in [0_u64, 40, 100, 250, 999, 5_000] {
+                let now = Duration::from_millis(millis);
+                let mut on = app_over(&["/work/api"]);
+                on.sessions = sessions(&[(1, 1, "one", SessionStatus::Starting)]);
+                let mut off = on.clone();
+                off.settings.animation = false;
+                on.settings.animation = true;
+                assert_eq!(on.next_wake(now), off.next_wake(now), "{millis} ms");
+                timer.advance(Duration::from_millis(millis));
+            }
         }
     }
 }

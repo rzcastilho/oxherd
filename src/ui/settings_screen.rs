@@ -17,6 +17,7 @@ pub enum SettingsItem {
     Theme,
     Mouse,
     Bell,
+    Animation,
     DefaultTool,
     DefaultIsolation,
     SessionLimit,
@@ -25,10 +26,11 @@ pub enum SettingsItem {
 
 impl SettingsItem {
     /// Every item, top to bottom.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Theme,
         Self::Mouse,
         Self::Bell,
+        Self::Animation,
         Self::DefaultTool,
         Self::DefaultIsolation,
         Self::SessionLimit,
@@ -41,6 +43,7 @@ impl SettingsItem {
             Self::Theme => "Theme",
             Self::Mouse => "Mouse",
             Self::Bell => "Bell",
+            Self::Animation => "Animation",
             Self::DefaultTool => "Default tool",
             Self::DefaultIsolation => "Default isolation",
             Self::SessionLimit => "Session limit",
@@ -54,6 +57,7 @@ impl SettingsItem {
             Self::Theme => "theme",
             Self::Mouse => "mouse",
             Self::Bell => "bell",
+            Self::Animation => "animation",
             Self::DefaultTool => "default tool",
             Self::DefaultIsolation => "default isolation",
             Self::SessionLimit => "session limit",
@@ -163,6 +167,7 @@ impl SettingsView {
             SettingsItem::Theme => next.theme = settings.theme.next(),
             SettingsItem::Mouse => next.mouse_enabled = !settings.mouse_enabled,
             SettingsItem::Bell => next.bell_enabled = !settings.bell_enabled,
+            SettingsItem::Animation => next.animation = !settings.animation,
             SettingsItem::DefaultIsolation => next.default_isolation = !settings.default_isolation,
             SettingsItem::DefaultTool => match self.next_tool(settings.default_tool) {
                 Some(tool) => next.default_tool = Some(tool),
@@ -238,6 +243,7 @@ impl SettingsView {
             SettingsItem::Theme => settings.theme.as_str().to_string(),
             SettingsItem::Mouse => on_off(settings.mouse_enabled).to_string(),
             SettingsItem::Bell => on_off(settings.bell_enabled).to_string(),
+            SettingsItem::Animation => on_off(settings.animation).to_string(),
             SettingsItem::DefaultTool => self.tool_text(settings.default_tool),
             SettingsItem::DefaultIsolation => on_off(settings.default_isolation).to_string(),
             SettingsItem::SessionLimit => settings.session_limit.get().to_string(),
@@ -333,20 +339,40 @@ mod tests {
     }
 
     #[test]
-    fn all_has_seven_items_with_key_bindings_last() {
+    fn all_has_eight_items_with_animation_after_bell_and_key_bindings_last() {
+        assert_eq!(SettingsItem::ALL.len(), 8);
+        assert_eq!(
+            SettingsItem::Animation.index(),
+            SettingsItem::Bell.index() + 1
+        );
+        assert_eq!(SettingsItem::Animation.label(), "Animation");
+        assert_eq!(SettingsItem::Animation.saved_name(), "animation");
+        let off = Settings {
+            animation: false,
+            ..Settings::default()
+        };
+        assert_eq!(
+            both_installed().value_text(SettingsItem::Animation, &Settings::default()),
+            "on"
+        );
+        assert_eq!(
+            both_installed().value_text(SettingsItem::Animation, &off),
+            "off"
+        );
         assert_eq!(
             SettingsItem::ALL,
             [
                 SettingsItem::Theme,
                 SettingsItem::Mouse,
                 SettingsItem::Bell,
+                SettingsItem::Animation,
                 SettingsItem::DefaultTool,
                 SettingsItem::DefaultIsolation,
                 SettingsItem::SessionLimit,
                 SettingsItem::KeyBindings,
             ]
         );
-        assert_eq!(SettingsItem::KeyBindings.index(), 6);
+        assert_eq!(SettingsItem::KeyBindings.index(), 7);
         assert_eq!(SettingsItem::KeyBindings.label(), "Key bindings");
         assert_eq!(SettingsItem::KeyBindings.saved_name(), "key bindings");
         assert_eq!(
@@ -842,6 +868,7 @@ mod tests {
                 "dark",
                 "off",
                 "off",
+                "on",
                 "Claude Code (automatic)",
                 "off",
                 "42",
@@ -856,6 +883,7 @@ mod tests {
             defaults,
             [
                 "system",
+                "on",
                 "on",
                 "on",
                 "Claude Code (automatic)",
@@ -909,7 +937,7 @@ mod tests {
     }
 
     #[test]
-    fn labels_are_the_seven_items_in_order() {
+    fn labels_are_the_eight_items_in_order() {
         let labels: Vec<_> = SettingsItem::ALL.iter().map(|item| item.label()).collect();
         assert_eq!(
             labels,
@@ -917,6 +945,7 @@ mod tests {
                 "Theme",
                 "Mouse",
                 "Bell",
+                "Animation",
                 "Default tool",
                 "Default isolation",
                 "Session limit",

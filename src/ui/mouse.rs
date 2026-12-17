@@ -23,6 +23,69 @@ pub struct DrawnList {
     pub height: u16,
     /// One per drawn line, top to bottom; at most `height`.
     pub lines: Vec<DrawnLine>,
+    /// Frame column of the first cell of the list area; used only when `width` is not 0.
+    pub left: u16,
+    /// Columns of the list area. 0 in the compact layout, where every column of a line hits it;
+    /// the width of the content rect when the screen is framed (contracts/chrome.md §8).
+    pub width: u16,
+}
+
+impl DrawnList {
+    /// Whether the cell at `column`, `row` is inside the list area. With no width (compact layout)
+    /// only the row counts.
+    pub fn contains(&self, column: u16, row: u16) -> bool {
+        let rows = self.top..self.top.saturating_add(self.height);
+        let columns_ok =
+            self.width == 0 || (self.left..self.left.saturating_add(self.width)).contains(&column);
+        rows.contains(&row) && columns_ok
+    }
+}
+
+/// What a two-pane draw put on the screen (data-model.md §8).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrawnPanes {
+    /// The Projects pane content: one line per drawn project row (`Unassigned` is
+    /// `ListRow::UnassignedHeader`), which hits nothing but a project row.
+    pub sidebar: DrawnList,
+    /// The Sessions pane content.
+    pub cards: DrawnCards,
+}
+
+/// The card area of the Sessions pane.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrawnCards {
+    pub top: u16,
+    pub left: u16,
+    pub width: u16,
+    /// Rows of the card window (the preview box, when drawn, is below it).
+    pub height: u16,
+    /// One per drawn card row, top to bottom; at most `height`.
+    pub rows: Vec<CardRow>,
+}
+
+/// One drawn row of a card; both rows of a card hit the same target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardRow {
+    pub target: Selected,
+    /// Whether this is the first row of the card.
+    pub first: bool,
+}
+
+impl DrawnCards {
+    /// The card row drawn at `column`, `row`.
+    pub fn hit(&self, column: u16, row: u16) -> Option<&CardRow> {
+        if !(self.left..self.left.saturating_add(self.width)).contains(&column) {
+            return None;
+        }
+        let index = usize::from(row.checked_sub(self.top)?);
+        self.rows.get(index)
+    }
+
+    /// Whether the cell is inside the card window.
+    pub fn contains(&self, column: u16, row: u16) -> bool {
+        (self.left..self.left.saturating_add(self.width)).contains(&column)
+            && (self.top..self.top.saturating_add(self.height)).contains(&row)
+    }
 }
 
 /// One line of the drawn list.
@@ -46,12 +109,12 @@ pub struct ClickPair {
 /// What one mouse event means to the main screen. Modifiers are ignored (FR-001).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseIntent {
-    /// The left button went down on this frame row.
-    LeftPress { row: u16 },
+    /// The left button went down on this frame cell.
+    LeftPress { column: u16, row: u16 },
     /// The right or middle button went down.
     OtherPress,
-    /// One vertical wheel notch.
-    Wheel { down: bool },
+    /// One vertical wheel notch, with the pointer at this frame cell.
+    Wheel { down: bool, column: u16, row: u16 },
     /// Release, drag, move, and horizontal wheel: nothing to do (FR-005).
     Inert,
 }
@@ -59,10 +122,21 @@ pub enum MouseIntent {
 /// Classifies `event`.
 pub fn intent(event: &MouseEvent) -> MouseIntent {
     match event.kind {
-        MouseEventKind::Down(MouseButton::Left) => MouseIntent::LeftPress { row: event.row },
+        MouseEventKind::Down(MouseButton::Left) => MouseIntent::LeftPress {
+            column: event.column,
+            row: event.row,
+        },
         MouseEventKind::Down(MouseButton::Right | MouseButton::Middle) => MouseIntent::OtherPress,
-        MouseEventKind::ScrollDown => MouseIntent::Wheel { down: true },
-        MouseEventKind::ScrollUp => MouseIntent::Wheel { down: false },
+        MouseEventKind::ScrollDown => MouseIntent::Wheel {
+            down: true,
+            column: event.column,
+            row: event.row,
+        },
+        MouseEventKind::ScrollUp => MouseIntent::Wheel {
+            down: false,
+            column: event.column,
+            row: event.row,
+        },
         MouseEventKind::Up(_)
         | MouseEventKind::Drag(_)
         | MouseEventKind::Moved
@@ -71,11 +145,27 @@ pub fn intent(event: &MouseEvent) -> MouseIntent {
     }
 }
 
-/// The line drawn at frame `row`, if any. The column does not matter: every column of a drawn line
-/// hits it. Only `top <= row < top + lines.len()` hits.
-pub fn hit(list: &DrawnList, row: u16) -> Option<&DrawnLine> {
+/// The line drawn at frame `column`, `row`, if any. In the compact layout (`width` 0) every column
+/// of a drawn line hits it; in a framed layout only the columns of the content rect do. Only
+/// `top <= row < top + lines.len()` hits.
+pub fn hit(list: &DrawnList, column: u16, row: u16) -> Option<&DrawnLine> {
+    if list.width > 0 && !(list.left..list.left.saturating_add(list.width)).contains(&column) {
+        return None;
+    }
     let index = usize::from(row.checked_sub(list.top)?);
     list.lines.get(index)
+}
+
+/// One wheel notch over a window of `height` rows onto `len` rows, from `offset`: the new offset,
+/// or `None` when nothing moves.
+pub fn scroll_window(offset: usize, len: usize, height: usize, down: bool) -> Option<usize> {
+    let last = len.checked_sub(height)?;
+    let next = if down {
+        (offset + WHEEL_STEP).min(last)
+    } else {
+        offset.saturating_sub(WHEEL_STEP)
+    };
+    (next != offset).then_some(next)
 }
 
 /// What one wheel notch does to the list (data-model.md §6).
@@ -161,7 +251,7 @@ mod tests {
         let table = [
             (
                 MouseEventKind::Down(MouseButton::Left),
-                MouseIntent::LeftPress { row: 4 },
+                MouseIntent::LeftPress { column: 7, row: 4 },
             ),
             (
                 MouseEventKind::Down(MouseButton::Right),
@@ -173,9 +263,20 @@ mod tests {
             ),
             (
                 MouseEventKind::ScrollDown,
-                MouseIntent::Wheel { down: true },
+                MouseIntent::Wheel {
+                    down: true,
+                    column: 7,
+                    row: 4,
+                },
             ),
-            (MouseEventKind::ScrollUp, MouseIntent::Wheel { down: false }),
+            (
+                MouseEventKind::ScrollUp,
+                MouseIntent::Wheel {
+                    down: false,
+                    column: 7,
+                    row: 4,
+                },
+            ),
             (MouseEventKind::Up(MouseButton::Left), MouseIntent::Inert),
             (MouseEventKind::Up(MouseButton::Right), MouseIntent::Inert),
             (MouseEventKind::Up(MouseButton::Middle), MouseIntent::Inert),
@@ -201,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn a_left_press_carries_its_row_and_ignores_the_column() {
+    fn a_left_press_carries_its_cell() {
         for (column, row) in [(0, 0), (79, 23), (500, 65_535)] {
             let press = MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -209,12 +310,17 @@ mod tests {
                 row,
                 modifiers: KeyModifiers::NONE,
             };
-            assert_eq!(intent(&press), MouseIntent::LeftPress { row });
+            assert_eq!(intent(&press), MouseIntent::LeftPress { column, row });
         }
     }
 
     fn drawn(top: u16, height: u16, lines: Vec<DrawnLine>) -> DrawnList {
-        DrawnList { top, height, lines }
+        DrawnList {
+            top,
+            height,
+            lines,
+            ..DrawnList::default()
+        }
     }
 
     fn rows() -> Vec<DrawnLine> {
@@ -229,19 +335,19 @@ mod tests {
     #[test]
     fn a_row_above_the_list_hits_nothing() {
         let list = drawn(2, 10, rows());
-        assert_eq!(hit(&list, 0), None);
-        assert_eq!(hit(&list, 1), None);
+        assert_eq!(hit(&list, 0, 0), None);
+        assert_eq!(hit(&list, 0, 1), None);
     }
 
     #[test]
     fn a_row_inside_the_list_hits_the_line_drawn_there() {
         let list = drawn(2, 10, rows());
         assert_eq!(
-            hit(&list, 2),
+            hit(&list, 0, 2),
             Some(&DrawnLine::Row(ListRow::Project(ProjectId(1))))
         );
         assert_eq!(
-            hit(&list, 3),
+            hit(&list, 0, 3),
             Some(&DrawnLine::Row(ListRow::Session(SessionId(1))))
         );
     }
@@ -249,17 +355,17 @@ mod tests {
     #[test]
     fn a_row_below_the_last_line_hits_nothing_even_inside_the_list_area() {
         let list = drawn(2, 10, rows());
-        assert_eq!(hit(&list, 6), None);
-        assert_eq!(hit(&list, 11), None);
-        assert_eq!(hit(&list, u16::MAX), None);
+        assert_eq!(hit(&list, 0, 6), None);
+        assert_eq!(hit(&list, 0, 11), None);
+        assert_eq!(hit(&list, 0, u16::MAX), None);
     }
 
     #[test]
     fn a_preview_line_and_the_unassigned_header_are_hit_as_what_they_are() {
         let list = drawn(2, 10, rows());
-        assert_eq!(hit(&list, 4), Some(&DrawnLine::Preview));
+        assert_eq!(hit(&list, 0, 4), Some(&DrawnLine::Preview));
         assert_eq!(
-            hit(&list, 5),
+            hit(&list, 0, 5),
             Some(&DrawnLine::Row(ListRow::UnassignedHeader))
         );
     }
@@ -267,9 +373,9 @@ mod tests {
     #[test]
     fn the_first_and_last_drawn_lines_are_the_edges() {
         let list = drawn(0, 4, rows());
-        assert!(hit(&list, 0).is_some());
-        assert!(hit(&list, 3).is_some());
-        assert_eq!(hit(&list, 4), None);
+        assert!(hit(&list, 0, 0).is_some());
+        assert!(hit(&list, 0, 3).is_some());
+        assert_eq!(hit(&list, 0, 4), None);
     }
 
     #[test]
@@ -280,7 +386,7 @@ mod tests {
             drawn(3, 5, Vec::new()),
         ] {
             for row in [0, 3, 4, 100] {
-                assert_eq!(hit(&list, row), None, "{list:?} row {row}");
+                assert_eq!(hit(&list, 0, row), None, "{list:?} row {row}");
             }
         }
     }
@@ -289,10 +395,68 @@ mod tests {
     fn a_list_at_the_end_of_the_row_range_does_not_overflow() {
         let list = drawn(u16::MAX - 1, 2, rows());
         assert_eq!(
-            hit(&list, u16::MAX - 1),
+            hit(&list, 0, u16::MAX - 1),
             Some(&DrawnLine::Row(ListRow::Project(ProjectId(1))))
         );
-        assert!(hit(&list, u16::MAX).is_some());
+        assert!(hit(&list, 0, u16::MAX).is_some());
+    }
+
+    #[test]
+    fn a_framed_list_is_hit_only_inside_its_columns() {
+        let list = DrawnList {
+            top: 2,
+            height: 10,
+            lines: rows(),
+            left: 1,
+            width: 20,
+        };
+        assert!(hit(&list, 1, 2).is_some());
+        assert!(hit(&list, 20, 2).is_some());
+        assert_eq!(hit(&list, 0, 2), None);
+        assert_eq!(hit(&list, 21, 2), None);
+        assert!(list.contains(10, 11));
+        assert!(!list.contains(10, 12));
+        assert!(!list.contains(21, 5));
+        // No width: the compact layout, every column hits.
+        assert!(hit(&drawn(2, 10, rows()), 500, 2).is_some());
+    }
+
+    #[test]
+    fn a_card_is_hit_on_either_of_its_rows_and_only_in_its_columns() {
+        let target = Selected::Session(SessionId(7));
+        let cards = DrawnCards {
+            top: 3,
+            left: 40,
+            width: 30,
+            height: 6,
+            rows: vec![
+                CardRow {
+                    target: target.clone(),
+                    first: true,
+                },
+                CardRow {
+                    target: target.clone(),
+                    first: false,
+                },
+            ],
+        };
+        assert_eq!(cards.hit(40, 3).map(|row| row.first), Some(true));
+        assert_eq!(cards.hit(69, 4).map(|row| row.first), Some(false));
+        assert_eq!(cards.hit(39, 3), None);
+        assert_eq!(cards.hit(70, 3), None);
+        assert_eq!(cards.hit(40, 5), None, "below the last drawn row");
+        assert_eq!(cards.hit(40, 2), None);
+        assert!(cards.contains(40, 8) && !cards.contains(40, 9));
+    }
+
+    #[test]
+    fn scroll_window_moves_by_three_and_stops_at_the_edges() {
+        assert_eq!(scroll_window(0, 10, 4, true), Some(3));
+        assert_eq!(scroll_window(5, 10, 4, true), Some(6));
+        assert_eq!(scroll_window(6, 10, 4, true), None);
+        assert_eq!(scroll_window(4, 10, 4, false), Some(1));
+        assert_eq!(scroll_window(0, 10, 4, false), None);
+        assert_eq!(scroll_window(0, 3, 4, true), None, "it fits");
     }
 
     #[test]

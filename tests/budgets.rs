@@ -811,7 +811,7 @@ fn remapped_key_feedback_within_100_milliseconds_with_10_sessions() {
     });
     let plain = |code| press(code, KeyModifiers::NONE);
     let mut events = vec![key('s')];
-    events.extend(vec![plain(KeyCode::Down); 6]);
+    events.extend(vec![plain(KeyCode::Down); 7]);
     events.push(plain(KeyCode::Enter));
     events.extend(vec![plain(KeyCode::Down); 9]);
     events.extend([plain(KeyCode::Enter), key('x'), plain(KeyCode::Esc)]);
@@ -971,6 +971,44 @@ fn ten_sessions_idle_cpu_under_two_percent() {
 #[test]
 fn ten_sessions_idle_cpu_under_two_percent() {
     eprintln!("skipped: process CPU time is read from /proc, which exists on Linux only");
+}
+
+// ---- 020: the two-pane draw (SC-008) ----
+
+/// SC-008: with ten Idle sessions, the two-pane draw at 200×60 (the full `render`, chrome and
+/// cards included) takes under 100 ms, whatever the spinner frame, and shows every card.
+#[test]
+fn ten_sessions_two_pane_draw_at_200x60_within_100_milliseconds() {
+    let rig = SessionRig::with_screens(TEN);
+    let (mut launched, _) = rig.launch();
+    set_screen(rig.screens(), "idle-empty");
+    tick_until_rows("ten Idle sessions", &mut launched, 14, |rows| {
+        rows[0].contains("Idle 10")
+    });
+    let mut terminal = Terminal::new(TestBackend::new(200, 60)).unwrap();
+    let mut slowest = Duration::ZERO;
+    for _ in 0..20 {
+        let started = Instant::now();
+        terminal
+            .draw(|frame| {
+                let _ = oxherd::ui::render::render(frame, &mut launched.app, &launched.services);
+            })
+            .unwrap();
+        slowest = slowest.max(started.elapsed());
+        thread::sleep(Duration::from_millis(30));
+    }
+    let buffer = terminal.backend().buffer();
+    let text: String = (0..60)
+        .flat_map(|y| (0..200).map(move |x| (x, y)))
+        .map(|(x, y)| buffer[(x, y)].symbol())
+        .collect();
+    assert!(text.contains("╭ Projects"), "two panes expected");
+    assert!(text.contains("session-10"), "every card is drawn");
+    assert_budget(
+        slowest <= Duration::from_millis(100),
+        slowest,
+        "the two-pane draw with ten sessions at 200x60",
+    );
 }
 
 // ---- 010: missing project directories (SC-006) ----

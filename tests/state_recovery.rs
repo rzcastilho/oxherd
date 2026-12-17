@@ -449,7 +449,7 @@ const KILLED_ROWS: [&str; 3] = ["session-1", "session-2", "session-3"];
 fn start_manager(env: &TempEnv, guard: &HostGuard, server: &TmuxTestServer, name: &str) {
     let path = std::env::join_paths([env.bin(), "/usr/bin".into(), "/bin".into()]).unwrap();
     let command = format!(
-        "env -i PATH='{}' HOME='{}' TERM=xterm-256color LANG=C.UTF-8 TMUX_TMPDIR='{}' '{}'; sleep 30",
+        "env -i PATH='{}' HOME='{}' TERM=xterm-256color NO_COLOR=1 LANG=C.UTF-8 TMUX_TMPDIR='{}' '{}'; sleep 30",
         path.to_string_lossy(),
         env.home().display(),
         guard.tmux_tmpdir().unwrap().display(),
@@ -529,7 +529,7 @@ fn killed_manager_leaves_agents_running() {
             |screen| screen.contains("Enter Create"),
         );
         server.send_keys(MANAGER, &["Enter"]);
-        let row = format!("Working  {name}  Claude Code");
+        let row = format!("Working  {name}");
         wait_until_observed(
             "the new session to show Working",
             || server.capture_pane(MANAGER),
@@ -563,7 +563,7 @@ fn killed_manager_leaves_agents_running() {
     // The next manager finds all three, on their own screens, and has nothing to report.
     start_manager(&env, &guard, &server, RELAUNCHED);
     for name in KILLED_ROWS {
-        let row = format!("Working  {name}  Claude Code");
+        let row = format!("Working  {name}");
         wait_until_observed(
             "the relaunched manager to show the row",
             || server.capture_pane(RELAUNCHED),

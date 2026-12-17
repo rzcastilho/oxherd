@@ -1,5 +1,11 @@
 # Contract: Mouse Input on the Main List
 
+> **Amended by 020** (`specs/020-modern-interface/contracts/chrome.md` §7 and
+> `contracts/two-pane.md` §6): the hit geometry is column- and row-aware. The framed screen
+> shifts the list by the pane border and header, a border, header or footer press hits nothing,
+> and the two-pane tier hits sidebar rows and card rows by their own rectangles; the wheel acts on
+> the pane under the pointer. Compact (below 60×12) keeps the geometry written here.
+
 **Feature**: `015-mouse-support`. Covers FR-001 to FR-007, FR-013, FR-014, SC-001, SC-002, SC-004,
 SC-006. Research: MS-05 to MS-10, MS-14.
 

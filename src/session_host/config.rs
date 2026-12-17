@@ -6,13 +6,15 @@ use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::style::Color;
 
 use crate::ui::keys::Key;
-use crate::ui::theme::{Pair, Theme};
+use crate::ui::theme::{ColorDepth, Pair, ResolvedPalette, Role, Theme};
 
 /// The word of [`CHAIN`] that stands for the tmux name of the Detach key.
 const DETACH_SLOT: &str = "<detach>";
 
 /// The word of [`CHAIN`] that stands for the status-line style of the theme.
 const STYLE_SLOT: &str = "<style>";
+/// The word of [`CHAIN`] that stands for the `status-left` value of the theme and depth.
+const LEFT_SLOT: &str = "<left>";
 
 /// The configuration applied on every create and attach, as argv entries: each element is its own
 /// argument and the commands are separated by the argument `;`. The chain has no trailing
@@ -49,7 +51,7 @@ const CHAIN: &[&str] = &[
     "set-option", "-g", "status-position", "bottom", ";",
     "set-option", "-g", "status-style", STYLE_SLOT, ";",
     "set-option", "-g", "status-left-length", "1000", ";",
-    "set-option", "-g", "status-left", "#{@oxherd_hint}", ";",
+    "set-option", "-g", "status-left", LEFT_SLOT, ";",
     "set-option", "-g", "status-right", "", ";",
     "set-option", "-g", "window-status-format", "", ";",
     "set-option", "-g", "window-status-current-format", "", ";",
@@ -60,33 +62,62 @@ const CHAIN: &[&str] = &[
 /// status line in the colors of `theme`. A key outside the Detach set has no tmux name and never
 /// reaches here from a valid set of bindings; it gets the default key, so the host always has a
 /// way out.
-pub fn host_config(detach: Key, theme: Theme) -> Vec<String> {
+pub fn host_config(detach: Key, theme: Theme, depth: ColorDepth) -> Vec<String> {
     let name = tmux_key_name(detach)
         .or_else(|| tmux_key_name(Key::default_detach()))
         .unwrap_or_default();
     let name = escape_arg(&name);
-    let style = status_style(theme);
+    let style = status_style(theme, depth);
+    let left = status_left(theme, depth);
     CHAIN
         .iter()
         .map(|word| match *word {
             DETACH_SLOT => name.clone(),
             STYLE_SLOT => style.clone(),
+            LEFT_SLOT => left.clone(),
             word => word.to_string(),
         })
         .collect()
 }
 
-/// The `status-style` value of `theme`: the pair of the manager's key summary row, so the bar
-/// inside a session looks like the bar of the list.
-pub fn status_style(theme: Theme) -> String {
-    let Pair { fg, bg } = theme.palette().summary;
-    format!("fg={},bg={}", tmux_color(fg), tmux_color(bg))
+/// The `status-style` value of `theme` at `depth` (contracts/theme-roles.md §5): at `Mono`, the
+/// pair of the manager's key summary row; otherwise `Text` on `Surface`.
+pub fn status_style(theme: Theme, depth: ColorDepth) -> String {
+    let palette = ResolvedPalette::new(theme, depth);
+    match depth {
+        ColorDepth::Mono => {
+            let Pair { fg, bg } = palette.mono.summary;
+            format!("fg={},bg={}", tmux_color(fg), tmux_color(bg))
+        }
+        ColorDepth::Indexed256 | ColorDepth::Rgb => format!(
+            "fg={},bg={}",
+            tmux_color(palette.color(Role::Text)),
+            tmux_color(palette.color(Role::Surface))
+        ),
+    }
 }
 
-/// The tmux name of a palette color. Every palette color is indexed; any other is `default`.
+/// The `status-left` value at `depth`: at `Mono` the plain hint (the status line carries no color);
+/// otherwise the Detach key as a pill (`Background` on `Accent`, bold, as the manager's mode pill)
+/// followed by the rest of the hint. The hint is `<key> Detach  <session> · <project>`; a key has
+/// no space, so the first space ends it.
+pub fn status_left(theme: Theme, depth: ColorDepth) -> String {
+    if depth == ColorDepth::Mono {
+        return "#{@oxherd_hint}".to_string();
+    }
+    let palette = ResolvedPalette::new(theme, depth);
+    format!(
+        "#[fg={},bg={},bold] #{{s/ .*//:@oxherd_hint}} #[default] #{{s/^[^ ]+ //:@oxherd_hint}}",
+        tmux_color(palette.color(Role::Background)),
+        tmux_color(palette.color(Role::Accent)),
+    )
+}
+
+/// The tmux name of a palette color: `colour<n>` for an index, `#RRGGBB` for a true color.
 fn tmux_color(color: Color) -> String {
     match color {
         Color::Indexed(index) => format!("colour{index}"),
+        Color::Rgb(r, g, b) => format!("#{r:02X}{g:02X}{b:02X}"),
         _ => "default".to_string(),
     }
 }
@@ -185,7 +216,7 @@ mod tests {
 
     /// The commands of the chain for `detach`, each as its words.
     fn commands_for(detach: Key) -> Vec<Vec<String>> {
-        host_config(detach, Theme::Dark)
+        host_config(detach, Theme::Dark, ColorDepth::Mono)
             .split(|word| word == SEPARATOR)
             .map(<[String]>::to_vec)
             .collect()
@@ -302,17 +333,18 @@ mod tests {
             (Theme::Dark, "fg=colour234,bg=colour250"),
             (Theme::Light, "fg=colour255,bg=colour238"),
         ] {
-            assert_eq!(status_style(theme), style);
-            let commands: Vec<Vec<String>> = host_config(Key::default_detach(), theme)
-                .split(|word| word == SEPARATOR)
-                .map(<[String]>::to_vec)
-                .collect();
+            assert_eq!(status_style(theme, ColorDepth::Mono), style);
+            let commands: Vec<Vec<String>> =
+                host_config(Key::default_detach(), theme, ColorDepth::Mono)
+                    .split(|word| word == SEPARATOR)
+                    .map(<[String]>::to_vec)
+                    .collect();
             assert!(commands.contains(&words(&["set-option", "-g", "status-style", style])));
             assert!(!commands.contains(&words(&["set-option", "-g", "status-style", "default"])));
         }
         // Only the style differs between the themes.
-        let dark = host_config(Key::default_detach(), Theme::Dark);
-        let light = host_config(Key::default_detach(), Theme::Light);
+        let dark = host_config(Key::default_detach(), Theme::Dark, ColorDepth::Mono);
+        let light = host_config(Key::default_detach(), Theme::Light, ColorDepth::Mono);
         let differ: Vec<usize> = (0..dark.len())
             .filter(|&at| dark[at] != light[at])
             .collect();
@@ -321,9 +353,79 @@ mod tests {
     }
 
     #[test]
+    fn the_status_style_follows_the_depth() {
+        // contracts/theme-roles.md §5: Mono is the 014 summary pair; Indexed256 is `Text` on
+        // `Surface` by nearest index; Rgb is the same pair as #RRGGBB.
+        for (theme, depth, style) in [
+            (Theme::Dark, ColorDepth::Mono, "fg=colour234,bg=colour250"),
+            (Theme::Light, ColorDepth::Mono, "fg=colour255,bg=colour238"),
+            (
+                Theme::Dark,
+                ColorDepth::Indexed256,
+                "fg=colour255,bg=colour236",
+            ),
+            (
+                Theme::Light,
+                ColorDepth::Indexed256,
+                "fg=colour235,bg=colour255",
+            ),
+            (Theme::Dark, ColorDepth::Rgb, "fg=#E4E7F2,bg=#262A3D"),
+            (Theme::Light, ColorDepth::Rgb, "fg=#1E2130,bg=#E6E8F2"),
+        ] {
+            assert_eq!(status_style(theme, depth), style, "{theme:?} {depth:?}");
+            let chain = host_config(Key::default_detach(), theme, depth);
+            let at = chain
+                .iter()
+                .position(|word| word == "status-style")
+                .unwrap();
+            assert_eq!(chain[at + 1], style, "{theme:?} {depth:?}");
+        }
+    }
+
+    #[test]
+    fn the_style_string_is_the_only_thing_the_depth_changes() {
+        // H3 compares the style string: an unchanged string sends no push. Two themes at one
+        // depth differ; one theme at one depth is stable across calls.
+        for depth in [ColorDepth::Mono, ColorDepth::Indexed256, ColorDepth::Rgb] {
+            assert_ne!(
+                status_style(Theme::Dark, depth),
+                status_style(Theme::Light, depth)
+            );
+            assert_eq!(
+                status_style(Theme::Dark, depth),
+                status_style(Theme::Dark, depth)
+            );
+        }
+        let mono = host_config(Key::default_detach(), Theme::Dark, ColorDepth::Mono);
+        let rgb = host_config(Key::default_detach(), Theme::Dark, ColorDepth::Rgb);
+        let differ = (0..mono.len()).filter(|&at| mono[at] != rgb[at]).count();
+        // The style and the status-left value.
+        assert_eq!(differ, 2);
+    }
+
+    #[test]
+    fn the_attached_status_line_shows_the_detach_key_as_a_pill_unless_mono() {
+        assert_eq!(
+            status_left(Theme::Dark, ColorDepth::Mono),
+            "#{@oxherd_hint}"
+        );
+        let rgb = status_left(Theme::Dark, ColorDepth::Rgb);
+        assert!(rgb.starts_with("#[fg=#"), "{rgb}");
+        assert!(rgb.contains(",bg=#") && rgb.contains(",bold]"), "{rgb}");
+        assert!(rgb.contains("#{s/ .*//:@oxherd_hint}"), "{rgb}");
+        assert!(
+            rgb.contains("#[default] #{s/^[^ ]+ //:@oxherd_hint}"),
+            "{rgb}"
+        );
+        let indexed = status_left(Theme::Light, ColorDepth::Indexed256);
+        assert!(indexed.starts_with("#[fg=colour"), "{indexed}");
+        assert_ne!(rgb, status_left(Theme::Light, ColorDepth::Rgb));
+    }
+
+    #[test]
     fn the_chain_has_no_trailing_or_doubled_separator() {
         assert_ne!(
-            host_config(Key::default_detach(), Theme::Dark)
+            host_config(Key::default_detach(), Theme::Dark, ColorDepth::Mono)
                 .last()
                 .map(String::as_str),
             Some(SEPARATOR)
@@ -396,7 +498,7 @@ mod tests {
     #[test]
     fn host_config_default_equals_the_former_chain() {
         assert_eq!(
-            host_config(Key::default_detach(), Theme::Dark),
+            host_config(Key::default_detach(), Theme::Dark, ColorDepth::Mono),
             FORMER_CHAIN
         );
         assert_eq!(Key::default_detach(), key("Ctrl+]"));
@@ -427,7 +529,7 @@ mod tests {
                 "{text}"
             );
             // The former key is nowhere in the chain, unless it is the new one.
-            let former = host_config(key(text), Theme::Dark)
+            let former = host_config(key(text), Theme::Dark, ColorDepth::Mono)
                 .iter()
                 .any(|word| word == "C-]");
             assert_eq!(former, name == "C-]", "{text}");
@@ -440,8 +542,12 @@ mod tests {
                     .collect()
             };
             assert_eq!(
-                rest(&host_config(key(text), Theme::Dark)),
-                rest(&host_config(Key::default_detach(), Theme::Dark)),
+                rest(&host_config(key(text), Theme::Dark, ColorDepth::Mono)),
+                rest(&host_config(
+                    Key::default_detach(),
+                    Theme::Dark,
+                    ColorDepth::Mono
+                )),
                 "{text}"
             );
         }
@@ -569,7 +675,7 @@ mod tests {
     fn tmux_key_name_escapes_a_trailing_semicolon() {
         // The name itself is `M-;`; the argument that reaches tmux is `M-\;`.
         assert_eq!(tmux_key_name(key("Alt+;")).as_deref(), Some("M-;"));
-        let chain = host_config(key("Alt+;"), Theme::Dark);
+        let chain = host_config(key("Alt+;"), Theme::Dark, ColorDepth::Mono);
         assert!(chain.iter().any(|word| word == "M-\\;"));
         assert!(!chain.iter().any(|word| word == "M-;"));
         // No word of the chain but the separators is a bare `;`.
@@ -581,6 +687,9 @@ mod tests {
 
     #[test]
     fn a_key_outside_the_set_falls_back_to_the_default_binding() {
-        assert_eq!(host_config(key("x"), Theme::Dark), FORMER_CHAIN);
+        assert_eq!(
+            host_config(key("x"), Theme::Dark, ColorDepth::Mono),
+            FORMER_CHAIN
+        );
     }
 }

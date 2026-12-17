@@ -24,7 +24,7 @@ use crate::search_path::find_executable;
 use crate::sessions::SessionId;
 use crate::sessions::prompt::PromptText;
 use crate::ui::keys::Key;
-use crate::ui::theme::Theme;
+use crate::ui::theme::{ColorDepth, Theme};
 
 pub use self::output::{FINAL_OUTPUT_ROWS, FinalOutput};
 pub use self::screens::Screens;
@@ -318,6 +318,8 @@ pub struct TmuxGateway {
     env: Vec<(OsString, OsString)>,
     /// How long every call but `attach` may take.
     timeout: Duration,
+    /// The color depth of the status line the host draws (contracts/theme-roles.md §5).
+    depth: ColorDepth,
 }
 
 impl TmuxGateway {
@@ -340,7 +342,15 @@ impl TmuxGateway {
             socket,
             env,
             timeout,
+            depth: ColorDepth::Mono,
         }
+    }
+
+    /// The same gateway drawing the status line of a session at `depth`.
+    #[must_use]
+    pub fn with_depth(mut self, depth: ColorDepth) -> Self {
+        self.depth = depth;
+        self
     }
 
     fn child_env(&self) -> ChildEnv {
@@ -384,7 +394,7 @@ impl TmuxGateway {
             ]));
         }
         args.extend(
-            config::host_config(request.detach, request.theme)
+            config::host_config(request.detach, request.theme, self.depth)
                 .iter()
                 .map(OsString::from),
         );
@@ -500,7 +510,10 @@ impl SessionGateway for TmuxGateway {
 
     fn set_status_style(&self, theme: Theme) -> Result<(), HostFailure> {
         let mut args = words(&["set-option", "-g", "status-style"]);
-        args.push(OsString::from(config::status_style(theme)));
+        args.push(OsString::from(config::status_style(theme, self.depth)));
+        args.push(OsString::from(config::SEPARATOR));
+        args.extend(words(&["set-option", "-g", "status-left"]));
+        args.push(OsString::from(config::status_left(theme, self.depth)));
         match self.run(&self.argv(&args)) {
             Ok(output) if output.status.success() || no_server(&output.stderr) => Ok(()),
             other => Err(failure_from(STYLE_WHAT, other, self.timeout)),
@@ -516,7 +529,7 @@ impl SessionGateway for TmuxGateway {
     ) -> Result<Box<dyn AttachClient>, HostFailure> {
         let mut args = words(&["-f", "/dev/null"]);
         args.extend(
-            config::host_config(detach, theme)
+            config::host_config(detach, theme, self.depth)
                 .iter()
                 .map(OsString::from),
         );
@@ -901,7 +914,7 @@ mod tests {
     fn chain_with(prefix: &[&str], suffix: &[&str]) -> Vec<OsString> {
         let mut args = os(prefix);
         args.extend(
-            config::host_config(detach(), Theme::Dark)
+            config::host_config(detach(), Theme::Dark, ColorDepth::Mono)
                 .iter()
                 .map(OsString::from),
         );
@@ -1327,10 +1340,11 @@ mod tests {
 
             rig.gateway.create(&request).unwrap();
 
-            let expected: Vec<OsString> = config::host_config(key(text), Theme::Dark)
-                .iter()
-                .map(OsString::from)
-                .collect();
+            let expected: Vec<OsString> =
+                config::host_config(key(text), Theme::Dark, ColorDepth::Mono)
+                    .iter()
+                    .map(OsString::from)
+                    .collect();
             assert_eq!(chain_in(&call(&rig, 1).1), expected, "{text}");
         }
         // And not the default one.
@@ -1351,10 +1365,11 @@ mod tests {
                 .unwrap();
 
             let args = rig.foreground.calls()[0].1.clone();
-            let expected: Vec<OsString> = config::host_config(key(text), Theme::Dark)
-                .iter()
-                .map(OsString::from)
-                .collect();
+            let expected: Vec<OsString> =
+                config::host_config(key(text), Theme::Dark, ColorDepth::Mono)
+                    .iter()
+                    .map(OsString::from)
+                    .collect();
             assert_eq!(chain_in(&args), expected, "{text}");
             assert_eq!(args[args.len() - 1], OsString::from("=oxherd-7"));
         }

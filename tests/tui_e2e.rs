@@ -92,9 +92,9 @@ const SCREEN_60X8_ANTIGRAVITY_MISSING: [&str; 8] = [
     "                   Add a project to begin",
     "",
     "",
-    "Antigravity (agy) not found: sessions using Antigravity",
-    "cannot be created; install it and restart oxherd",
-    "? Help  a Add project  i Diagnostics  s Settings  q Quit",
+    "⚠ Antigravity (agy) not found: sessions using Antigravity",
+    "  cannot be created; install it and restart oxherd",
+    " BROWSE  ? Help  a Add project  i Diagnostics  s Settings  q",
 ];
 
 #[test]
@@ -123,7 +123,7 @@ fn a_second_instance_is_refused_and_the_first_is_unaffected() {
     // Second instance in pane B: same `HOME`, its own exit file.
     let second_exit = env.root().join("exit-second");
     let command = format!(
-        "env -i PATH='{path}' HOME='{home}' TERM=xterm-256color '{bin}'; echo exit=$? > '{exit}'; sleep 30",
+        "env -i PATH='{path}' HOME='{home}' TERM=xterm-256color NO_COLOR=1 '{bin}'; echo exit=$? > '{exit}'; sleep 30",
         path = env.path_value().to_string_lossy(),
         home = env.home_value().to_string_lossy(),
         bin = env!("CARGO_BIN_EXE_oxherd"),
@@ -199,15 +199,21 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
         "{DAMAGED_SUMMARY} {}. {DAMAGED_NEXT_STEP}",
         copies[0].display()
     );
-    // The line is longer than the pane is wide, so it wraps at a space.
-    assert!(screen.join(" ").contains(&summary), "{screen:?}");
+    // The line is longer than the pane is wide, so it wraps at a space; the toast indents each
+    // continuation line.
+    let joined = screen
+        .iter()
+        .map(|line| line.trim_start())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(joined.contains(&summary), "{screen:?}");
     assert!(
         screen.iter().any(|line| line.contains(&parse_error)),
         "{screen:?}"
     );
     assert_eq!(
         screen.last().map(String::as_str),
-        Some("? Help  a Add project  i Diagnostics  s Settings  q Quit")
+        Some(" BROWSE  ? Help  a Add project  i Diagnostics  s Settings  q Quit")
     );
 
     // An ordinary key removes the notice; the rest of the screen stays.
@@ -251,7 +257,7 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
 }
 
 #[test]
-fn the_state_file_exists_with_version_12_before_quitting() {
+fn the_state_file_exists_with_version_14_before_quitting() {
     let env = env_with_both_tools();
     let server = TmuxTestServer::new(&env);
     start_oxherd(&env, &server, 40, 7);
@@ -263,7 +269,7 @@ fn the_state_file_exists_with_version_12_before_quitting() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 13,
+            "version": 14,
             "next_project_id": 1,
             "projects": [],
             "next_session_id": 1,
@@ -272,6 +278,7 @@ fn the_state_file_exists_with_version_12_before_quitting() {
                 "theme": "system",
                 "mouse_enabled": true,
                 "bell_enabled": true,
+                "animation": true,
                 "default_tool": null,
                 "default_isolation": true,
                 "session_limit": 10,
@@ -415,11 +422,11 @@ const SCREEN_110X8_EMPTY: [&str; 8] = [
     "",
     "",
     "",
-    "? Help  a Add project  i Diagnostics  s Settings  q Quit",
+    " BROWSE  ? Help  a Add project  i Diagnostics  s Settings  q Quit",
 ];
 
 /// The Browse summary on a 110-column screen: the full line is 126 cells wide.
-const SUMMARY_BROWSE: &str = "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  i Diagnostics  s";
+const SUMMARY_BROWSE: &str = " BROWSE  ? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  i Diagno";
 
 const API_HEADER: &str =
     "▾ api  Starting 0  Working 0  Waiting 0  Idle 0  Exited 0  no sessions · n New session";
@@ -489,7 +496,7 @@ const LOCALE: &str = "C.UTF-8";
 
 /// The key summary while a Working session is selected, as a 120-column screen shows it: the full
 /// line is 123 cells wide.
-const SUMMARY_WORKING: &str = "? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  i Diagnostics  s Settings  q Q";
+const SUMMARY_WORKING: &str = " BROWSE  ? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  i Diagnosti";
 
 /// A binary run for attach tests: its own private session host (per-test `TMUX_TMPDIR`), a
 /// directory of fake agents plus the real `tmux` on `PATH`, and projects seeded into saved state.
@@ -560,6 +567,7 @@ impl AttachRun {
             format!("PATH='{}'", self.path().to_string_lossy()),
             format!("HOME='{}'", self.env.home().display()),
             "TERM=xterm-256color".to_string(),
+            "NO_COLOR=1".to_string(),
             format!("LANG={LOCALE}"),
             format!(
                 "TMUX_TMPDIR='{}'",
@@ -603,10 +611,7 @@ impl AttachRun {
         self.server.send_keys(SESSION, &["n"]);
         self.wait_for_text("the new-session form", "Enter Create");
         self.server.send_keys(SESSION, &["Enter"]);
-        self.wait_for_text(
-            "the new session row",
-            &format!("◌ Starting  {name}  Claude Code  project dir"),
-        );
+        self.wait_for_text("the new session row", &format!("◌ Starting  {name}"));
     }
 
     /// Enter on the selected Working row; returns how long the hint took to show.
@@ -679,13 +684,10 @@ fn attach_sends_every_key_but_detach_and_returns() {
     let out = run.env.root().join("agent-input");
     run.agents.fake_agent_record(&out);
     run.start(120, 12, &[]);
-    run.wait_for_text("the project list", "Starting 0");
+    run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
     let selected = run.screen();
-    assert!(
-        selected.contains(">     ◌ Starting  session-1  Claude Code  project dir"),
-        "{selected}"
-    );
+    assert!(selected.contains("▌ ◌ Starting  session-1"), "{selected}");
 
     let attach = run.attach("Ctrl+] Detach  session-1 · api");
     assert!(attach <= ATTACH_BUDGET, "attach took {attach:?}");
@@ -702,10 +704,7 @@ fn attach_sends_every_key_but_detach_and_returns() {
     assert_eq!(read_bytes(&out), b"hello\x03");
     // Back on the list with the same row selected; the agent still runs.
     let list = run.screen();
-    assert!(
-        list.contains(">     ◌ Starting  session-1  Claude Code  project dir"),
-        "{list}"
-    );
+    assert!(list.contains("▌ ◌ Starting  session-1"), "{list}");
     assert_eq!(run.server.display(SESSION, "#{alternate_on}"), "1");
     assert!(run.agent_runs(1));
     assert!(!exit_file(&run.env).exists());
@@ -716,9 +715,52 @@ fn click_bytes(column: u16, row: u16) -> String {
     format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m")
 }
 
-/// The line of `screen` that starts with the `>` selection marker, if any.
+/// The line of `screen` that starts with the `>` selection marker (compact) or holds the `▌`
+/// selection edge just inside the pane border (framed and two-pane), if any.
 fn selected_line(screen: &str) -> Option<&str> {
-    screen.lines().find(|line| line.starts_with('>'))
+    let lines = || screen.lines();
+    lines()
+        .find(|line| line.starts_with('>') || line.contains("││▌"))
+        .or_else(|| lines().find(|line| line.starts_with("│▌")))
+}
+
+/// 020 US2 (chrome §9): at 80×24 the real terminal shows the framed screen, a header line, a
+/// rounded pane and the mode pill, and a click inside the pane selects the row under it.
+#[test]
+fn the_framed_screen_shows_its_chrome_and_a_click_selects_a_row() {
+    let run = AttachRun::new(&[("api", "api")]);
+    run.agents.fake_agent_sleep();
+    run.start(80, 24, &[]);
+    run.wait_for_text("the project list", "▾ ");
+    run.create_session("session-1");
+    wait_until("the list asks for mouse reports", || {
+        mouse_flags(&run.server) == ("1".to_string(), "1".to_string())
+    });
+
+    let screen = run.screen();
+    let lines: Vec<&str> = screen.lines().collect();
+    assert!(lines[0].starts_with(" oxherd"), "{screen}");
+    assert!(lines[1].starts_with("╭ "), "{screen}");
+    assert!(lines[22].starts_with("╰"), "{screen}");
+    assert!(lines[23].starts_with(" BROWSE "), "{screen}");
+
+    // Row 3 is the header of the project and row 4 its session: a click on row 4 selects it, and
+    // a click on the border selects nothing.
+    run.server.send_keys(SESSION, &["-l", &click_bytes(10, 4)]);
+    wait_until_observed(
+        "the session selected",
+        || run.screen(),
+        |screen| selected_line(screen).is_some_and(|line| line.contains("session-1")),
+    );
+    run.server.send_keys(SESSION, &["Escape"]);
+    run.server.send_keys(SESSION, &["-l", &click_bytes(10, 2)]);
+    run.server.send_keys(SESSION, &["Escape"]);
+    run.server.send_keys(SESSION, &["j"]);
+    run.wait_for_text("the list still answers", "▾ ");
+    assert!(
+        selected_line(&run.screen()).is_some_and(|line| line.contains("session-1")),
+        "a border click changes nothing"
+    );
 }
 
 /// Scenario A of quickstart.md §3 (US1, FR-001 to FR-003, SC-001, SC-008): a click selects a row, a
@@ -731,21 +773,23 @@ fn double_click_attaches_and_detach_returns_selected() {
     run.agents
         .fake_agent_record(&run.env.root().join("agent-input"));
     run.start(120, 12, &[]);
-    run.wait_for_text("the project list", "Starting 0");
+    run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
     run.create_session("session-2");
     wait_until("the list asks for mouse reports", || {
         mouse_flags(&run.server) == ("1".to_string(), "1".to_string())
     });
 
-    // Rows (1-based): 1 is the header, 2 and 3 are the sessions. A click selects.
-    run.server.send_keys(SESSION, &["-l", &click_bytes(10, 2)]);
+    // 120×12 is two-pane. Rows (1-based): 1 is the header line, 2 the pane borders; the project is
+    // row 3 of the sidebar (column 10), and the cards of its sessions are rows 3-4 and 5-6 of the
+    // Sessions pane (column 50). A click selects.
+    run.server.send_keys(SESSION, &["-l", &click_bytes(50, 3)]);
     wait_until_observed(
         "the first session selected",
         || run.screen(),
         |screen| selected_line(screen).is_some_and(|line| line.contains("session-1")),
     );
-    run.server.send_keys(SESSION, &["-l", &click_bytes(10, 3)]);
+    run.server.send_keys(SESSION, &["-l", &click_bytes(50, 5)]);
     wait_until_observed(
         "the second session selected",
         || run.screen(),
@@ -753,19 +797,19 @@ fn double_click_attaches_and_detach_returns_selected() {
     );
 
     // A click on the header selects it and folds the project; the counts stay.
-    run.server.send_keys(SESSION, &["-l", &click_bytes(10, 1)]);
+    run.server.send_keys(SESSION, &["-l", &click_bytes(10, 3)]);
     wait_until_observed(
         "the folded header with its counts",
         || run.screen(),
         |screen| {
             !screen.contains("session-1")
                 && selected_line(screen)
-                    .is_some_and(|line| line.contains("▸ api") && line.contains("Starting"))
+                    .is_some_and(|line| line.contains("▸ api") && line.contains("◌2"))
         },
     );
     // Escape does nothing in the list except break the pending pair; the next click is single.
     run.server.send_keys(SESSION, &["Escape"]);
-    run.server.send_keys(SESSION, &["-l", &click_bytes(10, 1)]);
+    run.server.send_keys(SESSION, &["-l", &click_bytes(10, 3)]);
     wait_until_observed(
         "the unfolded header",
         || run.screen(),
@@ -781,7 +825,7 @@ fn double_click_attaches_and_detach_returns_selected() {
         SESSION,
         &[
             "-l",
-            &format!("{}{}", click_bytes(10, 2), click_bytes(10, 2)),
+            &format!("{}{}", click_bytes(50, 3), click_bytes(50, 3)),
         ],
     );
     wait_until_observed(
@@ -936,7 +980,7 @@ fn outer_pane_mouse_flags_follow_the_setting() {
     assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
     let state = fs::read(state_dir(&run.env).join("state.json")).unwrap();
     let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
-    assert_eq!(state["version"], 13);
+    assert_eq!(state["version"], 14);
     assert_eq!(state["settings"]["mouse_enabled"], false);
     run.server.tmux(&["kill-session", "-t", SESSION]);
     fs::remove_file(exit_file(&run.env)).unwrap();
@@ -962,7 +1006,7 @@ fn attached_mouse_run(setting_on: bool, agent_asks: bool) {
         run.agents.fake_agent_record(&out);
     }
     run.start(120, 12, &[]);
-    run.wait_for_text("the project list", "Starting 0");
+    run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
     run.create_session("session-2");
     let on = ("1".to_string(), "1".to_string());
@@ -1078,7 +1122,7 @@ fn attached_idle_cpu_under_two_percent() {
     let run = AttachRun::new(&[("api", "api")]);
     run.agents.fake_agent_sleep();
     run.start(120, 12, &[]);
-    run.wait_for_text("the project list", "Starting 0");
+    run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
     run.attach("Ctrl+] Detach  session-1 · api");
     let pane_pid: u32 = run.server.display(SESSION, "#{pane_pid}").parse().unwrap();
@@ -1114,7 +1158,7 @@ fn resize_while_attached_reaches_the_agent() {
         size.display()
     ));
     run.start(80, 24, &[]);
-    run.wait_for_text("the project list", "Starting 0");
+    run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
     run.attach("Ctrl+] Detach  session-1 · api");
 
@@ -1161,7 +1205,7 @@ fn detach_below_the_minimum_shows_the_enlarge_message() {
         size.display()
     ));
     run.start(80, 24, &[]);
-    run.wait_for_text("the project list", "Starting 0");
+    run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
     run.attach("Ctrl+] Detach  session-1 · api");
 
@@ -1196,7 +1240,7 @@ fn agent_ending_while_attached_returns_with_notice() {
         flag.display()
     ));
     run.start(120, 12, &[]);
-    run.wait_for_text("the project list", "Starting 0");
+    run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
     run.attach("Ctrl+] Detach  session-1 · api");
 
@@ -1208,7 +1252,7 @@ fn agent_ending_while_attached_returns_with_notice() {
     );
     let screen = run.screen();
     assert!(screen.contains("○ Exited  session-1"), "{screen}");
-    assert!(screen.contains("Working 0"), "{screen}");
+    assert!(screen.contains("●0"), "{screen}");
     assert!(!exit_file(&run.env).exists());
 
     // The ended pane is still held: Enter on the row shows its final output, Ctrl+] returns.
@@ -1219,7 +1263,7 @@ fn agent_ending_while_attached_returns_with_notice() {
     );
     let view = run.screen();
     assert!(view.contains("last words (sentinel-attached)"), "{view}");
-    run.detach_to("Exited 1");
+    run.detach_to("1 exited");
     assert!(!exit_file(&run.env).exists());
 }
 
@@ -1228,7 +1272,7 @@ fn the_hint_shows_names_with_a_hash_or_a_trailing_semicolon_literally() {
     let run = AttachRun::new(&[("api", "api"), ("a#b", "hash"), ("c;", "semi")]);
     run.agents.fake_agent_sleep();
     run.start(120, 12, &[]);
-    run.wait_for_text("the project list", "Starting 0");
+    run.wait_for_text("the project list", "▾ ");
 
     for (index, project) in ["api", "a#b", "c;"].into_iter().enumerate() {
         if index > 0 {
@@ -1250,7 +1294,7 @@ fn attach_works_with_TMUX_set() {
     let run = AttachRun::new(&[("api", "api")]);
     run.agents.fake_agent_sleep();
     run.start(120, 12, &[("TMUX", "/dev/null/dummy,1,0")]);
-    run.wait_for_text("the project list", "Starting 0");
+    run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
 
     run.attach("Ctrl+] Detach  session-1 · api");
@@ -1264,7 +1308,7 @@ fn quit_and_kill_leave_agents_running() {
     let run = AttachRun::new(&[("api", "api")]);
     run.agents.fake_agent_sleep();
     run.start(120, 12, &[]);
-    run.wait_for_text("the project list", "Starting 0");
+    run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
     let pid = run.agent_pid(1);
 
@@ -1276,7 +1320,7 @@ fn quit_and_kill_leave_agents_running() {
     run.restart(120, 12);
     run.wait_for_text(
         "the running session after a relaunch",
-        "◌ Starting  session-1  Claude Code  project dir",
+        "◌ Starting  session-1",
     );
     assert_eq!(run.agent_pid(1), pid);
 
@@ -1299,7 +1343,7 @@ fn quit_and_kill_leave_agents_running() {
         run.restart(120, 12);
         run.wait_for_text(
             "the running session after a kill and a relaunch",
-            "◌ Starting  session-1  Claude Code  project dir",
+            "◌ Starting  session-1",
         );
         assert_eq!(run.agent_pid(1), pid);
     }
@@ -1335,15 +1379,15 @@ fn smoke_run_adds_a_project_and_starts_a_session() {
 fn remapping_stop_to_x_is_in_force_saved_and_kept_after_a_restart() {
     let run = AttachRun::new(&[("api", "api")]);
     run.agents.fake_agent_sleep();
-    run.start(120, 24, &[]);
-    run.wait_for_text("the project list", "Starting 0");
+    run.start(120, 28, &[]);
+    run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
     run.wait_for_text("the Working summary", "S Stop");
 
     // Settings, Key bindings (Down x6), Enter; Stop (Down x9), Enter; the new key.
     run.server.send_keys(SESSION, &["s"]);
     run.wait_for_text("Settings", "Key bindings");
-    run.server.send_keys(SESSION, &["Down"; 6]);
+    run.server.send_keys(SESSION, &["Down"; 7]);
     run.server.send_keys(SESSION, &["Enter"]);
     run.wait_for_text("the section", "Reset to defaults");
     run.server.send_keys(SESSION, &["Down"; 9]);
@@ -1372,7 +1416,7 @@ fn remapping_stop_to_x_is_in_force_saved_and_kept_after_a_restart() {
     assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(state_dir(&run.env).join("state.json")).unwrap()).unwrap();
-    assert_eq!(state["version"], 13);
+    assert_eq!(state["version"], 14);
     assert_eq!(
         state["settings"]["key_bindings"]["stop"],
         serde_json::json!(["x"])
@@ -1390,7 +1434,7 @@ fn remapping_stop_to_x_is_in_force_saved_and_kept_after_a_restart() {
 /// `(stored action id, key text)` of `edits`, before the binary starts.
 fn rebind_in_state(run: &AttachRun, edits: &[(&str, &str)]) {
     let project = canonical(&run.env.home().join("api"));
-    let text = common::state_json_v13(
+    let text = common::state_json_v14(
         2,
         &[(1, "api", &project.to_string_lossy(), false, false)],
         1,
@@ -1407,7 +1451,7 @@ fn rebind_in_state(run: &AttachRun, edits: &[(&str, &str)]) {
 }
 
 /// What the attached user sees of the list once detached: `session-1` selected.
-const SELECTED_SESSION_1: &str = ">     ◌ Starting  session-1  Claude Code  project dir";
+const SELECTED_SESSION_1: &str = "▌ ◌ Starting  session-1";
 
 /// Sends the tmux key `key` to the attached pane, and returns how long the list took to come back
 /// with `session-1` selected.
@@ -1433,7 +1477,7 @@ fn remapped_detach_detaches_and_the_old_key_reaches_the_agent() {
     run.agents.fake_agent_record(&out);
     rebind_in_state(&run, &[("detach", "Ctrl+\\")]);
     run.start(120, 12, &[]);
-    run.wait_for_text("the project list", "Starting 0");
+    run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
 
     let attach = run.attach("Ctrl+\\ Detach  session-1 · api");
@@ -1461,7 +1505,7 @@ fn remapped_detach_detaches_and_the_old_key_reaches_the_agent() {
         run.agents.fake_agent_record(&out);
         rebind_in_state(&run, &[("detach", stored)]);
         run.start(120, 12, &[]);
-        run.wait_for_text("the project list", "Starting 0");
+        run.wait_for_text("the project list", "▾ ");
         run.create_session("session-1");
 
         run.attach(&format!("{hint} Detach  session-1 · api"));
@@ -1477,7 +1521,7 @@ fn remapped_detach_detaches_and_the_old_key_reaches_the_agent() {
     run.agents.fake_agent_sleep();
     rebind_in_state(&run, &[("stop", "F5"), ("detach", "F5")]);
     run.start(120, 12, &[]);
-    run.wait_for_text("the project list", "Starting 0");
+    run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
 
     run.attach("F5 Detach  session-1 · api");
@@ -1507,8 +1551,8 @@ fn help_overlay_opens_and_closes_in_the_real_terminal() {
     run.wait_for_text("the overlay hint", "↑↓ Scroll  ?/Esc Close");
     let screen = run.screen();
     let lines: Vec<&str> = screen.lines().collect();
-    assert!(lines[0].contains("Help"), "{screen}");
-    assert!(lines[1].contains("List"), "{screen}");
+    assert!(lines[2].contains("Help"), "{screen}");
+    assert!(lines[3].contains("List"), "{screen}");
 
     run.server.send_keys(SESSION, &["End"]);
     run.wait_for_text(
@@ -1557,7 +1601,7 @@ fn enlarge_message_replaces_and_restores_the_list_in_the_real_terminal() {
     let run = AttachRun::new(&[("api", "api")]);
     run.agents.fake_agent_sleep();
     run.start(80, 24, &[]);
-    run.wait_for_text("the project list", "Starting 0");
+    run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
     let state = common::read_state(&run.env);
     assert_eq!(attached_clients(&run, 1), "0");
@@ -1582,10 +1626,7 @@ fn enlarge_message_replaces_and_restores_the_list_in_the_real_terminal() {
 
     run.server
         .tmux(&["resize-window", "-t", SESSION, "-x", "120", "-y", "12"]);
-    run.wait_for_text(
-        "the list",
-        ">     ◌ Starting  session-1  Claude Code  project dir",
-    );
+    run.wait_for_text("the list", "▌ ◌ Starting  session-1");
     assert!(!run.screen().contains("Window too small"));
     assert_eq!(common::read_state(&run.env), state);
 }

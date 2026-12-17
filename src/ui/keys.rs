@@ -675,6 +675,24 @@ impl KeyBindings {
     /// summaries start with the pair of the Help key; while a session is Waiting (`any_waiting`),
     /// the five non-empty ones follow it with the pair of the jump key.
     pub fn summary_for(&self, state: SummaryState, any_waiting: bool) -> String {
+        self.summary_segments(state, any_waiting)
+            .iter()
+            .map(SummarySegment::text)
+            .collect::<Vec<_>>()
+            .join(SEGMENT_GAP)
+    }
+
+    /// The segments of [`KeyBindings::summary_for`]: each `<key> <label>` pair, in order. A
+    /// keycap span covers `key`; a muted span covers `label` (data-model.md §7).
+    pub fn summary_segments(&self, state: SummaryState, any_waiting: bool) -> Vec<SummarySegment> {
+        self.summary_text(state, any_waiting)
+            .split(SEGMENT_GAP)
+            .filter(|segment| !segment.is_empty())
+            .map(SummarySegment::parse)
+            .collect()
+    }
+
+    fn summary_text(&self, state: SummaryState, any_waiting: bool) -> String {
         let help = match state {
             SummaryState::BrowseEmpty
             | SummaryState::Browse
@@ -799,6 +817,57 @@ impl KeyBindings {
     /// `<key> <label>` of one action.
     fn pair(&self, action: Action) -> String {
         format!("{} {}", self.first_key(action).describe(), action.label())
+    }
+}
+
+/// The text between two segments of a key summary.
+const SEGMENT_GAP: &str = "  ";
+
+/// Phrases that are one key of a summary but hold spaces.
+const SPACED_KEYS: [&str; 3] = ["any other key", "PgUp PgDn", "Press the new key"];
+
+/// One `<key> <label>` pair of a key summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummarySegment {
+    /// The key text; empty when the segment is only a label.
+    pub key: String,
+    /// What the key does.
+    pub label: String,
+}
+
+impl SummarySegment {
+    /// Splits `text` at its key: the first word, or one of the keys that hold spaces. A phrase
+    /// that is only a prompt (`Press the new key`) has no key.
+    fn parse(text: &str) -> Self {
+        if text == "Press the new key" {
+            return Self {
+                key: String::new(),
+                label: text.to_string(),
+            };
+        }
+        let key = SPACED_KEYS
+            .iter()
+            .find(|phrase| {
+                text.strip_prefix(**phrase)
+                    .is_some_and(|rest| rest.starts_with(' '))
+            })
+            .map_or_else(
+                || text.split(' ').next().unwrap_or_default(),
+                |phrase| *phrase,
+            );
+        Self {
+            key: key.to_string(),
+            label: text[key.len()..].trim_start().to_string(),
+        }
+    }
+
+    /// The segment as the summary writes it.
+    pub fn text(&self) -> String {
+        match (self.key.is_empty(), self.label.is_empty()) {
+            (true, _) => self.label.clone(),
+            (false, true) => self.key.clone(),
+            (false, false) => format!("{} {}", self.key, self.label),
+        }
     }
 }
 
@@ -2258,5 +2327,73 @@ mod tests {
             KeyBindings::default().summary_for(SummaryState::Diagnostics, true),
             "↑↓ Scroll  PgUp PgDn Page  i Back  Esc Back"
         );
+    }
+
+    const ALL_STATES: [SummaryState; 25] = [
+        SummaryState::BrowseEmpty,
+        SummaryState::Browse,
+        SummaryState::BrowseRunning,
+        SummaryState::BrowseExited,
+        SummaryState::BrowseUnassigned,
+        SummaryState::BrowseUnassignedExited,
+        SummaryState::Input,
+        SummaryState::QuickPrompt,
+        SummaryState::NewSession,
+        SummaryState::NewSessionIsolated,
+        SummaryState::NewSessionPrompt,
+        SummaryState::ConfirmRemove,
+        SummaryState::ConfirmStop,
+        SummaryState::ConfirmDelete,
+        SummaryState::ConfirmDeleteDirty,
+        SummaryState::ConfirmDeleteUnverified,
+        SummaryState::CreateFailed,
+        SummaryState::FinalOutput,
+        SummaryState::OutputGone,
+        SummaryState::Settings,
+        SummaryState::SettingsEntry,
+        SummaryState::KeyBindings,
+        SummaryState::KeyBindingsCapture,
+        SummaryState::Help,
+        SummaryState::Diagnostics,
+    ];
+
+    #[test]
+    fn summary_for_is_the_segments_joined_for_every_state() {
+        let bindings = KeyBindings::default();
+        for state in ALL_STATES {
+            for waiting in [false, true] {
+                let text = bindings.summary_text(state, waiting);
+                let segments = bindings.summary_segments(state, waiting);
+                assert!(!segments.is_empty(), "{state:?}");
+                assert_eq!(bindings.summary_for(state, waiting), text, "{state:?}");
+                let joined: Vec<String> = segments.iter().map(SummarySegment::text).collect();
+                assert_eq!(joined.join("  "), text, "{state:?} {waiting}");
+                for segment in &segments {
+                    assert!(!segment.label.is_empty(), "{state:?}: {segment:?}");
+                    assert!(!segment.label.starts_with(' '), "{state:?}: {segment:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn segments_split_key_from_label() {
+        let bindings = KeyBindings::default();
+        let first = |state, waiting| bindings.summary_segments(state, waiting);
+        let browse = first(SummaryState::Browse, true);
+        assert_eq!(
+            (browse[0].key.as_str(), browse[0].label.as_str()),
+            ("?", "Help")
+        );
+        assert_eq!(browse[1].key, "w");
+        let confirm = first(SummaryState::ConfirmStop, false);
+        assert_eq!(confirm[1].key, "any other key");
+        assert_eq!(confirm[1].label, "Cancel");
+        let capture = first(SummaryState::KeyBindingsCapture, false);
+        assert_eq!(capture[0].key, "");
+        assert_eq!(capture[0].label, "Press the new key");
+        let diagnostics = first(SummaryState::Diagnostics, false);
+        assert_eq!(diagnostics[1].key, "PgUp PgDn");
+        assert_eq!(diagnostics[1].label, "Page");
     }
 }

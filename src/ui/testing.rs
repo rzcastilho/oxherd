@@ -27,7 +27,10 @@ use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::store::{SaveError, SavedState, StateLocation, StateSink};
 
 use super::terminal::{RecordingBell, Screen};
-use super::theme::{Brightness, ThemeSignal};
+use super::theme::{
+    Brightness, ColorDepth, PaintPlan, ResolvedPalette, Theme, ThemeSignal, contrast_rgb, paint,
+    rgb_of,
+};
 use super::{App, EventSource, Selected, Services};
 
 /// A press of `code` with `modifiers` held, as the terminal reports it.
@@ -683,5 +686,183 @@ mod tests {
         assert_eq!(shared.now(), Duration::from_secs(2));
         shared.sleep(Duration::from_millis(5));
         assert_eq!(timer.now(), Duration::from_millis(2005));
+    }
+}
+
+/// Draws `app` at `width`×`height` on a `TestBackend` with `theme` at `depth`: `render`, then
+/// `paint` with the palette of that pair. Returns the buffer and the plan (feature 020, MI-15).
+pub(crate) fn draw_painted(
+    app: &App,
+    services: &Services,
+    theme: Theme,
+    depth: ColorDepth,
+    width: u16,
+    height: u16,
+) -> (ratatui::buffer::Buffer, PaintPlan) {
+    draw_painted_with(
+        app,
+        services,
+        theme,
+        depth,
+        width,
+        height,
+        super::render::render,
+    )
+}
+
+/// [`draw_painted`] through `render_content`: the layout without chrome, which the Story 1 tests
+/// of color roles were written against.
+pub(crate) fn draw_painted_content(
+    app: &App,
+    services: &Services,
+    theme: Theme,
+    depth: ColorDepth,
+    width: u16,
+    height: u16,
+) -> (ratatui::buffer::Buffer, PaintPlan) {
+    draw_painted_with(
+        app,
+        services,
+        theme,
+        depth,
+        width,
+        height,
+        super::render::render_content,
+    )
+}
+
+fn draw_painted_with(
+    app: &App,
+    services: &Services,
+    theme: Theme,
+    depth: ColorDepth,
+    width: u16,
+    height: u16,
+    render: fn(&mut ratatui::Frame, &mut App, &Services) -> PaintPlan,
+) -> (ratatui::buffer::Buffer, PaintPlan) {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+        .expect("a test backend never fails");
+    let mut app = app.clone();
+    let palette = ResolvedPalette::new(theme, depth);
+    let mut plan = PaintPlan::default();
+    terminal
+        .draw(|frame| {
+            plan = render(frame, &mut app, services);
+            let area = frame.area();
+            paint(frame.buffer_mut(), area, &plan, &palette);
+        })
+        .expect("a test backend never fails");
+    (terminal.backend().buffer().clone(), plan)
+}
+
+/// Whether `symbol` is a line- or block-drawing character, held to the 3:1 rule of a border.
+fn is_drawing(symbol: &str) -> bool {
+    symbol
+        .chars()
+        .next()
+        .is_some_and(|c| ('\u{2500}'..='\u{259F}').contains(&c))
+}
+
+/// The cells of `area` that fail WCAG contrast: every non-space cell needs 4.5:1 between its
+/// foreground and background, a box- or block-drawing cell 3:1. Colors resolve through the
+/// xterm-256 table for an index. A cell with a color that has no RGB (a named color, `Reset`)
+/// fails: a painted draw leaves none. Empty when the draw passes (feature 020, MI-05).
+pub(crate) fn contrast_failures(
+    buffer: &ratatui::buffer::Buffer,
+    area: ratatui::layout::Rect,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &buffer[(x, y)];
+            if cell.symbol().trim().is_empty() {
+                continue;
+            }
+            let (Some(fg), Some(bg)) = (rgb_of(cell.fg), rgb_of(cell.bg)) else {
+                failures.push(format!(
+                    "({x}, {y}) {:?}: unpainted {:?} on {:?}",
+                    cell.symbol(),
+                    cell.fg,
+                    cell.bg
+                ));
+                continue;
+            };
+            let need = if is_drawing(cell.symbol()) { 3.0 } else { 4.5 };
+            let got = contrast_rgb(fg, bg);
+            if got < need {
+                failures.push(format!(
+                    "({x}, {y}) {:?}: {got:.2}:1 < {need}:1 ({:?} on {:?})",
+                    cell.symbol(),
+                    cell.fg,
+                    cell.bg
+                ));
+            }
+        }
+    }
+    failures
+}
+
+/// Panics, naming the first failing cells, unless every non-space cell of `area` meets the
+/// contrast rule of [`contrast_failures`].
+#[track_caller]
+pub(crate) fn assert_contrast(buffer: &ratatui::buffer::Buffer, area: ratatui::layout::Rect) {
+    let failures = contrast_failures(buffer, area);
+    assert!(
+        failures.is_empty(),
+        "{} cells fail contrast, first: {:?}",
+        failures.len(),
+        &failures[..failures.len().min(5)]
+    );
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use ratatui::buffer::{Buffer, Cell};
+    use ratatui::layout::Rect;
+    use ratatui::style::Color;
+
+    use super::*;
+
+    fn one(symbol: &'static str, fg: Color, bg: Color) -> (Buffer, Rect) {
+        let area = Rect::new(0, 0, 1, 1);
+        let mut buffer = Buffer::empty(area);
+        let mut cell = Cell::new(symbol);
+        cell.fg = fg;
+        cell.bg = bg;
+        buffer[(0, 0)] = cell;
+        (buffer, area)
+    }
+
+    #[test]
+    fn black_on_white_passes_and_gray_on_gray_fails() {
+        let (buffer, area) = one("a", Color::Indexed(16), Color::Indexed(231));
+        assert!(contrast_failures(&buffer, area).is_empty());
+        let (buffer, area) = one("a", Color::Indexed(244), Color::Indexed(242));
+        assert_eq!(contrast_failures(&buffer, area).len(), 1);
+    }
+
+    #[test]
+    fn a_border_needs_three_to_one_and_text_needs_four_and_a_half() {
+        // 4.0:1-ish: xterm 244 (#808080) on white is 3.95:1.
+        let (text, area) = one("a", Color::Indexed(244), Color::Indexed(231));
+        assert_eq!(contrast_failures(&text, area).len(), 1);
+        for symbol in ["─", "╭", "▌"] {
+            let (border, area) = one(symbol, Color::Indexed(244), Color::Indexed(231));
+            assert!(contrast_failures(&border, area).is_empty(), "{symbol}");
+        }
+    }
+
+    #[test]
+    fn spaces_are_skipped_and_true_colors_resolve() {
+        let (buffer, area) = one(" ", Color::Indexed(244), Color::Indexed(244));
+        assert!(contrast_failures(&buffer, area).is_empty());
+        let (buffer, area) = one("a", Color::Rgb(0, 0, 0), Color::Rgb(255, 255, 255));
+        assert!(contrast_failures(&buffer, area).is_empty());
+    }
+
+    #[test]
+    fn an_unpainted_cell_fails() {
+        let (buffer, area) = one("a", Color::Reset, Color::Reset);
+        assert_eq!(contrast_failures(&buffer, area).len(), 1);
     }
 }
