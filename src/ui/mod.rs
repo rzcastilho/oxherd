@@ -28,10 +28,16 @@ use ratatui::crossterm::event::{
 };
 
 use crate::activity::{
-    ActivityLog, DeletedWorkspace, Entry, ErrorAction, PromptFailure, Subject, WorkspaceOutcome,
+    ActivityLog, ControlFailure, ControlOutcome, ControlVerb, DeletedWorkspace, Entry, ErrorAction,
+    PromptFailure, Subject, WorkspaceOutcome,
 };
 use crate::adapters::{AgentTool, ToolLookup, ToolPresence};
 use crate::clock::Clock;
+use crate::control::documents::{ListDocument, ListSource, OutputDocument, OutputSource};
+use crate::control::resolve::{ResolveError, Target, resolve};
+use crate::control::{
+    Answer, CONTROL_BATCH, ErrorMessage, Request, RequestError, RequestId, RequestVerb,
+};
 use crate::diagnostics::{
     self, DiagnosticsReport, MouseReporting, TerminalFacts, ThemeSignal as DiagnosticsThemeSignal,
 };
@@ -52,12 +58,13 @@ use crate::sessions::prompt::PromptText;
 use crate::sessions::stop::{
     SessionTiming, StopStep, StopThen, Stopping, UnassignedStop, decide, step,
 };
-use crate::sessions::unassigned::{UnassignedList, display_host_name};
+use crate::sessions::unassigned::{UnassignedList, UnassignedSession, display_host_name};
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::settings::Settings;
 use crate::status::bell::{BellState, Candidate, qualifies};
 use crate::status::wake::WakeSpan;
 use crate::status::{Displayed, HOLD, Observation, Preview};
+use crate::store::control::ControlInbox;
 use crate::store::{DamagedCopy, SaveError, SavedState, StateLocation, StateSink};
 use crate::workspace::{
     Availability, CreateError, CreatePlan, Inspection, Remaining, RemovalReport, RollbackReport,
@@ -1400,6 +1407,9 @@ pub struct App {
     /// When the next availability pass is due, on the timer's clock; `None` with no projects or
     /// before the first schedule.
     pub next_check: Option<Duration>,
+    /// When the control inbox is checked next, on the timer's clock; `None` before the first
+    /// check (feature 021).
+    pub next_control: Option<Duration>,
     /// What the last draw put in the list area, so a mouse press is matched to what the user saw;
     /// written by `render`, never saved (data-model.md `DrawnList`).
     pub drawn: DrawnList,
@@ -1458,6 +1468,8 @@ pub struct Services {
     pub theme_signal: Box<dyn ThemeSignal>,
     /// The activity log. Recording never fails and never changes what the app shows (spec 014).
     pub activity: Box<dyn ActivityLog>,
+    /// The control inbox: where `oxherd ctl` requests arrive and answers go out (feature 021).
+    pub control: Box<dyn ControlInbox>,
     /// Runs the launch probe of the session host again, for the diagnostics view (spec 015).
     pub host_probe: Box<dyn HostProbe>,
     /// What the manager knows about the terminal, given the mouse setting and the terminal's
@@ -1697,12 +1709,21 @@ impl App {
         Some(self.next_check.unwrap_or(now).saturating_sub(now))
     }
 
+    /// The time left until the next control check: at once when none is scheduled yet. It is
+    /// always `Some` in [`App::next_poll_wake`]: the inbox is served with nothing live too, and
+    /// `tick` always runs the check, so a due one never makes the loop sleep zero twice.
+    fn next_control_wake(&self, now: Duration) -> Duration {
+        self.next_control.unwrap_or(now).saturating_sub(now)
+    }
+
     /// [`App::next_wake`] without the availability pass: what the attached loop sleeps by. It
     /// never runs the pass, so a check deadline that had passed would make it sleep zero every
-    /// round (research R-06).
+    /// round (research R-06). The control check is in it, because `tick` serves the inbox
+    /// (research CR-08).
     fn next_poll_wake(&self, now: Duration) -> Option<Duration> {
+        let control = self.next_control_wake(now);
         if !self.has_live_work() {
-            return None;
+            return Some(control);
         }
         let poll = self.next_poll.unwrap_or(now);
         let due = self
@@ -1711,7 +1732,210 @@ impl App {
             .map(|stopping| stopping.deadline)
             .chain(self.unassigned_stops.values().map(|stop| stop.deadline))
             .fold(poll, Duration::min);
-        Some(due.saturating_sub(now))
+        Some(due.saturating_sub(now).min(control))
+    }
+
+    /// Answers what the control inbox holds, when the check is due (feature 021, research CR-08,
+    /// CR-09): at once on the first call, then every `control_check` from when it ran. The inbox
+    /// has already dropped what expired and what was answered; a request that is not answered
+    /// here, because its answer could not be written, is returned by the next check. Serving
+    /// changes nothing in the app and saves nothing (FR-010).
+    fn serve_control(&mut self, now: Duration, services: &mut Services) {
+        if matches!(self.next_control, Some(due) if now < due) {
+            return;
+        }
+        self.next_control = Some(now + services.timing.control_check);
+        let scan = services.control.check(services.clock.now(), CONTROL_BATCH);
+        // The bad names were deleted before the requests were selected (contracts/control-channel.md §5).
+        for _ in 0..scan.bad_names {
+            Self::record_control(
+                services,
+                ControlVerb::Unknown,
+                None,
+                ControlOutcome::Failed(ControlFailure::BadName),
+            );
+        }
+        for pending in scan.pending {
+            // A request that cannot be read stays for the next check (contracts/control-channel.md §6).
+            let Ok(bytes) = &pending.bytes else {
+                continue;
+            };
+            let (verb, session, answer, outcome) = match Request::parse(bytes) {
+                Err(error) => {
+                    let failure = match error {
+                        RequestError::Malformed => ControlFailure::MalformedRequest,
+                        RequestError::UnknownVerb { .. } => ControlFailure::UnknownVerb,
+                    };
+                    (
+                        ControlVerb::Unknown,
+                        None,
+                        Answer::failed(pending.id.clone(), error.message()),
+                        ControlOutcome::Failed(failure),
+                    )
+                }
+                Ok(request) => match request.verb {
+                    RequestVerb::List => (
+                        ControlVerb::List,
+                        None,
+                        Answer::ok(pending.id.clone(), self.list_document(services)),
+                        ControlOutcome::Ok,
+                    ),
+                    RequestVerb::Output => {
+                        let argument = request.session.unwrap_or_default();
+                        let (answer, outcome) =
+                            self.output_answer(&pending.id, &argument, services);
+                        (ControlVerb::Output, Some(argument), answer, outcome)
+                    }
+                },
+            };
+            // On failure the request stays and the next check answers it; the entry says so.
+            let outcome = match services.control.answer(&pending.id, &answer.encode()) {
+                Ok(()) => outcome,
+                Err(_) => ControlOutcome::Failed(ControlFailure::AnswerNotWritten),
+            };
+            Self::record_control(services, verb, session, outcome);
+        }
+    }
+
+    /// Records one control entry at the time of `services.clock`. It holds no screen text, output,
+    /// or request body (FR-020).
+    fn record_control(
+        services: &mut Services,
+        verb: ControlVerb,
+        session: Option<String>,
+        outcome: ControlOutcome,
+    ) {
+        Self::record(
+            services,
+            &Entry::ControlRequest {
+                verb,
+                session,
+                outcome,
+            },
+        );
+    }
+
+    /// The answer to an `output` request for `argument` (research CR-13, CR-14): the visible
+    /// screen of a session that is not Exited, from one host call, or the final output of an
+    /// Exited one. A failed or incomplete host answer is an error answer and is not retried (C-8,
+    /// C-7). The outcome is what the activity log records. Nothing is saved (FR-010).
+    fn output_answer(
+        &self,
+        id: &RequestId,
+        argument: &str,
+        services: &Services,
+    ) -> (Answer, ControlOutcome) {
+        enum Shown<'a> {
+            Record(&'a Project, &'a Session),
+            Unassigned(&'a UnassignedSession),
+        }
+        let fail = |failure: ControlFailure, message: ErrorMessage| {
+            (
+                Answer::failed(id.clone(), message),
+                ControlOutcome::Failed(failure),
+            )
+        };
+        let target = match resolve(argument, &self.projects, &self.sessions, &self.unassigned) {
+            Ok(target) => target,
+            Err(ResolveError::Unknown { argument }) => {
+                return fail(
+                    ControlFailure::UnknownSession,
+                    ErrorMessage::unknown_session(&argument),
+                );
+            }
+            Err(ResolveError::Ambiguous {
+                argument,
+                candidates,
+            }) => {
+                return fail(
+                    ControlFailure::AmbiguousSession,
+                    ErrorMessage::ambiguous_session(&argument, &candidates),
+                );
+            }
+        };
+        let shown = match &target {
+            Target::Record(session_id) => self.sessions.get(*session_id).and_then(|session| {
+                let project = self
+                    .projects
+                    .projects
+                    .iter()
+                    .find(|project| project.id == session.project)?;
+                Some(Shown::Record(project, session))
+            }),
+            Target::Unassigned(handle) => self.unassigned.get(handle).map(Shown::Unassigned),
+        };
+        // A record always has its project and a target always has its row; if not, nothing is named.
+        let Some(shown) = shown else {
+            return fail(
+                ControlFailure::UnknownSession,
+                ErrorMessage::unknown_session(argument),
+            );
+        };
+        let (handle, name, status) = match &shown {
+            Shown::Record(project, session) => (
+                session.handle.clone(),
+                format!("{}/{}", project.name, session.name),
+                session.status,
+            ),
+            Shown::Unassigned(row) => (
+                row.handle.clone(),
+                row.handle.as_str().to_string(),
+                row.status,
+            ),
+        };
+        let (source, lines) = if status == SessionStatus::Exited {
+            match services.host.final_output(&handle) {
+                FinalOutput::Held(rows) => (OutputSource::Final, rows),
+                FinalOutput::Gone => {
+                    return fail(ControlFailure::OutputGone, ErrorMessage::output_gone(&name));
+                }
+            }
+        } else {
+            let screen = match services.host.screens(std::slice::from_ref(&handle)) {
+                Screens::Captured(mut screens) => screens.remove(&handle),
+                Screens::Failed(_) => None,
+            };
+            match screen {
+                Some(screen) => (OutputSource::Screen, screen.rows),
+                None => {
+                    return fail(
+                        ControlFailure::ScreenUnreadable,
+                        ErrorMessage::screen_unreadable(&name),
+                    );
+                }
+            }
+        };
+        let document = match shown {
+            Shown::Record(project, session) => {
+                OutputDocument::of_record(project, session, source, lines)
+            }
+            Shown::Unassigned(row) => OutputDocument::of_unassigned(row, source, lines),
+        };
+        // A document holds only strings, numbers, booleans and nulls under string keys, which
+        // always serialize.
+        (
+            Answer::ok(
+                id.clone(),
+                serde_json::to_value(document).unwrap_or_default(),
+            ),
+            ControlOutcome::Ok,
+        )
+    }
+
+    /// The `list` document: what the main screen holds, read without a host call and without
+    /// saving anything (research CR-12, FR-010).
+    fn list_document(&self, services: &Services) -> serde_json::Value {
+        let document = ListDocument::build(&ListSource {
+            projects: &self.projects,
+            sessions: &self.sessions,
+            unassigned: &self.unassigned,
+            missing: &self.missing,
+            observations: &self.observations,
+            now: wall_seconds(services),
+        });
+        // A document holds only strings, numbers, booleans and nulls under string keys, which
+        // always serialize.
+        serde_json::to_value(document).unwrap_or_default()
     }
 
     /// Runs what time has made due. The poll schedule follows the live work: it starts at `now`
@@ -1719,6 +1943,8 @@ impl App {
     /// due, and is dropped when there is none. A due poll asks the host once which agents run
     /// (research S-09, S-12).
     pub fn tick(&mut self, now: Duration, services: &mut Services) {
+        // First, whatever else is live or open: a script waits for the answer (FR-014).
+        self.serve_control(now, services);
         // A capture that waited too long ends with its message, whatever else is live (KB-07).
         if let Mode::Settings(view) = &mut self.mode
             && let Some(section) = &mut view.bindings
@@ -6904,21 +7130,32 @@ mod tests {
         stopping
     }
 
+    /// The control check, scheduled out of the way of the wake a test looks at (feature 021).
+    const CONTROL_QUIET: Duration = Duration::from_secs(3600);
+
     #[test]
-    fn next_wake_is_none_with_no_sessions() {
-        assert_eq!(App::default().next_wake(Duration::ZERO), None);
-        // With a project, the availability pass is the only thing due: at once while unscheduled.
+    fn next_wake_with_no_sessions_is_the_control_check_alone() {
+        // Unscheduled, the control check is due at once; scheduled, it sets the wake.
+        let mut app = App::default();
+        assert_eq!(app.next_wake(Duration::ZERO), Some(Duration::ZERO));
+        app.next_control = Some(ms(500));
+        assert_eq!(app.next_wake(ms(100)), Some(ms(400)));
+        // With a project, the availability pass is due at once while unscheduled.
         let mut app = app_over(&["/a/one"]);
-        assert_eq!(app.next_poll_wake(ms(500)), None);
+        app.next_control = Some(SECOND * 3);
+        assert_eq!(app.next_poll_wake(ms(500)), Some(ms(2500)));
         assert_eq!(app.next_wake(ms(500)), Some(Duration::ZERO));
         app.next_check = Some(SECOND * 2);
         assert_eq!(app.next_wake(ms(500)), Some(ms(1500)));
     }
 
     #[test]
-    fn next_wake_is_none_when_every_session_has_exited_and_nothing_is_stopping() {
-        let app = app_with_statuses(&[Status::Exited, Status::Exited]);
-        assert_eq!(app.next_poll_wake(Duration::ZERO), None);
+    fn next_wake_is_only_the_control_check_when_every_session_has_exited_and_nothing_is_stopping() {
+        let mut app = app_with_statuses(&[Status::Exited, Status::Exited]);
+        assert!(!app.has_live_work());
+        assert_eq!(app.next_poll_wake(Duration::ZERO), Some(Duration::ZERO));
+        app.next_control = Some(ms(500));
+        assert_eq!(app.next_poll_wake(Duration::ZERO), Some(ms(500)));
     }
 
     #[test]
@@ -6931,6 +7168,7 @@ mod tests {
     fn next_wake_is_the_time_left_until_the_next_poll() {
         let mut app = app_with_statuses(&[Status::Exited, Status::Working]);
         app.next_poll = Some(SECOND);
+        app.next_control = Some(CONTROL_QUIET);
         assert_eq!(app.next_poll_wake(Duration::ZERO), Some(SECOND));
         assert_eq!(app.next_poll_wake(ms(400)), Some(ms(600)));
         // Overdue: no wait at all.
@@ -6946,6 +7184,7 @@ mod tests {
         app.stopping
             .insert(SessionId(1), stopping(1, Duration::from_secs(5)));
         app.next_poll = Some(SECOND);
+        app.next_control = Some(CONTROL_QUIET);
         assert_eq!(app.next_poll_wake(Duration::ZERO), Some(SECOND));
     }
 
@@ -6953,6 +7192,7 @@ mod tests {
     fn the_wake_is_the_earliest_of_the_poll_and_the_stop_deadlines() {
         let mut app = app_with_statuses(&[Status::Working, Status::Working]);
         app.next_poll = Some(SECOND);
+        app.next_control = Some(CONTROL_QUIET);
         app.stopping
             .insert(SessionId(1), stopping(1, Duration::from_secs(5)));
         app.stopping.insert(SessionId(2), stopping(2, ms(1200)));
@@ -6979,6 +7219,7 @@ mod tests {
         let mut services = services();
         let mut app = app_with_statuses(&[Status::Working]);
         app.next_poll = Some(SECOND);
+        app.next_control = Some(CONTROL_QUIET);
         let before = app.clone();
 
         app.tick(ms(999), &mut services);
@@ -7037,15 +7278,16 @@ mod tests {
     }
 
     #[test]
-    fn the_loop_blocks_for_input_when_nothing_can_change_by_itself() {
+    fn the_loop_wakes_only_for_the_control_check_when_nothing_else_can_change() {
         let (mut services, timer) = timed_services();
-        // No project, so no availability pass is ever due either.
+        // No project, so no availability pass is ever due either; the unscheduled control check
+        // is due at once (it never leaves the loop blocked, feature 021).
         let mut app = App::default();
         let mut events = ScriptedEvents::new(&timer, [Step::Event(char_key('q'))]);
 
         run(&mut app, &mut services, &mut events, &mut draw_terminal()).unwrap();
 
-        assert_eq!(events.timeouts, [None]);
+        assert_eq!(events.timeouts, [Some(Duration::ZERO)]);
         assert!(app.should_quit);
     }
 
@@ -7083,8 +7325,9 @@ mod tests {
         let (mut services, timer) = timed_services();
         let mut app = app_with_statuses(&[Status::Working]);
         app.next_poll = Some(SECOND);
-        // The availability pass is not due before the poll.
+        // Neither the availability pass nor the control check is due before the poll.
         app.next_check = Some(Duration::from_secs(60));
+        app.next_control = Some(Duration::from_secs(60));
         let mut events = ScriptedEvents::new(
             &timer,
             [Step::Event(char_key('j')), Step::Event(char_key('q'))],
@@ -18329,6 +18572,7 @@ mod tests {
         #[test]
         fn next_wake_includes_the_capture_deadline() {
             let mut rig = quiet_rig();
+            rig.app.next_control = Some(Duration::from_secs(7200));
             let hour = Some(Duration::from_secs(3600));
             assert_eq!(rig.app.next_wake(Duration::ZERO), hour);
             start_capture(&mut rig, Action::Stop);
@@ -19171,7 +19415,11 @@ mod tests {
             rig.stop();
             rig.host.script_liveness([listing(&[])]);
             rig.tick(ms(1000));
-            assert_eq!(rig.app.next_poll_wake(ms(1000)), None);
+            // Only the control check is left: the stop holds nothing up.
+            assert_eq!(
+                rig.app.next_poll_wake(ms(1000)),
+                Some(rig.services.timing.control_check)
+            );
         }
 
         #[test]
@@ -21976,7 +22224,7 @@ mod tests {
 
             // Only an Exited row left: nothing can change by itself.
             rig.app.unassigned = unassigned_rows(&[("old-run", 502, true)]);
-            assert_eq!(rig.app.next_poll_wake(POLL * 2), None);
+            assert!(!rig.app.has_live_work());
             rig.tick(POLL * 2);
             assert_eq!(rig.app.next_poll, None);
         }
@@ -22722,7 +22970,7 @@ mod tests {
 
             // Every row is Exited, so polling stopped. A new session brings live work back, and
             // a listing that shows it re-arms the watch.
-            assert_eq!(rig.app.next_poll_wake(SECOND), None);
+            assert!(!rig.app.has_live_work());
             rig.app.sessions = sessions(&[
                 (1, 1, "session-1", SessionStatus::Exited),
                 (2, 1, "session-2", SessionStatus::Working),
@@ -22855,8 +23103,11 @@ mod tests {
                 );
                 services.dirs = Box::new(Rc::clone(&probe));
                 services.tools = ToolLookup::for_sessions(Some(bin.path().as_os_str().to_owned()));
+                // The control check is scheduled out of the way of the pass under test.
+                let mut app = app_over(paths);
+                app.next_control = Some(CONTROL_QUIET);
                 Self {
-                    app: app_over(paths),
+                    app,
                     services,
                     probe,
                     sink,
@@ -22997,7 +23248,7 @@ mod tests {
 
             assert_eq!(rig.app.next_check, None);
             assert_eq!(rig.probe.metadata_calls.get(), 0);
-            assert_eq!(rig.app.next_wake(SECOND * 5), None);
+            assert_eq!(rig.app.next_check_wake(SECOND * 5), None);
             assert!(rig.app.missing.is_empty());
         }
 
@@ -23058,6 +23309,7 @@ mod tests {
         fn next_wake_includes_the_project_check() {
             let mut app = app_with_statuses(&[Status::Working]);
             app.next_poll = Some(SECOND);
+            app.next_control = Some(CONTROL_QUIET);
 
             // Unscheduled: due at once.
             assert_eq!(app.next_wake(ms(100)), Some(Duration::ZERO));
@@ -23069,6 +23321,7 @@ mod tests {
             assert_eq!(app.next_wake(Duration::ZERO), Some(SECOND));
             // Nothing live: the check alone sets the wake.
             let mut idle = app_over(&["/a/one"]);
+            idle.next_control = Some(CONTROL_QUIET);
             idle.next_check = Some(SECOND * 2);
             assert_eq!(idle.next_wake(ms(500)), Some(ms(1500)));
             // Overdue: no wait at all.
@@ -27721,6 +27974,1443 @@ mod tests {
                 assert_eq!(on.next_wake(now), off.next_wake(now), "{millis} ms");
                 timer.advance(Duration::from_millis(millis));
             }
+        }
+    }
+
+    /// Serving the control inbox from `tick` (feature 021, research CR-08, CR-09).
+    mod control {
+        use super::*;
+
+        use crate::control::{Answer, CONTROL_BATCH};
+        use crate::ui::testing::{MemoryInbox, SharedClock};
+
+        const BASE: u64 = 1_800_000_000;
+
+        fn at(seconds: u64) -> SystemTime {
+            UNIX_EPOCH + Duration::from_secs(seconds)
+        }
+
+        fn ms(n: u64) -> Duration {
+            Duration::from_millis(n)
+        }
+
+        struct Rig {
+            app: App,
+            services: Services,
+            inbox: MemoryInbox,
+            clock: SharedClock,
+            sink: MemorySink,
+            host: ScriptedHost,
+        }
+
+        impl Rig {
+            fn new() -> Self {
+                let inbox = MemoryInbox::default();
+                let clock = SharedClock::new(at(BASE));
+                let sink = MemorySink::default();
+                let host = ScriptedHost::new();
+                let services = Services {
+                    control: Box::new(inbox.clone()),
+                    clock: Box::new(clock.clone()),
+                    sink: Box::new(sink.clone()),
+                    host: Box::new(host.clone()),
+                    ..services()
+                };
+                Self {
+                    app: App::default(),
+                    services,
+                    inbox,
+                    clock,
+                    sink,
+                    host,
+                }
+            }
+
+            fn tick(&mut self, now: Duration) {
+                self.app.tick(now, &mut self.services);
+            }
+
+            /// A request `id` with `bytes` that is `age` seconds old at the wall clock.
+            fn request(&self, id: &str, bytes: &[u8], age: u64) {
+                self.inbox.add_request(id, bytes, at(BASE - age));
+            }
+        }
+
+        const MALFORMED: &[u8] = b"not json";
+
+        fn decoded(inbox: &MemoryInbox) -> Vec<Answer> {
+            inbox
+                .answers()
+                .iter()
+                .map(|(_, bytes)| Answer::decode(bytes).unwrap())
+                .collect()
+        }
+
+        #[test]
+        fn a_new_app_has_no_control_check_scheduled() {
+            assert_eq!(App::default().next_control, None);
+        }
+
+        #[test]
+        fn the_check_runs_on_the_first_tick_and_then_every_500_ms() {
+            let mut rig = Rig::new();
+            rig.tick(Duration::ZERO);
+            assert_eq!(rig.inbox.checks().len(), 1);
+            rig.tick(ms(499));
+            assert_eq!(rig.inbox.checks().len(), 1);
+            rig.tick(ms(500));
+            assert_eq!(rig.inbox.checks().len(), 2);
+            rig.tick(ms(999));
+            assert_eq!(rig.inbox.checks().len(), 2);
+            rig.tick(ms(1000));
+            assert_eq!(rig.inbox.checks().len(), 3);
+        }
+
+        #[test]
+        fn a_late_check_counts_its_interval_from_when_it_ran() {
+            let mut rig = Rig::new();
+            rig.tick(Duration::ZERO);
+            rig.tick(ms(700));
+            assert_eq!(rig.inbox.checks().len(), 2);
+            rig.tick(ms(1199));
+            assert_eq!(rig.inbox.checks().len(), 2);
+            rig.tick(ms(1200));
+            assert_eq!(rig.inbox.checks().len(), 3);
+        }
+
+        #[test]
+        fn the_check_follows_the_injected_interval() {
+            let mut rig = Rig::new();
+            rig.services.timing.control_check = ms(300);
+            rig.tick(Duration::ZERO);
+            rig.tick(ms(299));
+            assert_eq!(rig.inbox.checks().len(), 1);
+            rig.tick(ms(300));
+            assert_eq!(rig.inbox.checks().len(), 2);
+        }
+
+        #[test]
+        fn the_check_asks_for_a_batch_at_the_injected_wall_clock() {
+            let mut rig = Rig::new();
+            rig.tick(Duration::ZERO);
+            rig.clock.advance(Duration::from_secs(7));
+            rig.tick(ms(500));
+            assert_eq!(
+                rig.inbox.checks(),
+                [(at(BASE), CONTROL_BATCH), (at(BASE + 7), CONTROL_BATCH)]
+            );
+        }
+
+        #[test]
+        fn the_check_runs_with_nothing_live() {
+            let mut rig = Rig::new();
+            assert!(!rig.app.has_live_work());
+            rig.request("a", MALFORMED, 1);
+            rig.tick(Duration::ZERO);
+            assert_eq!(rig.inbox.answers().len(), 1);
+        }
+
+        #[test]
+        fn next_wake_includes_the_control_wake_when_nothing_is_live() {
+            let mut rig = Rig::new();
+            assert_eq!(rig.app.next_wake(ms(100)), Some(Duration::ZERO));
+            rig.tick(ms(100));
+            assert_eq!(rig.app.next_wake(ms(100)), Some(ms(500)));
+            assert_eq!(rig.app.next_wake(ms(400)), Some(ms(200)));
+            assert_eq!(rig.app.next_wake(ms(600)), Some(Duration::ZERO));
+        }
+
+        #[test]
+        fn the_attached_wake_includes_the_control_wake_when_nothing_is_live() {
+            let mut rig = Rig::new();
+            assert_eq!(rig.app.next_poll_wake(ms(100)), Some(Duration::ZERO));
+            rig.tick(ms(100));
+            assert_eq!(rig.app.next_poll_wake(ms(100)), Some(ms(500)));
+            assert_eq!(rig.app.next_poll_wake(ms(400)), Some(ms(200)));
+        }
+
+        #[test]
+        fn the_earlier_of_the_poll_and_the_control_wake_wins() {
+            let mut rig = Rig::new();
+            rig.app = app_with_statuses(&[SessionStatus::Working]);
+            rig.services.timing.poll = ms(200);
+            rig.tick(Duration::ZERO);
+            // The availability pass is scheduled two seconds out, so it does not win here.
+            rig.app.check_projects(Duration::ZERO, &mut rig.services);
+            assert_eq!(rig.app.next_wake(Duration::ZERO), Some(ms(200)));
+            assert_eq!(rig.app.next_poll_wake(Duration::ZERO), Some(ms(200)));
+
+            rig.app = app_with_statuses(&[SessionStatus::Working]);
+            rig.services.timing.poll = Duration::from_secs(2);
+            rig.services.timing.control_check = Duration::from_secs(1);
+            rig.app.next_control = None;
+            rig.tick(Duration::from_secs(10));
+            assert_eq!(
+                rig.app.next_poll_wake(Duration::from_secs(10)),
+                Some(Duration::from_secs(1))
+            );
+        }
+
+        #[test]
+        fn a_request_is_answered_and_its_file_deleted() {
+            let mut rig = Rig::new();
+            rig.request("bad1", MALFORMED, 1);
+            rig.tick(Duration::ZERO);
+            let answers = decoded(&rig.inbox);
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].id.as_str(), "bad1");
+            assert!(!answers[0].ok);
+            assert_eq!(
+                answers[0].error.as_ref().unwrap().failed,
+                "malformed request"
+            );
+            assert!(rig.inbox.requests_left().is_empty());
+        }
+
+        #[test]
+        fn an_unknown_verb_is_answered_with_its_text() {
+            let mut rig = Rig::new();
+            rig.request("a", br#"{"verb":"stop"}"#, 1);
+            rig.tick(Duration::ZERO);
+            let answers = decoded(&rig.inbox);
+            let error = answers[0].error.as_ref().unwrap();
+            assert_eq!(error.failed, "unknown verb \"stop\"");
+            assert_eq!(error.next, "use list or output");
+            assert_eq!(error.unchanged, "nothing was changed");
+        }
+
+        #[test]
+        fn expired_requests_are_never_answered() {
+            let mut rig = Rig::new();
+            rig.request("old", MALFORMED, 61);
+            rig.request("fresh", MALFORMED, 60);
+            rig.tick(Duration::ZERO);
+            let answered: Vec<String> = rig.inbox.answers().into_iter().map(|(id, _)| id).collect();
+            assert_eq!(answered, ["fresh"]);
+            assert_eq!(rig.inbox.deleted(), ["old.json", "fresh.json"]);
+        }
+
+        #[test]
+        fn a_request_whose_answer_exists_is_dropped_without_a_second_answer() {
+            let mut rig = Rig::new();
+            rig.request("done", MALFORMED, 2);
+            rig.inbox.add_answer("done", at(BASE - 1));
+            rig.tick(Duration::ZERO);
+            assert!(rig.inbox.answers().is_empty());
+            assert!(rig.inbox.requests_left().is_empty());
+        }
+
+        #[test]
+        fn each_request_is_answered_at_most_once() {
+            let mut rig = Rig::new();
+            rig.request("a", MALFORMED, 1);
+            for step in 0..5 {
+                rig.tick(ms(500 * step));
+            }
+            assert_eq!(rig.inbox.answers().len(), 1);
+        }
+
+        #[test]
+        fn a_failed_answer_write_leaves_the_request_for_the_next_check() {
+            let mut rig = Rig::new();
+            rig.request("a", MALFORMED, 1);
+            rig.inbox.fail_answers(true);
+            rig.tick(Duration::ZERO);
+            assert!(rig.inbox.answers().is_empty());
+            assert_eq!(rig.inbox.requests_left(), ["a.json"]);
+
+            rig.inbox.fail_answers(false);
+            rig.tick(ms(499));
+            assert!(rig.inbox.answers().is_empty(), "not before the next check");
+            rig.tick(ms(500));
+            assert_eq!(rig.inbox.answers().len(), 1);
+            assert!(rig.inbox.requests_left().is_empty());
+        }
+
+        #[test]
+        fn one_failed_answer_does_not_stop_the_rest_of_the_check() {
+            let mut rig = Rig::new();
+            rig.request("a", MALFORMED, 3);
+            rig.request("b", MALFORMED, 2);
+            rig.inbox.fail_answers(true);
+            rig.tick(Duration::ZERO);
+            rig.inbox.fail_answers(false);
+            rig.tick(ms(500));
+            let answered: Vec<String> = rig.inbox.answers().into_iter().map(|(id, _)| id).collect();
+            assert_eq!(answered, ["a", "b"], "oldest first");
+        }
+
+        #[test]
+        fn at_most_one_batch_is_answered_per_check() {
+            let mut rig = Rig::new();
+            for number in 0..CONTROL_BATCH + 4 {
+                rig.request(&format!("r{number:02}"), MALFORMED, 40 - number as u64);
+            }
+            rig.tick(Duration::ZERO);
+            assert_eq!(rig.inbox.answers().len(), CONTROL_BATCH);
+            rig.tick(ms(500));
+            assert_eq!(rig.inbox.answers().len(), CONTROL_BATCH + 4);
+        }
+
+        #[test]
+        fn a_request_that_cannot_be_read_is_skipped_and_stays() {
+            let mut rig = Rig::new();
+            rig.inbox.add_unreadable_request("locked", at(BASE - 1));
+            rig.request("ok", MALFORMED, 1);
+            rig.tick(Duration::ZERO);
+            let answered: Vec<String> = rig.inbox.answers().into_iter().map(|(id, _)| id).collect();
+            assert_eq!(answered, ["ok"]);
+            assert_eq!(rig.inbox.requests_left(), ["locked.json"]);
+        }
+
+        #[test]
+        fn a_bad_name_is_deleted_and_not_answered() {
+            let mut rig = Rig::new();
+            rig.inbox.add_file("notes.txt", b"x", at(BASE - 1));
+            rig.tick(Duration::ZERO);
+            assert!(rig.inbox.answers().is_empty());
+            assert!(rig.inbox.requests_left().is_empty());
+        }
+
+        #[test]
+        fn serving_never_writes_saved_state_or_changes_the_app() {
+            let mut rig = Rig::new();
+            rig.app = app_over(&["/work/api"]);
+            let before = rig.app.clone();
+            rig.request("a", MALFORMED, 1);
+            rig.request("b", br#"{"verb":"x"}"#, 2);
+            rig.tick(Duration::ZERO);
+            rig.tick(ms(500));
+            let mut after = rig.app.clone();
+            after.next_control = None;
+            assert_eq!(after, before);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        // ---- the list verb (US1) ----
+
+        use crate::sessions::{Session, SessionStatus};
+        use crate::ui::testing::{session_of, unassigned_rows};
+        use crate::workspace::{ObjectId, Workspace};
+        use serde_json::{Value, json};
+
+        const LIST: &[u8] = br#"{"version":1,"verb":"list"}"#;
+
+        /// `session_of` whose time in status began `seconds` before the wall clock of the rig.
+        fn in_status_for(mut session: Session, seconds: u64) -> Session {
+            session.status_since = Some(BASE - seconds);
+            session
+        }
+
+        /// Serves one list request and returns the document of its answer.
+        fn listed(rig: &mut Rig) -> Value {
+            // Written a second ago by the clock of the rig, wherever the test has moved it.
+            let written = rig.services.clock.now() - Duration::from_secs(1);
+            rig.inbox.add_request("list1", LIST, written);
+            rig.tick(Duration::ZERO);
+            let answers = decoded(&rig.inbox);
+            let answer = answers.last().expect("the request is answered");
+            assert!(answer.ok, "{:?}", answer.error);
+            assert!(answer.error.is_none());
+            answer
+                .document
+                .clone()
+                .expect("an ok answer has a document")
+        }
+
+        /// Projects `one` and `two`; `one` holds a Working and a Waiting session.
+        fn rig_with_sessions() -> Rig {
+            let mut rig = Rig::new();
+            rig.app = app_over(&["/a/one", "/a/two"]);
+            rig.app.sessions = SessionList::default()
+                .with_added(in_status_for(
+                    session_of(
+                        ToolId::ClaudeCode,
+                        1,
+                        1,
+                        "fix-login",
+                        SessionStatus::Waiting,
+                    ),
+                    90,
+                ))
+                .with_added(in_status_for(
+                    session_of(ToolId::Antigravity, 2, 1, "docs", SessionStatus::Working),
+                    12,
+                ));
+            rig
+        }
+
+        #[test]
+        fn list_holds_every_project_with_its_sessions_status_and_tool() {
+            let mut rig = rig_with_sessions();
+            let document = listed(&mut rig);
+            assert_eq!(document["version"], 1);
+            let projects = document["projects"].as_array().unwrap();
+            assert_eq!(projects.len(), 2);
+            assert_eq!(projects[0]["name"], "one");
+            assert_eq!(projects[0]["path"], "/a/one");
+            let sessions = projects[0]["sessions"].as_array().unwrap();
+            let shown: Vec<(&str, &str, &str, &str)> = sessions
+                .iter()
+                .map(|entry| {
+                    (
+                        entry["name"].as_str().unwrap(),
+                        entry["project"].as_str().unwrap(),
+                        entry["tool"].as_str().unwrap(),
+                        entry["status"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                shown,
+                [
+                    ("fix-login", "one", "claude", "waiting"),
+                    ("docs", "one", "antigravity", "working"),
+                ]
+            );
+        }
+
+        #[test]
+        fn list_counts_the_time_in_status_from_the_injected_clock() {
+            let mut rig = rig_with_sessions();
+            rig.app.sessions = SessionList::default().with_added(session_of(
+                ToolId::ClaudeCode,
+                1,
+                1,
+                "fix-login",
+                SessionStatus::Waiting,
+            ));
+            // The status began at the wall clock of the rig; 90 s later it has lasted 90 s.
+            rig.app.sessions.sessions[0].status_since = Some(BASE);
+            rig.clock.advance(Duration::from_secs(90));
+            let document = listed(&mut rig);
+            assert_eq!(document["projects"][0]["sessions"][0]["status_seconds"], 90);
+        }
+
+        #[test]
+        fn list_tells_a_workspace_session_from_a_directory_session() {
+            let mut rig = rig_with_sessions();
+            rig.app.sessions.sessions[0].isolated = true;
+            rig.app.sessions.sessions[0].workspace = Some(Workspace {
+                path: "/w/one-1a2b/fix-login".into(),
+                branch: "oxherd/fix-login".to_string(),
+                base: ObjectId::parse(&"a".repeat(40)).unwrap(),
+                removed: false,
+            });
+            let document = listed(&mut rig);
+            let sessions = &document["projects"][0]["sessions"];
+            assert_eq!(
+                sessions[0]["location"],
+                json!({"kind": "workspace", "branch": "oxherd/fix-login",
+                       "path": "/w/one-1a2b/fix-login", "removed": false})
+            );
+            assert_eq!(
+                sessions[1]["location"],
+                json!({"kind": "directory", "path": "/a/one"})
+            );
+        }
+
+        #[test]
+        fn list_holds_a_project_with_no_sessions() {
+            let mut rig = rig_with_sessions();
+            let document = listed(&mut rig);
+            assert_eq!(
+                document["projects"][1],
+                json!({"name": "two", "path": "/a/two", "missing": false, "sessions": []})
+            );
+        }
+
+        #[test]
+        fn list_marks_a_missing_project() {
+            let mut rig = rig_with_sessions();
+            rig.app.missing.insert(ProjectId(2));
+            let document = listed(&mut rig);
+            assert_eq!(document["projects"][0]["missing"], false);
+            assert_eq!(document["projects"][1]["missing"], true);
+        }
+
+        #[test]
+        fn list_holds_the_unassigned_sessions() {
+            let mut rig = rig_with_sessions();
+            rig.app.unassigned = unassigned_rows(&[("scratch", 7, false), ("old", 8, true)]);
+            let found = BASE - crate::ui::testing::NOW_SECONDS;
+            let document = listed(&mut rig);
+            assert_eq!(
+                document["unassigned"],
+                json!([
+                    {"name": "old", "project": null, "tool": null, "status": "exited",
+                     "status_seconds": found, "location": null},
+                    {"name": "scratch", "project": null, "tool": null, "status": "working",
+                     "status_seconds": found, "location": null},
+                ])
+            );
+        }
+
+        /// The rows of the main screen that show a session, trimmed of trailing blanks.
+        fn screen_rows(rig: &Rig) -> Vec<String> {
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(110, 20)).unwrap();
+            let mut app = rig.app.clone();
+            terminal
+                .draw(|frame| {
+                    let _ = render::render_content(frame, &mut app, &rig.services);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        }
+
+        #[test]
+        fn the_list_matches_what_the_main_screen_shows() {
+            let mut rig = rig_with_sessions();
+            let document = listed(&mut rig);
+            let rows = screen_rows(&rig);
+            for entry in document["projects"][0]["sessions"].as_array().unwrap() {
+                let name = entry["name"].as_str().unwrap();
+                let row = rows
+                    .iter()
+                    .find(|row| row.contains(name))
+                    .unwrap_or_else(|| panic!("no row shows {name}"));
+                let status = entry["status"].as_str().unwrap();
+                let elapsed = crate::status::elapsed::format_elapsed(
+                    entry["status_seconds"].as_u64().unwrap(),
+                );
+                assert!(
+                    row.to_lowercase().contains(status),
+                    "{row:?} does not show {status}"
+                );
+                assert!(row.contains(&elapsed), "{row:?} does not show {elapsed}");
+            }
+            // Every project of the document is a header of the screen, in the same order.
+            let names: Vec<&str> = document["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|project| project["name"].as_str().unwrap())
+                .collect();
+            let headers: Vec<usize> = names
+                .iter()
+                .map(|name| rows.iter().position(|row| row.contains(name)).unwrap())
+                .collect();
+            assert!(headers.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+
+        #[test]
+        fn listing_changes_nothing_and_asks_the_host_for_nothing() {
+            let mut rig = rig_with_sessions();
+            rig.app.unassigned = unassigned_rows(&[("scratch", 7, false)]);
+            let before = rig.app.clone();
+            listed(&mut rig);
+            let mut after = rig.app.clone();
+            // The tick schedules the control check, and the poll of the live sessions: both come
+            // with time, not with the request.
+            after.next_control = None;
+            after.next_poll = None;
+            assert_eq!(after, before);
+            assert!(rig.sink.saved().is_empty());
+            assert!(
+                rig.host.calls().iter().all(|call| matches!(
+                    call,
+                    crate::session_host::fake::HostCall::Screens(_)
+                        | crate::session_host::fake::HostCall::FinalOutput(_)
+                )),
+                "{:?}",
+                rig.host.calls()
+            );
+        }
+
+        // ---- the output verb (US2) ----
+
+        use crate::control::ErrorMessage;
+        use crate::session_host::fake::HostCall;
+        use crate::session_host::{FinalOutput, HostFailure, Screens};
+
+        /// Serves one `output` request for `argument` and returns its answer.
+        fn asked(rig: &mut Rig, argument: &str) -> Answer {
+            let written = rig.services.clock.now() - Duration::from_secs(1);
+            rig.inbox
+                .add_request("out1", &Request::output(argument).encode(), written);
+            rig.tick(Duration::ZERO);
+            decoded(&rig.inbox).pop().expect("the request is answered")
+        }
+
+        fn failure_of(answer: &Answer) -> &ErrorMessage {
+            assert!(!answer.ok);
+            assert!(answer.document.is_none());
+            answer.error.as_ref().expect("a failed answer has an error")
+        }
+
+        fn handle(id: u64) -> Handle {
+            Handle::of(SessionId(id))
+        }
+
+        #[test]
+        fn output_of_a_live_session_is_its_visible_screen() {
+            let mut rig = rig_with_sessions();
+            rig.host.set_screen(
+                &handle(1),
+                &[
+                    "Do you want to run this command?",
+                    "\u{276f} 1. Yes",
+                    "  2. No",
+                ],
+            );
+            let answer = asked(&mut rig, "fix-login");
+            assert!(answer.ok, "{:?}", answer.error);
+            assert_eq!(
+                answer.document.unwrap(),
+                json!({"version": 1, "session": "one/fix-login", "status": "waiting",
+                       "source": "screen",
+                       "lines": ["Do you want to run this command?", "\u{276f} 1. Yes", "  2. No"]})
+            );
+            assert_eq!(rig.host.calls(), [HostCall::Screens(vec![handle(1)])]);
+        }
+
+        #[test]
+        fn output_of_an_exited_session_is_its_final_output() {
+            let mut rig = rig_with_sessions();
+            rig.app.sessions.sessions[1].status = SessionStatus::Exited;
+            rig.host
+                .push_final_output(FinalOutput::Held(vec!["built".into(), "bye".into()]));
+            let answer = asked(&mut rig, "one/docs");
+            assert!(answer.ok, "{:?}", answer.error);
+            assert_eq!(
+                answer.document.unwrap(),
+                json!({"version": 1, "session": "one/docs", "status": "exited",
+                       "source": "final", "lines": ["built", "bye"]})
+            );
+            assert_eq!(rig.host.calls(), [HostCall::FinalOutput(handle(2))]);
+        }
+
+        #[test]
+        fn output_of_an_unassigned_session_is_named_by_its_handle() {
+            let mut rig = rig_with_sessions();
+            rig.app.unassigned = unassigned_rows(&[("scratch", 7, false), ("old", 8, true)]);
+            rig.host.set_screen(&Handle::listed("scratch"), &["$ make"]);
+            rig.host
+                .push_final_output(FinalOutput::Held(vec!["finished".into()]));
+            let live = asked(&mut rig, "scratch").document.unwrap();
+            assert_eq!(
+                live,
+                json!({"version": 1, "session": "scratch", "status": "working",
+                       "source": "screen", "lines": ["$ make"]})
+            );
+            rig.clock.advance(Duration::from_millis(600));
+            rig.inbox.add_request(
+                "out2",
+                &Request::output("old").encode(),
+                rig.services.clock.now(),
+            );
+            rig.tick(ms(600));
+            let answers = decoded(&rig.inbox);
+            assert_eq!(
+                answers.last().unwrap().document.clone().unwrap(),
+                json!({"version": 1, "session": "old", "status": "exited",
+                       "source": "final", "lines": ["finished"]})
+            );
+        }
+
+        #[test]
+        fn an_unknown_name_is_an_error_and_the_host_is_not_asked() {
+            let mut rig = rig_with_sessions();
+            let answer = asked(&mut rig, "fix-logn");
+            assert_eq!(
+                failure_of(&answer),
+                &ErrorMessage {
+                    failed: "no session matches \"fix-logn\"".to_string(),
+                    unchanged: "nothing was changed".to_string(),
+                    next: "run oxherd ctl list to see the session names".to_string(),
+                    detail: None,
+                }
+            );
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn the_argument_in_a_message_has_no_control_characters() {
+            let mut rig = rig_with_sessions();
+            let answer = asked(&mut rig, "fix\u{1b}[31m-logn\n");
+            assert_eq!(
+                failure_of(&answer).failed,
+                "no session matches \"fix[31m-logn\""
+            );
+        }
+
+        #[test]
+        fn an_ambiguous_name_lists_every_candidate_with_its_project_directory() {
+            let mut rig = rig_with_sessions();
+            rig.app.sessions = rig.app.sessions.with_added(session_of(
+                ToolId::ClaudeCode,
+                3,
+                2,
+                "Docs",
+                SessionStatus::Idle,
+            ));
+            let answer = asked(&mut rig, "docs");
+            assert_eq!(
+                failure_of(&answer),
+                &ErrorMessage {
+                    failed: "\"docs\" matches more than one session".to_string(),
+                    unchanged: "nothing was changed".to_string(),
+                    next: "name it as <project>/<session> or <project directory>/<session>"
+                        .to_string(),
+                    detail: Some("one/docs (/a/one)\ntwo/Docs (/a/two)".to_string()),
+                }
+            );
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn an_unreadable_screen_is_an_error_and_is_not_retried() {
+            let mut rig = rig_with_sessions();
+            rig.host.script_screens([Screens::Failed(HostFailure {
+                what: "read the agents' screens".to_string(),
+                detail: "timed out after 2s".to_string(),
+            })]);
+            let answer = asked(&mut rig, "fix-login");
+            assert_eq!(
+                failure_of(&answer),
+                &ErrorMessage {
+                    failed: "the screen of one/fix-login could not be read".to_string(),
+                    unchanged: "nothing was changed".to_string(),
+                    next: "run the command again".to_string(),
+                    detail: None,
+                }
+            );
+            // Later checks do not ask the host for the screen again: the poll of the live
+            // sessions is the only other call, and it is a liveness call.
+            rig.tick(ms(600));
+            rig.tick(ms(1_200));
+            let screens: Vec<HostCall> = rig
+                .host
+                .calls()
+                .into_iter()
+                .filter(|call| matches!(call, HostCall::Screens(_)))
+                .collect();
+            assert_eq!(screens, [HostCall::Screens(vec![handle(1)])]);
+            assert_eq!(decoded(&rig.inbox).len(), 1);
+        }
+
+        #[test]
+        fn a_handle_missing_from_the_captured_screens_is_an_unreadable_screen() {
+            let mut rig = rig_with_sessions();
+            // The host answers for another handle only.
+            rig.host.set_screen(&handle(9), &["elsewhere"]);
+            let answer = asked(&mut rig, "docs");
+            assert_eq!(
+                failure_of(&answer).failed,
+                "the screen of one/docs could not be read"
+            );
+            assert_eq!(rig.host.calls(), [HostCall::Screens(vec![handle(2)])]);
+        }
+
+        #[test]
+        fn a_final_output_the_host_no_longer_holds_is_an_error() {
+            let mut rig = rig_with_sessions();
+            rig.app.sessions.sessions[1].status = SessionStatus::Exited;
+            rig.host.push_final_output(FinalOutput::Gone);
+            let answer = asked(&mut rig, "docs");
+            assert_eq!(
+                failure_of(&answer),
+                &ErrorMessage {
+                    failed: "the final output of one/docs is no longer available".to_string(),
+                    unchanged: "nothing was changed".to_string(),
+                    next: "run oxherd ctl list to see the current sessions".to_string(),
+                    detail: None,
+                }
+            );
+            assert_eq!(rig.host.calls(), [HostCall::FinalOutput(handle(2))]);
+        }
+
+        #[test]
+        fn an_unassigned_final_output_that_is_gone_is_named_by_its_handle() {
+            let mut rig = rig_with_sessions();
+            rig.app.unassigned = unassigned_rows(&[("old", 8, true)]);
+            let answer = asked(&mut rig, "old");
+            assert_eq!(
+                failure_of(&answer).failed,
+                "the final output of old is no longer available"
+            );
+        }
+
+        #[test]
+        fn reading_an_output_changes_nothing_and_saves_nothing() {
+            let mut rig = rig_with_sessions();
+            rig.host.set_screen(&handle(1), &["screen"]);
+            let before = rig.app.clone();
+            asked(&mut rig, "fix-login");
+            let mut after = rig.app.clone();
+            after.next_control = None;
+            after.next_poll = None;
+            assert_eq!(after, before);
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.host.sent().is_empty());
+        }
+
+        // ---- the activity log (US7) ----
+
+        use crate::activity::{ControlFailure, ControlOutcome, ControlVerb, MemoryLog};
+
+        type Recorded = (SystemTime, ControlVerb, Option<String>, ControlOutcome);
+
+        /// Makes the rig record into a log that the test can read.
+        fn logged(rig: &mut Rig) -> MemoryLog {
+            let log = MemoryLog::default();
+            rig.services.activity = Box::new(log.clone());
+            log
+        }
+
+        /// The control entries of `log`, in order; every other entry is left out.
+        fn control_entries(log: &MemoryLog) -> Vec<Recorded> {
+            log.entries()
+                .into_iter()
+                .filter_map(|(time, entry)| match entry {
+                    Entry::ControlRequest {
+                        verb,
+                        session,
+                        outcome,
+                    } => Some((time, verb, session, outcome)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn failed(failure: ControlFailure) -> ControlOutcome {
+            ControlOutcome::Failed(failure)
+        }
+
+        /// Serves one request of `bytes` on a rig with sessions and returns what was recorded.
+        fn recorded_for(mut rig: Rig, bytes: &[u8]) -> Vec<Recorded> {
+            let log = logged(&mut rig);
+            rig.request("r1", bytes, 1);
+            rig.tick(Duration::ZERO);
+            control_entries(&log)
+        }
+
+        #[test]
+        fn a_list_an_output_and_a_failed_output_give_three_entries_in_order() {
+            let mut rig = rig_with_sessions();
+            let log = logged(&mut rig);
+            rig.host.set_screen(&handle(1), &["screen"]);
+            rig.request("a", LIST, 3);
+            rig.request("b", &Request::output("fix-login").encode(), 2);
+            rig.request("c", &Request::output("nope").encode(), 1);
+            rig.tick(Duration::ZERO);
+            assert_eq!(
+                control_entries(&log),
+                [
+                    (at(BASE), ControlVerb::List, None, ControlOutcome::Ok),
+                    (
+                        at(BASE),
+                        ControlVerb::Output,
+                        Some("fix-login".to_string()),
+                        ControlOutcome::Ok
+                    ),
+                    (
+                        at(BASE),
+                        ControlVerb::Output,
+                        Some("nope".to_string()),
+                        failed(ControlFailure::UnknownSession)
+                    ),
+                ]
+            );
+            assert_eq!(log.entries().len(), 3, "nothing else is recorded");
+        }
+
+        #[test]
+        fn the_session_argument_is_recorded_as_the_request_gave_it() {
+            let rig = rig_with_sessions();
+            assert_eq!(
+                recorded_for(rig, &Request::output(" Fix-Login ").encode()),
+                [(
+                    at(BASE),
+                    ControlVerb::Output,
+                    Some(" Fix-Login ".to_string()),
+                    failed(ControlFailure::UnknownSession)
+                )]
+            );
+        }
+
+        #[test]
+        fn an_unknown_session_is_recorded_with_its_reason() {
+            assert_eq!(
+                recorded_for(rig_with_sessions(), &Request::output("nope").encode())[0].3,
+                failed(ControlFailure::UnknownSession)
+            );
+        }
+
+        #[test]
+        fn an_ambiguous_session_is_recorded_with_its_reason() {
+            let mut rig = rig_with_sessions();
+            rig.app.sessions = rig.app.sessions.with_added(session_of(
+                ToolId::ClaudeCode,
+                3,
+                2,
+                "Docs",
+                SessionStatus::Idle,
+            ));
+            let entries = recorded_for(rig, &Request::output("docs").encode());
+            assert_eq!(entries[0].3, failed(ControlFailure::AmbiguousSession));
+        }
+
+        #[test]
+        fn an_unreadable_screen_is_recorded_with_its_reason() {
+            let rig = rig_with_sessions();
+            rig.host.script_screens([Screens::Failed(HostFailure {
+                what: "read the agents' screens".to_string(),
+                detail: "timed out after 2s".to_string(),
+            })]);
+            let entries = recorded_for(rig, &Request::output("fix-login").encode());
+            assert_eq!(entries[0].3, failed(ControlFailure::ScreenUnreadable));
+        }
+
+        #[test]
+        fn a_gone_final_output_is_recorded_with_its_reason() {
+            let mut rig = rig_with_sessions();
+            rig.app.sessions.sessions[1].status = SessionStatus::Exited;
+            rig.host.push_final_output(FinalOutput::Gone);
+            let entries = recorded_for(rig, &Request::output("docs").encode());
+            assert_eq!(entries[0].3, failed(ControlFailure::OutputGone));
+        }
+
+        #[test]
+        fn a_malformed_request_is_recorded_as_unknown_with_no_session() {
+            assert_eq!(
+                recorded_for(Rig::new(), MALFORMED),
+                [(
+                    at(BASE),
+                    ControlVerb::Unknown,
+                    None,
+                    failed(ControlFailure::MalformedRequest)
+                )]
+            );
+        }
+
+        #[test]
+        fn an_unknown_verb_is_recorded_as_unknown_with_no_session() {
+            assert_eq!(
+                recorded_for(Rig::new(), br#"{"version":1,"verb":"stop","session":"x"}"#),
+                [(
+                    at(BASE),
+                    ControlVerb::Unknown,
+                    None,
+                    failed(ControlFailure::UnknownVerb)
+                )]
+            );
+        }
+
+        #[test]
+        fn a_bad_name_is_recorded_once_as_unknown_and_gets_no_answer() {
+            let mut rig = Rig::new();
+            let log = logged(&mut rig);
+            rig.inbox.add_file("notes.txt", b"x", at(BASE - 1));
+            rig.tick(Duration::ZERO);
+            assert_eq!(
+                control_entries(&log),
+                [(
+                    at(BASE),
+                    ControlVerb::Unknown,
+                    None,
+                    failed(ControlFailure::BadName)
+                )]
+            );
+            assert!(rig.inbox.answers().is_empty());
+        }
+
+        #[test]
+        fn every_bad_name_is_recorded_before_the_requests_of_the_same_check() {
+            let mut rig = Rig::new();
+            let log = logged(&mut rig);
+            rig.inbox.add_file("notes.txt", b"x", at(BASE - 2));
+            rig.inbox.add_file("other", b"y", at(BASE - 2));
+            rig.request("a", LIST, 1);
+            rig.tick(Duration::ZERO);
+            let outcomes: Vec<ControlOutcome> = control_entries(&log)
+                .into_iter()
+                .map(|entry| entry.3)
+                .collect();
+            assert_eq!(
+                outcomes,
+                [
+                    failed(ControlFailure::BadName),
+                    failed(ControlFailure::BadName),
+                    ControlOutcome::Ok
+                ]
+            );
+        }
+
+        #[test]
+        fn a_failed_answer_write_is_recorded_and_the_retry_is_recorded_again() {
+            let mut rig = rig_with_sessions();
+            let log = logged(&mut rig);
+            rig.host.set_screen(&handle(1), &["screen"]);
+            rig.request("a", &Request::output("fix-login").encode(), 1);
+            rig.inbox.fail_answers(true);
+            rig.tick(Duration::ZERO);
+            assert_eq!(
+                control_entries(&log),
+                [(
+                    at(BASE),
+                    ControlVerb::Output,
+                    Some("fix-login".to_string()),
+                    failed(ControlFailure::AnswerNotWritten)
+                )]
+            );
+            rig.inbox.fail_answers(false);
+            rig.tick(ms(500));
+            let outcomes: Vec<ControlOutcome> = control_entries(&log)
+                .into_iter()
+                .map(|entry| entry.3)
+                .collect();
+            assert_eq!(
+                outcomes,
+                [failed(ControlFailure::AnswerNotWritten), ControlOutcome::Ok]
+            );
+        }
+
+        #[test]
+        fn an_unreadable_request_is_not_recorded_while_it_stays() {
+            let mut rig = Rig::new();
+            let log = logged(&mut rig);
+            rig.inbox.add_unreadable_request("locked", at(BASE - 1));
+            rig.tick(Duration::ZERO);
+            assert!(control_entries(&log).is_empty());
+        }
+
+        #[test]
+        fn an_expired_request_is_not_recorded() {
+            let mut rig = Rig::new();
+            let log = logged(&mut rig);
+            rig.request("old", LIST, 61);
+            rig.tick(Duration::ZERO);
+            assert!(rig.inbox.answers().is_empty());
+            assert!(control_entries(&log).is_empty());
+        }
+
+        #[test]
+        fn a_request_dropped_because_its_answer_exists_is_not_recorded() {
+            let mut rig = Rig::new();
+            let log = logged(&mut rig);
+            rig.inbox.add_answer("done", at(BASE - 1));
+            rig.request("done", LIST, 1);
+            rig.tick(Duration::ZERO);
+            assert!(rig.inbox.answers().is_empty());
+            assert!(control_entries(&log).is_empty());
+        }
+
+        #[test]
+        fn an_entry_carries_the_time_of_the_injected_clock_and_requests_go_oldest_first() {
+            let mut rig = Rig::new();
+            let log = logged(&mut rig);
+            rig.clock.advance(Duration::from_secs(7));
+            rig.request("z", LIST, 5);
+            rig.request("a", MALFORMED, 2);
+            rig.tick(Duration::ZERO);
+            let entries = control_entries(&log);
+            let verbs: Vec<ControlVerb> = entries.iter().map(|entry| entry.1).collect();
+            assert_eq!(verbs, [ControlVerb::List, ControlVerb::Unknown]);
+            assert!(entries.iter().all(|entry| entry.0 == at(BASE + 7)));
+        }
+
+        #[test]
+        fn no_entry_holds_screen_text() {
+            let mut rig = rig_with_sessions();
+            let log = logged(&mut rig);
+            rig.host.set_screen(&handle(1), &["SECRET-SCREEN-TEXT"]);
+            rig.request("a", &Request::output("fix-login").encode(), 2);
+            rig.request("b", &Request::output("nope").encode(), 1);
+            rig.tick(Duration::ZERO);
+            let answered = decoded(&rig.inbox);
+            assert!(
+                format!("{:?}", answered[0].document).contains("SECRET-SCREEN-TEXT"),
+                "the answer holds the screen, so the check is meaningful"
+            );
+            assert!(!format!("{:?}", log.entries()).contains("SECRET-SCREEN-TEXT"));
+        }
+
+        // ---- served in every manager state (US3) ----
+
+        use crate::session_host::AttachClient;
+        use crate::ui::testing::FakeTimer;
+
+        /// The tmux client of an attach that, on its `submit_at`-th poll, drops a `list` and an
+        /// `output` request into the inbox, and notes the timer time of the first poll that sees
+        /// both answered. It exits after `ends_after` polls.
+        #[derive(Debug)]
+        struct Watcher {
+            inbox: MemoryInbox,
+            timer: FakeTimer,
+            polls: usize,
+            submit_at: usize,
+            ends_after: usize,
+            submitted: Option<Duration>,
+            answered: Option<Duration>,
+        }
+
+        impl AttachClient for Watcher {
+            fn try_wait(&mut self) -> std::io::Result<bool> {
+                self.polls += 1;
+                let now = self.timer.now();
+                if self.polls == self.submit_at {
+                    self.inbox.add_request("list1", LIST, at(BASE - 1));
+                    self.inbox.add_request(
+                        "out1",
+                        &Request::output("fix-login").encode(),
+                        at(BASE - 1),
+                    );
+                    self.submitted = Some(now);
+                }
+                if self.answered.is_none() && self.inbox.answers().len() == 2 {
+                    self.answered = Some(now);
+                }
+                Ok(self.polls > self.ends_after)
+            }
+
+            fn wait(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        const WITHIN: Duration = Duration::from_secs(2);
+
+        #[test]
+        fn requests_are_answered_within_two_seconds_while_the_user_is_attached() {
+            // 50 ms per round: the client outlives the 2 s window by far, and `submit_at`
+            // lands the request at different places of the 500 ms control cadence.
+            for submit_at in [1, 3, 7, 11, 20] {
+                let mut rig = rig_with_sessions();
+                let timer = FakeTimer::default();
+                rig.services.timer = Box::new(timer.clone());
+                // The availability poll stays out of the way: only the control check serves.
+                rig.services.timing.poll = Duration::from_secs(3600);
+                rig.host.set_screen(&handle(1), &["on screen"]);
+                let before = rig.app.clone();
+                let mut client = Watcher {
+                    inbox: rig.inbox.clone(),
+                    timer: timer.clone(),
+                    polls: 0,
+                    submit_at,
+                    ends_after: 100,
+                    submitted: None,
+                    answered: None,
+                };
+
+                wait_for_client(&mut client, &mut rig.app, &mut rig.services, &handle(1));
+
+                let submitted = client.submitted.expect("the request was submitted");
+                let answered = client
+                    .answered
+                    .unwrap_or_else(|| panic!("no answer, submit_at {submit_at}"));
+                assert!(
+                    answered - submitted <= WITHIN,
+                    "answered after {:?}, submit_at {submit_at}",
+                    answered - submitted
+                );
+                // The client was not cut short: it ran to its scripted end.
+                assert_eq!(client.polls, 101);
+                let answers = decoded(&rig.inbox);
+                assert_eq!(answers.len(), 2);
+                assert!(answers.iter().all(|answer| answer.ok));
+                let output = answers
+                    .iter()
+                    .find(|answer| answer.id.as_str() == "out1")
+                    .and_then(|answer| answer.document.as_ref())
+                    .expect("the output answer holds a document");
+                assert_eq!(output["lines"][0], "on screen");
+                assert!(rig.inbox.requests_left().is_empty());
+
+                // The agent's screen is not touched: the host was only asked to read, and
+                // nothing was sent, detached or saved. No key is read: the loop takes no source.
+                assert!(
+                    rig.host
+                        .calls()
+                        .iter()
+                        .all(|call| matches!(call, HostCall::Screens(_))),
+                    "{:?}",
+                    rig.host.calls()
+                );
+                assert!(rig.host.sent().is_empty());
+                assert!(rig.sink.saved().is_empty());
+                let mut after = rig.app.clone();
+                after.next_control = None;
+                after.next_poll = None;
+                assert_eq!(after, before, "submit_at {submit_at}");
+            }
+        }
+
+        #[test]
+        fn the_attached_loop_serves_with_nothing_live() {
+            let mut rig = Rig::new();
+            let timer = FakeTimer::default();
+            rig.services.timer = Box::new(timer.clone());
+            assert!(!rig.app.has_live_work());
+            let mut client = Watcher {
+                inbox: rig.inbox.clone(),
+                timer: timer.clone(),
+                polls: 0,
+                submit_at: 2,
+                ends_after: 100,
+                submitted: None,
+                answered: None,
+            };
+            // No session record: the target is an unknown handle and counts as not live, so
+            // the loop detaches it once and keeps serving.
+            wait_for_client(&mut client, &mut rig.app, &mut rig.services, &handle(1));
+            let answered = client.answered.expect("answered");
+            assert!(answered - client.submitted.unwrap() <= WITHIN);
+        }
+
+        fn modes(rig: &Rig) -> Vec<(&'static str, Mode)> {
+            let form = SessionForm::new(
+                ProjectId(1),
+                vec![form::ToolChoice {
+                    id: ToolId::ClaudeCode,
+                    display_name: "Claude Code",
+                }],
+                "session-1".to_string(),
+                true,
+            );
+            vec![
+                ("browse", Mode::Browse),
+                ("input", Mode::Input(Prompt::add_path())),
+                ("confirm remove", Mode::ConfirmRemove(ProjectId(1))),
+                ("new session", Mode::NewSession(form.clone())),
+                (
+                    "quick prompt",
+                    Mode::QuickPrompt(QuickPrompt::new(SessionId(1), "fix-login".to_string())),
+                ),
+                ("confirm stop", Mode::ConfirmStop(SessionId(1))),
+                (
+                    "confirm delete",
+                    Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) }),
+                ),
+                (
+                    "confirm stop unassigned",
+                    Mode::ConfirmStopUnassigned(Handle::listed("scratch")),
+                ),
+                (
+                    "confirm delete unassigned",
+                    Mode::ConfirmDeleteUnassigned(Handle::listed("scratch")),
+                ),
+                (
+                    "create failed",
+                    Mode::CreateFailed(CreateFailure {
+                        form,
+                        name: "session-1".to_string(),
+                        what: "the workspace could not be created".to_string(),
+                        detail: Some("fatal: scripted".to_string()),
+                        leftovers: Default::default(),
+                    }),
+                ),
+                (
+                    "final output",
+                    Mode::FinalOutput(OutputView {
+                        target: OutputTarget::Session(SessionId(2)),
+                        name: "docs".to_string(),
+                        content: OutputContent::Empty,
+                    }),
+                ),
+                (
+                    "settings",
+                    Mode::Settings(SettingsView::new(installed_tool_ids(&rig.services))),
+                ),
+                ("help", Mode::Help(HelpView::new())),
+            ]
+        }
+
+        fn drawn(rig: &mut Rig) -> ratatui::buffer::Buffer {
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let _ = render::render_content(frame, &mut rig.app, &rig.services);
+                })
+                .unwrap();
+            terminal.backend().buffer().clone()
+        }
+
+        /// Opens every mode over the same list and checks that both verbs are answered within
+        /// two seconds of timer time, and that the mode, the selection and the drawn screen are
+        /// what they were.
+        #[test]
+        fn requests_are_answered_within_two_seconds_in_every_mode() {
+            let mut all = modes(&rig_with_sessions());
+            let diagnostics = {
+                let mut rig = rig_with_sessions();
+                rig.app.open_diagnostics(&rig.services);
+                rig.app.mode
+            };
+            all.push(("diagnostics", diagnostics));
+            for (name, mode) in all {
+                let mut rig = rig_with_sessions();
+                // The availability poll stays out of the way: only the control check serves.
+                rig.services.timing.poll = Duration::from_secs(3600);
+                rig.host.set_screen(&handle(1), &["on screen"]);
+                rig.app.selected = Some(Selected::Session(SessionId(2)));
+                rig.app.mode = mode;
+                let screen_before = drawn(&mut rig);
+                let mode_before = rig.app.mode.clone();
+                let selected_before = rig.app.selected.clone();
+
+                // The first check ran before the requests came in; the next one is 500 ms later.
+                rig.tick(Duration::ZERO);
+                rig.request("list1", LIST, 1);
+                rig.request("out1", &Request::output("fix-login").encode(), 1);
+                let mut answered_at = None;
+                for step in 0..=40u64 {
+                    let now = ms(step * 50);
+                    rig.tick(now);
+                    if rig.inbox.answers().len() == 2 {
+                        answered_at = Some(now);
+                        break;
+                    }
+                }
+                let answered_at = answered_at.unwrap_or_else(|| panic!("{name}: no answer"));
+                assert!(answered_at <= WITHIN, "{name}: answered at {answered_at:?}");
+                let answers = decoded(&rig.inbox);
+                assert!(answers.iter().all(|answer| answer.ok), "{name}");
+
+                assert_eq!(rig.app.mode, mode_before, "{name}: mode");
+                assert_eq!(rig.app.selected, selected_before, "{name}: selection");
+                assert_eq!(drawn(&mut rig), screen_before, "{name}: drawn screen");
+                assert!(rig.sink.saved().is_empty(), "{name}");
+                assert!(rig.host.sent().is_empty(), "{name}");
+            }
+        }
+
+        /// Requests that are not a request of the protocol (contracts/control-channel.md §6).
+        fn malformed_requests() -> Vec<(&'static str, Vec<u8>)> {
+            let oversized = format!(
+                "{}{}",
+                r#"{"verb":"list"}"#,
+                " ".repeat(crate::control::MAX_REQUEST_BYTES)
+            );
+            vec![
+                ("truncated json", br#"{"verb":"li"#.to_vec()),
+                ("over 64 KiB", oversized.into_bytes()),
+                (
+                    "not utf-8",
+                    b"{\"verb\":\"list\",\"x\":\"\xff\xfe\"}".to_vec(),
+                ),
+                ("a json array", br#"["list"]"#.to_vec()),
+                ("missing verb", br#"{"version":1}"#.to_vec()),
+                ("output without session", br#"{"verb":"output"}"#.to_vec()),
+            ]
+        }
+
+        #[test]
+        fn each_malformed_request_is_answered_and_the_next_valid_one_too() {
+            for (name, bytes) in malformed_requests() {
+                let mut rig = rig_with_sessions();
+                // The availability poll stays out of the way: only the control check serves.
+                rig.services.timing.poll = Duration::from_secs(3600);
+                rig.host.set_screen(&handle(1), &["on screen"]);
+                let sessions = rig.app.sessions.clone();
+                let projects = rig.app.projects.clone();
+                let mode = rig.app.mode.clone();
+
+                rig.request("bad", &bytes, 1);
+                rig.tick(Duration::ZERO);
+                let answers = decoded(&rig.inbox);
+                assert_eq!(answers.len(), 1, "{name}");
+                assert_eq!(answers[0].id.as_str(), "bad", "{name}");
+                assert!(!answers[0].ok, "{name}");
+                let error = answers[0].error.as_ref().unwrap();
+                assert_eq!(error.failed, "malformed request", "{name}");
+                assert_eq!(error.unchanged, "nothing was changed", "{name}");
+                assert!(rig.inbox.requests_left().is_empty(), "{name}");
+
+                // The manager keeps answering.
+                rig.request("good", LIST, 1);
+                rig.tick(ms(500));
+                let answers = decoded(&rig.inbox);
+                assert_eq!(answers.len(), 2, "{name}");
+                assert_eq!(answers[1].id.as_str(), "good", "{name}");
+                assert!(answers[1].ok, "{name}");
+
+                assert_eq!(rig.app.sessions, sessions, "{name}: sessions");
+                assert_eq!(rig.app.projects, projects, "{name}: projects");
+                assert_eq!(rig.app.mode, mode, "{name}: mode");
+                assert!(rig.sink.saved().is_empty(), "{name}: saved state");
+                assert!(rig.host.sent().is_empty(), "{name}: host");
+            }
+        }
+
+        #[test]
+        fn all_malformed_requests_in_one_check_are_answered_and_the_valid_one_is_too() {
+            let mut rig = rig_with_sessions();
+            let cases = malformed_requests();
+            for (n, (_, bytes)) in cases.iter().enumerate() {
+                rig.request(&format!("bad{n}"), bytes, 5);
+            }
+            rig.request("good", LIST, 1);
+            rig.tick(Duration::ZERO);
+            let answers = decoded(&rig.inbox);
+            assert_eq!(answers.len(), cases.len() + 1);
+            let (good, bad): (Vec<_>, Vec<_>) = answers.iter().partition(|answer| answer.ok);
+            assert_eq!(good.len(), 1);
+            assert_eq!(good[0].id.as_str(), "good");
+            assert!(
+                bad.iter()
+                    .all(|answer| answer.error.as_ref().unwrap().failed == "malformed request")
+            );
+            assert!(rig.inbox.requests_left().is_empty());
+        }
+
+        #[test]
+        fn a_well_formed_unknown_verb_is_answered_with_its_text() {
+            let mut rig = rig_with_sessions();
+            rig.request("a", br#"{"version":1,"verb":"restart"}"#, 1);
+            rig.request("b", br#"{"verb":"List"}"#, 1);
+            rig.tick(Duration::ZERO);
+            let answers = decoded(&rig.inbox);
+            let failed: Vec<&str> = answers
+                .iter()
+                .map(|answer| answer.error.as_ref().unwrap().failed.as_str())
+                .collect();
+            assert_eq!(
+                failed,
+                ["unknown verb \"restart\"", "unknown verb \"List\""]
+            );
+            assert_eq!(
+                answers[0].error.as_ref().unwrap().next,
+                "use list or output"
+            );
+        }
+
+        #[test]
+        fn the_verb_of_an_unknown_verb_is_cut_and_cleaned_in_the_answer() {
+            let mut rig = rig_with_sessions();
+            let request = format!(r#"{{"verb":"a\u0000b\nc\u001b[31m{}"}}"#, "z".repeat(100));
+            rig.request("a", request.as_bytes(), 1);
+            rig.tick(Duration::ZERO);
+            let answers = decoded(&rig.inbox);
+            let failed = &answers[0].error.as_ref().unwrap().failed;
+            let verb = failed
+                .strip_prefix("unknown verb \"")
+                .and_then(|rest| rest.strip_suffix('"'))
+                .unwrap();
+            assert_eq!(verb.chars().count(), 64);
+            assert!(!verb.chars().any(char::is_control), "{verb:?}");
+            assert!(verb.starts_with("abc[31m"));
+        }
+
+        #[test]
+        fn a_request_that_cannot_be_read_is_skipped_and_the_others_are_answered() {
+            let mut rig = rig_with_sessions();
+            rig.inbox.add_unreadable_request("locked", at(BASE - 3));
+            rig.request("bad", MALFORMED, 2);
+            rig.request("good", LIST, 1);
+            rig.tick(Duration::ZERO);
+            let answered: Vec<String> = rig.inbox.answers().into_iter().map(|(id, _)| id).collect();
+            assert_eq!(answered, ["bad", "good"]);
+            assert_eq!(rig.inbox.requests_left(), ["locked.json"]);
         }
     }
 }

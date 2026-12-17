@@ -24,6 +24,8 @@ pub struct SessionTiming {
     pub wake_window: Duration,
     /// Between two availability passes over the project directories (feature 010).
     pub project_check: Duration,
+    /// Between two checks of the control inbox (feature 021).
+    pub control_check: Duration,
 }
 
 impl Default for SessionTiming {
@@ -37,6 +39,7 @@ impl Default for SessionTiming {
             attach_check: Duration::from_millis(50),
             wake_window: Duration::from_secs(2),
             project_check: Duration::from_secs(2),
+            control_check: Duration::from_millis(500),
         }
     }
 }
@@ -187,6 +190,7 @@ mod tests {
         attach_check: Duration::from_millis(50),
         wake_window: Duration::from_secs(2),
         project_check: Duration::from_secs(2),
+        control_check: Duration::from_millis(500),
     };
 
     fn ms(n: u64) -> Duration {
@@ -207,6 +211,14 @@ mod tests {
         assert_eq!(timing.poll, Duration::from_millis(500));
         assert_eq!(timing.grace, Duration::from_secs(5));
         assert_eq!(timing.kill_wait, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn the_control_check_defaults_to_half_a_second() {
+        assert_eq!(
+            SessionTiming::default().control_check,
+            Duration::from_millis(500)
+        );
     }
 
     #[test]

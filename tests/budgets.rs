@@ -23,6 +23,7 @@ use oxherd::session_host::{PROBE_TIMEOUT, PathProbe, TmuxGateway};
 use oxherd::sessions::prompt::PROMPT_LIMIT;
 use oxherd::sessions::stop::SessionTiming;
 use oxherd::sessions::{SessionId, SessionStatus};
+use oxherd::store::control::ControlDir;
 use oxherd::store::{FileSink, StateLocation};
 use oxherd::ui::mouse::DrawnLine;
 use oxherd::ui::terminal::RecordingBell;
@@ -99,6 +100,9 @@ fn q_sets_quit_within_100_milliseconds() {
         bell: Box::<RecordingBell>::default(),
         theme_signal: Box::new(ColorFgBg { value: None }),
         activity: Box::new(NoActivityLog),
+        control: Box::new(ControlDir::new(&StateLocation::new(
+            state_dir.path().join(".oxherd"),
+        ))),
         host_probe: Box::new(PathProbe::new(
             Box::new(StdProcessRunner::new()),
             None,
@@ -142,6 +146,8 @@ fn q_ends_the_process_within_one_second() {
 }
 
 /// Idle CPU stays under 2% of one core over a 2 s window, and the screen is unchanged after it.
+/// Since feature 021 the idle manager also wakes every 500 ms to look in `control/requests`; this
+/// run includes that wake, so the budget covers it (021 plan Performance Goals).
 #[cfg(target_os = "linux")]
 #[test]
 fn idle_cpu_stays_under_two_percent_and_the_screen_holds() {
@@ -165,6 +171,29 @@ fn idle_cpu_stays_under_two_percent_and_the_screen_holds() {
         "used {cpu_used} ticks of {elapsed_ticks:.0}"
     );
     wait_for_screen(&server, "the unchanged screen after idling", &SCREEN_40X7);
+}
+
+/// Feature 021 budget: `oxherd ctl list` against a manager on the main screen is answered within
+/// 2 s of wall time, from process start to the printed document.
+#[test]
+fn ctl_list_against_a_manager_on_the_main_screen_answers_within_two_seconds() {
+    let env = env_with_both_tools();
+    let server = TmuxTestServer::new(&env);
+    start_oxherd(&env, &server, 40, 7);
+    wait_for_screen(&server, "the 40x7 empty main screen", &SCREEN_40X7);
+
+    let started = Instant::now();
+    let run = env.run_ctl(&["list"]);
+    let elapsed = started.elapsed();
+
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr);
+    let document: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(document["version"], 1, "stdout: {}", run.stdout);
+    assert_budget(
+        elapsed <= Duration::from_secs(2),
+        elapsed,
+        "the answer to ctl list",
+    );
 }
 
 /// The process whose parent is `parent`: the binary run by the pane's shell.

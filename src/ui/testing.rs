@@ -2,7 +2,7 @@
 //! a ready-made `Services` over a scripted host.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::activity::{MemoryLog, NoActivityLog};
 use crate::adapters::{AgentTool, Classification, ScriptedTool, ToolLookup};
 use crate::clock::{Clock, FixedClock};
+use crate::control::{CONTROL_EXPIRY, RequestId};
 use crate::diagnostics::shipped_terminal_facts;
 use crate::process::{PollTimer, RecordingSignals};
 use crate::workspace::fake::ScriptedWorkspaces;
@@ -24,6 +25,7 @@ use crate::sessions::prompt::PromptText;
 use crate::sessions::stop::SessionTiming;
 use crate::sessions::unassigned::UnassignedList;
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
+use crate::store::control::{ControlInbox, InboxScan, Pending};
 use crate::store::{SaveError, SavedState, StateLocation, StateSink};
 
 use super::terminal::{RecordingBell, Screen};
@@ -481,6 +483,7 @@ pub(crate) fn services_full(
         bell: Box::<RecordingBell>::default(),
         theme_signal: Box::<ScriptedSignal>::default(),
         activity: Box::new(NoActivityLog),
+        control: Box::<MemoryInbox>::default(),
         host_probe: Box::new(FixedProbe::available("/usr/bin/tmux")),
         terminal_facts: shipped_terminal_facts,
     }
@@ -561,6 +564,184 @@ pub(crate) fn services_logging(log: &MemoryLog) -> Services {
     }
 }
 
+/// An in-memory control inbox that follows the rules of `ControlDir::check` (expiry, bad names,
+/// oldest first, a request with an answer is dropped) on times the test sets. Clones share the
+/// files, so a test keeps a clone to add requests and to read the answers and the deletions.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MemoryInbox {
+    inner: Rc<RefCell<InboxState>>,
+}
+
+#[derive(Debug, Default)]
+struct InboxState {
+    /// The files of `requests/`, by file name.
+    requests: BTreeMap<String, InboxFile>,
+    /// The files of `responses/` (ids), with their modification times.
+    answers: BTreeMap<String, SystemTime>,
+    /// Every answer written by `answer`, in order.
+    written: Vec<(String, Vec<u8>)>,
+    /// Every request file name deleted, in order, whatever the reason.
+    deleted: Vec<String>,
+    /// The `now` of the last check: written answers get this time.
+    last_now: Option<SystemTime>,
+    /// The `(now, max)` of every check.
+    checks: Vec<(SystemTime, usize)>,
+    fail_answers: bool,
+}
+
+#[derive(Debug, Clone)]
+struct InboxFile {
+    bytes: Result<Vec<u8>, io::ErrorKind>,
+    modified: SystemTime,
+}
+
+impl MemoryInbox {
+    /// A request `id` (file `<id>.json`) with `bytes`, last modified at `modified`.
+    pub(crate) fn add_request(&self, id: &str, bytes: &[u8], modified: SystemTime) {
+        self.add_file(&format!("{id}.json"), bytes, modified);
+    }
+
+    /// A file named `name` in `requests/`; a name that is not `<id>.json` is a bad name.
+    pub(crate) fn add_file(&self, name: &str, bytes: &[u8], modified: SystemTime) {
+        self.inner.borrow_mut().requests.insert(
+            name.to_string(),
+            InboxFile {
+                bytes: Ok(bytes.to_vec()),
+                modified,
+            },
+        );
+    }
+
+    /// A request `id` that cannot be read.
+    pub(crate) fn add_unreadable_request(&self, id: &str, modified: SystemTime) {
+        self.inner.borrow_mut().requests.insert(
+            format!("{id}.json"),
+            InboxFile {
+                bytes: Err(io::ErrorKind::PermissionDenied),
+                modified,
+            },
+        );
+    }
+
+    /// An answer `id` that is already in `responses/`.
+    pub(crate) fn add_answer(&self, id: &str, modified: SystemTime) {
+        self.inner
+            .borrow_mut()
+            .answers
+            .insert(id.to_string(), modified);
+    }
+
+    /// Make every `answer` fail (`true`) or succeed again (`false`).
+    pub(crate) fn fail_answers(&self, fail: bool) {
+        self.inner.borrow_mut().fail_answers = fail;
+    }
+
+    /// The answers written so far, as `(id, bytes)`, in order.
+    pub(crate) fn answers(&self) -> Vec<(String, Vec<u8>)> {
+        self.inner.borrow().written.clone()
+    }
+
+    /// The names of the files still in `requests/`, sorted.
+    pub(crate) fn requests_left(&self) -> Vec<String> {
+        self.inner.borrow().requests.keys().cloned().collect()
+    }
+
+    /// The names of the request files deleted so far, in order.
+    pub(crate) fn deleted(&self) -> Vec<String> {
+        self.inner.borrow().deleted.clone()
+    }
+
+    /// The `(now, max)` of every check so far.
+    pub(crate) fn checks(&self) -> Vec<(SystemTime, usize)> {
+        self.inner.borrow().checks.clone()
+    }
+}
+
+/// Whether `file` is more than [`CONTROL_EXPIRY`] older than `now`.
+fn expired(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|age| age > CONTROL_EXPIRY)
+}
+
+impl ControlInbox for MemoryInbox {
+    fn check(&mut self, now: SystemTime, max: usize) -> InboxScan {
+        let mut state = self.inner.borrow_mut();
+        state.checks.push((now, max));
+        state.last_now = Some(now);
+        state.answers.retain(|_, modified| !expired(*modified, now));
+        let stale: Vec<String> = state
+            .requests
+            .iter()
+            .filter(|(_, file)| expired(file.modified, now))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in stale {
+            state.requests.remove(&name);
+            state.deleted.push(name);
+        }
+        let mut scan = InboxScan::default();
+        let mut requests = Vec::new();
+        let names: Vec<String> = state.requests.keys().cloned().collect();
+        for name in names {
+            match name.strip_suffix(".json").and_then(RequestId::parse) {
+                Some(id) => requests.push((state.requests[&name].modified, id)),
+                None => {
+                    state.requests.remove(&name);
+                    state.deleted.push(name);
+                    scan.bad_names += 1;
+                }
+            }
+        }
+        requests.sort_by(|(a_time, a_id), (b_time, b_id)| {
+            a_time
+                .cmp(b_time)
+                .then_with(|| a_id.as_str().cmp(b_id.as_str()))
+        });
+        for (_, id) in requests {
+            if scan.pending.len() >= max {
+                break;
+            }
+            let name = format!("{}.json", id.as_str());
+            if state.answers.contains_key(id.as_str()) {
+                state.requests.remove(&name);
+                state.deleted.push(name);
+                continue;
+            }
+            let bytes = state.requests[&name].bytes.clone();
+            scan.pending.push(Pending { id, bytes });
+        }
+        scan
+    }
+
+    fn answer(&mut self, id: &RequestId, bytes: &[u8]) -> io::Result<()> {
+        let mut state = self.inner.borrow_mut();
+        if state.fail_answers {
+            return Err(io::Error::other("the answer could not be written"));
+        }
+        let at = state.last_now.unwrap_or(UNIX_EPOCH);
+        state.answers.insert(id.as_str().to_string(), at);
+        state
+            .written
+            .push((id.as_str().to_string(), bytes.to_vec()));
+        let name = format!("{}.json", id.as_str());
+        if state.requests.remove(&name).is_some() {
+            state.deleted.push(name);
+        }
+        Ok(())
+    }
+}
+
+/// [`services`] over a [`MemoryInbox`] whose clone the test keeps to add requests and to read the
+/// answers.
+pub(crate) fn services_with_inbox() -> (Services, MemoryInbox) {
+    let inbox = MemoryInbox::default();
+    let services = Services {
+        control: Box::new(inbox.clone()),
+        ..services()
+    };
+    (services, inbox)
+}
+
 /// [`services`] with a [`RecordingBell`] whose clone the test keeps to read the rings.
 pub(crate) fn services_with_bell() -> (Services, RecordingBell) {
     let bell = RecordingBell::default();
@@ -588,6 +769,73 @@ mod tests {
         };
         services.activity.record(UNIX_EPOCH, &entry);
         assert_eq!(log.entries(), vec![(UNIX_EPOCH, entry)]);
+    }
+
+    fn secs(n: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(n)
+    }
+
+    #[test]
+    fn services_with_inbox_hands_back_a_clone_that_sees_the_answers() {
+        let (mut services, inbox) = services_with_inbox();
+        inbox.add_request("a", b"{}", secs(995));
+        let scan = services.control.check(secs(1000), 16);
+        assert_eq!(scan.pending.len(), 1);
+        services
+            .control
+            .answer(&scan.pending[0].id, b"answer")
+            .unwrap();
+        assert_eq!(inbox.answers(), vec![("a".to_string(), b"answer".to_vec())]);
+        assert!(inbox.requests_left().is_empty());
+        assert_eq!(inbox.deleted(), ["a.json"]);
+        assert_eq!(inbox.checks(), vec![(secs(1000), 16)]);
+    }
+
+    #[test]
+    fn the_default_inbox_is_empty() {
+        let mut services = services();
+        let scan = services.control.check(secs(1000), 16);
+        assert!(scan.pending.is_empty());
+        assert_eq!(scan.bad_names, 0);
+    }
+
+    #[test]
+    fn the_inbox_expires_orders_and_drops_like_the_real_one() {
+        let mut inbox = MemoryInbox::default();
+        inbox.add_request("old", b"{}", secs(1000 - 61));
+        inbox.add_request("b", b"{}", secs(990));
+        inbox.add_request("a", b"{}", secs(990));
+        inbox.add_request("first", b"{}", secs(950));
+        inbox.add_request("done", b"{}", secs(980));
+        inbox.add_answer("done", secs(985));
+        inbox.add_file("junk.txt", b"x", secs(990));
+        let scan = inbox.check(secs(1000), 3);
+        let ids: Vec<&str> = scan.pending.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["first", "a", "b"]);
+        assert_eq!(scan.bad_names, 1);
+        assert_eq!(inbox.deleted(), ["old.json", "junk.txt", "done.json"]);
+    }
+
+    #[test]
+    fn the_inbox_can_fail_answers_and_keeps_the_request_then() {
+        let mut inbox = MemoryInbox::default();
+        inbox.add_request("a", b"{}", secs(999));
+        inbox.fail_answers(true);
+        let scan = inbox.check(secs(1000), 16);
+        assert!(inbox.answer(&scan.pending[0].id, b"x").is_err());
+        assert_eq!(inbox.requests_left(), ["a.json"]);
+        assert!(inbox.answers().is_empty());
+        inbox.fail_answers(false);
+        inbox.answer(&scan.pending[0].id, b"x").unwrap();
+        assert!(inbox.requests_left().is_empty());
+    }
+
+    #[test]
+    fn the_inbox_reports_an_unreadable_request() {
+        let mut inbox = MemoryInbox::default();
+        inbox.add_unreadable_request("a", secs(999));
+        let scan = inbox.check(secs(1000), 16);
+        assert_eq!(scan.pending[0].bytes, Err(io::ErrorKind::PermissionDenied));
     }
 
     #[test]

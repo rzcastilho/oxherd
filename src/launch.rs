@@ -30,6 +30,7 @@ use crate::sessions::stop::SessionTiming;
 use crate::sessions::unassigned::UnassignedList;
 use crate::sessions::{SessionId, SessionList, SessionStatus};
 use crate::settings::Settings;
+use crate::store::control::{ControlDir, ControlInbox};
 use crate::store::{self, FileSink, InstanceGuard, SavedState, StateLocation, StateSink};
 use crate::ui::terminal::TerminalBell;
 use crate::ui::theme::{self, ColorFgBg};
@@ -143,6 +144,8 @@ pub struct LaunchDeps {
     pub sink: fn(&StateLocation) -> Box<dyn StateSink>,
     /// Builds the activity log the main screen records what it did to.
     pub activity: fn(&StateLocation) -> Box<dyn ActivityLog>,
+    /// Builds the inbox the main screen serves `oxherd ctl` requests from.
+    pub control: fn(&StateLocation) -> Box<dyn ControlInbox>,
     /// The tmux socket name of the private session host (`-L <name>`).
     pub socket_name: String,
     /// Builds the signals that end agents.
@@ -211,6 +214,11 @@ fn file_activity_log(location: &StateLocation) -> Box<dyn ActivityLog> {
     Box::new(FileLog::new(location.dir.clone()))
 }
 
+/// The production control inbox: the folders under `~/.oxherd/control`.
+fn file_control_inbox(location: &StateLocation) -> Box<dyn ControlInbox> {
+    Box::new(ControlDir::new(location))
+}
+
 impl Default for LaunchDeps {
     fn default() -> Self {
         Self {
@@ -222,6 +230,7 @@ impl Default for LaunchDeps {
             dirs: Arc::new(StdDirProbe),
             sink: file_sink,
             activity: file_activity_log,
+            control: file_control_inbox,
             socket_name: session_host::SOCKET_NAME.to_string(),
             signals: system_signals,
             timer: std_timer,
@@ -407,6 +416,7 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         bell: Box::new(TerminalBell),
         theme_signal: Box::new(theme_signal),
         activity: (deps.activity)(&location),
+        control: (deps.control)(&location),
         host_probe: (deps.host_probe)(env.path.clone()),
         terminal_facts: diagnostics::shipped_terminal_facts,
     };

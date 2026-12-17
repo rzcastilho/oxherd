@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::SystemTime;
 
-use super::Entry;
+use super::{ControlOutcome, Entry};
 use crate::clock::format_rfc3339_millis;
 
 /// The most bytes of one line, including its `\n` (`LogLimit.MAX_ENTRY`).
@@ -195,6 +195,19 @@ fn fields(entry: &Entry) -> (&'static str, Vec<(&'static str, String)>) {
             push(&mut list, "reason", reason.reason());
             "error"
         }
+        Entry::ControlRequest {
+            verb,
+            session,
+            outcome,
+        } => {
+            push(&mut list, "verb", verb.as_str());
+            push_some(&mut list, "session", session.as_deref());
+            push(&mut list, "outcome", outcome.as_str());
+            if let ControlOutcome::Failed(failure) = outcome {
+                push(&mut list, "reason", failure.as_str());
+            }
+            "control_request"
+        }
     };
     (kind, list)
 }
@@ -252,7 +265,8 @@ fn push_string(out: &mut String, value: &str) {
 mod tests {
     use super::*;
     use crate::activity::{
-        DeletedWorkspace, ErrorAction, PromptFailure, Subject, WorkspaceOutcome,
+        ControlFailure, ControlOutcome, ControlVerb, DeletedWorkspace, ErrorAction, PromptFailure,
+        Subject, WorkspaceOutcome,
     };
     use crate::sessions::{SessionStatus, ToolId};
     use std::path::PathBuf;
@@ -703,5 +717,102 @@ mod tests {
     fn limits_are_declared() {
         assert_eq!(MAX_ENTRY, 4096);
         assert_eq!(TRUNCATION_MARK.len(), 14);
+    }
+
+    fn control(verb: ControlVerb, session: Option<&str>, outcome: ControlOutcome) -> Entry {
+        Entry::ControlRequest {
+            verb,
+            session: session.map(string),
+            outcome,
+        }
+    }
+
+    #[test]
+    fn control_request_lines_match_the_contract_examples() {
+        let at = |millis: u64| UNIX_EPOCH + Duration::from_millis(1_797_501_600_000 + millis);
+        let cases = [
+            (
+                at(0),
+                control(ControlVerb::List, None, ControlOutcome::Ok),
+                r#"{"time":"2026-12-17T10:00:00.000Z","kind":"control_request","verb":"list","outcome":"ok"}"#,
+            ),
+            (
+                at(1250),
+                control(
+                    ControlVerb::Output,
+                    Some("web/fix-login"),
+                    ControlOutcome::Ok,
+                ),
+                r#"{"time":"2026-12-17T10:00:01.250Z","kind":"control_request","verb":"output","session":"web/fix-login","outcome":"ok"}"#,
+            ),
+            (
+                at(2500),
+                control(
+                    ControlVerb::Output,
+                    Some("nope"),
+                    ControlOutcome::Failed(ControlFailure::UnknownSession),
+                ),
+                r#"{"time":"2026-12-17T10:00:02.500Z","kind":"control_request","verb":"output","session":"nope","outcome":"failed","reason":"unknown_session"}"#,
+            ),
+            (
+                at(3000),
+                control(
+                    ControlVerb::Unknown,
+                    None,
+                    ControlOutcome::Failed(ControlFailure::MalformedRequest),
+                ),
+                r#"{"time":"2026-12-17T10:00:03.000Z","kind":"control_request","verb":"unknown","outcome":"failed","reason":"malformed_request"}"#,
+            ),
+        ];
+        for (time, entry, expected) in cases {
+            let line = String::from_utf8(encode(time, &entry)).unwrap();
+            assert_eq!(line, format!("{expected}\n"));
+        }
+    }
+
+    #[test]
+    fn every_control_failure_writes_its_reason() {
+        let reasons = [
+            (ControlFailure::UnknownSession, "unknown_session"),
+            (ControlFailure::AmbiguousSession, "ambiguous_session"),
+            (ControlFailure::ScreenUnreadable, "screen_unreadable"),
+            (ControlFailure::OutputGone, "output_gone"),
+            (ControlFailure::MalformedRequest, "malformed_request"),
+            (ControlFailure::UnknownVerb, "unknown_verb"),
+            (ControlFailure::BadName, "bad_name"),
+            (ControlFailure::AnswerNotWritten, "answer_not_written"),
+        ];
+        for (failure, reason) in reasons {
+            let entry = control(ControlVerb::Unknown, None, ControlOutcome::Failed(failure));
+            let value: serde_json::Value = serde_json::from_str(&text(&entry)).unwrap();
+            assert_eq!(value["outcome"], "failed");
+            assert_eq!(value["reason"], reason);
+        }
+    }
+
+    #[test]
+    fn a_control_session_argument_is_escaped_and_cut_like_any_field() {
+        let argument = format!("a\"b\n\u{1b}[31m{}", "x".repeat(5000));
+        let entry = control(ControlVerb::Output, Some(&argument), ControlOutcome::Ok);
+        let (length, value) = parsed(&entry);
+        assert!(length <= MAX_ENTRY, "{length}");
+        let session = field(&value, "session");
+        assert!(session.starts_with("a\"b\n\u{1b}[31mxxx"), "{session:?}");
+        assert!(session.ends_with(TRUNCATION_MARK), "{session:?}");
+        assert!(!text(&entry).trim_end().contains('\n'));
+    }
+
+    #[test]
+    fn a_control_line_has_no_field_for_screen_text_or_the_request_body() {
+        let entry = control(ControlVerb::Output, Some("web/fix"), ControlOutcome::Ok);
+        let value: serde_json::Value = serde_json::from_str(&text(&entry)).unwrap();
+        let mut names: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["kind", "outcome", "session", "time", "verb"]);
     }
 }

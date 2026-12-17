@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod adapters;
 pub mod clock;
+pub mod control;
 pub mod diagnostics;
 pub mod error;
 pub mod launch;
