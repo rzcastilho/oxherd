@@ -257,7 +257,7 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
 }
 
 #[test]
-fn the_state_file_exists_with_version_12_before_quitting() {
+fn the_state_file_exists_with_version_14_before_quitting() {
     let env = env_with_both_tools();
     let server = TmuxTestServer::new(&env);
     start_oxherd(&env, &server, 40, 7);
@@ -269,7 +269,7 @@ fn the_state_file_exists_with_version_12_before_quitting() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 13,
+            "version": 14,
             "next_project_id": 1,
             "projects": [],
             "next_session_id": 1,
@@ -278,6 +278,7 @@ fn the_state_file_exists_with_version_12_before_quitting() {
                 "theme": "system",
                 "mouse_enabled": true,
                 "bell_enabled": true,
+                "animation": true,
                 "default_tool": null,
                 "default_isolation": true,
                 "session_limit": 10,
