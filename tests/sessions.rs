@@ -18,7 +18,7 @@ use oxherd::process::{
 };
 use oxherd::session_host::{AgentState, Handle, TmuxGateway};
 use oxherd::sessions::stop::{SessionTiming, StopPhase};
-use oxherd::sessions::{SessionId, SessionStatus};
+use oxherd::sessions::{SessionId, SessionStatus, ToolId};
 use oxherd::ui::{Effect, Mode, Notice, NoticeKind, Selected};
 use ratatui::crossterm::event::KeyCode;
 
@@ -358,7 +358,7 @@ fn confirm_starts_the_agent_in_the_project_dir_and_selects_the_row(tool: ToolCas
     assert_eq!(read_text(&out).trim_end(), rig.project.to_str().unwrap());
 
     let state = rig.state();
-    assert_eq!(state["version"], 8);
+    assert_eq!(state["version"], 11);
     assert_eq!(state["next_session_id"], 2);
     let session = &state["sessions"][0];
     assert_eq!(session["handle"], "oxherd-1");
@@ -1191,5 +1191,87 @@ fn form_offers_installed_tools_for_each_combination() {
                 rig.launched.app.notices
             );
         }
+        if expected.len() == 2 {
+            // FR-011, FR-012: a saved default tool is preselected, and the form edits no setting.
+            rig.press_code(KeyCode::Esc);
+            rig.launched.app.settings.default_tool = Some(ToolId::Antigravity);
+            rig.launched.app.settings.default_isolation = false;
+            let saved = rig.launched.app.settings;
+            rig.press_char('n');
+            let Mode::NewSession(form) = &rig.launched.app.mode else {
+                panic!("the form is not open: {:?}", rig.launched.app.mode);
+            };
+            assert_eq!(
+                form.chosen_tool().map(|tool| tool.id),
+                Some(ToolId::Antigravity)
+            );
+            assert!(!form.isolated);
+            assert_eq!(rig.launched.app.settings, saved);
+        }
+    }
+}
+
+/// Every key a user can bind as Detach (contracts/key-identity.md §4), applied as the chain of an
+/// attach to one throwaway host: the host ends with exactly one root binding, `detach-client`, on
+/// that key. A class that fails here is removed from the set (research KB-11); the set never grows.
+#[test]
+fn every_detach_key_binds_on_a_private_host() {
+    use oxherd::session_host::config::{escape_arg, host_config, tmux_key_name};
+    use oxherd::ui::keys::Key;
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+    let mut keys = Vec::new();
+    let codes = (0x20u8..0x7f)
+        .map(|byte| KeyCode::Char(char::from(byte)))
+        .chain((1..=12).map(KeyCode::F));
+    for code in codes {
+        for bits in 0..8u8 {
+            let mut modifiers = KeyModifiers::NONE;
+            for (bit, flag) in [
+                KeyModifiers::CONTROL,
+                KeyModifiers::ALT,
+                KeyModifiers::SHIFT,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if bits & (1 << bit) != 0 {
+                    modifiers |= flag;
+                }
+            }
+            let key = Key { code, modifiers };
+            if key.is_detach_capable() {
+                keys.push(key);
+            }
+        }
+    }
+    assert!(keys.len() > 200, "{}", keys.len());
+
+    let guard = HostGuard::new();
+    // The first chain also creates the host's only session, as `create` does.
+    let mut first = true;
+    for key in keys {
+        let text = key.describe();
+        println!("{text}");
+        let name = tmux_key_name(key).unwrap_or_else(|| panic!("{text} has no tmux name"));
+        let chain = host_config(key);
+        let mut args = vec!["-f", "/dev/null"];
+        args.extend(chain.iter().map(String::as_str));
+        if first {
+            args.extend([";", "new-session", "-d", "-s", "probe", "sleep 300"]);
+            first = false;
+        }
+        guard.tmux(&args);
+
+        let bindings = guard.tmux(&["list-keys", "-T", "root"]);
+        assert_eq!(bindings.lines().count(), 1, "{text}: {bindings}");
+        assert!(
+            bindings.trim_end().ends_with(" detach-client"),
+            "{text}: {bindings}"
+        );
+        // Asked for by name, tmux answers with the same single binding: it is on this key (and
+        // fails when that key has none).
+        let asked = guard.tmux(&["list-keys", "-T", "root", &escape_arg(&name)]);
+        assert_eq!(asked, bindings, "{text}");
     }
 }

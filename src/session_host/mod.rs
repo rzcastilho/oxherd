@@ -23,6 +23,7 @@ use crate::process::{
 use crate::search_path::find_executable;
 use crate::sessions::SessionId;
 use crate::sessions::prompt::PromptText;
+use crate::ui::keys::Key;
 
 pub use self::output::{FINAL_OUTPUT_ROWS, FinalOutput};
 pub use self::screens::Screens;
@@ -126,8 +127,10 @@ pub struct CreateRequest {
     pub dir: PathBuf,
     /// Columns and rows of the manager's terminal.
     pub size: (u16, u16),
-    /// The text of the status line: `Ctrl+] Detach  <session> · <project>`.
+    /// The text of the status line: `<Detach key> Detach  <session> · <project>`.
     pub hint: String,
+    /// The key that leaves the session, in force at this create (the chain binds it).
+    pub detach: Key,
     /// Names of the environment variables the agent receives from the host's client.
     pub env_names: Vec<OsString>,
 }
@@ -214,9 +217,15 @@ pub trait SessionGateway: Debug {
     fn create(&self, request: &CreateRequest) -> Result<Created, HostFailure>;
     /// `kill-session` of exactly this handle. A handle that is already gone counts as `Ok`.
     fn remove(&self, handle: &Handle) -> Result<(), HostFailure>;
-    /// The configuration chain, the hint, and `attach-session`, started with inherited stdio.
-    /// Returns as soon as the client runs; the caller waits for it through the handle.
-    fn attach(&self, handle: &Handle, hint: &str) -> Result<Box<dyn AttachClient>, HostFailure>;
+    /// The configuration chain (with `detach` as the key that leaves), the hint, and
+    /// `attach-session`, started with inherited stdio. Returns as soon as the client runs; the
+    /// caller waits for it through the handle.
+    fn attach(
+        &self,
+        handle: &Handle,
+        hint: &str,
+        detach: Key,
+    ) -> Result<Box<dyn AttachClient>, HostFailure>;
     /// The visible screen of each handle, in one host call. Never fails: failures are
     /// [`Screens::Failed`]. An empty `handles` returns `Captured(empty)` without running tmux.
     fn screens(&self, handles: &[Handle]) -> Screens;
@@ -321,7 +330,11 @@ impl TmuxGateway {
                 config::SEPARATOR,
             ]));
         }
-        args.extend(config::HOST_CONFIG.iter().map(OsString::from));
+        args.extend(
+            config::host_config(request.detach)
+                .iter()
+                .map(OsString::from),
+        );
         args.extend(words(&[
             config::SEPARATOR,
             "set-option",
@@ -432,9 +445,14 @@ impl SessionGateway for TmuxGateway {
         }
     }
 
-    fn attach(&self, handle: &Handle, hint: &str) -> Result<Box<dyn AttachClient>, HostFailure> {
+    fn attach(
+        &self,
+        handle: &Handle,
+        hint: &str,
+        detach: Key,
+    ) -> Result<Box<dyn AttachClient>, HostFailure> {
         let mut args = words(&["-f", "/dev/null"]);
-        args.extend(config::HOST_CONFIG.iter().map(OsString::from));
+        args.extend(config::host_config(detach).iter().map(OsString::from));
         args.push(OsString::from(config::SEPARATOR));
         args.extend(hint_command(handle, hint));
         args.extend(words(&[
@@ -684,6 +702,7 @@ mod tests {
     // ---- gateway ----
 
     use crate::process::ScriptedForeground;
+    use crate::ui::keys::Key;
     use std::rc::Rc;
 
     const SOCKET: &str = "oxherd-t-1";
@@ -745,6 +764,15 @@ mod tests {
         )
     }
 
+    fn key(text: &str) -> Key {
+        Key::parse(text).unwrap()
+    }
+
+    /// The Detach key every test that does not care about it passes.
+    fn detach() -> Key {
+        Key::default_detach()
+    }
+
     fn request(id: u64) -> CreateRequest {
         CreateRequest {
             handle: Handle::of(SessionId(id)),
@@ -752,6 +780,7 @@ mod tests {
             dir: PathBuf::from("/home/dev/code/api"),
             size: (120, 40),
             hint: "Ctrl+] Detach  fix-login · api".to_string(),
+            detach: detach(),
             env_names: ["TMUX_PANE", "SENTINEL", "TERM", "PATH", "TMUX", "HOME"]
                 .iter()
                 .map(OsString::from)
@@ -766,7 +795,7 @@ mod tests {
 
     fn chain_with(prefix: &[&str], suffix: &[&str]) -> Vec<OsString> {
         let mut args = os(prefix);
-        args.extend(config::HOST_CONFIG.iter().map(OsString::from));
+        args.extend(config::host_config(detach()).iter().map(OsString::from));
         args.extend(os(suffix));
         args
     }
@@ -903,7 +932,7 @@ mod tests {
         rig.gateway.remove(&Handle::of(SessionId(1))).unwrap();
         rig.gateway.liveness();
         rig.gateway
-            .attach(&Handle::of(SessionId(1)), "hint")
+            .attach(&Handle::of(SessionId(1)), "hint", detach())
             .unwrap();
         let everything: Vec<OsString> = rig
             .runner
@@ -949,7 +978,9 @@ mod tests {
         let rig = rig_with(&[(0, "", ""), (0, "4242\n", "")]);
         rig.gateway.create(&request(1)).unwrap();
         rig.gateway.remove(&Handle::of(SessionId(1))).unwrap();
-        rig.gateway.attach(&Handle::of(SessionId(1)), "h").unwrap();
+        rig.gateway
+            .attach(&Handle::of(SessionId(1)), "h", detach())
+            .unwrap();
 
         let create = call(&rig, 1).1;
         assert!(create.contains(&OsString::from("oxherd-1")));
@@ -1088,7 +1119,11 @@ mod tests {
 
         let mut client = rig
             .gateway
-            .attach(&Handle::of(SessionId(7)), "Ctrl+] Detach  fix-login · api")
+            .attach(
+                &Handle::of(SessionId(7)),
+                "Ctrl+] Detach  fix-login · api",
+                detach(),
+            )
             .unwrap();
         // The client is returned as it runs; the scripted one has already exited.
         assert!(client.try_wait().unwrap());
@@ -1124,7 +1159,11 @@ mod tests {
                 ScriptedRunner::exits(0, "", ""),
                 ScriptedForeground::exits(code),
             );
-            assert!(rig.gateway.attach(&Handle::of(SessionId(1)), "h").is_ok());
+            assert!(
+                rig.gateway
+                    .attach(&Handle::of(SessionId(1)), "h", detach())
+                    .is_ok()
+            );
         }
     }
 
@@ -1136,7 +1175,7 @@ mod tests {
         );
         let failure = rig
             .gateway
-            .attach(&Handle::of(SessionId(1)), "h")
+            .attach(&Handle::of(SessionId(1)), "h", detach())
             .unwrap_err();
         assert_eq!(failure.what, "attach to the session");
         assert_eq!(failure.detail, io::Error::from_raw_os_error(2).to_string());
@@ -1159,5 +1198,60 @@ mod tests {
             .collect();
         assert_eq!(update_environment(&names), OsString::from("A Z"));
         assert_eq!(update_environment(&[]), OsString::new());
+    }
+
+    /// The words of the configuration chain inside `args`: from the first `set-option prefix` on,
+    /// up to the `escape-time` value.
+    fn chain_in(args: &[OsString]) -> Vec<OsString> {
+        let start = args.iter().position(|word| word == "prefix").unwrap() - 2;
+        let end = args.iter().position(|word| word == "escape-time").unwrap() + 2;
+        args[start..end].to_vec()
+    }
+
+    #[test]
+    fn create_args_use_the_given_detach_key() {
+        for text in ["Ctrl+\\", "Alt+d", "F5", "Alt+;"] {
+            let rig = rig_with(&[(0, "", ""), (0, "4242\n", "")]);
+            let mut request = request(1);
+            request.detach = key(text);
+
+            rig.gateway.create(&request).unwrap();
+
+            let expected: Vec<OsString> = config::host_config(key(text))
+                .iter()
+                .map(OsString::from)
+                .collect();
+            assert_eq!(chain_in(&call(&rig, 1).1), expected, "{text}");
+        }
+        // And not the default one.
+        let rig = rig_with(&[(0, "", ""), (0, "4242\n", "")]);
+        let mut request = request(1);
+        request.detach = key("Ctrl+\\");
+        rig.gateway.create(&request).unwrap();
+        assert!(!call(&rig, 1).1.contains(&OsString::from("C-]")));
+    }
+
+    #[test]
+    fn attach_args_use_the_given_detach_key() {
+        for text in ["Ctrl+\\", "Alt+d", "F5", "Alt+;"] {
+            let rig = rig_with(&[(0, "", "")]);
+
+            rig.gateway
+                .attach(&Handle::of(SessionId(7)), "hint", key(text))
+                .unwrap();
+
+            let args = rig.foreground.calls()[0].1.clone();
+            let expected: Vec<OsString> = config::host_config(key(text))
+                .iter()
+                .map(OsString::from)
+                .collect();
+            assert_eq!(chain_in(&args), expected, "{text}");
+            assert_eq!(args[args.len() - 1], OsString::from("=oxherd-7"));
+        }
+        let rig = rig_with(&[(0, "", "")]);
+        rig.gateway
+            .attach(&Handle::of(SessionId(7)), "hint", key("Ctrl+\\"))
+            .unwrap();
+        assert!(!rig.foreground.calls()[0].1.contains(&OsString::from("C-]")));
     }
 }

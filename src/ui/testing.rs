@@ -12,7 +12,7 @@ use crate::adapters::{AgentTool, Classification, ScriptedTool, ToolLookup};
 use crate::clock::{Clock, FixedClock};
 use crate::process::{PollTimer, RecordingSignals};
 use crate::workspace::fake::ScriptedWorkspaces;
-use ratatui::crossterm::event::Event;
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
 use crate::projects::ProjectId;
 use crate::projects::path::PathContext;
@@ -26,7 +26,42 @@ use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::store::{SaveError, SavedState, StateLocation, StateSink};
 
 use super::terminal::{RecordingBell, Screen};
+use super::theme::{Brightness, ThemeSignal};
 use super::{App, EventSource, Selected, Services};
+
+/// A press of `code` with `modifiers` held, as the terminal reports it.
+pub(crate) fn key_with(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, modifiers)
+}
+
+/// A press of the character `c` alone.
+pub(crate) fn char_key(c: char) -> KeyEvent {
+    key_with(KeyCode::Char(c), KeyModifiers::NONE)
+}
+
+/// A terminal signal that answers what the test sets and counts its reads. Clones share one
+/// answer and one count, so a test keeps a handle after boxing a clone into `Services`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ScriptedSignal {
+    pub(crate) answer: Rc<Cell<Option<Brightness>>>,
+    pub(crate) reads: Rc<Cell<usize>>,
+}
+
+impl ScriptedSignal {
+    /// A signal that answers `answer` until it is set again.
+    pub(crate) fn answering(answer: Option<Brightness>) -> Self {
+        let signal = Self::default();
+        signal.answer.set(answer);
+        signal
+    }
+}
+
+impl ThemeSignal for ScriptedSignal {
+    fn read(&self) -> Option<Brightness> {
+        self.reads.set(self.reads.get() + 1);
+        self.answer.get()
+    }
+}
 
 #[derive(Debug, Default)]
 struct SinkState {
@@ -192,8 +227,9 @@ impl EventSource for ScriptedEvents {
     }
 }
 
-/// A [`Screen`] that records each call with the number of calls the scripted host had received by
-/// then, so a test can tell what happened between a suspend and the matching resume.
+/// A [`Screen`] that records each call (`suspend`, `resume`, `mouse on`, `mouse off`) with the number
+/// of calls the scripted host had received by then, so a test can tell what happened between a
+/// suspend and the matching resume.
 #[derive(Debug)]
 pub(crate) struct RecordingScreen {
     host: ScriptedHost,
@@ -213,6 +249,14 @@ impl RecordingScreen {
         self.calls.borrow().clone()
     }
 
+    /// [`RecordingScreen::calls`] without the mouse requests, which the run loop makes before every
+    /// draw: the hand-over of the terminal to an attached agent and back.
+    pub(crate) fn calls_without_mouse(&self) -> Vec<String> {
+        let mut calls = self.calls();
+        calls.retain(|call| !call.starts_with("mouse "));
+        calls
+    }
+
     fn record(&self, step: &str) {
         let seen = self.host.calls().len();
         self.calls
@@ -230,6 +274,12 @@ impl Screen for RecordingScreen {
     fn resume(&self) -> io::Result<()> {
         self.record("resume");
         Ok(())
+    }
+
+    /// Records `"mouse on"` or `"mouse off"` on every call, including one that changes nothing, so
+    /// a test can count draws.
+    fn set_mouse_reports(&self, on: bool) {
+        self.record(if on { "mouse on" } else { "mouse off" });
     }
 }
 
@@ -421,11 +471,11 @@ pub(crate) fn services_full(
         timer: Box::new(timer),
         clock: Box::new(FixedClock(UNIX_EPOCH + Duration::from_secs(NOW_SECONDS))),
         timing: SessionTiming::default(),
-        limit: 10,
         agent_env_names: Vec::new(),
         terminal_size: || (80, 24),
         adapter: scripted_adapter,
         bell: Box::<RecordingBell>::default(),
+        theme_signal: Box::<ScriptedSignal>::default(),
         activity: Box::new(NoActivityLog),
     }
 }
@@ -484,6 +534,17 @@ pub(crate) fn services_with(sink: MemorySink) -> Services {
 /// Services over a fresh in-memory sink.
 pub(crate) fn services() -> Services {
     services_with(MemorySink::default())
+}
+
+/// [`services`] with a [`ScriptedSignal`] whose clone the test keeps to script and count the
+/// reads.
+pub(crate) fn services_with_signal(answer: Option<Brightness>) -> (Services, ScriptedSignal) {
+    let signal = ScriptedSignal::answering(answer);
+    let services = Services {
+        theme_signal: Box::new(signal.clone()),
+        ..services()
+    };
+    (services, signal)
 }
 
 /// [`services`] recording into a clone of `log`, which the test keeps to read `entries()`.

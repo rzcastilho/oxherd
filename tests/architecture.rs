@@ -181,6 +181,22 @@ fn target_os_cfg_is_only_in_platform_rs() {
     assert_only_in("cfg(target_os", "platform.rs");
 }
 
+/// A Detach key becomes a tmux key name in one place (016 key-identity §4, session-host-detach
+/// §2): `tmux_key_name` and its `C-`, `M-`, and `S-` prefixes are written only in
+/// `session_host/config.rs`, so `ui/keys.rs` and `ui/bindings_screen.rs` stay free of tmux.
+#[test]
+fn tmux_key_names_are_written_only_in_session_host_config() {
+    for needle in ["tmux_key_name", "\"C-\"", "\"M-\"", "\"S-\""] {
+        assert_only_in(needle, "session_host/config.rs");
+    }
+    // The file itself must write them, so the guard cannot pass on an empty match.
+    assert_eq!(
+        files_containing("tmux_key_name"),
+        ["session_host/config.rs"],
+        "`tmux_key_name` must be defined in src/session_host/config.rs"
+    );
+}
+
 #[test]
 fn no_unsafe_in_src() {
     let found: Vec<String> = sources()
@@ -307,6 +323,43 @@ fn bell_byte_written_only_in_ui_terminal() {
         terminal.contains("0x07"),
         "src/ui/terminal.rs no longer writes the BEL byte"
     );
+}
+
+/// The mouse-reporting modes are written in one place (FR-010, contracts/terminal-mouse.md §1):
+/// production code spells `?1000` and `?1006` only in `ui/terminal.rs`, and no other mouse mode
+/// (`?1002`, `?1003`, `?1005`, `?1015`) appears anywhere in `src/`.
+#[test]
+fn mouse_sequences_written_only_in_ui_terminal() {
+    let written = ["?1000", "?1006"];
+    let never = ["?1002", "?1003", "?1005", "?1015"];
+    for (rel, code) in production_sources() {
+        for mode in never {
+            assert!(
+                !code.contains(mode),
+                "the mouse mode `{mode}` is never requested, found in src/{rel}"
+            );
+        }
+        if rel == "ui/terminal.rs" {
+            continue;
+        }
+        for mode in written {
+            assert!(
+                !code.contains(mode),
+                "the mouse mode `{mode}` may be written only in src/ui/terminal.rs, found in src/{rel}"
+            );
+        }
+    }
+    let terminal = production_sources()
+        .into_iter()
+        .find(|(rel, _)| rel == "ui/terminal.rs")
+        .unwrap()
+        .1;
+    for mode in written {
+        assert!(
+            terminal.contains(mode),
+            "src/ui/terminal.rs no longer writes the mouse mode `{mode}`"
+        );
+    }
 }
 
 /// The activity log cannot hold prompt text, a screen, a preview, or a host failure message

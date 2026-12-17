@@ -114,6 +114,21 @@ impl SessionForm {
         self
     }
 
+    /// The form with `id` preselected when it is one of the offered tools; otherwise (or with
+    /// `None`) the first tool stays selected. The saved default is never written from here.
+    pub fn with_tool(mut self, id: Option<ToolId>) -> Self {
+        if let Some(at) = id.and_then(|id| self.tools.iter().position(|tool| tool.id == id)) {
+            self.tool = at;
+        }
+        self
+    }
+
+    /// The form with the switch at `on` when isolation is available; it stays off otherwise.
+    pub fn with_isolated_default(mut self, on: bool) -> Self {
+        self.isolated = self.isolation_enabled() && on;
+        self
+    }
+
     /// Whether the switch can be focused and toggled.
     pub fn isolation_enabled(&self) -> bool {
         matches!(self.isolation, FormIsolation::Available { .. })
@@ -335,6 +350,62 @@ mod tests {
             .with_isolation(FormIsolation::Unavailable(Unavailable::NoCommits));
         assert!(!disabled.isolated);
         assert!(!disabled.isolation_enabled());
+    }
+
+    fn both_tools() -> Vec<ToolChoice> {
+        vec![
+            ToolChoice {
+                id: ToolId::ClaudeCode,
+                display_name: "Claude Code",
+            },
+            ToolChoice {
+                id: ToolId::Antigravity,
+                display_name: "Antigravity",
+            },
+        ]
+    }
+
+    #[test]
+    fn with_tool_selects_the_index_of_an_offered_tool() {
+        let form = form(both_tools()).with_tool(Some(ToolId::Antigravity));
+        assert_eq!(form.tool, 1);
+        assert_eq!(
+            form.chosen_tool().map(|tool| tool.id),
+            Some(ToolId::Antigravity)
+        );
+    }
+
+    #[test]
+    fn with_tool_keeps_the_first_tool_when_the_id_is_not_offered_or_none() {
+        let only_claude = vec![ToolChoice {
+            id: ToolId::ClaudeCode,
+            display_name: "Claude Code",
+        }];
+        assert_eq!(
+            form(only_claude).with_tool(Some(ToolId::Antigravity)).tool,
+            0
+        );
+        assert_eq!(form(both_tools()).with_tool(None).tool, 0);
+    }
+
+    #[test]
+    fn isolated_default_applies_only_when_available() {
+        let on = isolated_form().with_isolated_default(true);
+        assert!(on.isolated);
+        let off = isolated_form().with_isolated_default(false);
+        assert!(!off.isolated);
+        let unavailable = form(vec![choice("Claude Code")])
+            .with_isolation(FormIsolation::Unavailable(Unavailable::NoCommits));
+        assert!(!unavailable.clone().with_isolated_default(true).isolated);
+        assert!(!unavailable.with_isolated_default(false).isolated);
+    }
+
+    #[test]
+    fn space_still_toggles_the_switch_after_the_default_was_applied() {
+        let mut form = isolated_form().with_isolated_default(false);
+        form.handle_key(&press(KeyCode::Tab)).unwrap();
+        form.handle_key(&press(KeyCode::Char(' '))).unwrap();
+        assert!(form.isolated);
     }
 
     #[test]

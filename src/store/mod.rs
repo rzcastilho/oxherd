@@ -1,6 +1,6 @@
 //! Saved state location, loading, and damaged-state handling.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -17,7 +17,8 @@ use crate::session_host::Handle;
 use crate::sessions::name::validate_session_name;
 use crate::sessions::prompt::PromptText;
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
-use crate::settings::Settings;
+use crate::settings::{SessionLimit, Settings, ThemeChoice};
+use crate::ui::keys::KeyBindings;
 use crate::workspace::{ObjectId, Workspace, workspace_path};
 
 mod atomic;
@@ -29,7 +30,7 @@ pub use guard::InstanceGuard;
 pub use sink::{FileSink, SaveError, StateSink};
 
 /// The saved-state format this build reads and writes.
-pub const CURRENT_VERSION: u32 = 8;
+pub const CURRENT_VERSION: u32 = 11;
 
 /// The contents of `state.json`. Fields this build does not know are ignored when loading.
 ///
@@ -38,8 +39,11 @@ pub const CURRENT_VERSION: u32 = 8;
 /// `next_session_id = 1`; a version-3 file loads with every session non-isolated
 /// (contracts/state-store.md "Load classification"); a version-3 or version-4 file loads with every
 /// `status_since` null; a file of version 1 to 5 loads with the bell on; a file of version 3 to 6
-/// loads with no pending prompt (contracts/state-store.md "Load classification"). `version` holds the number of the file that was read; every write is
-/// version [`CURRENT_VERSION`].
+/// loads with no pending prompt; a file of version 1 to 8 loads with the defaults of the theme,
+/// default tool, default isolation, and session limit, and a file of version 1 to 9 loads with the
+/// mouse on, and a file of version 1 to 10 loads with the default key bindings (contracts/state-store.md
+/// "Load classification"). `version` holds the number of the file that was read; every write is version
+/// [`CURRENT_VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedState {
     pub version: u32,
@@ -47,15 +51,26 @@ pub struct SavedState {
     pub projects: Vec<StoredProject>,
     pub next_session_id: u64,
     pub sessions: Vec<StoredSession>,
-    /// Required in version 6; a file of version 1 to 5 has none.
+    /// Required in version 6, with all seven fields in version 11; a file of version 1 to 5 has none.
     pub settings: StoredSettings,
 }
 
-/// The settings as `state.json` holds them (data-model.md `Settings`). Fields this build does not
-/// know are ignored when loading and not written back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The settings as `state.json` holds them (data-model.md `Settings`). Strings and the limit stay
+/// plain values here so that one this build does not know is reported by [`SavedState::validate`]
+/// instead of failing to deserialize. Fields this build does not know are ignored when loading and
+/// not written back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredSettings {
+    pub theme: String,
+    pub mouse_enabled: bool,
     pub bell_enabled: bool,
+    /// `null` until a tool is chosen; an absent field is an error.
+    #[serde(deserialize_with = "present_or_null")]
+    pub default_tool: Option<String>,
+    pub default_isolation: bool,
+    pub session_limit: u64,
+    /// Stored action id to key texts; required in version 11 (contracts/state-store.md §1).
+    pub key_bindings: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for StoredSettings {
@@ -67,15 +82,32 @@ impl Default for StoredSettings {
 impl From<&Settings> for StoredSettings {
     fn from(settings: &Settings) -> Self {
         Self {
+            theme: settings.theme.as_str().to_string(),
+            mouse_enabled: settings.mouse_enabled,
             bell_enabled: settings.bell_enabled,
+            default_tool: settings.default_tool.map(|tool| tool.as_str().to_string()),
+            default_isolation: settings.default_isolation,
+            session_limit: settings.session_limit.get() as u64,
+            key_bindings: settings.key_bindings.to_stored(),
         }
     }
 }
 
+/// The settings of a validated state. A value this build does not know falls back to its default;
+/// validation at load makes that unreachable.
 impl From<&StoredSettings> for Settings {
     fn from(stored: &StoredSettings) -> Self {
+        let defaults = Self::default();
         Self {
+            theme: ThemeChoice::parse(&stored.theme).unwrap_or(defaults.theme),
+            mouse_enabled: stored.mouse_enabled,
             bell_enabled: stored.bell_enabled,
+            default_tool: stored.default_tool.as_deref().and_then(ToolId::parse),
+            default_isolation: stored.default_isolation,
+            session_limit: SessionLimit::parse(&stored.session_limit.to_string())
+                .unwrap_or(defaults.session_limit),
+            key_bindings: KeyBindings::from_stored(&stored.key_bindings)
+                .unwrap_or(defaults.key_bindings),
         }
     }
 }
@@ -285,7 +317,34 @@ impl SavedState {
     /// reasons": the project rules first, then the session rules.
     fn validate(&self) -> Result<(), String> {
         self.validate_projects()?;
-        self.validate_sessions()
+        self.validate_sessions()?;
+        self.validate_settings()
+    }
+
+    /// The first broken rule of the settings (contracts/state-store.md §2).
+    fn validate_settings(&self) -> Result<(), String> {
+        let settings = &self.settings;
+        if ThemeChoice::parse(&settings.theme).is_none() {
+            return Err(format!(
+                "settings: \"theme\" \"{}\" is not light, dark, or system",
+                settings.theme
+            ));
+        }
+        if let Some(tool) = &settings.default_tool
+            && ToolId::parse(tool).is_none()
+        {
+            return Err(format!(
+                "settings: \"default_tool\" \"{tool}\" is not a supported tool"
+            ));
+        }
+        if SessionLimit::parse(&settings.session_limit.to_string()).is_err() {
+            return Err(format!(
+                "settings: \"session_limit\" {} is not between 1 and 9999",
+                settings.session_limit
+            ));
+        }
+        KeyBindings::from_stored(&settings.key_bindings)?;
+        Ok(())
     }
 
     /// The first broken rule of the project fields (the version-2 rules).
@@ -563,12 +622,15 @@ pub fn load(state_file: &Path) -> LoadOutcome {
             }
             Err(err) => damaged(err.to_string()),
         },
-        // Version 3 predates workspaces, version 4 live status, version 5 settings, and version 6
-        // pending prompts: every session loads without the first two (`workspace` and
-        // `status_since` null) and without a pending prompt (null), a file older than 6 loads
-        // with the bell on, and the file stays as it is until the first change writes the
-        // current version.
-        3..=6 => {
+        // Version 3 predates workspaces, version 4 live status, version 5 settings, version 6
+        // pending prompts, version 9 the theme, default tool, default isolation, and session
+        // limit, version 10 the mouse, and version 11 the key bindings: every session loads without
+        // the first two (`workspace` and `status_since` null) and without a pending prompt (null),
+        // a file older than 6 loads with the bell on, a file older than 9 loads with the defaults
+        // of the four settings version 9 added, a file older than 10 loads with the mouse on, a
+        // file older than 11 loads with the default key bindings, and the file stays as it is until
+        // the first change writes the current version.
+        3..=8 => {
             let mut value = value;
             if let Some(sessions) = value.get_mut("sessions").and_then(|v| v.as_array_mut()) {
                 for session in sessions.iter_mut().filter_map(|v| v.as_object_mut()) {
@@ -578,7 +640,9 @@ pub fn load(state_file: &Path) -> LoadOutcome {
                     if found <= 4 {
                         session.insert("status_since".to_string(), serde_json::Value::Null);
                     }
-                    session.insert("pending_prompt".to_string(), serde_json::Value::Null);
+                    if found <= 6 {
+                        session.insert("pending_prompt".to_string(), serde_json::Value::Null);
+                    }
                 }
             }
             if let Some(object) = value.as_object_mut().filter(|_| found <= 5) {
@@ -586,6 +650,34 @@ pub fn load(state_file: &Path) -> LoadOutcome {
                     "settings".to_string(),
                     serde_json::json!({ "bell_enabled": true }),
                 );
+            }
+            if let Some(settings) = value.get_mut("settings").and_then(|v| v.as_object_mut()) {
+                insert_new_setting_defaults(settings);
+            }
+            match serde_json::from_value::<SavedState>(value) {
+                Ok(state) => match state.validate() {
+                    Ok(()) => LoadOutcome::Valid(state),
+                    Err(reason) => damaged(reason),
+                },
+                Err(err) => damaged(err.to_string()),
+            }
+        }
+        // Version 9 holds the five settings of version 9 and no mouse, and version 10 the six of
+        // version 10 and no key bindings: only what the file lacks is filled in, so a missing or
+        // mistyped field of its own version is still reported.
+        9 | 10 => {
+            let mut value = value;
+            if let Some(settings) = value.get_mut("settings").and_then(|v| v.as_object_mut()) {
+                let defaults = StoredSettings::default();
+                if found == 9 {
+                    settings.insert(
+                        "mouse_enabled".to_string(),
+                        serde_json::Value::Bool(defaults.mouse_enabled),
+                    );
+                }
+                if let Ok(key_bindings) = serde_json::to_value(&defaults.key_bindings) {
+                    settings.insert("key_bindings".to_string(), key_bindings);
+                }
             }
             match serde_json::from_value::<SavedState>(value) {
                 Ok(state) => match state.validate() {
@@ -602,6 +694,19 @@ pub fn load(state_file: &Path) -> LoadOutcome {
             },
             Err(err) => damaged(err.to_string()),
         },
+    }
+}
+
+/// Puts the defaults of the six settings that versions 9 to 11 added into the `settings` object
+/// of a file older than 9, replacing any value of the same name (an older file cannot hold them).
+fn insert_new_setting_defaults(settings: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Ok(serde_json::Value::Object(defaults)) = serde_json::to_value(StoredSettings::default())
+    {
+        settings.extend(
+            defaults
+                .into_iter()
+                .filter(|(key, _)| key != "bell_enabled"),
+        );
     }
 }
 
@@ -855,6 +960,8 @@ mod tests {
     // ---- load classification ----
 
     use crate::clock::FixedClock;
+    use crate::settings::{SessionLimit, ThemeChoice};
+    use crate::ui::keys::{Action, Key, KeyBindings};
     use std::time::{Duration, UNIX_EPOCH};
 
     fn load_bytes(bytes: &[u8]) -> LoadOutcome {
@@ -896,8 +1003,8 @@ mod tests {
     #[test]
     fn a_newer_version_is_newer_whatever_else_the_file_holds() {
         assert_eq!(
-            load_bytes(b"{\"version\":9}"),
-            LoadOutcome::Newer { found: 9 }
+            load_bytes(b"{\"version\":12}"),
+            LoadOutcome::Newer { found: 12 }
         );
         assert_eq!(
             load_bytes(b"{\"version\":99,\"x\":1}"),
@@ -964,7 +1071,7 @@ mod tests {
     const FIXED_TIMESTAMP: &str = "20261214T090807Z";
 
     /// contracts/state-store.md "Default".
-    const DEFAULT_TEXT: &str = "{\n  \"version\": 8,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"bell_enabled\": true\n  }\n}\n";
+    const DEFAULT_TEXT: &str = "{\n  \"version\": 11,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n";
 
     fn clock() -> FixedClock {
         FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_287))
@@ -1080,21 +1187,21 @@ mod tests {
     fn a_newer_file_fails_launch_and_stays_exactly_as_it_was() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
-        fs::write(&location.state_file, b"{\"version\":9,\"x\":1}").unwrap();
+        fs::write(&location.state_file, b"{\"version\":12,\"x\":1}").unwrap();
 
         let err = load_or_create(&location, &clock()).unwrap_err();
 
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found: 9, supported: 8 }
+                LaunchError::StateFromNewerVersion { path, found: 12, supported: 11 }
                     if *path == location.state_file
             ),
             "{err:?}"
         );
         assert_eq!(
             fs::read(&location.state_file).unwrap(),
-            b"{\"version\":9,\"x\":1}"
+            b"{\"version\":12,\"x\":1}"
         );
         let names: Vec<_> = fs::read_dir(&location.dir).unwrap().collect();
         assert_eq!(names.len(), 1, "{names:?}");
@@ -1397,7 +1504,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&list, &sessions, &Settings::default())),
             SavedState {
-                version: 8,
+                version: 11,
                 ..state
             }
         );
@@ -1426,7 +1533,7 @@ mod tests {
             &SessionList::from(&loaded),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 8);
+        assert_eq!(written.version, 11);
     }
 
     // ---- version 3 ----
@@ -1832,7 +1939,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&ProjectList::from(&state), &list, &Settings::default())),
             SavedState {
-                version: 8,
+                version: 11,
                 ..state
             }
         );
@@ -1897,7 +2004,7 @@ mod tests {
         assert_eq!(
             written,
             SavedState {
-                version: 8,
+                version: 11,
                 ..state_v5(3, state.sessions.clone())
             }
         );
@@ -2101,10 +2208,10 @@ mod tests {
     }
 
     #[test]
-    fn a_version_9_file_is_newer() {
+    fn a_version_12_file_is_newer() {
         assert_eq!(
-            load_bytes(b"{\"version\":9,\"x\":1}"),
-            LoadOutcome::Newer { found: 9 }
+            load_bytes(b"{\"version\":12,\"x\":1}"),
+            LoadOutcome::Newer { found: 12 }
         );
     }
 
@@ -2135,7 +2242,10 @@ mod tests {
     fn state_v6(bell_enabled: bool) -> SavedState {
         SavedState {
             version: 6,
-            settings: StoredSettings { bell_enabled },
+            settings: StoredSettings {
+                bell_enabled,
+                ..StoredSettings::default()
+            },
             ..state_v5(
                 3,
                 vec![stored_session(1, 1, "a"), stored_session(2, 1, "b")],
@@ -2166,7 +2276,9 @@ mod tests {
         let at: Vec<usize> = keys.iter().map(|key| text.find(key).unwrap()).collect();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
         assert!(
-            text.ends_with("\"settings\":{\"bell_enabled\":true}}"),
+            text.ends_with(
+                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
+            ),
             "{text}"
         );
     }
@@ -2193,7 +2305,7 @@ mod tests {
     #[test]
     fn the_default_state_carries_the_bell_on() {
         let state = SavedState::default();
-        assert_eq!(state.version, 8);
+        assert_eq!(state.version, 11);
         assert!(state.settings.bell_enabled);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
     }
@@ -2201,10 +2313,13 @@ mod tests {
     #[test]
     fn every_write_carries_the_settings_it_is_given() {
         for bell_enabled in [true, false] {
-            let settings = Settings { bell_enabled };
+            let settings = Settings {
+                bell_enabled,
+                ..Settings::default()
+            };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 8);
+            assert_eq!(state.version, 11);
             assert_eq!(state.settings.bell_enabled, bell_enabled);
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -2321,7 +2436,10 @@ mod tests {
         assert_eq!(list.sessions[1].tool, ToolId::Antigravity);
         assert_eq!(
             SavedState::from((&ProjectList::from(&loaded), &list, &Settings::default())),
-            loaded
+            SavedState {
+                version: 11,
+                ..loaded
+            }
         );
     }
 
@@ -2382,7 +2500,7 @@ mod tests {
             &SessionList::from(&loaded.state),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 8);
+        assert_eq!(written.version, 11);
     }
 
     #[test]
@@ -2418,7 +2536,7 @@ mod tests {
             &sessions,
             &Settings::default(),
         ));
-        assert_eq!(state.version, 8);
+        assert_eq!(state.version, 11);
         assert_eq!(state.sessions[0].pending_prompt.as_deref(), Some("hello"));
         let text = serde_json::to_string(&state.sessions[0]).unwrap();
         let created = text.find("\"created_at\"").unwrap();
@@ -2549,5 +2667,928 @@ mod tests {
             assert!(state.sessions.iter().all(|s| s.pending_prompt.is_none()));
             assert_eq!(state.settings.bell_enabled, version <= 5);
         }
+    }
+
+    // ---- version 9: theme, default tool, default isolation, session limit ----
+
+    fn non_default_settings() -> StoredSettings {
+        StoredSettings {
+            theme: "dark".to_string(),
+            mouse_enabled: true,
+            bell_enabled: false,
+            default_tool: Some("antigravity".to_string()),
+            default_isolation: false,
+            session_limit: 7,
+            ..StoredSettings::default()
+        }
+    }
+
+    fn state_v9(settings: StoredSettings) -> SavedState {
+        SavedState {
+            version: 9,
+            settings,
+            ..state_v8(vec![
+                with_tool(1, "a", "claude"),
+                with_tool(2, "b", "antigravity"),
+            ])
+        }
+    }
+
+    fn v9_value_with(settings: serde_json::Value) -> serde_json::Value {
+        let mut value = serde_json::to_value(state_v9(StoredSettings::default())).unwrap();
+        value["settings"] = settings;
+        value
+    }
+
+    fn v9_settings_json() -> serde_json::Value {
+        serde_json::json!({
+            "theme": "light",
+            "bell_enabled": true,
+            "default_tool": "claude",
+            "default_isolation": true,
+            "session_limit": 25
+        })
+    }
+
+    #[test]
+    fn v9_round_trips_non_default_values_byte_stable() {
+        let state = state_v9(non_default_settings());
+        let text = serde_json::to_string_pretty(&state).unwrap();
+
+        let LoadOutcome::Valid(loaded) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+
+        assert_eq!(loaded, state);
+        assert_eq!(serde_json::to_string_pretty(&loaded).unwrap(), text);
+        assert_eq!(
+            Settings::from(&loaded.settings),
+            Settings {
+                theme: ThemeChoice::Dark,
+                bell_enabled: false,
+                default_tool: Some(ToolId::Antigravity),
+                default_isolation: false,
+                session_limit: SessionLimit::parse("7").unwrap(),
+                ..Settings::default()
+            }
+        );
+    }
+
+    #[test]
+    fn v9_writes_the_five_settings_in_the_contract_order() {
+        let text = serde_json::to_string(&state_v9(StoredSettings::default())).unwrap();
+        assert!(
+            text.ends_with(
+                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn every_write_carries_all_five_settings() {
+        let settings = Settings::from(&non_default_settings());
+        let state = SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
+        assert_eq!(state.version, 11);
+        assert_eq!(state.settings, non_default_settings());
+        assert_eq!(Settings::from(&state.settings), settings);
+    }
+
+    #[test]
+    fn the_default_state_carries_the_five_defaults() {
+        let state = SavedState::default();
+        assert_eq!(state.version, 11);
+        assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
+        assert_eq!(state.settings.theme, "system");
+        assert_eq!(state.settings.default_tool, None);
+        assert!(state.settings.default_isolation);
+        assert_eq!(state.settings.session_limit, 10);
+    }
+
+    #[test]
+    fn versions_1_to_5_load_all_five_defaults() {
+        for version in 1..=5u32 {
+            let text = match version {
+                1 => "{\"version\":1}".to_string(),
+                2 => "{\"version\":2,\"next_project_id\":1,\"projects\":[]}".to_string(),
+                _ => {
+                    let mut value = serde_json::to_value(SavedState {
+                        version,
+                        ..state_v5(2, vec![stored_session(1, 1, "a")])
+                    })
+                    .unwrap();
+                    value.as_object_mut().unwrap().remove("settings");
+                    for session in value["sessions"].as_array_mut().unwrap() {
+                        let session = session.as_object_mut().unwrap();
+                        session.remove("pending_prompt");
+                        if version == 3 {
+                            session.remove("workspace");
+                        }
+                        if version <= 4 {
+                            session.remove("status_since");
+                        }
+                    }
+                    serde_json::to_string(&value).unwrap()
+                }
+            };
+
+            let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+                panic!("expected Valid for version {version}");
+            };
+
+            assert_eq!(state.version, version);
+            assert_eq!(
+                Settings::from(&state.settings),
+                Settings::default(),
+                "version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn versions_6_to_8_load_their_bell_and_four_defaults() {
+        for version in 6..=8u32 {
+            for bell_enabled in [true, false] {
+                let mut value = serde_json::to_value(SavedState {
+                    version,
+                    ..state_v8(vec![stored_session(1, 1, "a")])
+                })
+                .unwrap();
+                // An old file holds the bell only; any other settings field is ignored.
+                value["settings"] =
+                    serde_json::json!({ "bell_enabled": bell_enabled, "volume": 3 });
+                let text = serde_json::to_string(&value).unwrap();
+
+                let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+                    panic!("expected Valid for version {version}");
+                };
+
+                assert_eq!(state.version, version);
+                assert_eq!(
+                    Settings::from(&state.settings),
+                    Settings {
+                        bell_enabled,
+                        ..Settings::default()
+                    },
+                    "version {version}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn versions_6_to_8_ignore_new_settings_fields_they_cannot_hold() {
+        for version in 6..=8u32 {
+            let mut value = serde_json::to_value(SavedState {
+                version,
+                ..state_v8(Vec::new())
+            })
+            .unwrap();
+            value["settings"] = serde_json::json!({
+                "bell_enabled": false,
+                "theme": "dark",
+                "default_tool": "antigravity",
+                "default_isolation": false,
+                "session_limit": 3
+            });
+            let text = serde_json::to_string(&value).unwrap();
+
+            let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+                panic!("expected Valid for version {version}");
+            };
+
+            assert_eq!(
+                Settings::from(&state.settings),
+                Settings {
+                    bell_enabled: false,
+                    ..Settings::default()
+                },
+                "version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn loading_an_older_file_does_not_rewrite_it() {
+        for version in [5u32, 6, 8] {
+            let tmp = tempfile::tempdir().unwrap();
+            let location = location(&tmp);
+            fs::create_dir_all(&location.dir).unwrap();
+            let mut value = serde_json::to_value(SavedState {
+                version,
+                ..state_v8(vec![stored_session(1, 1, "a")])
+            })
+            .unwrap();
+            if version <= 5 {
+                value.as_object_mut().unwrap().remove("settings");
+                value["sessions"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("pending_prompt");
+            } else {
+                value["settings"] = serde_json::json!({ "bell_enabled": false });
+            }
+            let text = serde_json::to_string_pretty(&value).unwrap();
+            fs::write(&location.state_file, &text).unwrap();
+
+            let loaded = load_or_create(&location, &clock()).unwrap();
+
+            assert_eq!(loaded.damaged, None);
+            assert_eq!(loaded.state.version, version);
+            assert_eq!(fs::read_to_string(&location.state_file).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn v9_with_all_five_fields_valid_loads() {
+        let text = serde_json::to_string(&v9_value_with(v9_settings_json())).unwrap();
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+        assert_eq!(
+            Settings::from(&state.settings),
+            Settings {
+                theme: ThemeChoice::Light,
+                bell_enabled: true,
+                default_tool: Some(ToolId::ClaudeCode),
+                default_isolation: true,
+                session_limit: SessionLimit::parse("25").unwrap(),
+                ..Settings::default()
+            }
+        );
+    }
+
+    #[test]
+    fn v9_unknown_settings_fields_are_ignored_and_not_written_back() {
+        let mut settings = v9_settings_json();
+        settings["volume"] = serde_json::json!(3);
+        let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+
+        assert!(!serde_json::to_string(&state).unwrap().contains("volume"));
+    }
+
+    #[test]
+    fn v9_settings_without_a_field_is_damaged_naming_the_field() {
+        for field in [
+            "theme",
+            "bell_enabled",
+            "default_tool",
+            "default_isolation",
+            "session_limit",
+        ] {
+            let mut settings = v9_settings_json();
+            settings.as_object_mut().unwrap().remove(field);
+            let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+            assert_eq!(
+                damaged_error(text.as_bytes()),
+                format!("missing field `{field}`")
+            );
+        }
+    }
+
+    #[test]
+    fn v9_settings_without_the_record_is_damaged() {
+        let mut value = v9_value_with(v9_settings_json());
+        value.as_object_mut().unwrap().remove("settings");
+        let text = serde_json::to_string(&value).unwrap();
+        assert_eq!(damaged_error(text.as_bytes()), "missing field `settings`");
+    }
+
+    #[test]
+    fn v9_settings_field_of_the_wrong_type_is_damaged() {
+        for (field, replacement, reason) in [
+            (
+                "theme",
+                serde_json::json!(1),
+                "invalid type: integer `1`, expected a string",
+            ),
+            (
+                "bell_enabled",
+                serde_json::json!("yes"),
+                "invalid type: string \"yes\", expected a boolean",
+            ),
+            (
+                "default_tool",
+                serde_json::json!(5),
+                "invalid type: integer `5`, expected a string",
+            ),
+            (
+                "default_isolation",
+                serde_json::json!(1),
+                "invalid type: integer `1`, expected a boolean",
+            ),
+            (
+                "session_limit",
+                serde_json::json!("10"),
+                "invalid type: string \"10\", expected u64",
+            ),
+            (
+                "session_limit",
+                serde_json::json!(2.5),
+                "invalid type: floating point `2.5`, expected u64",
+            ),
+            (
+                "session_limit",
+                serde_json::json!(null),
+                "invalid type: null, expected u64",
+            ),
+        ] {
+            let mut settings = v9_settings_json();
+            settings[field] = replacement;
+            let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+            assert!(
+                damaged_error(text.as_bytes()).starts_with(reason),
+                "{field}: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn v9_unknown_theme_is_damaged() {
+        for theme in ["", "Dark", "auto", "solarized"] {
+            let mut settings = v9_settings_json();
+            settings["theme"] = serde_json::json!(theme);
+            let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+            assert_eq!(
+                damaged_error(text.as_bytes()),
+                format!("settings: \"theme\" \"{theme}\" is not light, dark, or system")
+            );
+        }
+    }
+
+    #[test]
+    fn v9_default_tool_that_is_not_a_session_tool_is_damaged() {
+        for tool in ["", "gemini", "Claude", "claude "] {
+            let mut settings = v9_settings_json();
+            settings["default_tool"] = serde_json::json!(tool);
+            let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+            assert_eq!(
+                damaged_error(text.as_bytes()),
+                format!("settings: \"default_tool\" \"{tool}\" is not a supported tool")
+            );
+        }
+    }
+
+    #[test]
+    fn v9_session_limit_outside_1_to_9999_is_damaged() {
+        for limit in [0u64, 10_000, 99_999_999_999] {
+            let mut settings = v9_settings_json();
+            settings["session_limit"] = serde_json::json!(limit);
+            let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+            assert_eq!(
+                damaged_error(text.as_bytes()),
+                format!("settings: \"session_limit\" {limit} is not between 1 and 9999")
+            );
+        }
+        for limit in [1u64, 9999] {
+            let mut settings = v9_settings_json();
+            settings["session_limit"] = serde_json::json!(limit);
+            let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+            assert!(matches!(load_bytes(text.as_bytes()), LoadOutcome::Valid(_)));
+        }
+    }
+
+    // ---- version 10: mouse_enabled ----
+
+    fn state_v10(settings: StoredSettings) -> SavedState {
+        SavedState {
+            version: 10,
+            settings,
+            ..state_v9(StoredSettings::default())
+        }
+    }
+
+    fn v10_settings_json() -> serde_json::Value {
+        serde_json::json!({
+            "theme": "light",
+            "mouse_enabled": false,
+            "bell_enabled": true,
+            "default_tool": "claude",
+            "default_isolation": true,
+            "session_limit": 25
+        })
+    }
+
+    fn v10_value_with(settings: serde_json::Value) -> serde_json::Value {
+        let mut value = serde_json::to_value(state_v10(StoredSettings::default())).unwrap();
+        value["settings"] = settings;
+        value
+    }
+
+    #[test]
+    fn v10_round_trips_mouse_off_byte_stable() {
+        let state = state_v10(StoredSettings {
+            mouse_enabled: false,
+            ..non_default_settings()
+        });
+        let text = serde_json::to_string_pretty(&state).unwrap();
+
+        let LoadOutcome::Valid(loaded) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+
+        assert_eq!(loaded, state);
+        assert_eq!(serde_json::to_string_pretty(&loaded).unwrap(), text);
+        assert!(!Settings::from(&loaded.settings).mouse_enabled);
+    }
+
+    #[test]
+    fn v10_writes_the_settings_with_mouse_after_theme() {
+        let text = serde_json::to_string(&state_v10(StoredSettings::default())).unwrap();
+        assert!(
+            text.ends_with(
+                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_default_state_is_version_11_with_mouse_on() {
+        let state = SavedState::default();
+        assert_eq!(state.version, 11);
+        assert!(state.settings.mouse_enabled);
+        assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
+    }
+
+    #[test]
+    fn every_write_carries_the_mouse_setting() {
+        for mouse_enabled in [true, false] {
+            let settings = Settings {
+                mouse_enabled,
+                ..Settings::default()
+            };
+            let state =
+                SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
+            assert_eq!(state.version, 11);
+            assert_eq!(state.settings.mouse_enabled, mouse_enabled);
+            assert_eq!(Settings::from(&state.settings), settings);
+        }
+    }
+
+    #[test]
+    fn versions_1_to_8_load_with_mouse_on() {
+        for version in 1..=8u32 {
+            let text = match version {
+                1 => "{\"version\":1}".to_string(),
+                2 => "{\"version\":2,\"next_project_id\":1,\"projects\":[]}".to_string(),
+                _ => {
+                    let mut value = serde_json::to_value(SavedState {
+                        version,
+                        ..state_v8(vec![stored_session(1, 1, "a")])
+                    })
+                    .unwrap();
+                    value["settings"] = serde_json::json!({ "bell_enabled": false });
+                    for session in value["sessions"].as_array_mut().unwrap() {
+                        let session = session.as_object_mut().unwrap();
+                        if version <= 6 {
+                            session.remove("pending_prompt");
+                        }
+                        if version == 3 {
+                            session.remove("workspace");
+                        }
+                        if version <= 4 {
+                            session.remove("status_since");
+                        }
+                    }
+                    serde_json::to_string(&value).unwrap()
+                }
+            };
+
+            let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+                panic!("expected Valid for version {version}");
+            };
+
+            assert_eq!(state.version, version);
+            assert!(state.settings.mouse_enabled, "version {version}");
+            assert!(
+                Settings::from(&state.settings).mouse_enabled,
+                "version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn v9_with_all_five_fields_loads_with_mouse_on_and_keeps_the_five() {
+        let text = serde_json::to_string(&v9_value_with(v9_settings_json())).unwrap();
+
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+
+        assert_eq!(state.version, 9);
+        assert_eq!(
+            Settings::from(&state.settings),
+            Settings {
+                theme: ThemeChoice::Light,
+                mouse_enabled: true,
+                bell_enabled: true,
+                default_tool: Some(ToolId::ClaudeCode),
+                default_isolation: true,
+                session_limit: SessionLimit::parse("25").unwrap(),
+                ..Settings::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_mouse_enabled_inside_a_v9_file_is_replaced_by_the_default() {
+        let mut settings = v9_settings_json();
+        settings["mouse_enabled"] = serde_json::json!(false);
+        let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+
+        assert!(state.settings.mouse_enabled);
+    }
+
+    #[test]
+    fn a_v9_file_is_not_rewritten_at_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let location = location(&tmp);
+        fs::create_dir_all(&location.dir).unwrap();
+        let text = serde_json::to_string_pretty(&v9_value_with(v9_settings_json())).unwrap();
+        fs::write(&location.state_file, &text).unwrap();
+
+        let loaded = load_or_create(&location, &clock()).unwrap();
+
+        assert_eq!(loaded.damaged, None);
+        assert_eq!(loaded.state.version, 9);
+        assert!(loaded.state.settings.mouse_enabled);
+        assert_eq!(fs::read_to_string(&location.state_file).unwrap(), text);
+    }
+
+    #[test]
+    fn a_v9_file_lacking_a_field_stays_damaged_with_the_same_message() {
+        let mut settings = v9_settings_json();
+        settings.as_object_mut().unwrap().remove("session_limit");
+        let text = serde_json::to_string(&v9_value_with(settings)).unwrap();
+        assert_eq!(
+            damaged_error(text.as_bytes()),
+            "missing field `session_limit`"
+        );
+    }
+
+    #[test]
+    fn v10_with_all_six_fields_valid_loads() {
+        let text = serde_json::to_string(&v10_value_with(v10_settings_json())).unwrap();
+
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+
+        assert_eq!(state.version, 10);
+        assert!(!Settings::from(&state.settings).mouse_enabled);
+    }
+
+    #[test]
+    fn v10_without_mouse_enabled_is_damaged() {
+        let mut settings = v10_settings_json();
+        settings.as_object_mut().unwrap().remove("mouse_enabled");
+        let text = serde_json::to_string(&v10_value_with(settings)).unwrap();
+        assert_eq!(
+            damaged_error(text.as_bytes()),
+            "missing field `mouse_enabled`"
+        );
+    }
+
+    #[test]
+    fn v10_mouse_enabled_that_is_not_a_boolean_is_damaged() {
+        for (replacement, reason) in [
+            (
+                serde_json::json!("no"),
+                "invalid type: string \"no\", expected a boolean",
+            ),
+            (
+                serde_json::json!(0),
+                "invalid type: integer `0`, expected a boolean",
+            ),
+            (
+                serde_json::json!(null),
+                "invalid type: null, expected a boolean",
+            ),
+        ] {
+            let mut settings = v10_settings_json();
+            settings["mouse_enabled"] = replacement;
+            let text = serde_json::to_string(&v10_value_with(settings)).unwrap();
+            assert!(
+                damaged_error(text.as_bytes()).starts_with(reason),
+                "{reason}"
+            );
+        }
+    }
+
+    // ---- version 11: key_bindings ----
+
+    fn state_v11(key_bindings: KeyBindings) -> SavedState {
+        SavedState::from((
+            &ProjectList::default(),
+            &SessionList::default(),
+            &Settings {
+                key_bindings,
+                ..Settings::default()
+            },
+        ))
+    }
+
+    fn v11_value_with_key_bindings(key_bindings: serde_json::Value) -> serde_json::Value {
+        let mut value = serde_json::to_value(state_v11(KeyBindings::default())).unwrap();
+        value["settings"]["key_bindings"] = key_bindings;
+        value
+    }
+
+    fn remapped_stop() -> KeyBindings {
+        KeyBindings::default().with(Action::Stop, Key::parse("Z").unwrap())
+    }
+
+    #[test]
+    fn default_text_is_version_11() {
+        let state = SavedState::default();
+        assert_eq!(state.version, 11);
+        assert_eq!(
+            state.settings.key_bindings,
+            KeyBindings::default().to_stored()
+        );
+        assert_eq!(
+            serde_json::to_string_pretty(&state).unwrap() + "\n",
+            DEFAULT_TEXT
+        );
+    }
+
+    #[test]
+    fn v11_round_trips_a_remapped_stop_byte_stable() {
+        let state = state_v11(remapped_stop());
+        assert_eq!(state.version, 11);
+        assert_eq!(state.settings.key_bindings["stop"], ["Z"]);
+        let text = serde_json::to_string_pretty(&state).unwrap();
+
+        let LoadOutcome::Valid(loaded) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+
+        assert_eq!(loaded, state);
+        assert_eq!(serde_json::to_string_pretty(&loaded).unwrap(), text);
+        assert_eq!(
+            Settings::from(&loaded.settings).key_bindings,
+            remapped_stop()
+        );
+    }
+
+    #[test]
+    fn every_write_carries_the_binding_set() {
+        for key_bindings in [KeyBindings::default(), remapped_stop()] {
+            let settings = Settings {
+                key_bindings,
+                ..Settings::default()
+            };
+            let state =
+                SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
+            assert_eq!(state.version, 11);
+            assert_eq!(state.settings.key_bindings, key_bindings.to_stored());
+            assert_eq!(Settings::from(&state.settings), settings);
+        }
+    }
+
+    #[test]
+    fn version_10_loads_with_default_bindings_and_is_not_rewritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let location = location(&tmp);
+        fs::create_dir_all(&location.dir).unwrap();
+        let text = serde_json::to_string_pretty(&v10_value_with(v10_settings_json())).unwrap();
+        fs::write(&location.state_file, &text).unwrap();
+
+        let loaded = load_or_create(&location, &clock()).unwrap();
+
+        assert_eq!(loaded.damaged, None);
+        assert_eq!(loaded.state.version, 10);
+        let settings = Settings::from(&loaded.state.settings);
+        assert_eq!(settings.key_bindings, KeyBindings::default());
+        // The six settings of version 10 are kept.
+        assert!(!settings.mouse_enabled);
+        assert_eq!(settings.theme, ThemeChoice::Light);
+        assert_eq!(fs::read_to_string(&location.state_file).unwrap(), text);
+    }
+
+    #[test]
+    fn a_key_bindings_inside_a_v10_file_is_replaced_by_the_default() {
+        let mut settings = v10_settings_json();
+        settings["key_bindings"] = serde_json::json!({ "stop": ["Z"] });
+        let text = serde_json::to_string(&v10_value_with(settings)).unwrap();
+
+        let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+            panic!("expected Valid");
+        };
+
+        assert_eq!(
+            state.settings.key_bindings,
+            KeyBindings::default().to_stored()
+        );
+    }
+
+    #[test]
+    fn a_v10_file_lacking_a_field_stays_damaged_with_the_same_message() {
+        let mut settings = v10_settings_json();
+        settings.as_object_mut().unwrap().remove("session_limit");
+        let text = serde_json::to_string(&v10_value_with(settings)).unwrap();
+        assert_eq!(
+            damaged_error(text.as_bytes()),
+            "missing field `session_limit`"
+        );
+    }
+
+    #[test]
+    fn version_9_and_3_to_8_load_with_default_bindings() {
+        let defaults = KeyBindings::default();
+        for version in 3..=9u32 {
+            let text = if version == 9 {
+                serde_json::to_string(&v9_value_with(v9_settings_json())).unwrap()
+            } else {
+                let mut value = serde_json::to_value(SavedState {
+                    version,
+                    ..state_v8(vec![stored_session(1, 1, "a")])
+                })
+                .unwrap();
+                value["settings"] = serde_json::json!({ "bell_enabled": false });
+                for session in value["sessions"].as_array_mut().unwrap() {
+                    let session = session.as_object_mut().unwrap();
+                    if version <= 6 {
+                        session.remove("pending_prompt");
+                    }
+                    if version == 3 {
+                        session.remove("workspace");
+                    }
+                    if version <= 4 {
+                        session.remove("status_since");
+                    }
+                }
+                serde_json::to_string(&value).unwrap()
+            };
+
+            let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+                panic!("expected Valid for version {version}");
+            };
+
+            assert_eq!(state.version, version);
+            assert_eq!(
+                state.settings.key_bindings,
+                defaults.to_stored(),
+                "{version}"
+            );
+            assert_eq!(
+                Settings::from(&state.settings).key_bindings,
+                defaults,
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn versions_1_and_2_load_with_default_bindings() {
+        for text in [
+            "{\"version\":1}",
+            "{\"version\":2,\"next_project_id\":1,\"projects\":[]}",
+        ] {
+            let LoadOutcome::Valid(state) = load_bytes(text.as_bytes()) else {
+                panic!("expected Valid for {text}");
+            };
+            assert_eq!(
+                Settings::from(&state.settings).key_bindings,
+                KeyBindings::default(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn version_11_requires_key_bindings() {
+        let mut value = serde_json::to_value(state_v11(KeyBindings::default())).unwrap();
+        value["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("key_bindings");
+        let text = serde_json::to_string(&value).unwrap();
+        assert_eq!(
+            damaged_error(text.as_bytes()),
+            "missing field `key_bindings`"
+        );
+    }
+
+    #[test]
+    fn damaged_key_bindings_table() {
+        let defaults = KeyBindings::default().to_stored();
+        let with = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut bindings = serde_json::to_value(&defaults).unwrap();
+            edit(&mut bindings);
+            let text = serde_json::to_string(&v11_value_with_key_bindings(bindings)).unwrap();
+            damaged_error(text.as_bytes())
+        };
+        // Rule 2: an id that is not one of the 15.
+        assert_eq!(
+            with(&|b| b["jump"] = serde_json::json!(["j"])),
+            "settings.key_bindings has an unknown action \"jump\""
+        );
+        // Rule 3: one of the 15 ids missing.
+        assert_eq!(
+            with(&|b| {
+                b.as_object_mut().unwrap().remove("fold");
+            }),
+            "settings.key_bindings has no keys for \"fold\""
+        );
+        // Rule 4: an empty list, and more than two texts.
+        assert_eq!(
+            with(&|b| b["fold"] = serde_json::json!([])),
+            "settings.key_bindings.\"fold\" must hold 1 or 2 keys"
+        );
+        assert_eq!(
+            with(&|b| b["fold"] = serde_json::json!(["x", "y", "z"])),
+            "settings.key_bindings.\"fold\" must hold 1 or 2 keys"
+        );
+        // Rule 5: a text that is not a canonical key.
+        for text in ["Ctrl+A", "Shift+X", "Page Up", "", "Ctrl+5"] {
+            assert_eq!(
+                with(&|b| b["fold"] = serde_json::json!([text])),
+                format!("settings.key_bindings.\"fold\" has an unknown key \"{text}\""),
+                "{text}"
+            );
+        }
+        // Rule 6: the same key twice in one list.
+        assert_eq!(
+            with(&|b| b["fold"] = serde_json::json!(["x", "x"])),
+            "settings.key_bindings.\"fold\" lists \"x\" twice"
+        );
+        // Rule 7: a key on two main-list actions.
+        assert_eq!(
+            with(&|b| b["fold"] = serde_json::json!(["q"])),
+            "settings.key_bindings: \"q\" is on both \"fold\" and \"quit\""
+        );
+        // Rule 8: Detach outside the Detach set, or with two keys.
+        assert_eq!(
+            with(&|b| b["detach"] = serde_json::json!(["a"])),
+            "settings.key_bindings.detach \"a\" cannot be Detach"
+        );
+        assert_eq!(
+            with(&|b| b["detach"] = serde_json::json!(["Ctrl+]", "F5"])),
+            "settings.key_bindings.detach \"Ctrl+] / F5\" cannot be Detach"
+        );
+        // Rule 9: Ctrl+c or Esc on any action.
+        for reserved in ["Ctrl+c", "Esc"] {
+            assert_eq!(
+                with(&|b| b["fold"] = serde_json::json!([reserved])),
+                format!("settings.key_bindings.\"fold\" uses the reserved key \"{reserved}\""),
+                "{reserved}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_damaged_key_bindings_table_loads_the_defaults_and_keeps_the_file_aside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let location = location(&tmp);
+        let mut bindings = serde_json::to_value(KeyBindings::default().to_stored()).unwrap();
+        bindings["fold"] = serde_json::json!(["q"]);
+        let text = serde_json::to_string(&v11_value_with_key_bindings(bindings)).unwrap();
+        fs::write(&location.state_file, &text).unwrap();
+
+        let loaded = load_or_create(&location, &clock()).unwrap();
+
+        let damaged = loaded.damaged.unwrap();
+        assert!(damaged.error.contains("is on both"), "{}", damaged.error);
+        assert_eq!(fs::read_to_string(&damaged.path).unwrap(), text);
+        assert_eq!(
+            Settings::from(&loaded.state.settings).key_bindings,
+            KeyBindings::default()
+        );
+        assert_eq!(
+            fs::read_to_string(&location.state_file).unwrap(),
+            DEFAULT_TEXT
+        );
+    }
+
+    #[test]
+    fn newer_than_11_is_left_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let location = location(&tmp);
+        fs::write(&location.state_file, b"{\"version\":12}").unwrap();
+
+        assert_eq!(load(&location.state_file), LoadOutcome::Newer { found: 12 });
+        let result = load_or_create(&location, &clock());
+        assert!(
+            matches!(
+                result,
+                Err(LaunchError::StateFromNewerVersion {
+                    found: 12,
+                    supported: 11,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&location.state_file).unwrap(), b"{\"version\":12}");
     }
 }

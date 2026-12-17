@@ -645,15 +645,15 @@ fn relaunch_shows_current_screens() {
     );
     assert_eq!(rig.statuses(&names)[1].1, "10m");
     let saved = saved_state(&rig._env);
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 11);
     assert_eq!(saved["sessions"][0]["status"], "waiting");
     assert_eq!(saved["sessions"][2]["status"], "exited");
 }
 
 /// US6-4: a version-4 `state.json` (no `status_since`) loads and shows live statuses; the file
-/// stays as it is until the first change, then reports version 8.
+/// stays as it is until the first change, then reports version 11.
 #[test]
-fn v4_state_loads_and_is_saved_as_v8_after_the_first_change() {
+fn v4_state_loads_and_is_saved_as_v11_after_the_first_change() {
     let mut rig = Rig::new();
     set_screen_of(&rig.screens, 1, "working-thinking");
     set_screen_of(&rig.screens, 2, "waiting-permission-bash");
@@ -703,7 +703,7 @@ fn v4_state_loads_and_is_saved_as_v8_after_the_first_change() {
         ],
     );
     let saved = saved_state(&rig._env);
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 11);
     assert!(saved["sessions"][0]["status_since"].is_u64());
     assert!(saved["sessions"][1]["status_since"].is_null());
 }

@@ -30,6 +30,7 @@ use crate::sessions::{SessionId, SessionList, SessionStatus};
 use crate::settings::Settings;
 use crate::store::{self, FileSink, InstanceGuard, SavedState, StateLocation, StateSink};
 use crate::ui::terminal::TerminalBell;
+use crate::ui::theme::{self, ColorFgBg};
 use crate::ui::{App, HostWatch, Notice, Services};
 use crate::workspace::GitWorkspaces;
 
@@ -161,9 +162,6 @@ pub struct HostSetup {
     /// The environment agents receive.
     pub agent_env: Vec<(OsString, OsString)>,
 }
-
-/// The most sessions that may run at once (FR-006).
-const SESSION_LIMIT: usize = 10;
 
 fn system_signals() -> Box<dyn GroupSignals> {
     Box::new(SystemSignals)
@@ -349,6 +347,16 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
     app.host_watch = reconciled.host_watch;
     app.launched_at = launched_at;
     app.found_at_launch = reconciled.found_at_launch;
+    // The terminal's signal is the `COLORFGBG` of the captured environment: no new read of the
+    // process environment (ST-03). The resolved theme is held in `App`, never saved (W3).
+    let theme_signal = ColorFgBg {
+        value: env
+            .agent_env
+            .iter()
+            .find(|(name, _)| name == "COLORFGBG")
+            .map(|(_, value)| value.clone()),
+    };
+    app.theme = theme::resolve(settings.theme, &theme_signal);
     app.settings = settings;
     app.missing = missing;
     let services = Services {
@@ -364,11 +372,11 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         timer: (deps.timer)(),
         clock: Box::new(SystemClock),
         timing: deps.timing,
-        limit: SESSION_LIMIT,
         agent_env_names: env.agent_env.iter().map(|(name, _)| name.clone()).collect(),
         terminal_size: crate::ui::terminal_size,
         adapter: crate::sessions::ToolId::adapter,
         bell: Box::new(TerminalBell),
+        theme_signal: Box::new(theme_signal),
         activity: (deps.activity)(&location),
     };
     Ok(Launched {
@@ -1181,7 +1189,7 @@ mod tests {
         let state = fs::read_to_string(launched.location.state_file).unwrap();
         assert_eq!(
             state,
-            "{\n  \"version\": 8,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"bell_enabled\": true\n  }\n}\n"
+            "{\n  \"version\": 11,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n"
         );
     }
 
@@ -1208,7 +1216,7 @@ mod tests {
     #[test]
     fn a_state_from_a_newer_version_stops_launch_at_step_5() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":9}");
+        write_state(&machine, b"{\"version\":12}");
 
         let err = run_launch(&machine.env, &interactive()).unwrap_err();
 
@@ -1216,8 +1224,8 @@ mod tests {
             matches!(
                 err,
                 LaunchError::StateFromNewerVersion {
-                    found: 9,
-                    supported: 8,
+                    found: 12,
+                    supported: 11,
                     ..
                 }
             ),
@@ -1303,22 +1311,109 @@ mod tests {
         // The screen left behind is the one drawn before `q`: damaged notice gone, tools notice kept.
         let width = 60;
         let row = |text: &str| format!("{text:<width$}");
-        terminal.backend().assert_buffer_lines([
-            row(""),
-            row(""),
-            row("                   Add a project to begin"),
-            row(""),
-            row(""),
-            row(""),
-            row("Antigravity (agy) not found: sessions using Antigravity"),
-            row("cannot be created; install it and restart oxherd"),
-            row("a Add project  q Quit"),
-        ]);
+        let buffer = terminal.backend().buffer();
+        let symbols: Vec<String> = (0..9)
+            .map(|y| (0..width).map(|x| buffer[(x as u16, y)].symbol()).collect())
+            .collect();
+        assert_eq!(
+            symbols,
+            [
+                row(""),
+                row(""),
+                row("                   Add a project to begin"),
+                row(""),
+                row(""),
+                row(""),
+                row("Antigravity (agy) not found: sessions using Antigravity"),
+                row("cannot be created; install it and restart oxherd"),
+                row("? Help  a Add project  s Settings  q Quit"),
+            ]
+        );
+        // Every style is a pair of the palette of the resolved theme (no COLORFGBG here: dark).
+        let pairs = launched.app.theme.palette().pairs();
+        assert!(buffer.content().iter().all(|cell| {
+            pairs
+                .iter()
+                .any(|pair| (cell.fg, cell.bg) == (pair.fg, pair.bg))
+        }));
         // A relaunch after the guard is released sees the replacement state: no notice.
         drop(launched);
         let again = run_launch(&machine.env, &fixed_clock_deps()).unwrap();
         assert_eq!(again.app.notices.len(), 1);
         assert_eq!(again.app.notices[0].kind, NoticeKind::MissingTools);
+    }
+
+    // ---- the theme at launch (feature 014, US2) ----
+
+    use crate::settings::ThemeChoice;
+    use crate::ui::theme::Theme;
+
+    /// A version-9 state file holding only the theme `theme`.
+    fn state_with_theme(theme: &str) -> String {
+        format!(
+            "{{\n  \"version\": 10,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {{\n    \"theme\": \"{theme}\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10\n  }}\n}}\n"
+        )
+    }
+
+    /// Launches on `machine` with `COLORFGBG` set to `colorfgbg` when it is `Some`.
+    fn launch_with_colorfgbg(machine: &mut Machine, colorfgbg: Option<&str>) -> Launched {
+        if let Some(value) = colorfgbg {
+            machine
+                .env
+                .agent_env
+                .push(("COLORFGBG".into(), value.into()));
+        }
+        run_launch(&machine.env, &fixed_clock_deps()).unwrap()
+    }
+
+    #[test]
+    fn first_run_theme_is_system() {
+        let launched = launch_with_colorfgbg(&mut Machine::new(&["claude"]), None);
+        assert_eq!(launched.app.settings.theme, ThemeChoice::System);
+        // No signal: system draws dark.
+        assert_eq!(launched.app.theme, Theme::Dark);
+    }
+
+    #[test]
+    fn system_theme_follows_colorfgbg_at_launch() {
+        for (value, expected) in [
+            (Some("0;15"), Theme::Light),
+            (Some("15;0"), Theme::Dark),
+            (Some("default"), Theme::Dark),
+            (None, Theme::Dark),
+        ] {
+            let launched = launch_with_colorfgbg(&mut Machine::new(&["claude"]), value);
+            assert_eq!(
+                launched.app.settings.theme,
+                ThemeChoice::System,
+                "{value:?}"
+            );
+            assert_eq!(launched.app.theme, expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_saved_light_or_dark_theme_ignores_colorfgbg() {
+        for (saved, colorfgbg, expected) in [
+            ("light", "15;0", Theme::Light),
+            ("dark", "0;15", Theme::Dark),
+        ] {
+            let mut machine = Machine::new(&["claude"]);
+            write_state(&machine, state_with_theme(saved).as_bytes());
+            let launched = launch_with_colorfgbg(&mut machine, Some(colorfgbg));
+            assert_eq!(launched.app.theme, expected, "{saved}");
+        }
+    }
+
+    #[test]
+    fn launch_never_saves_the_resolved_theme() {
+        let mut machine = Machine::new(&["claude"]);
+        let bytes = state_with_theme("system");
+        write_state(&machine, bytes.as_bytes());
+        let launched = launch_with_colorfgbg(&mut machine, Some("0;15"));
+        assert_eq!(launched.app.theme, Theme::Light);
+        let on_disk = fs::read(&launched.location.state_file).unwrap();
+        assert_eq!(on_disk, bytes.as_bytes());
     }
 
     // ---- step 5b: reconciling recorded sessions with the host ----
@@ -1624,18 +1719,18 @@ mod tests {
     #[test]
     fn newer_state_lists_no_unassigned() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":9}");
+        write_state(&machine, b"{\"version\":12}");
         let (deps, host) = reconcile_deps([listing_named(&[("scratch", 8, false, None)])], None);
 
         let err = run_launch(&machine.env, &deps).unwrap_err();
 
         assert!(
-            matches!(err, LaunchError::StateFromNewerVersion { found: 9, .. }),
+            matches!(err, LaunchError::StateFromNewerVersion { found: 12, .. }),
             "{err:?}"
         );
         // The launch stopped before it asked the host, and the file is as it was.
         assert!(host.calls().is_empty());
-        assert_untouched(&machine, b"{\"version\":9}");
+        assert_untouched(&machine, b"{\"version\":12}");
     }
 
     #[test]

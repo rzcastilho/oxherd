@@ -1,13 +1,18 @@
 //! Main screen state and event loop.
 
+pub mod bindings_screen;
 pub mod editor;
 pub mod form;
+pub mod help_screen;
 pub mod input;
 pub mod keys;
+pub mod mouse;
 pub mod render;
+pub mod settings_screen;
 pub mod terminal;
 #[cfg(test)]
 pub(crate) mod testing;
+pub mod theme;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
@@ -18,7 +23,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent,
+};
 
 use crate::activity::{
     ActivityLog, DeletedWorkspace, Entry, ErrorAction, PromptFailure, Subject, WorkspaceOutcome,
@@ -56,9 +63,13 @@ use crate::workspace::{
 
 use self::editor::{PromptEditor, TooLong};
 use self::form::{FormFocus, FormIsolation, SessionForm, ToolChoice};
+use self::help_screen::{HelpKey, HelpView};
 use self::input::TextInput;
-use self::keys::{Action, KeyBindings, is_detach, is_force_quit};
+use self::keys::{Action, Key, KeyBindings, is_force_quit};
+use self::mouse::{ClickPair, DOUBLE_CLICK, DrawnLine, DrawnList, MouseIntent};
+use self::settings_screen::{SettingsItem, SettingsKey, SettingsView};
 use self::terminal::{BellOutput, CrosstermControl, NoScreen, Screen, TerminalSession};
+use self::theme::{Theme, ThemeSignal};
 
 /// What a notice reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +203,33 @@ impl Notice {
         Self::state_write(save_failed_lines(location, source))
     }
 
+    /// M-SET-SAVE: a settings change was not saved, so nothing changed. `old` is the value as
+    /// Settings shows it.
+    pub fn setting_save_failed(
+        location: &StateLocation,
+        item: SettingsItem,
+        old: &str,
+        source: &io::Error,
+    ) -> Self {
+        let item = item.saved_name();
+        let summary = format!(
+            "Could not save the {item} setting to {}. Nothing was changed: {item} stays {old}. Free disk space or fix permissions on {}, then try again.",
+            location.state_file.display(),
+            location.dir.display(),
+        );
+        Self::state_write(with_os_lines(summary, source))
+    }
+
+    /// M-KB-SAVE: a key-bindings change was not saved, so the previous bindings stay in force.
+    pub fn key_bindings_save_failed(location: &StateLocation, source: &io::Error) -> Self {
+        let summary = format!(
+            "Could not save the key bindings to {}. Nothing was changed: the previous key bindings stay in force. Free disk space or fix permissions on {}, then try again.",
+            location.state_file.display(),
+            location.dir.display(),
+        );
+        Self::state_write(with_os_lines(summary, source))
+    }
+
     /// M-SAVE-UNCONFIRMED: the file was replaced but the directory flush failed.
     pub fn save_unconfirmed(location: &StateLocation, source: &io::Error) -> Self {
         let summary = format!(
@@ -228,15 +266,16 @@ impl Notice {
     }
 
     /// M-S-LIMIT: no session can be created while the limit is reached.
-    pub fn session_limit(count: usize, limit: usize) -> Self {
-        Self::session(vec![limit_line(count, limit)])
+    pub fn session_limit(count: usize, limit: usize, bindings: &KeyBindings) -> Self {
+        Self::session(vec![limit_line(count, limit, bindings)])
     }
 
     /// M-S-NO-TOOL: none of the tools a session can use is installed. `commands` are the names
     /// that were looked for and `names` the display names, in the same order.
-    pub fn no_tool(commands: &[&str], names: &[&str]) -> Self {
+    pub fn no_tool(commands: &[&str], names: &[&str], bindings: &KeyBindings) -> Self {
+        let new_session = bindings.key_for(Action::NewSession).unwrap_or_default();
         Self::session(vec![format!(
-            "Cannot create a session: no supported agent tool is installed (looked for: {}). Nothing was created. Install {}, then press n again.",
+            "Cannot create a session: no supported agent tool is installed (looked for: {}). Nothing was created. Install {}, then press {new_session} again.",
             commands.join(", "),
             names.join(" or ")
         )])
@@ -253,9 +292,10 @@ impl Notice {
     }
 
     /// M-S-ENDED: the agent ended while the user was attached to it.
-    pub fn session_ended(name: &str) -> Self {
+    pub fn session_ended(name: &str, bindings: &KeyBindings) -> Self {
+        let remove = bindings.key_for(Action::Remove).unwrap_or_default();
         Self::session(vec![format!(
-            "The agent in \"{name}\" ended. The session is now Exited; press X to delete it."
+            "The agent in \"{name}\" ended. The session is now Exited; press {remove} to delete it."
         )])
     }
 
@@ -277,9 +317,15 @@ impl Notice {
     }
 
     /// M-S-SAVE-DELETE: the record could not be removed from saved state, so it was kept.
-    pub fn delete_failed(name: &str, location: &StateLocation, source: &io::Error) -> Self {
+    pub fn delete_failed(
+        name: &str,
+        location: &StateLocation,
+        source: &io::Error,
+        bindings: &KeyBindings,
+    ) -> Self {
+        let remove = bindings.key_for(Action::Remove).unwrap_or_default();
         let summary = format!(
-            "Could not delete \"{name}\": saved state could not be written to {}. The session was kept and saved state was left unchanged. Free disk space or fix permissions on {}, then press X again.",
+            "Could not delete \"{name}\": saved state could not be written to {}. The session was kept and saved state was left unchanged. Free disk space or fix permissions on {}, then press {remove} again.",
             location.state_file.display(),
             location.dir.display(),
         );
@@ -288,9 +334,14 @@ impl Notice {
 
     /// M-W-AUTO-REMAINS: the agent ended before it changed anything, but removing its workspace
     /// failed in part. `report` holds what is still on disk and git's or the OS's text for each.
-    pub fn workspace_auto_remains(name: &str, report: &RemovalReport) -> Self {
+    pub fn workspace_auto_remains(
+        name: &str,
+        report: &RemovalReport,
+        bindings: &KeyBindings,
+    ) -> Self {
+        let remove = bindings.key_for(Action::Remove).unwrap_or_default();
         let summary = format!(
-            "The agent in \"{name}\" ended before it changed anything, but its workspace could not be removed. Still on disk: {}. The session is Exited; press X to delete it.",
+            "The agent in \"{name}\" ended before it changed anything, but its workspace could not be removed. Still on disk: {}. The session is Exited; press {remove} to delete it.",
             remaining_items(&report.remaining),
         );
         let mut lines = vec![summary];
@@ -483,9 +534,10 @@ fn with_detail_lines(summary: String, detail: &str) -> Vec<String> {
 }
 
 /// M-S-LIMIT.
-fn limit_line(count: usize, limit: usize) -> String {
+fn limit_line(count: usize, limit: usize, bindings: &KeyBindings) -> String {
+    let settings = bindings.key_for(Action::Settings).unwrap_or_default();
     format!(
-        "Cannot create a session: {count} of {limit} sessions are not Exited (limit {limit}). Nothing was created. Stop or delete a session first; the limit will be adjustable in Settings in a later release."
+        "Cannot create a session: {count} of {limit} sessions are not Exited (limit {limit}). Nothing was created. Stop or delete a session, or raise the limit in Settings (press {settings})."
     )
 }
 
@@ -1004,6 +1056,10 @@ pub enum Mode {
     /// The last output of an ended session, or the message that stands in for it, drawn by the
     /// manager itself. Read-only: the detach key leaves it.
     FinalOutput(OutputView),
+    /// The Settings screen is open in place of the list.
+    Settings(SettingsView),
+    /// The help overlay is open above the list.
+    Help(HelpView),
 }
 
 /// The row a final output view belongs to.
@@ -1231,7 +1287,6 @@ pub struct HostWatch {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct App {
     pub notices: Vec<Notice>,
-    pub bindings: KeyBindings,
     pub should_quit: bool,
     pub projects: ProjectList,
     /// The recorded sessions; loaded from saved state and written with every change.
@@ -1271,6 +1326,8 @@ pub struct App {
     pub last_tick_wall: Option<u64>,
     /// The saved settings, carried unchanged by every write of saved state.
     pub settings: Settings,
+    /// The theme the manager draws with, resolved from `settings.theme`; never saved (W3).
+    pub theme: Theme,
     /// What the attention bell remembers between ticks; never saved.
     pub bell: BellState,
     /// The sessions whose held prompt already got its one failure notice (FR-013). A session
@@ -1295,6 +1352,15 @@ pub struct App {
     /// When the next availability pass is due, on the timer's clock; `None` with no projects or
     /// before the first schedule.
     pub next_check: Option<Duration>,
+    /// What the last draw put in the list area, so a mouse press is matched to what the user saw;
+    /// written by `render`, never saved (data-model.md `DrawnList`).
+    pub drawn: DrawnList,
+    /// The first press of a possible double-click; never saved (data-model.md `ClickPair`).
+    pub click: Option<ClickPair>,
+    /// Whether the last draw showed the enlarge message instead of the list (window below the
+    /// minimum size, in Browse); written by `render`, never saved (data-model.md `App.too_small`).
+    /// While it is set only Quit and `Ctrl+C` act and the mouse does nothing.
+    pub too_small: bool,
 }
 
 /// The collaborators the main screen acts through, injected so tests can fake each of them
@@ -1321,8 +1387,6 @@ pub struct Services {
     /// The time `created_at` is taken from.
     pub clock: Box<dyn Clock>,
     pub timing: SessionTiming,
-    /// The most sessions that may be non-Exited at once.
-    pub limit: usize,
     /// The names of the environment variables an agent receives (`LaunchEnv.agent_env`, names only).
     pub agent_env_names: Vec<OsString>,
     /// Columns and rows of the terminal, for the size an agent starts with.
@@ -1331,6 +1395,8 @@ pub struct Services {
     pub adapter: fn(ToolId) -> &'static dyn AgentTool,
     /// The attention bell: the only way a bell reaches the terminal.
     pub bell: Box<dyn BellOutput>,
+    /// What the terminal reports about its background: the only way "system" is resolved.
+    pub theme_signal: Box<dyn ThemeSignal>,
     /// The activity log. Recording never fails and never changes what the app shows (spec 014).
     pub activity: Box<dyn ActivityLog>,
 }
@@ -1456,6 +1522,37 @@ impl App {
         }
     }
 
+    /// [`App::commit`] for the settings: writes `next` and uses it only if the write committed
+    /// (FR-004, ST-06). A failure before the rename leaves the settings as they were.
+    fn commit_settings(&mut self, services: &mut Services, next: Settings) -> CommitOutcome {
+        match services
+            .sink
+            .save(&SavedState::from((&self.projects, &self.sessions, &next)))
+        {
+            Ok(()) => {
+                self.apply_settings(services, next);
+                CommitOutcome::Applied
+            }
+            Err(error) if error.committed => {
+                self.apply_settings(services, next);
+                CommitOutcome::AppliedUnconfirmed(Notice::save_unconfirmed(
+                    &services.location,
+                    &error.source,
+                ))
+            }
+            Err(error) => CommitOutcome::NotApplied(error),
+        }
+    }
+
+    /// Puts `next` in force. The theme is resolved again only when the chosen theme changed, and
+    /// the terminal signal is read only when that choice is `System` (contracts/theme.md R1).
+    fn apply_settings(&mut self, services: &Services, next: Settings) {
+        if next.theme != self.settings.theme {
+            self.theme = theme::resolve(next.theme, services.theme_signal.as_ref());
+        }
+        self.settings = next;
+    }
+
     /// Whether anything can change by itself: a session or an Unassigned session that is not
     /// Exited, a stop in progress, or a check that is due at once.
     fn has_live_work(&self) -> bool {
@@ -1477,11 +1574,26 @@ impl App {
     ///
     /// The availability pass wakes the loop too, also with nothing live (feature 010, research
     /// R-06): the earlier of the two wake times wins.
+    ///
+    /// An open key capture wakes it too, at its deadline (research KB-07).
     pub fn next_wake(&self, now: Duration) -> Option<Duration> {
-        match (self.next_poll_wake(now), self.next_check_wake(now)) {
+        let wake = match (self.next_poll_wake(now), self.next_check_wake(now)) {
             (Some(poll), Some(check)) => Some(poll.min(check)),
             (poll, check) => poll.or(check),
+        };
+        match (wake, self.next_capture_wake(now)) {
+            (Some(wake), Some(capture)) => Some(wake.min(capture)),
+            (wake, capture) => wake.or(capture),
         }
+    }
+
+    /// The time left to the deadline of an open key capture; `None` with no capture open.
+    fn next_capture_wake(&self, now: Duration) -> Option<Duration> {
+        let Mode::Settings(view) = &self.mode else {
+            return None;
+        };
+        let deadline = view.bindings.as_ref()?.deadline()?;
+        Some(deadline.saturating_sub(now))
     }
 
     /// The time left until the next availability pass: at once when none is scheduled yet;
@@ -1515,6 +1627,12 @@ impl App {
     /// due, and is dropped when there is none. A due poll asks the host once which agents run
     /// (research S-09, S-12).
     pub fn tick(&mut self, now: Duration, services: &mut Services) {
+        // A capture that waited too long ends with its message, whatever else is live (KB-07).
+        if let Mode::Settings(view) = &mut self.mode
+            && let Some(section) = &mut view.bindings
+        {
+            section.expire(now, &self.settings);
+        }
         if !self.has_live_work() {
             self.next_poll = None;
             self.last_tick_wall = None;
@@ -1938,8 +2056,11 @@ impl App {
             if report.remaining.is_empty() {
                 removed.push(*id);
             } else {
-                self.notices
-                    .push(Notice::workspace_auto_remains(&session.name, &report));
+                self.notices.push(Notice::workspace_auto_remains(
+                    &session.name,
+                    &report,
+                    &self.settings.key_bindings,
+                ));
             }
         }
         removed
@@ -2113,11 +2234,16 @@ impl App {
     }
 
     /// Applies one terminal event. The caller redraws after every event, so a resize needs no
-    /// work here. Only key presses act, and a paste goes into an open input; mouse and focus
-    /// events are ignored.
+    /// work here beyond ending a pending double-click. Key presses act, and a paste goes into an
+    /// open input; mouse events act on the list ([`App::handle_mouse`]); focus events are ignored.
     pub fn handle_event(&mut self, event: &Event, services: &mut Services) {
         match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key, services),
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                self.click = None;
+                self.handle_key(key, services);
+            }
+            Event::Mouse(mouse) => self.handle_mouse(mouse, services),
+            Event::Resize(..) => self.click = None,
             Event::Paste(text) => match &mut self.mode {
                 Mode::Input(prompt) => prompt.input.insert_str(text),
                 Mode::NewSession(form) => {
@@ -2132,18 +2258,107 @@ impl App {
         }
     }
 
+    /// One mouse event (`contracts/main-screen-mouse.md`). It acts only on the list, in
+    /// `Mode::Browse` and with the setting on; in any other mode it does nothing and ends a
+    /// pending double-click. A left press and a wheel notch act here; the other kinds change
+    /// nothing.
+    fn handle_mouse(&mut self, event: &MouseEvent, services: &mut Services) {
+        if self.mode != Mode::Browse {
+            self.click = None;
+            return;
+        }
+        if self.too_small {
+            return;
+        }
+        if !self.settings.mouse_enabled {
+            return;
+        }
+        match mouse::intent(event) {
+            MouseIntent::LeftPress { row } => self.left_press(row, services),
+            MouseIntent::OtherPress => self.click = None,
+            MouseIntent::Wheel { down } => self.wheel(down),
+            MouseIntent::Inert => {}
+        }
+    }
+
+    /// One wheel notch: scrolls the list by [`mouse::WHEEL_STEP`] rows and, when that pushes the
+    /// selected row out of view, selects the nearest row still in view. The pointer position does
+    /// not matter, and a pending double-click stays. A notch that moves nothing changes nothing.
+    fn wheel(&mut self, down: bool) {
+        let rows = self.display_rows();
+        let scrolled = mouse::scroll(
+            self.offset,
+            self.selected.as_ref(),
+            &rows,
+            usize::from(self.drawn.height),
+            down,
+        );
+        let Some(scrolled) = scrolled else {
+            return;
+        };
+        self.dismiss_notices();
+        self.offset = scrolled.offset;
+        if scrolled.select.is_some() {
+            self.selected = scrolled.select;
+        }
+    }
+
+    /// A left press on frame row `row`. A selectable row is selected and a project header also
+    /// folds or unfolds; the second press on the same row within [`DOUBLE_CLICK`] attaches to a
+    /// session as Enter does. A press anywhere else does nothing and ends the pending pair.
+    fn left_press(&mut self, row: u16, services: &mut Services) {
+        let target = match mouse::hit(&self.drawn, row) {
+            Some(DrawnLine::Row(row)) => row.selection(),
+            Some(DrawnLine::Preview) | None => None,
+        };
+        let Some(target) = target else {
+            self.click = None;
+            return;
+        };
+        self.dismiss_notices();
+        let now = services.timer.now();
+        let completes_pair = self.click.take().is_some_and(|pair| {
+            pair.target == target && now.saturating_sub(pair.at) <= DOUBLE_CLICK
+        });
+        let is_header = matches!(target, Selected::Project(_));
+        self.selected = Some(target.clone());
+        if completes_pair {
+            // On a header the first press already toggled the fold.
+            if !is_header {
+                self.request_attach(services);
+            }
+            return;
+        }
+        self.click = Some(ClickPair { target, at: now });
+        if is_header {
+            self.toggle_fold(services);
+        }
+    }
+
     /// One key press. `Ctrl+C` quits from every mode; any other press first removes the notices
     /// that go on the next key, then acts.
     fn handle_key(&mut self, key: &KeyEvent, services: &mut Services) {
         if is_force_quit(key) {
-            self.quit();
+            // No key of Settings quits the manager (A-ST3): Esc, then `q`. In the Key bindings
+            // section the press reaches it: during a capture `Ctrl+C` is the reserved key
+            // (KB-08); outside one it does nothing.
+            match &self.mode {
+                Mode::Settings(view) if view.bindings.is_some() => {
+                    self.handle_settings_key(key, services);
+                }
+                Mode::Settings(_) => {}
+                _ => self.quit(),
+            }
             return;
         }
         match &self.mode {
             Mode::Browse => {
-                let action = self.bindings.action_for(key);
+                let action = self.settings.key_bindings.action_for(key);
                 if action == Some(Action::Quit) {
                     self.quit();
+                    return;
+                }
+                if self.too_small {
                     return;
                 }
                 self.dismiss_notices();
@@ -2159,7 +2374,21 @@ impl App {
                     Some(Action::SelectDown) => self.select_next(),
                     Some(Action::Fold) => self.toggle_fold(services),
                     Some(Action::NextWaiting) => self.select_next_waiting(services),
+                    Some(Action::Settings) => self.open_settings(services),
+                    Some(Action::Help) => self.mode = Mode::Help(HelpView::new()),
                     _ => {}
+                }
+            }
+            Mode::Settings(_) => {
+                self.dismiss_notices();
+                self.handle_settings_key(key, services);
+            }
+            Mode::Help(_) => {
+                self.dismiss_notices();
+                if let Mode::Help(view) = &mut self.mode
+                    && view.key(key, &self.settings.key_bindings) == HelpKey::Close
+                {
+                    self.mode = Mode::Browse;
                 }
             }
             Mode::Input(_) => {
@@ -2222,10 +2451,13 @@ impl App {
             Mode::FinalOutput(view) => {
                 let gone = view.content == OutputContent::Gone;
                 let target = view.target.clone();
-                if is_detach(key) || (gone && key.code == KeyCode::Esc && key.modifiers.is_empty())
+                let bindings = self.settings.key_bindings;
+                // Detach is checked first, so a key that is both Detach and Delete leaves.
+                if Key::from_event(key) == Some(bindings.detach())
+                    || (gone && key.code == KeyCode::Esc && key.modifiers.is_empty())
                 {
                     self.mode = Mode::Browse;
-                } else if gone && self.bindings.action_for(key) == Some(Action::Remove) {
+                } else if gone && bindings.action_for(key) == Some(Action::Remove) {
                     self.dismiss_notices();
                     match target {
                         OutputTarget::Session(id) => self.request_delete(id, services),
@@ -2244,6 +2476,59 @@ impl App {
                         self.run_in_project_dir(failure.form, services);
                     }
                     _ => self.mode = Mode::Browse,
+                }
+            }
+        }
+    }
+
+    /// `s`: opens Settings with the first item selected. The installed tools are looked up now,
+    /// once (ST-14).
+    fn open_settings(&mut self, services: &Services) {
+        self.mode = Mode::Settings(SettingsView::new(installed_tool_ids(services)));
+    }
+
+    /// One key in Settings: the view says what it asks for. A change is saved first and shown
+    /// only if the save committed; a failed save leaves the old value on screen and in force.
+    fn handle_settings_key(&mut self, key: &KeyEvent, services: &mut Services) {
+        let now = services.timer.now();
+        let Mode::Settings(view) = &mut self.mode else {
+            return;
+        };
+        match view.key(key, now, &self.settings) {
+            SettingsKey::Nothing => {}
+            SettingsKey::Close => self.mode = Mode::Browse,
+            SettingsKey::Change(next) => {
+                let item = view.selected;
+                let old = view.value_text(item, &self.settings);
+                let committed = match self.commit_settings(services, next) {
+                    CommitOutcome::Applied => true,
+                    CommitOutcome::AppliedUnconfirmed(notice) => {
+                        self.notices.push(notice);
+                        true
+                    }
+                    CommitOutcome::NotApplied(error) if item == SettingsItem::KeyBindings => {
+                        self.notices.push(Notice::key_bindings_save_failed(
+                            &services.location,
+                            &error.source,
+                        ));
+                        false
+                    }
+                    CommitOutcome::NotApplied(error) => {
+                        self.notices.push(Notice::setting_save_failed(
+                            &services.location,
+                            item,
+                            &old,
+                            &error.source,
+                        ));
+                        false
+                    }
+                };
+                // A committed tool change looks the installed tools up once more (ST-14).
+                if committed && item == SettingsItem::DefaultTool {
+                    let installed = installed_tool_ids(services);
+                    if let Mode::Settings(view) = &mut self.mode {
+                        view.set_installed(installed);
+                    }
                 }
             }
         }
@@ -2279,6 +2564,14 @@ impl App {
                 .map(|row| Selected::Unassigned(row.handle.clone())),
         );
         rows
+    }
+
+    /// Whether the terminal should be asked for mouse reports now: the setting is on and the screen
+    /// shows the list. Settings and the final output replace the list, so they ask for none;
+    /// forms, inputs, and confirmations are drawn over the list and keep them (research MS-02).
+    pub fn wants_mouse(&self) -> bool {
+        self.settings.mouse_enabled
+            && !matches!(self.mode, Mode::Settings(_) | Mode::FinalOutput(_))
     }
 
     /// The rows the list draws: [`App::visible_rows`] with the header of the Unassigned group
@@ -2667,13 +2960,17 @@ impl App {
             self.notices.push(Notice::no_tool(
                 &services.tools.commands(),
                 &services.tools.display_names(),
+                &self.settings.key_bindings,
             ));
             return;
         }
         let live = self.sessions.live_count();
-        if live >= services.limit {
-            self.notices
-                .push(Notice::session_limit(live, services.limit));
+        if live >= self.settings.session_limit.get() {
+            self.notices.push(Notice::session_limit(
+                live,
+                self.settings.session_limit.get(),
+                &self.settings.key_bindings,
+            ));
             return;
         }
         if check_dir {
@@ -2702,7 +2999,9 @@ impl App {
         let isolation = form_isolation(services, &path);
         self.mode = Mode::NewSession(
             SessionForm::new(project, tools, proposal, shared)
+                .with_tool(self.settings.default_tool)
                 .with_isolation(isolation)
+                .with_isolated_default(self.settings.default_isolation)
                 .with_focus(focus),
         );
     }
@@ -2721,8 +3020,10 @@ impl App {
             return;
         };
         if !session.status.is_live() {
-            self.notices
-                .push(Notice::session_exited(&session.name, &self.bindings));
+            self.notices.push(Notice::session_exited(
+                &session.name,
+                &self.settings.key_bindings,
+            ));
             return;
         }
         if self.is_being_stopped(id) {
@@ -2947,10 +3248,13 @@ impl App {
             }
         };
         let live = self.sessions.live_count();
-        if live >= services.limit {
+        if live >= self.settings.session_limit.get() {
             self.mode = Mode::Browse;
-            self.notices
-                .push(Notice::session_limit(live, services.limit));
+            self.notices.push(Notice::session_limit(
+                live,
+                self.settings.session_limit.get(),
+                &self.settings.key_bindings,
+            ));
             return;
         }
         match self.start_session(&form, &project, &name, services) {
@@ -3159,7 +3463,8 @@ impl App {
             program,
             dir: workspace.map_or_else(|| PathBuf::from(&project.path), |w| w.path.clone()),
             size: (services.terminal_size)(),
-            hint: hint_text(name, &project.name),
+            hint: hint_text(name, &project.name, self.settings.key_bindings.detach()),
+            detach: self.settings.key_bindings.detach(),
             env_names: services.agent_env_names.clone(),
         };
         let created = services
@@ -3356,9 +3661,10 @@ impl App {
         };
         match session.status {
             status if status.is_live() => self.mode = Mode::ConfirmStop(id),
-            _ => self
-                .notices
-                .push(Notice::session_exited(&session.name, &self.bindings)),
+            _ => self.notices.push(Notice::session_exited(
+                &session.name,
+                &self.settings.key_bindings,
+            )),
         }
     }
 
@@ -3384,7 +3690,7 @@ impl App {
             act(self, handle.clone());
         } else {
             self.notices
-                .push(Notice::session_exited(&name, &self.bindings));
+                .push(Notice::session_exited(&name, &self.settings.key_bindings));
         }
     }
 
@@ -3617,7 +3923,12 @@ impl App {
         if let Err(error) = services.sink.save(&state) {
             let changes = [(id, SessionStatus::Exited, wall_seconds(services))];
             let shown = self.sessions.with_displayed(&changes);
-            let notice = Notice::delete_failed(&name, &services.location, &error.source);
+            let notice = Notice::delete_failed(
+                &name,
+                &services.location,
+                &error.source,
+                &self.settings.key_bindings,
+            );
             let subject = session_subject(&name, Some(&project_label));
             self.raise_failed(services, ErrorAction::DeleteSession, &subject, notice);
             // The row now shows Exited: that is a displayed change, written after the failure.
@@ -3722,7 +4033,7 @@ impl App {
         let subject = session_subject(&name, Some(&self.project_name_of(session)));
         if !session.status.is_live() {
             self.notices
-                .push(Notice::session_exited(&name, &self.bindings));
+                .push(Notice::session_exited(&name, &self.settings.key_bindings));
             return;
         }
         if self.stopping.contains_key(&id) {
@@ -3743,7 +4054,7 @@ impl App {
                 );
                 self.mark_exited(&[id], services);
                 self.notices
-                    .push(Notice::session_exited(&name, &self.bindings));
+                    .push(Notice::session_exited(&name, &self.settings.key_bindings));
             }
             AgentState::Unknown => {
                 if let Liveness::Unknown(failure) = &liveness {
@@ -3788,6 +4099,7 @@ impl App {
         live_before: bool,
         services: &mut Services,
     ) {
+        self.click = None;
         self.check_projects_at_once(services);
         let Some(session) = self.sessions.get(id) else {
             return;
@@ -3798,7 +4110,10 @@ impl App {
         self.next_poll = Some(services.timer.now());
         if !session.status.is_live() {
             if live_before {
-                self.notices.push(Notice::session_ended(&session.name));
+                self.notices.push(Notice::session_ended(
+                    &session.name,
+                    &self.settings.key_bindings,
+                ));
             }
             return;
         }
@@ -3810,7 +4125,7 @@ impl App {
                 }
             }
             AgentState::Ended => {
-                let ended = Notice::session_ended(&session.name);
+                let ended = Notice::session_ended(&session.name, &self.settings.key_bindings);
                 self.mark_exited(&[id], services);
                 self.notices.push(ended);
             }
@@ -3853,14 +4168,17 @@ impl App {
         live_before: bool,
         services: &Services,
     ) {
+        self.click = None;
         self.check_projects_at_once(services);
         let Some(row) = self.unassigned.get(handle) else {
             return;
         };
         if row.status != SessionStatus::Working {
             if live_before {
-                self.notices
-                    .push(Notice::session_ended(&display_host_name(handle.as_str())));
+                self.notices.push(Notice::session_ended(
+                    &display_host_name(handle.as_str()),
+                    &self.settings.key_bindings,
+                ));
             }
             return;
         }
@@ -3873,8 +4191,10 @@ impl App {
             }
             AgentState::Ended => {
                 self.unassigned = self.unassigned.with_exited(handle, wall_seconds(services));
-                self.notices
-                    .push(Notice::session_ended(&display_host_name(handle.as_str())));
+                self.notices.push(Notice::session_ended(
+                    &display_host_name(handle.as_str()),
+                    &self.settings.key_bindings,
+                ));
             }
         }
     }
@@ -4231,6 +4551,16 @@ fn form_isolation(services: &Services, path: &Path) -> FormIsolation {
     FormIsolation::from_checks(availability, uncommitted)
 }
 
+/// The session tools that are installed now, in `SESSION_TOOLS` order, as Settings shows them.
+fn installed_tool_ids(services: &Services) -> Vec<ToolId> {
+    services
+        .tools
+        .installed()
+        .into_iter()
+        .filter_map(|presence| ToolId::parse(presence.id))
+        .collect()
+}
+
 /// The session tools that are installed now, as the form offers them.
 fn tool_choices(services: &Services) -> Vec<ToolChoice> {
     services
@@ -4315,8 +4645,13 @@ where
     E: EventSource + ?Sized,
 {
     loop {
+        screen.set_mouse_reports(app.wants_mouse());
         terminal
-            .draw(|frame| render::render(frame, app, services))
+            .draw(|frame| {
+                let plan = render::render(frame, app, services);
+                let area = frame.area();
+                theme::paint(frame.buffer_mut(), area, &plan, app.theme.palette());
+            })
             .map_err(io::Error::other)?;
         let timeout = app.next_wake(services.timer.now());
         if let Some(event) = events.next(timeout)? {
@@ -4404,12 +4739,19 @@ where
         .projects
         .index_of(session.project)
         .map_or("", |index| app.projects.projects[index].name.as_str());
-    let hint = hint_text(&session.name, project_name);
+    let hint = hint_text(
+        &session.name,
+        project_name,
+        app.settings.key_bindings.detach(),
+    );
     app.bell.attach_started(id);
     screen.suspend()?;
     // A client that could not even start leaves the user on the list; the question to the host
     // below says whether the agent still runs.
-    if let Ok(mut client) = services.host.attach(&handle, &hint) {
+    if let Ok(mut client) = services
+        .host
+        .attach(&handle, &hint, app.settings.key_bindings.detach())
+    {
         wait_for_client(client.as_mut(), app, services, &handle);
     }
     screen.resume()?;
@@ -4435,13 +4777,20 @@ where
     B: Backend,
     B::Error: Send + Sync + 'static,
 {
-    let hint = hint_text(&display_host_name(handle.as_str()), "Unassigned");
+    let hint = hint_text(
+        &display_host_name(handle.as_str()),
+        "Unassigned",
+        app.settings.key_bindings.detach(),
+    );
     let live_before = app
         .unassigned
         .get(handle)
         .is_some_and(|row| row.status == SessionStatus::Working);
     screen.suspend()?;
-    if let Ok(mut client) = services.host.attach(handle, &hint) {
+    if let Ok(mut client) = services
+        .host
+        .attach(handle, &hint, app.settings.key_bindings.detach())
+    {
         wait_for_client(client.as_mut(), app, services, handle);
     }
     screen.resume()?;
@@ -4923,15 +5272,29 @@ mod tests {
             &mut terminal,
         )
         .unwrap();
-        terminal.backend().assert_buffer_lines([
-            " ".repeat(40),
-            " ".repeat(40),
-            format!("{:<40}", "         Add a project to begin"),
-            " ".repeat(40),
-            " ".repeat(40),
-            " ".repeat(40),
-            format!("{:<40}", "a Add project  q Quit"),
-        ]);
+        let buffer = terminal.backend().buffer();
+        let symbols: Vec<String> = (0..7)
+            .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        assert_eq!(
+            symbols,
+            [
+                " ".repeat(40),
+                " ".repeat(40),
+                format!("{:<40}", "         Add a project to begin"),
+                " ".repeat(40),
+                " ".repeat(40),
+                " ".repeat(40),
+                format!("{:<40}", "? Help  a Add project  s Settings  q Qui"),
+            ]
+        );
+        // Every style is a pair of the palette the screen is drawn with (P1).
+        let pairs = Theme::Dark.palette().pairs();
+        assert!(buffer.content().iter().all(|cell| {
+            pairs
+                .iter()
+                .any(|pair| (cell.fg, cell.bg) == (pair.fg, pair.bg))
+        }));
     }
 
     #[test]
@@ -6867,7 +7230,7 @@ mod tests {
             pub(super) services: Services,
             pub(super) sink: MemorySink,
             pub(super) host: ScriptedHost,
-            signals: RecordingSignals,
+            pub(super) signals: RecordingSignals,
             bin: tempfile::TempDir,
         }
 
@@ -6876,7 +7239,7 @@ mod tests {
                 Self::over(MemorySink::default(), ScriptedProbe::ok("/work/api"))
             }
 
-            fn over(sink: MemorySink, probe: ScriptedProbe) -> Self {
+            pub(super) fn over(sink: MemorySink, probe: ScriptedProbe) -> Self {
                 let bin = tempfile::tempdir().unwrap();
                 let claude = bin.path().join("claude");
                 fs::write(&claude, "#!/bin/sh\n").unwrap();
@@ -6963,12 +7326,16 @@ mod tests {
             (id, name, SessionStatus::Working)
         }
 
-        const NO_TOOL_TEXT: &str = "Cannot create a session: no supported agent tool is installed (looked for: claude, agy). Nothing was created. Install Claude Code or Antigravity, then press n again.";
+        pub(super) const NO_TOOL_TEXT: &str = "Cannot create a session: no supported agent tool is installed (looked for: claude, agy). Nothing was created. Install Claude Code or Antigravity, then press n again.";
+
+        pub(super) fn limit_text_for(count: usize, limit: usize) -> String {
+            format!(
+                "Cannot create a session: {count} of {limit} sessions are not Exited (limit {limit}). Nothing was created. Stop or delete a session, or raise the limit in Settings (press s)."
+            )
+        }
 
         pub(super) fn limit_text(count: usize) -> String {
-            format!(
-                "Cannot create a session: {count} of 10 sessions are not Exited (limit 10). Nothing was created. Stop or delete a session first; the limit will be adjustable in Settings in a later release."
-            )
+            limit_text_for(count, 10)
         }
 
         #[test]
@@ -7465,7 +7832,7 @@ mod tests {
         #[test]
         fn limit_counts_records_only() {
             let mut rig = Rig::new();
-            rig.services.limit = 1;
+            rig.app.settings.session_limit = crate::settings::SessionLimit::parse("1").unwrap();
             rig.app.unassigned = unassigned_rows(&[
                 ("scratch", 3, false),
                 ("other", 4, false),
@@ -7824,7 +8191,9 @@ mod tests {
                     .handle_event(&Event::Paste(big.clone()), &mut rig.services);
                 let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
                 terminal
-                    .draw(|frame| render::render(frame, &mut rig.app, &rig.services))
+                    .draw(|frame| {
+                        let _ = render::render(frame, &mut rig.app, &rig.services);
+                    })
                     .unwrap();
             }
         }
@@ -8604,6 +8973,25 @@ mod tests {
                     "error: cannot delete branch",
                 ]
             );
+        }
+
+        #[test]
+        fn reopening_after_a_failure_keeps_the_switch_the_user_set_not_the_default() {
+            let mut rig = Rig::new();
+            failing_create(&mut rig, disk_full());
+            rig.app.settings.default_isolation = false;
+            rig.open_form();
+            assert!(!rig.form().isolated);
+            rig.press(KeyCode::Tab);
+            rig.press(KeyCode::Char(' '));
+            assert!(rig.form().isolated);
+            rig.press(KeyCode::Enter);
+            assert!(matches!(rig.app.mode, Mode::CreateFailed(_)));
+
+            rig.press(KeyCode::Char('n'));
+
+            assert!(rig.form().isolated);
+            assert!(!rig.app.settings.default_isolation);
         }
 
         #[test]
@@ -9992,7 +10380,7 @@ mod tests {
 
             // Nothing happens between the suspend and the resume but the attach.
             assert_eq!(
-                screen.calls(),
+                screen.calls_without_mouse(),
                 ["suspend after 0 host calls", "resume after 1 host calls"]
             );
             assert_eq!(
@@ -10001,6 +10389,7 @@ mod tests {
                     HostCall::Attach {
                         handle: Handle::of(SessionId(1)),
                         hint: "Ctrl+] Detach  session-1 · api".to_string(),
+                        detach: Key::default_detach(),
                     },
                     HostCall::Liveness,
                 ]
@@ -10057,7 +10446,7 @@ mod tests {
             )
             .unwrap();
 
-            assert_eq!(screen.calls().len(), 2);
+            assert_eq!(screen.calls_without_mouse().len(), 2);
             assert_eq!(rig.status(1), SessionStatus::Working);
         }
 
@@ -10083,9 +10472,188 @@ mod tests {
                 &screen,
             )
             .unwrap();
-            assert!(screen.calls().is_empty());
+            assert!(screen.calls_without_mouse().is_empty());
             assert!(rig.host.calls().is_empty());
             assert_eq!(rig.app.effect, None);
+        }
+
+        // ---- the request for mouse reports (contracts/terminal-mouse.md §4) ----
+
+        /// The mouse and suspend steps of `screen`, oldest first, without the host-call counts.
+        fn steps(screen: &RecordingScreen) -> Vec<String> {
+            screen
+                .calls()
+                .into_iter()
+                .map(|call| call.split(" after ").next().unwrap().to_string())
+                .collect()
+        }
+
+        fn mouse_steps(screen: &RecordingScreen) -> Vec<String> {
+            steps(screen)
+                .into_iter()
+                .filter(|step| step.starts_with("mouse "))
+                .collect()
+        }
+
+        fn output_view() -> Mode {
+            Mode::FinalOutput(OutputView {
+                target: OutputTarget::Session(SessionId(2)),
+                name: "old".to_string(),
+                content: OutputContent::Empty,
+            })
+        }
+
+        #[test]
+        fn wants_mouse_is_the_setting_and_not_settings_or_the_final_output() {
+            let rig = Rig::new();
+            let overlays = [
+                Mode::Input(Prompt::add_path()),
+                Mode::ConfirmRemove(ProjectId(1)),
+                Mode::ConfirmStop(SessionId(1)),
+                Mode::ConfirmStopUnassigned(Handle::listed("scratch")),
+                Mode::ConfirmDeleteUnassigned(Handle::listed("scratch")),
+                Mode::Help(HelpView::new()),
+            ];
+            for enabled in [true, false] {
+                let mut app = rig.app.clone();
+                app.settings.mouse_enabled = enabled;
+
+                assert_eq!(app.wants_mouse(), enabled, "browse, enabled {enabled}");
+                for mode in &overlays {
+                    app.mode = mode.clone();
+                    assert_eq!(app.wants_mouse(), enabled, "{mode:?}, enabled {enabled}");
+                }
+                app.mode = Mode::Settings(SettingsView::new(installed_tool_ids(&rig.services)));
+                assert!(!app.wants_mouse(), "settings, enabled {enabled}");
+                app.mode = output_view();
+                assert!(!app.wants_mouse(), "final output, enabled {enabled}");
+            }
+        }
+
+        /// Settings, back, a final output, back, an input, back, then quit: one draw before each
+        /// event, so one mouse request per draw.
+        fn through_the_screens() -> Vec<Step> {
+            let plain = |code| Step::Event(key(code, KeyModifiers::NONE));
+            vec![
+                plain(KeyCode::Char('s')),
+                plain(KeyCode::Esc),
+                plain(KeyCode::Down),
+                plain(KeyCode::Enter),
+                Step::Event(key(KeyCode::Char(']'), KeyModifiers::CONTROL)),
+                plain(KeyCode::Char('a')),
+                plain(KeyCode::Esc),
+                plain(KeyCode::Char('q')),
+            ]
+        }
+
+        fn run_through_the_screens(rig: &mut Rig) -> RecordingScreen {
+            let screen = RecordingScreen::over(&rig.host);
+            let mut events = ScriptedEvents::new(&FakeTimer::default(), through_the_screens());
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &screen,
+            )
+            .unwrap();
+            screen
+        }
+
+        #[test]
+        fn loop_requests_mouse_only_when_on_and_list_shown() {
+            let mut rig = Rig::new();
+            assert!(rig.app.settings.mouse_enabled);
+
+            let screen = run_through_the_screens(&mut rig);
+
+            // Draws: the list, Settings, the list, the list (moved down), the final output, the
+            // list, the add input (the list stays under it), the list.
+            assert_eq!(
+                mouse_steps(&screen),
+                [
+                    "mouse on",
+                    "mouse off",
+                    "mouse on",
+                    "mouse on",
+                    "mouse off",
+                    "mouse on",
+                    "mouse on",
+                    "mouse on",
+                ]
+            );
+        }
+
+        #[test]
+        fn the_first_request_comes_before_the_first_draw_reads_an_event() {
+            let mut rig = Rig::new();
+            let screen = RecordingScreen::over(&rig.host);
+            let mut events = ScriptedEvents::new(
+                &FakeTimer::default(),
+                [Step::Event(key(KeyCode::Char('q'), KeyModifiers::NONE))],
+            );
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &screen,
+            )
+            .unwrap();
+
+            assert_eq!(steps(&screen), ["mouse on"]);
+        }
+
+        #[test]
+        fn mouse_off_never_requests() {
+            let mut rig = Rig::new();
+            rig.app.settings.mouse_enabled = false;
+
+            let screen = run_through_the_screens(&mut rig);
+
+            let mouse = mouse_steps(&screen);
+            assert_eq!(mouse.len(), 8, "one request per draw: {mouse:?}");
+            assert!(mouse.iter().all(|step| step == "mouse off"), "{mouse:?}");
+        }
+
+        #[test]
+        fn attach_releases_mouse_and_rerequests_only_if_on() {
+            for enabled in [true, false] {
+                let mut rig = Rig::new();
+                rig.app.settings.mouse_enabled = enabled;
+                rig.host.script_liveness([listing(&[(1, 7, false)])]);
+                let screen = RecordingScreen::over(&rig.host);
+                let mut events = ScriptedEvents::new(&FakeTimer::default(), enter_then_quit());
+                let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+
+                run_with_screen(
+                    &mut rig.app,
+                    &mut rig.services,
+                    &mut events,
+                    &mut terminal,
+                    &screen,
+                )
+                .unwrap();
+
+                // The loop asks before the first draw, never between `suspend` and `resume`
+                // (the real screen releases the mouse inside `suspend`), and asks again after
+                // `resume` only when the setting is on.
+                let request = if enabled { "mouse on" } else { "mouse off" };
+                assert_eq!(
+                    steps(&screen),
+                    [request, "suspend", "resume", request],
+                    "enabled {enabled}"
+                );
+                let mouse = mouse_steps(&screen);
+                assert_eq!(
+                    mouse.contains(&"mouse on".to_string()),
+                    enabled,
+                    "enabled {enabled}"
+                );
+            }
         }
     }
 
@@ -11124,7 +11692,9 @@ mod tests {
         #[test]
         fn notices_go_on_the_next_key_that_is_not_quit() {
             let mut rig = Rig::new();
-            rig.app.notices.push(Notice::session_ended("one"));
+            rig.app
+                .notices
+                .push(Notice::session_ended("one", &KeyBindings::default()));
             rig.app.notices.push(Notice::host_query(&HostFailure {
                 what: "x".to_string(),
                 detail: "y".to_string(),
@@ -11207,8 +11777,9 @@ mod tests {
                 &self,
                 handle: &Handle,
                 hint: &str,
+                detach: Key,
             ) -> Result<Box<dyn AttachClient>, HostFailure> {
-                self.inner.attach(handle, hint)
+                self.inner.attach(handle, hint, detach)
             }
 
             fn screens(&self, handles: &[Handle]) -> Screens {
@@ -12288,7 +12859,9 @@ mod tests {
             fn rows(&mut self, width: u16, height: u16) -> Vec<String> {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal
-                    .draw(|frame| crate::ui::render::render(frame, &mut self.app, &self.services))
+                    .draw(|frame| {
+                        let _ = crate::ui::render::render(frame, &mut self.app, &self.services);
+                    })
                     .unwrap();
                 let buffer = terminal.backend().buffer();
                 (0..height)
@@ -13157,17 +13730,17 @@ mod tests {
         use crate::ui::terminal::{BellOutput, RecordingBell};
         use crate::ui::testing::{FakeTimer, put_screen, services_full, session_of, sessions};
 
-        struct Rig {
-            app: App,
-            services: Services,
-            host: ScriptedHost,
-            bell: RecordingBell,
+        pub(super) struct Rig {
+            pub(super) app: App,
+            pub(super) services: Services,
+            pub(super) host: ScriptedHost,
+            pub(super) bell: RecordingBell,
         }
 
         impl Rig {
             /// One project `/work/api` with `one` Working and `old` Exited; the first poll is
             /// due at 500 ms.
-            fn new() -> Self {
+            pub(super) fn new() -> Self {
                 Self::starting_as(SessionStatus::Working)
             }
 
@@ -13197,7 +13770,7 @@ mod tests {
             }
 
             /// The screen of `one` starts with `first_row` from now on.
-            fn show(&self, first_row: &str) {
+            pub(super) fn show(&self, first_row: &str) {
                 put_screen(&self.host, 1, first_row);
             }
 
@@ -13209,19 +13782,19 @@ mod tests {
             }
 
             /// One observation tick at `at`; returns the rings it made.
-            fn tick(&mut self, at: u64) -> usize {
+            pub(super) fn tick(&mut self, at: u64) -> usize {
                 let before = self.bell.rings();
                 self.app.tick(ms(at), &mut self.services);
                 self.bell.rings() - before
             }
 
-            fn status(&self) -> SessionStatus {
+            pub(super) fn status(&self) -> SessionStatus {
                 self.app.sessions.get(SessionId(1)).unwrap().status
             }
 
             /// Two ticks (500 ms and 1.0 s) that agree with what `one` shows, so its baseline is
             /// decided and a later change is a real one.
-            fn settle(&mut self, screen: &str) {
+            pub(super) fn settle(&mut self, screen: &str) {
                 self.show(screen);
                 assert_eq!(self.tick(500), 0);
                 assert_eq!(self.tick(1000), 0);
@@ -13936,7 +14509,9 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(110, 12)).unwrap();
             let mut app = rig.app.clone();
             terminal
-                .draw(|frame| crate::ui::render::render(frame, &mut app, &rig.services))
+                .draw(|frame| {
+                    let _ = crate::ui::render::render(frame, &mut app, &rig.services);
+                })
                 .unwrap();
             let buffer = terminal.backend().buffer();
             (0..buffer.area.height)
@@ -14760,7 +15335,9 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
             let mut app = fleet.app.clone();
             terminal
-                .draw(|frame| crate::ui::render::render(frame, &mut app, &fleet.services))
+                .draw(|frame| {
+                    let _ = crate::ui::render::render(frame, &mut app, &fleet.services);
+                })
                 .unwrap();
             terminal.backend().buffer().clone()
         }
@@ -14797,6 +15374,21 @@ mod tests {
                 assert_eq!(fleet.app.mode, mode);
                 assert_eq!(fleet.app.selected, Some(Selected::Session(SessionId(3))));
             }
+        }
+
+        #[test]
+        fn status_and_bell_update_while_the_overlay_is_open() {
+            let mut fleet = Fleet::new(4, ms(500));
+            fleet.app.selected = Some(Selected::Session(SessionId(3)));
+            fleet.app.mode = Mode::Help(HelpView::new());
+            fleet.show(1, "idle");
+            fleet.show(2, "idle");
+            assert_eq!(fleet.tick(3), 0);
+            assert_eq!(fleet.tick(4), 1, "the bell rings under the overlay");
+            assert_eq!(fleet.status(1), SessionStatus::Idle);
+            assert_eq!(fleet.status(2), SessionStatus::Idle);
+            assert_eq!(fleet.app.mode, Mode::Help(HelpView::new()));
+            assert_eq!(fleet.app.selected, Some(Selected::Session(SessionId(3))));
         }
 
         #[test]
@@ -15287,7 +15879,9 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
             let mut app = rig.app.clone();
             terminal
-                .draw(|frame| crate::ui::render::render(frame, &mut app, &rig.services))
+                .draw(|frame| {
+                    let _ = crate::ui::render::render(frame, &mut app, &rig.services);
+                })
                 .unwrap();
             let buffer = terminal.backend().buffer().clone();
             (0..12)
@@ -15836,7 +16430,7 @@ mod tests {
             assert_eq!(events.timeouts.len(), 2);
             // The first frame, and the one after the list is back: nothing in between.
             assert_eq!(draws, 2);
-            assert_eq!(screen.calls().len(), 2);
+            assert_eq!(screen.calls_without_mouse().len(), 2);
             // The list after the detach shows what `two` did meanwhile.
             assert_eq!(rig.status(1), SessionStatus::Working);
             assert_eq!(rig.status(2), SessionStatus::Idle);
@@ -15914,7 +16508,7 @@ mod tests {
 
             // The terminal is not taken back before the call to `wait` returns.
             assert_eq!(
-                screen.calls(),
+                screen.calls_without_mouse(),
                 ["suspend after 0 host calls", "resume after 5 host calls"]
             );
             // The host is asked during the attach, in order, after the attach itself.
@@ -15997,6 +16591,1535 @@ mod tests {
                     assert_eq!(state.settings.bell_enabled, bell_enabled);
                 }
             }
+        }
+    }
+
+    mod settings {
+        use super::bell::Rig as BellRig;
+        use super::*;
+
+        use super::new_session::{Rig as FormRig, limit_text_for, working};
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::{HostCall, ScriptedHost};
+        use crate::settings::{SessionLimit, ThemeChoice};
+        use crate::ui::settings_screen::SettingsItem;
+        use crate::ui::testing::{FakeTimer, services_full, services_with_signal};
+        use crate::ui::theme::Brightness;
+        use crate::workspace::fake::ScriptedWorkspaces;
+
+        const ENTER: KeyCode = KeyCode::Enter;
+        const DOWN: KeyCode = KeyCode::Down;
+
+        fn press(app: &mut App, services: &mut Services, codes: &[KeyCode]) {
+            for code in codes {
+                app.handle_event(&key(*code, KeyModifiers::NONE), services);
+            }
+        }
+
+        fn selected_item(app: &App) -> SettingsItem {
+            let Mode::Settings(view) = &app.mode else {
+                panic!("Settings is not open: {:?}", app.mode);
+            };
+            view.selected
+        }
+
+        /// Two projects, the second one folded, the second one selected.
+        fn browsing_app() -> App {
+            let mut app = app_over(&["/work/api", "/work/web"]);
+            let web = app.projects.projects[1].id;
+            app.projects = app.projects.with_toggled_fold(web);
+            app.selected = Some(Selected::Project(web));
+            app
+        }
+
+        fn drawn(app: &App, services: &Services, width: u16, height: u16) -> Vec<String> {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = app.clone();
+            terminal
+                .draw(|frame| {
+                    let _ = render::render(frame, &mut app, services);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..height)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        }
+
+        #[test]
+        fn s_opens_settings_with_theme_selected() {
+            let mut app = browsing_app();
+            let mut services = services();
+            press(&mut app, &mut services, &[KeyCode::Char('s')]);
+            assert!(matches!(app.mode, Mode::Settings(_)));
+            assert_eq!(selected_item(&app), SettingsItem::Theme);
+        }
+
+        #[test]
+        fn s_in_another_mode_keeps_its_meaning() {
+            let mut app = browsing_app();
+            let mut services = services();
+            press(
+                &mut app,
+                &mut services,
+                &[KeyCode::Char('a'), KeyCode::Char('s')],
+            );
+            let Mode::Input(prompt) = &app.mode else {
+                panic!("the add input is not open");
+            };
+            assert_eq!(prompt.input.text, "s");
+        }
+
+        #[test]
+        fn esc_closes_settings_keeping_selection_and_folds() {
+            let mut app = browsing_app();
+            let mut services = services();
+            let (projects, selected, offset) =
+                (app.projects.clone(), app.selected.clone(), app.offset);
+            press(
+                &mut app,
+                &mut services,
+                &[KeyCode::Char('s'), DOWN, DOWN, KeyCode::Esc],
+            );
+            assert_eq!(app.mode, Mode::Browse);
+            assert_eq!(app.projects, projects);
+            assert_eq!(app.selected, selected);
+            assert_eq!(app.offset, offset);
+        }
+
+        #[test]
+        fn opening_closing_and_moving_write_nothing() {
+            let sink = MemorySink::default();
+            let mut app = browsing_app();
+            let mut services = services_with(sink.clone());
+            press(
+                &mut app,
+                &mut services,
+                &[
+                    KeyCode::Char('s'),
+                    DOWN,
+                    DOWN,
+                    KeyCode::Up,
+                    KeyCode::Char('j'),
+                    KeyCode::Char('x'),
+                    KeyCode::Esc,
+                ],
+            );
+            assert!(sink.saved().is_empty());
+            assert_eq!(app.settings, Settings::default());
+        }
+
+        #[test]
+        fn settings_change_is_saved_and_in_force() {
+            let sink = MemorySink::default();
+            let mut app = browsing_app();
+            let mut services = services_with(sink.clone());
+            press(
+                &mut app,
+                &mut services,
+                &[KeyCode::Char('s'), DOWN, DOWN, ENTER],
+            );
+
+            assert!(!app.settings.bell_enabled);
+            let saved = sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert!(!saved[0].settings.bell_enabled);
+            assert_eq!(saved[0].settings.theme, "system");
+            assert_eq!(saved[0].projects.len(), 2);
+            assert!(app.notices.is_empty());
+            // The screen shows the new value.
+            let rows = drawn(&app, &services, 80, 24);
+            assert_eq!(rows[4], "> Bell              off");
+        }
+
+        #[test]
+        fn mouse_toggle_is_saved_and_in_force() {
+            let sink = MemorySink::default();
+            let mut app = browsing_app();
+            let mut services = services_with(sink.clone());
+            press(&mut app, &mut services, &[KeyCode::Char('s'), DOWN, ENTER]);
+
+            assert_eq!(selected_item(&app), SettingsItem::Mouse);
+            assert!(!app.settings.mouse_enabled);
+            assert_eq!(
+                app.settings,
+                Settings {
+                    mouse_enabled: false,
+                    ..Settings::default()
+                }
+            );
+            let saved = sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert!(!saved[0].settings.mouse_enabled);
+            assert_eq!(saved[0].projects.len(), 2);
+            assert!(app.notices.is_empty());
+            let rows = drawn(&app, &services, 80, 24);
+            assert_eq!(rows[3], "> Mouse             off");
+
+            press(&mut app, &mut services, &[KeyCode::Char(' ')]);
+            assert!(app.settings.mouse_enabled);
+            assert!(sink.saved()[1].settings.mouse_enabled);
+        }
+
+        #[test]
+        fn mouse_toggle_save_failure_keeps_old_value() {
+            let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+            let mut app = browsing_app();
+            let mut services = services_with(sink.clone());
+            press(&mut app, &mut services, &[KeyCode::Char('s'), DOWN, ENTER]);
+
+            assert!(app.settings.mouse_enabled);
+            assert!(!app.wants_mouse(), "Settings is open, so no reports");
+            assert!(sink.saved().is_empty());
+            assert!(matches!(app.mode, Mode::Settings(_)));
+            assert_eq!(app.notices.len(), 1);
+            assert_eq!(app.notices[0].kind, NoticeKind::StateWrite);
+            assert_eq!(
+                app.notices[0].lines,
+                [
+                    "Could not save the mouse setting to /s/oxherd/state.json. Nothing was changed: mouse stays on. Free disk space or fix permissions on /s/oxherd, then try again.",
+                    "No space left on device (os error 28)",
+                ]
+            );
+            let rows = drawn(&app, &services, 100, 12);
+            assert_eq!(rows[3], "> Mouse             on");
+        }
+
+        #[test]
+        fn each_change_saves_its_own_item() {
+            let sink = MemorySink::default();
+            let mut app = App::default();
+            let mut services = services_with(sink.clone());
+            // Theme, then isolation (Down x4, Space).
+            press(&mut app, &mut services, &[KeyCode::Char('s'), ENTER]);
+            assert_eq!(app.settings.theme, ThemeChoice::Light);
+            press(
+                &mut app,
+                &mut services,
+                &[DOWN, DOWN, DOWN, DOWN, KeyCode::Char(' ')],
+            );
+            assert!(!app.settings.default_isolation);
+            assert_eq!(app.settings.session_limit, SessionLimit::default());
+            let saved = sink.saved();
+            assert_eq!(saved.len(), 2);
+            assert_eq!(saved[1].settings.theme, "light");
+            assert!(!saved[1].settings.default_isolation);
+        }
+
+        #[test]
+        fn settings_save_failure_keeps_old_value_and_says_so() {
+            let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+            let mut app = browsing_app();
+            let mut services = services_with(sink.clone());
+            press(
+                &mut app,
+                &mut services,
+                &[KeyCode::Char('s'), DOWN, DOWN, ENTER],
+            );
+
+            assert!(app.settings.bell_enabled);
+            assert!(sink.saved().is_empty());
+            assert!(matches!(app.mode, Mode::Settings(_)));
+            assert_eq!(app.notices.len(), 1);
+            assert_eq!(app.notices[0].kind, NoticeKind::StateWrite);
+            assert_eq!(
+                app.notices[0].lines,
+                [
+                    "Could not save the bell setting to /s/oxherd/state.json. Nothing was changed: bell stays on. Free disk space or fix permissions on /s/oxherd, then try again.",
+                    "No space left on device (os error 28)",
+                ]
+            );
+            // The old value is on screen, and the notice and the Settings summary with it.
+            let rows = drawn(&app, &services, 100, 12);
+            assert_eq!(rows[4], "> Bell              on");
+            assert!(
+                rows.iter()
+                    .any(|row| row.starts_with("Could not save the bell"))
+            );
+            assert_eq!(rows[11], "↑↓ Select  Enter/Space Change  Esc Back");
+        }
+
+        #[test]
+        fn settings_save_failure_names_each_item_and_its_old_value() {
+            let cases = [
+                (vec![ENTER], "theme", "system"),
+                (vec![DOWN, ENTER], "mouse", "on"),
+                (vec![DOWN, DOWN, ENTER], "bell", "on"),
+                (
+                    vec![DOWN, DOWN, DOWN, DOWN, ENTER],
+                    "default isolation",
+                    "on",
+                ),
+            ];
+            for (keys, item, old) in cases {
+                let mut app = App::default();
+                let mut services = services_with(MemorySink::failing(false, "disk full"));
+                press(&mut app, &mut services, &[KeyCode::Char('s')]);
+                press(&mut app, &mut services, &keys);
+                let line = &app.notices[0].lines[0];
+                assert!(
+                    line.contains(&format!(
+                        "Could not save the {item} setting to /s/oxherd/state.json. Nothing was changed: {item} stays {old}. "
+                    )),
+                    "{line}"
+                );
+                assert_eq!(app.settings, Settings::default(), "{item}");
+            }
+        }
+
+        #[test]
+        fn settings_unconfirmed_save_applies_with_notice() {
+            let sink = MemorySink::failing(true, "sync failed");
+            let mut app = App::default();
+            let mut services = services_with(sink.clone());
+            press(
+                &mut app,
+                &mut services,
+                &[KeyCode::Char('s'), DOWN, DOWN, ENTER],
+            );
+
+            assert!(!app.settings.bell_enabled);
+            assert_eq!(sink.saved().len(), 1);
+            assert_eq!(app.notices.len(), 1);
+            assert_eq!(app.notices[0].kind, NoticeKind::StateWrite);
+            assert!(
+                app.notices[0].lines[0].contains("the save could not be confirmed on disk"),
+                "{:?}",
+                app.notices[0].lines
+            );
+            assert!(matches!(app.mode, Mode::Settings(_)));
+        }
+
+        #[test]
+        fn a_notice_does_not_hide_settings_or_its_summary() {
+            let mut app = App::default();
+            let mut services = services_with(MemorySink::failing(false, "disk full"));
+            press(&mut app, &mut services, &[KeyCode::Char('s'), ENTER]);
+            assert_eq!(app.notices.len(), 1);
+            let rows = drawn(&app, &services, 80, 24);
+            assert_eq!(rows[0], "Settings");
+            assert_eq!(rows[2], "> Theme             system");
+            assert_eq!(rows[23], "↑↓ Select  Enter/Space Change  Esc Back");
+            assert!(
+                rows[19..23]
+                    .iter()
+                    .any(|row| row.starts_with("Could not save the theme"))
+            );
+            // The next key dismisses the notice like every other mode's keys do.
+            press(&mut app, &mut services, &[DOWN]);
+            assert!(app.notices.is_empty());
+        }
+
+        #[test]
+        fn two_quick_edits_apply_in_order() {
+            let sink = MemorySink::default();
+            let mut app = App::default();
+            let mut services = services_with(sink.clone());
+            press(
+                &mut app,
+                &mut services,
+                &[KeyCode::Char('s'), ENTER, ENTER, DOWN, DOWN, ENTER, ENTER],
+            );
+            // Theme system → light → dark; bell off → on.
+            assert_eq!(app.settings.theme, ThemeChoice::Dark);
+            assert!(app.settings.bell_enabled);
+            let saved = sink.saved();
+            let themes: Vec<_> = saved.iter().map(|s| s.settings.theme.as_str()).collect();
+            let bells: Vec<_> = saved.iter().map(|s| s.settings.bell_enabled).collect();
+            assert_eq!(themes, ["light", "dark", "dark", "dark"]);
+            assert_eq!(bells, [true, true, false, true]);
+            assert_eq!(
+                saved
+                    .last()
+                    .map(|s| (s.settings.theme.as_str(), s.settings.bell_enabled)),
+                Some(("dark", true))
+            );
+        }
+
+        #[test]
+        fn ctrl_c_is_inert_in_settings() {
+            let mut app = App::default();
+            let mut services = services();
+            press(&mut app, &mut services, &[KeyCode::Char('s')]);
+            app.handle_event(
+                &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut services,
+            );
+            assert!(!app.should_quit);
+            assert!(matches!(app.mode, Mode::Settings(_)));
+            // Esc, then q quits.
+            press(&mut app, &mut services, &[KeyCode::Esc, KeyCode::Char('q')]);
+            assert!(app.should_quit);
+        }
+
+        #[test]
+        fn main_screen_letters_do_nothing_in_settings() {
+            let sink = MemorySink::default();
+            let mut app = browsing_app();
+            let mut services = services_with(sink.clone());
+            press(&mut app, &mut services, &[KeyCode::Char('s')]);
+            for c in ['n', 'q', 'a', 'w', 'f', 'r', 'p', 'S', 'X'] {
+                app.handle_event(&char_key(c), &mut services);
+            }
+            assert!(matches!(app.mode, Mode::Settings(_)));
+            assert!(!app.should_quit);
+            assert!(sink.saved().is_empty());
+        }
+
+        /// Opens Settings, types `digits` into the Session limit entry, confirms, and closes
+        /// Settings.
+        fn set_limit(rig: &mut FormRig, digits: &str) {
+            for code in [KeyCode::Char('s'), DOWN, DOWN, DOWN, DOWN, DOWN, ENTER] {
+                rig.press(code);
+            }
+            // More than any limit has digits: the entry is empty afterwards.
+            for _ in 0..5 {
+                rig.press(KeyCode::Backspace);
+            }
+            rig.type_text(digits);
+            rig.press(ENTER);
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            rig.app.notices.clear();
+        }
+
+        fn seeded_rig(live: u64) -> FormRig {
+            let mut rig = FormRig::new();
+            let names: Vec<String> = (1..=live).map(|id| format!("s{id}")).collect();
+            let rows: Vec<_> = (1..=live)
+                .zip(&names)
+                .map(|(id, name)| working(id, name))
+                .collect();
+            rig.seed(&rows);
+            rig
+        }
+
+        #[test]
+        fn limit_from_settings_blocks_and_unblocks() {
+            // Five live sessions, limit 3: refused with `5 of 3`.
+            let mut rig = seeded_rig(5);
+            set_limit(&mut rig, "3");
+            assert_eq!(rig.app.settings.session_limit.get(), 3);
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), limit_text_for(5, 3));
+            assert!(rig.notice_text().contains("5 of 3"));
+            assert!(rig.host.calls().is_empty());
+
+            // Two left (the others deleted): accepted.
+            rig.app.notices.clear();
+            rig.seed(&[working(1, "s1"), working(2, "s2")]);
+            rig.press(KeyCode::Char('n'));
+            assert!(
+                matches!(rig.app.mode, Mode::NewSession(_)),
+                "{:?}",
+                rig.app.mode
+            );
+            rig.press(KeyCode::Esc);
+
+            // At the limit, then raised from 3 to 4: accepted.
+            rig.seed(&[working(1, "s1"), working(2, "s2"), working(3, "s3")]);
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), limit_text_for(3, 3));
+            rig.app.notices.clear();
+            set_limit(&mut rig, "4");
+            rig.press(KeyCode::Char('n'));
+            assert!(
+                matches!(rig.app.mode, Mode::NewSession(_)),
+                "{:?}",
+                rig.app.mode
+            );
+        }
+
+        #[test]
+        fn a_limit_lowered_before_confirm_refuses_the_creation() {
+            let mut rig = seeded_rig(2);
+            rig.open_form();
+            rig.app.settings.session_limit = SessionLimit::parse("2").unwrap();
+
+            rig.press(ENTER);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), limit_text_for(2, 2));
+            assert!(rig.host.calls().is_empty());
+        }
+
+        #[test]
+        fn lowering_limit_stops_nothing() {
+            let mut rig = seeded_rig(5);
+            let before = rig.app.sessions.clone();
+
+            set_limit(&mut rig, "3");
+
+            assert_eq!(rig.app.settings.session_limit.get(), 3);
+            assert_eq!(rig.app.sessions, before);
+            assert_eq!(rig.app.sessions.live_count(), 5);
+            assert!(rig.app.stopping.is_empty());
+            assert!(rig.host.calls().is_empty(), "{:?}", rig.host.calls());
+            let saved = rig.sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].sessions.len(), 5);
+            assert_eq!(saved[0].settings.session_limit, 3);
+        }
+
+        #[test]
+        fn limit_message_points_to_settings() {
+            for (count, limit) in [(5, 3), (10, 10), (1, 1)] {
+                assert_eq!(
+                    Notice::session_limit(count, limit, &KeyBindings::default()).lines,
+                    [format!(
+                        "Cannot create a session: {count} of {limit} sessions are not Exited (limit {limit}). Nothing was created. Stop or delete a session, or raise the limit in Settings (press s)."
+                    )]
+                );
+            }
+            let notice = Notice::session_limit(5, 3, &KeyBindings::default());
+            assert_eq!(notice.kind, NoticeKind::Session);
+        }
+
+        #[test]
+        fn a_failed_save_of_a_limit_entry_keeps_the_old_limit_and_says_so() {
+            let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+            let mut app = App::default();
+            let mut services = services_with(sink.clone());
+            press(
+                &mut app,
+                &mut services,
+                &[KeyCode::Char('s'), DOWN, DOWN, DOWN, DOWN, DOWN, ENTER],
+            );
+            press(&mut app, &mut services, &[KeyCode::Backspace; 2]);
+            press(&mut app, &mut services, &[KeyCode::Char('3'), ENTER]);
+
+            assert_eq!(app.settings.session_limit, SessionLimit::default());
+            assert!(sink.saved().is_empty());
+            assert!(matches!(app.mode, Mode::Settings(_)));
+            assert_eq!(app.notices.len(), 1);
+            assert_eq!(app.notices[0].kind, NoticeKind::StateWrite);
+            assert_eq!(
+                app.notices[0].lines,
+                [
+                    "Could not save the session limit setting to /s/oxherd/state.json. Nothing was changed: session limit stays 10. Free disk space or fix permissions on /s/oxherd, then try again.",
+                    "No space left on device (os error 28)",
+                ]
+            );
+            let rows = drawn(&app, &services, 100, 12);
+            assert_eq!(rows[7], "> Session limit     10");
+        }
+
+        #[test]
+        fn an_invalid_limit_entry_saves_nothing_and_keeps_settings_open() {
+            let sink = MemorySink::default();
+            let mut app = App::default();
+            let mut services = services_with(sink.clone());
+            for text in ["0", "10000", "abc", ""] {
+                press(
+                    &mut app,
+                    &mut services,
+                    &[KeyCode::Char('s'), DOWN, DOWN, DOWN, DOWN, DOWN, ENTER],
+                );
+                press(&mut app, &mut services, &[KeyCode::Backspace; 3]);
+                for c in text.chars() {
+                    press(&mut app, &mut services, &[KeyCode::Char(c)]);
+                }
+                press(&mut app, &mut services, &[ENTER]);
+                assert_eq!(
+                    app.settings.session_limit,
+                    SessionLimit::default(),
+                    "{text:?}"
+                );
+                let Mode::Settings(view) = &app.mode else {
+                    panic!("Settings must stay open on {text:?}");
+                };
+                assert!(view.error.is_some() && view.entry.is_some(), "{text:?}");
+                // The message is drawn under the items.
+                let rows = drawn(&app, &services, 80, 24);
+                assert!(
+                    rows[10].starts_with("Session limit must be a whole number"),
+                    "{rows:?}"
+                );
+                press(&mut app, &mut services, &[KeyCode::Esc, KeyCode::Esc]);
+                assert_eq!(app.mode, Mode::Browse);
+            }
+            assert!(sink.saved().is_empty());
+        }
+
+        #[test]
+        fn settings_keys_never_call_gateways() {
+            let host = ScriptedHost::new();
+            let workspaces = ScriptedWorkspaces::new();
+            let sink = MemorySink::default();
+            let mut services = services_full(
+                sink.clone(),
+                ScriptedProbe::ok("/work/api"),
+                host.clone(),
+                RecordingSignals::new(),
+                FakeTimer::default(),
+            );
+            services.workspaces = Box::new(workspaces.clone());
+            let mut app = browsing_app();
+            app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            let host_before = host.calls();
+
+            press(&mut app, &mut services, &[KeyCode::Char('s')]);
+            for code in [
+                DOWN,
+                ENTER,
+                KeyCode::Char(' '),
+                DOWN,
+                DOWN,
+                ENTER,
+                DOWN,
+                ENTER,
+                KeyCode::Up,
+                KeyCode::Tab,
+                KeyCode::Char('n'),
+                KeyCode::Char('S'),
+                KeyCode::Char('X'),
+                KeyCode::Esc,
+            ] {
+                press(&mut app, &mut services, &[code]);
+            }
+
+            assert_eq!(host.calls(), host_before);
+            assert!(!host.calls().iter().any(|call| matches!(
+                call,
+                HostCall::Create(_) | HostCall::Remove(_) | HostCall::Attach { .. }
+            )));
+            assert!(workspaces.calls().is_empty());
+            assert_eq!(app.sessions.sessions.len(), 1);
+            assert_eq!(app.projects.projects.len(), 2);
+        }
+
+        #[test]
+        fn ticks_continue_while_settings_open() {
+            let mut rig = BellRig::new();
+            rig.settle("working");
+            let mut keys = services();
+            press(&mut rig.app, &mut keys, &[KeyCode::Char('s')]);
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
+
+            rig.show("idle");
+            assert_eq!(rig.tick(1500), 0, "first sighting only");
+            assert_eq!(rig.tick(2000), 1, "the status changes and the bell rings");
+            assert_eq!(rig.status(), SessionStatus::Idle);
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
+        }
+
+        #[test]
+        fn a_committed_default_tool_change_refreshes_the_installed_tools() {
+            let mut rig = FormRig::new();
+            rig.press(KeyCode::Char('s'));
+            rig.install("agy");
+            // Theme, Mouse, Bell, then Default tool.
+            for code in [DOWN, DOWN, DOWN, ENTER] {
+                rig.press(code);
+            }
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            assert_eq!(view.installed, [ToolId::ClaudeCode, ToolId::Antigravity]);
+            assert_eq!(rig.app.settings.default_tool, Some(ToolId::Antigravity));
+            assert_eq!(rig.sink.saved().len(), 1);
+        }
+
+        #[test]
+        fn a_failed_default_tool_save_keeps_the_installed_tools_and_the_old_choice() {
+            let mut rig = FormRig::over(
+                MemorySink::failing(false, "disk full"),
+                ScriptedProbe::ok("/work/api"),
+            );
+            rig.press(KeyCode::Char('s'));
+            rig.install("agy");
+            for code in [DOWN, DOWN, DOWN, ENTER] {
+                rig.press(code);
+            }
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            assert_eq!(view.installed, [ToolId::ClaudeCode]);
+            assert_eq!(rig.app.settings.default_tool, None);
+        }
+
+        #[test]
+        fn bell_off_from_settings_silences_next_transition() {
+            let mut rig = BellRig::new();
+            rig.settle("working");
+            // Turn the bell off through the Settings screen, on the services of the rig.
+            press(
+                &mut rig.app,
+                &mut rig.services,
+                &[KeyCode::Char('s'), DOWN, DOWN, ENTER, KeyCode::Esc],
+            );
+            assert!(!rig.app.settings.bell_enabled);
+
+            rig.show("idle");
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.tick(2000), 0);
+            assert_eq!(rig.status(), SessionStatus::Idle);
+            assert_eq!(rig.bell.rings(), 0);
+        }
+
+        #[test]
+        fn bell_on_again_rings_next_transition() {
+            let mut rig = BellRig::new();
+            rig.settle("working");
+            press(
+                &mut rig.app,
+                &mut rig.services,
+                &[KeyCode::Char('s'), DOWN, DOWN, ENTER, ENTER, KeyCode::Esc],
+            );
+            assert!(rig.app.settings.bell_enabled);
+
+            rig.show("idle");
+            assert_eq!(rig.tick(1500), 0);
+            assert_eq!(rig.tick(2000), 1);
+            assert_eq!(rig.bell.rings(), 1);
+        }
+
+        /// The cell styles of `buffer` that are not a pair of `theme`'s palette.
+        fn foreign_styles(buffer: &ratatui::buffer::Buffer, theme: Theme) -> usize {
+            let pairs = theme.palette().pairs();
+            buffer
+                .content()
+                .iter()
+                .filter(|cell| {
+                    !pairs
+                        .iter()
+                        .any(|pair| (cell.fg, cell.bg) == (pair.fg, pair.bg))
+                })
+                .count()
+        }
+
+        #[test]
+        fn theme_change_redraws_in_new_palette_at_once() {
+            let (mut services, _signal) = services_with_signal(None);
+            let mut app = App::default();
+            app.settings.theme = ThemeChoice::Dark;
+            let mut terminal = Terminal::new(TestBackend::new(40, 9)).unwrap();
+            // The run ends with an error when its queue is dry, after the draw that follows the
+            // last event, so each call below leaves that draw in the buffer.
+            let mut events = VecDeque::from([char_key('s')]);
+            let _ = run(&mut app, &mut services, &mut events, &mut terminal);
+            assert_eq!(foreign_styles(terminal.backend().buffer(), Theme::Dark), 0);
+
+            // Enter on Theme: dark to system, then light.
+            let mut events = VecDeque::from([key(KeyCode::Enter, KeyModifiers::NONE)]);
+            let _ = run(&mut app, &mut services, &mut events, &mut terminal);
+            assert_eq!(app.settings.theme, ThemeChoice::System);
+            let mut events = VecDeque::from([key(KeyCode::Enter, KeyModifiers::NONE)]);
+            let _ = run(&mut app, &mut services, &mut events, &mut terminal);
+            assert_eq!(app.settings.theme, ThemeChoice::Light);
+            assert_eq!(app.theme, Theme::Light);
+
+            let buffer = terminal.backend().buffer();
+            assert_eq!(foreign_styles(buffer, Theme::Light), 0);
+            let palette = Theme::Light.palette();
+            // Row 0 is the title (base), row 2 the selected Theme item, row 8 the key summary.
+            assert_eq!(buffer[(0, 0)].bg, palette.base.bg);
+            assert_eq!(buffer[(0, 8)].bg, palette.summary.bg);
+            assert_eq!(buffer[(0, 2)].bg, palette.selected.bg);
+            let row: String = (0..40).map(|x| buffer[(x, 2)].symbol()).collect();
+            assert!(row.starts_with("> Theme"), "{row:?}");
+            assert!(row.contains("light"), "{row:?}");
+        }
+
+        #[test]
+        fn selecting_system_reads_signal_once_and_shows_system() {
+            let (mut services, signal) = services_with_signal(Some(Brightness::Light));
+            let mut app = App::default();
+            app.settings.theme = ThemeChoice::Dark;
+            // Dark to system: one read, drawn light, and Settings names the chosen value.
+            press(&mut app, &mut services, &[KeyCode::Char('s'), ENTER]);
+            assert_eq!(signal.reads.get(), 1);
+            assert_eq!(app.theme, Theme::Light);
+            let rows = drawn(&app, &services, 80, 24);
+            assert_eq!(rows[2], "> Theme             system");
+            // Drawing and moving never read it again.
+            press(&mut app, &mut services, &[DOWN, KeyCode::Up]);
+            assert_eq!(signal.reads.get(), 1);
+
+            // Light and dark are not read.
+            press(&mut app, &mut services, &[ENTER, ENTER]);
+            assert_eq!(app.settings.theme, ThemeChoice::Dark);
+            assert_eq!(app.theme, Theme::Dark);
+            assert_eq!(signal.reads.get(), 1);
+
+            // Selecting system again asks again, and the new answer is used.
+            signal.answer.set(Some(Brightness::Dark));
+            press(&mut app, &mut services, &[ENTER]);
+            assert_eq!(app.settings.theme, ThemeChoice::System);
+            assert_eq!(signal.reads.get(), 2);
+            assert_eq!(app.theme, Theme::Dark);
+        }
+
+        #[test]
+        fn system_resolves_light_dark_and_absent() {
+            for (answer, expected) in [
+                (Some(Brightness::Light), Theme::Light),
+                (Some(Brightness::Dark), Theme::Dark),
+                (None, Theme::Dark),
+            ] {
+                let (mut services, signal) = services_with_signal(answer);
+                let mut app = App::default();
+                app.settings.theme = ThemeChoice::Dark;
+                press(&mut app, &mut services, &[KeyCode::Char('s'), ENTER]);
+                assert_eq!(app.theme, expected, "{answer:?}");
+                assert_eq!(signal.reads.get(), 1, "{answer:?}");
+            }
+        }
+
+        #[test]
+        fn failed_theme_save_keeps_the_theme_and_reads_nothing() {
+            let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+            let (services, signal) = services_with_signal(Some(Brightness::Light));
+            let mut services = Services {
+                sink: Box::new(sink),
+                ..services
+            };
+            let mut app = App::default();
+            app.settings.theme = ThemeChoice::Dark;
+            press(&mut app, &mut services, &[KeyCode::Char('s'), ENTER]);
+            assert_eq!(app.settings.theme, ThemeChoice::Dark);
+            assert_eq!(app.theme, Theme::Dark);
+            assert_eq!(signal.reads.get(), 0);
+        }
+
+        #[test]
+        fn a_change_of_another_item_keeps_the_resolved_theme_and_reads_nothing() {
+            let (mut services, signal) = services_with_signal(Some(Brightness::Light));
+            let mut app = App::default();
+            app.settings.theme = ThemeChoice::System;
+            app.theme = Theme::Dark;
+            press(
+                &mut app,
+                &mut services,
+                &[KeyCode::Char('s'), DOWN, DOWN, ENTER],
+            );
+            assert!(!app.settings.bell_enabled);
+            assert_eq!(app.theme, Theme::Dark);
+            assert_eq!(signal.reads.get(), 0);
+        }
+
+        // ---- the Key bindings section (016, US1) ----
+
+        use super::stop::Rig as StopRig;
+        use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+
+        const SAVE_FAILED: &str = "Could not save the key bindings to /s/oxherd/state.json. Nothing was changed: the previous key bindings stay in force. Free disk space or fix permissions on /s/oxherd, then try again.";
+
+        /// Settings, Key bindings, the row of `action`, Enter: a capture is open on it.
+        fn start_capture(rig: &mut StopRig, action: Action) {
+            rig.press(KeyCode::Char('s'));
+            for _ in 0..6 {
+                rig.press(DOWN);
+            }
+            rig.press(ENTER);
+            for _ in 0..action.index() {
+                rig.press(DOWN);
+            }
+            rig.press(ENTER);
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            let capture = view.bindings.as_ref().and_then(|section| section.capture);
+            assert_eq!(capture.map(|capture| capture.action), Some(action));
+        }
+
+        fn last_row(rig: &StopRig, width: u16) -> String {
+            drawn(&rig.app, &rig.services, width, 14)
+                .pop()
+                .unwrap_or_default()
+        }
+
+        #[test]
+        fn remap_stop_to_x_is_saved_and_in_force() {
+            let mut rig = StopRig::new();
+            start_capture(&mut rig, Action::Stop);
+            rig.press(KeyCode::Char('x'));
+
+            let rows = drawn(&rig.app, &rig.services, 100, 24);
+            assert_eq!(rows[11], "> Stop                  x");
+            assert_eq!(rig.sink.saved().len(), 1);
+            let saved = rig.sink.saved()[0].settings.key_bindings.clone();
+            assert_eq!(saved["stop"], ["x"]);
+            assert_eq!(saved["delete"], ["X"]);
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+
+            let hint = last_row(&rig, 120);
+            assert!(hint.contains("x Stop"), "{hint}");
+            assert!(!hint.contains("S Stop"), "{hint}");
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::Browse, "the old key does nothing");
+            rig.press(KeyCode::Char('x'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+            assert_eq!(rig.sink.saved().len(), 1, "nothing else was saved");
+        }
+
+        #[test]
+        fn remap_save_failure_keeps_old_binding_and_shows_message() {
+            let mut rig = StopRig::over(MemorySink::failing(
+                false,
+                "No space left on device (os error 28)",
+            ));
+            start_capture(&mut rig, Action::Stop);
+            rig.press(KeyCode::Char('x'));
+
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.settings, Settings::default());
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::StateWrite);
+            assert_eq!(
+                rig.app.notices[0].lines,
+                [SAVE_FAILED, "No space left on device (os error 28)"]
+            );
+            // The row still shows the old key; the capture has ended.
+            let rows = drawn(&rig.app, &rig.services, 100, 24);
+            assert_eq!(rows[11], "> Stop                  S");
+            // The hint line and the keys in force are the old ones.
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Esc);
+            let hint = last_row(&rig, 120);
+            assert!(
+                hint.contains("S Stop") && !hint.contains("x Stop"),
+                "{hint}"
+            );
+            rig.press(KeyCode::Char('x'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+        }
+
+        #[test]
+        fn a_committed_but_unconfirmed_remap_is_in_force_with_a_notice() {
+            let mut rig = StopRig::over(MemorySink::failing(true, "sync failed"));
+            start_capture(&mut rig, Action::Stop);
+            rig.press(KeyCode::Char('x'));
+            assert_eq!(
+                rig.app
+                    .settings
+                    .key_bindings
+                    .first_key(Action::Stop)
+                    .describe(),
+                "x"
+            );
+            assert_eq!(rig.app.notices.len(), 1);
+        }
+
+        // ---- Reset to defaults (016, US3) ----
+
+        /// A set that differs from the defaults on Stop, Fold, and Detach.
+        fn customized_bindings() -> KeyBindings {
+            let key = |text: &str| Key::parse(text).unwrap();
+            KeyBindings::default()
+                .with(Action::Stop, key("x"))
+                .with(Action::Fold, key("o"))
+                .with(Action::Detach, key("F5"))
+        }
+
+        /// Settings, Key bindings, the Reset row, Enter.
+        fn press_reset(rig: &mut StopRig) {
+            rig.press(KeyCode::Char('s'));
+            for _ in 0..6 {
+                rig.press(DOWN);
+            }
+            rig.press(ENTER);
+            for _ in 0..Action::ALL.len() {
+                rig.press(DOWN);
+            }
+            rig.press(ENTER);
+        }
+
+        #[test]
+        fn reset_restores_every_default_and_the_first_run_hint_line() {
+            let first_run = StopRig::new();
+            let first_run_hint = last_row(&first_run, 120);
+
+            let mut rig = StopRig::new();
+            rig.app.settings.key_bindings = customized_bindings();
+            let remapped_hint = last_row(&rig, 120);
+            assert_ne!(remapped_hint, first_run_hint, "the fixture must differ");
+            press_reset(&mut rig);
+
+            assert_eq!(rig.app.settings, Settings::default());
+            for action in Action::ALL {
+                assert_eq!(
+                    rig.app.settings.key_bindings.keys_of(action),
+                    first_run.app.settings.key_bindings.keys_of(action),
+                    "{action:?}"
+                );
+            }
+            assert!(rig.app.notices.is_empty());
+            // The section stays open on the Reset row, with the defaults drawn.
+            let rows = drawn(&rig.app, &rig.services, 100, 24);
+            assert_eq!(rows[11], "  Stop                  S");
+            assert_eq!(rows[17], "> Reset to defaults");
+            // One write, holding the defaults.
+            assert_eq!(rig.sink.saved().len(), 1);
+            let saved = rig.sink.saved()[0].settings.key_bindings.clone();
+            assert_eq!(saved["stop"], ["S"]);
+            assert_eq!(saved["fold"], ["f"]);
+            assert_eq!(saved["detach"], ["Ctrl+]"]);
+
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(last_row(&rig, 120), first_run_hint);
+            // The old keys do nothing and the default keys act.
+            rig.press(KeyCode::Char('x'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+        }
+
+        #[test]
+        fn reset_on_defaults_writes_nothing() {
+            let mut rig = StopRig::new();
+            press_reset(&mut rig);
+            press_reset_again(&mut rig);
+            assert!(rig.sink.saved().is_empty(), "{:?}", rig.sink.saved());
+            assert!(rig.app.notices.is_empty());
+            assert_eq!(rig.app.settings, Settings::default());
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            let section = view.bindings.as_ref().expect("the section stays open");
+            assert_eq!((section.capture, section.message.as_deref()), (None, None));
+        }
+
+        /// Space on the Reset row of the open section.
+        fn press_reset_again(rig: &mut StopRig) {
+            rig.press(KeyCode::Char(' '));
+        }
+
+        #[test]
+        fn reset_save_failure_keeps_bindings() {
+            let mut rig = StopRig::over(MemorySink::failing(
+                false,
+                "No space left on device (os error 28)",
+            ));
+            let custom = customized_bindings();
+            rig.app.settings.key_bindings = custom;
+            press_reset(&mut rig);
+
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.settings.key_bindings, custom);
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
+            assert_eq!(rig.app.notices.len(), 1);
+            assert_eq!(rig.app.notices[0].kind, NoticeKind::StateWrite);
+            assert_eq!(
+                rig.app.notices[0].lines,
+                [SAVE_FAILED, "No space left on device (os error 28)"]
+            );
+            // The rows still show the previous keys, and they stay in force.
+            let rows = drawn(&rig.app, &rig.services, 100, 24);
+            assert_eq!(rows[11], "  Stop                  x");
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Esc);
+            let hint = last_row(&rig, 120);
+            assert!(
+                hint.contains("x Stop") && !hint.contains("S Stop"),
+                "{hint}"
+            );
+            rig.press(KeyCode::Char('x'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+        }
+
+        #[test]
+        fn mouse_and_paste_do_nothing_in_key_bindings() {
+            let mut rig = StopRig::new();
+            rig.press(KeyCode::Char('s'));
+            for _ in 0..6 {
+                rig.press(DOWN);
+            }
+            rig.press(ENTER);
+            let click = Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+                column: 3,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            });
+            let events = [
+                click,
+                Event::Paste("x".to_string()),
+                Event::Resize(50, 10),
+                Event::FocusGained,
+            ];
+            // In the section, then again during a capture, which they leave open.
+            for capturing in [false, true] {
+                if capturing {
+                    rig.press(ENTER);
+                }
+                let before = rig.app.clone();
+                for event in &events {
+                    rig.app.handle_event(event, &mut rig.services);
+                    assert_eq!(rig.app, before, "{event:?} capturing {capturing}");
+                }
+            }
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn statuses_update_and_bell_rings_during_capture() {
+            let mut rig = BellRig::new();
+            rig.settle("working");
+            let mut keys = services();
+            press(
+                &mut rig.app,
+                &mut keys,
+                &[
+                    KeyCode::Char('s'),
+                    DOWN,
+                    DOWN,
+                    DOWN,
+                    DOWN,
+                    DOWN,
+                    DOWN,
+                    ENTER,
+                ],
+            );
+            press(&mut rig.app, &mut keys, &[DOWN; 9]);
+            press(&mut rig.app, &mut keys, &[ENTER]);
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            assert!(view.bindings.as_ref().unwrap().capture.is_some());
+
+            rig.show("idle");
+            assert_eq!(rig.tick(1500), 0, "first sighting only");
+            assert_eq!(rig.tick(2000), 1, "the status changes and the bell rings");
+            assert_eq!(rig.status(), SessionStatus::Idle);
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            assert!(
+                view.bindings.as_ref().unwrap().capture.is_some(),
+                "the capture is still open"
+            );
+        }
+
+        #[test]
+        fn section_never_calls_the_host_or_workspace() {
+            let host = ScriptedHost::new();
+            let workspaces = ScriptedWorkspaces::new();
+            let sink = MemorySink::default();
+            let mut services = services_full(
+                sink.clone(),
+                ScriptedProbe::ok("/work/api"),
+                host.clone(),
+                RecordingSignals::new(),
+                FakeTimer::default(),
+            );
+            services.workspaces = Box::new(workspaces.clone());
+            let mut app = browsing_app();
+            app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            let host_before = host.calls();
+
+            press(&mut app, &mut services, &[KeyCode::Char('s')]);
+            press(&mut app, &mut services, &[DOWN; 6]);
+            press(&mut app, &mut services, &[ENTER]);
+            // Every row: a capture that binds a free key, a capture that is cancelled, Reset.
+            for code in [
+                ENTER,
+                KeyCode::Char('u'),
+                DOWN,
+                ENTER,
+                KeyCode::Esc,
+                DOWN,
+                KeyCode::Char('n'),
+                KeyCode::Char('S'),
+                KeyCode::Char('X'),
+                KeyCode::Backspace,
+                KeyCode::Esc,
+                KeyCode::Esc,
+            ] {
+                press(&mut app, &mut services, &[code]);
+            }
+
+            assert_eq!(host.calls(), host_before);
+            assert!(workspaces.calls().is_empty());
+            assert_eq!(app.sessions.sessions.len(), 1);
+            assert_eq!(app.projects.projects.len(), 2);
+        }
+
+        // ---- refusals and the capture timeout (016, US2) ----
+
+        fn section_message(rig: &StopRig) -> Option<String> {
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            let section = view.bindings.as_ref().expect("the section is open");
+            section.message.clone()
+        }
+
+        fn capture_open(rig: &StopRig) -> bool {
+            let Mode::Settings(view) = &rig.app.mode else {
+                panic!("Settings is not open: {:?}", rig.app.mode);
+            };
+            view.bindings
+                .as_ref()
+                .is_some_and(|section| section.capture.is_some())
+        }
+
+        /// A rig with no live work and the availability pass far off, so that only a capture
+        /// can make `next_wake` answer.
+        fn quiet_rig() -> StopRig {
+            let mut rig = StopRig::new();
+            rig.app.sessions = sessions(&[(3, 1, "old", SessionStatus::Exited)]);
+            rig.app.next_check = Some(Duration::from_secs(3600));
+            rig
+        }
+
+        #[test]
+        fn conflict_writes_nothing() {
+            let mut rig = StopRig::new();
+            start_capture(&mut rig, Action::Stop);
+            rig.press(KeyCode::Char('X'));
+
+            assert_eq!(
+                section_message(&rig).as_deref(),
+                Some(
+                    "X is used by Delete. Stop keeps S. Choose another key, or give Delete a different key first."
+                )
+            );
+            assert!(!capture_open(&rig));
+            assert!(rig.sink.saved().is_empty(), "nothing was written");
+            assert_eq!(rig.app.settings, Settings::default());
+            // The rows and the hint line still show the old key, and `S` still stops.
+            let rows = drawn(&rig.app, &rig.services, 100, 24);
+            assert_eq!(rows[11], "> Stop                  S");
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Esc);
+            let hint = last_row(&rig, 120);
+            assert!(hint.contains("S Stop"), "{hint}");
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+        }
+
+        #[test]
+        fn a_refused_key_writes_nothing_even_when_the_sink_would_fail() {
+            let mut rig = StopRig::over(MemorySink::failing(false, "No space left on device"));
+            start_capture(&mut rig, Action::Stop);
+            rig.press(KeyCode::Char('X'));
+            assert!(rig.app.notices.is_empty(), "no save was tried");
+            assert!(section_message(&rig).is_some());
+        }
+
+        #[test]
+        fn ctrl_c_in_capture_does_not_quit() {
+            let mut rig = StopRig::new();
+            start_capture(&mut rig, Action::Stop);
+            rig.press_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+            assert!(!rig.app.should_quit);
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
+            assert!(!capture_open(&rig));
+            assert_eq!(
+                section_message(&rig).as_deref(),
+                Some(
+                    "Ctrl+C is reserved: it always quits the manager from the main screen. Stop keeps S. Press Enter to choose another key."
+                )
+            );
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn ctrl_c_outside_capture_does_nothing_in_section() {
+            let mut rig = StopRig::new();
+            rig.press(KeyCode::Char('s'));
+            for _ in 0..6 {
+                rig.press(DOWN);
+            }
+            rig.press(ENTER);
+            let before = rig.app.clone();
+            rig.press_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(!rig.app.should_quit);
+            assert_eq!(rig.app, before);
+            // Nor in Settings itself, as before.
+            rig.press(KeyCode::Esc);
+            let before = rig.app.clone();
+            rig.press_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(!rig.app.should_quit);
+            assert_eq!(rig.app, before);
+        }
+
+        #[test]
+        fn ctrl_c_still_quits_from_the_main_screen() {
+            let mut rig = StopRig::new();
+            rig.press_with(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(rig.app.should_quit);
+        }
+
+        #[test]
+        fn capture_times_out_at_five_seconds() {
+            let mut rig = StopRig::new();
+            start_capture(&mut rig, Action::Stop);
+            rig.timer.advance(Duration::from_secs(5));
+            rig.tick(rig.timer.now());
+
+            assert!(!capture_open(&rig));
+            assert_eq!(
+                section_message(&rig).as_deref(),
+                Some(
+                    "No key arrived within 5 seconds. Your terminal may not send that key; some modifier combinations are kept by the macOS terminal or system. Stop keeps S. Press Enter to try again, or choose a different key."
+                )
+            );
+            assert!(rig.sink.saved().is_empty());
+            assert_eq!(rig.app.settings, Settings::default());
+            // A new capture starts normally.
+            rig.press(ENTER);
+            assert!(capture_open(&rig));
+        }
+
+        #[test]
+        fn capture_times_out_with_no_live_work() {
+            let mut rig = quiet_rig();
+            start_capture(&mut rig, Action::Stop);
+            rig.timer.advance(Duration::from_secs(5));
+            rig.tick(rig.timer.now());
+            assert!(!capture_open(&rig));
+            assert!(section_message(&rig).is_some());
+        }
+
+        #[test]
+        fn capture_open_at_4999_ms() {
+            for mut rig in [StopRig::new(), quiet_rig()] {
+                start_capture(&mut rig, Action::Stop);
+                rig.timer.advance(Duration::from_millis(4_999));
+                rig.tick(rig.timer.now());
+                assert!(capture_open(&rig));
+                assert_eq!(section_message(&rig), None);
+                // The key that arrives now is still taken.
+                rig.press(KeyCode::Char('x'));
+                assert_eq!(
+                    rig.app
+                        .settings
+                        .key_bindings
+                        .first_key(Action::Stop)
+                        .describe(),
+                    "x"
+                );
+            }
+        }
+
+        #[test]
+        fn ignored_events_do_not_extend_the_deadline() {
+            let mut rig = StopRig::new();
+            start_capture(&mut rig, Action::Stop);
+            let ignored = [
+                key(
+                    KeyCode::Modifier(ratatui::crossterm::event::ModifierKeyCode::LeftShift),
+                    KeyModifiers::SHIFT,
+                ),
+                key(KeyCode::F(13), KeyModifiers::NONE),
+                Event::Paste("x".to_string()),
+                Event::Resize(60, 12),
+                Event::FocusLost,
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: 1,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            ];
+            for step in 1..=3 {
+                rig.timer.advance(Duration::from_secs(1));
+                for event in &ignored {
+                    rig.app.handle_event(event, &mut rig.services);
+                }
+                rig.tick(rig.timer.now());
+                assert!(capture_open(&rig), "{step} s");
+            }
+            rig.timer.advance(Duration::from_secs(2));
+            rig.tick(rig.timer.now());
+            assert!(
+                !capture_open(&rig),
+                "5 s after the start, not 5 s after the last event"
+            );
+        }
+
+        #[test]
+        fn next_wake_includes_the_capture_deadline() {
+            let mut rig = quiet_rig();
+            let hour = Some(Duration::from_secs(3600));
+            assert_eq!(rig.app.next_wake(Duration::ZERO), hour);
+            start_capture(&mut rig, Action::Stop);
+            assert_eq!(
+                rig.app.next_wake(Duration::ZERO),
+                Some(Duration::from_secs(5))
+            );
+            assert_eq!(
+                rig.app.next_wake(Duration::from_secs(3)),
+                Some(Duration::from_secs(2))
+            );
+            // A passed deadline asks for no wait at all.
+            assert_eq!(
+                rig.app.next_wake(Duration::from_secs(9)),
+                Some(Duration::ZERO)
+            );
+            // The earlier wake wins: a poll due sooner than the deadline.
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+            rig.app.next_poll = Some(Duration::from_secs(2));
+            assert_eq!(
+                rig.app.next_wake(Duration::ZERO),
+                Some(Duration::from_secs(2))
+            );
+            // Once the capture has ended only the other wakes are left.
+            rig.press(KeyCode::Esc);
+            rig.app.sessions = sessions(&[(3, 1, "old", SessionStatus::Exited)]);
+            assert_eq!(rig.app.next_wake(Duration::ZERO), hour);
+        }
+    }
+
+    mod form_defaults {
+        use super::new_session::Rig;
+        use super::*;
+
+        use crate::settings::Settings;
+        use crate::workspace::fake::ScriptedWorkspaces;
+        use crate::workspace::{Availability, ObjectId, Unavailable};
+        use std::fs;
+
+        fn available() -> Availability {
+            Availability::Available {
+                base: ObjectId::parse(&"a".repeat(40)).unwrap(),
+            }
+        }
+
+        /// A rig with `claude` installed, `agy` too when `both`, and isolation available.
+        fn rig(both: bool, settings: Settings) -> Rig {
+            let mut rig = Rig::new();
+            if both {
+                rig.install("agy");
+            }
+            rig.services.workspaces =
+                Box::new(ScriptedWorkspaces::new().with_availability(vec![available()]));
+            rig.app.settings = settings;
+            rig
+        }
+
+        fn chosen(rig: &Rig) -> Option<ToolId> {
+            rig.form().chosen_tool().map(|tool| tool.id)
+        }
+
+        fn with_tool(tool: Option<ToolId>) -> Settings {
+            Settings {
+                default_tool: tool,
+                ..Settings::default()
+            }
+        }
+
+        #[test]
+        fn form_preselects_default_tool() {
+            for tool in [ToolId::ClaudeCode, ToolId::Antigravity] {
+                let mut rig = rig(true, with_tool(Some(tool)));
+                rig.open_form();
+                assert_eq!(chosen(&rig), Some(tool));
+            }
+        }
+
+        #[test]
+        fn form_falls_back_when_default_tool_missing() {
+            let mut rig = rig(false, with_tool(Some(ToolId::Antigravity)));
+            rig.open_form();
+            assert_eq!(chosen(&rig), Some(ToolId::ClaudeCode));
+            assert_eq!(rig.app.settings.default_tool, Some(ToolId::Antigravity));
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn first_run_preselects_the_first_installed_tool() {
+            let mut rig = rig(true, Settings::default());
+            rig.open_form();
+            assert_eq!(chosen(&rig), Some(ToolId::ClaudeCode));
+            rig.press(KeyCode::Esc);
+
+            fs::remove_file(rig.claude()).unwrap();
+            rig.open_form();
+            assert_eq!(chosen(&rig), Some(ToolId::Antigravity));
+        }
+
+        #[test]
+        fn form_switch_change_keeps_saved_default() {
+            let settings = Settings {
+                default_isolation: true,
+                ..Settings::default()
+            };
+            let mut rig = rig(true, settings);
+            rig.open_form();
+            assert!(rig.form().isolated);
+            rig.press(KeyCode::Tab);
+            rig.press(KeyCode::Char(' '));
+            assert!(!rig.form().isolated);
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.settings, settings);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn form_tool_change_keeps_saved_default() {
+            let settings = with_tool(Some(ToolId::ClaudeCode));
+            let mut rig = rig(true, settings);
+            rig.open_form();
+            rig.press(KeyCode::BackTab);
+            rig.press(KeyCode::Right);
+            assert_eq!(chosen(&rig), Some(ToolId::Antigravity));
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.settings, settings);
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn default_isolation_sets_the_switch_when_isolation_is_available() {
+            for default in [true, false] {
+                let mut rig = rig(
+                    false,
+                    Settings {
+                        default_isolation: default,
+                        ..Settings::default()
+                    },
+                );
+                rig.open_form();
+                assert_eq!(rig.form().isolated, default);
+                assert!(rig.form().isolation_enabled());
+            }
+        }
+
+        #[test]
+        fn isolation_unavailable_keeps_the_switch_off_and_disabled_whatever_the_default() {
+            for default in [true, false] {
+                let mut rig = rig(
+                    false,
+                    Settings {
+                        default_isolation: default,
+                        ..Settings::default()
+                    },
+                );
+                rig.services.workspaces =
+                    Box::new(ScriptedWorkspaces::new().with_availability(vec![
+                        Availability::Unavailable(Unavailable::NoCommits),
+                    ]));
+                rig.open_form();
+                assert!(!rig.form().isolated);
+                assert!(!rig.form().isolation_enabled());
+            }
+        }
+
+        #[test]
+        fn a_default_tool_does_not_hide_the_no_tool_refusal() {
+            let mut rig = rig(false, with_tool(Some(ToolId::Antigravity)));
+            fs::remove_file(rig.claude()).unwrap();
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), super::new_session::NO_TOOL_TEXT);
         }
     }
 
@@ -16135,7 +18258,8 @@ mod tests {
         fn lower_case_s_is_not_stop() {
             let mut rig = Rig::new();
             rig.press(KeyCode::Char('s'));
-            assert_eq!(rig.app.mode, Mode::Browse);
+            // Plain `s` opens Settings (feature 014); it stops nothing.
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
             rig.nothing_happened();
         }
 
@@ -16717,7 +18841,9 @@ mod tests {
             rig.app.handle_event(&Event::Paste(big), &mut rig.services);
             let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
             terminal
-                .draw(|frame| render::render(frame, &mut rig.app, &rig.services))
+                .draw(|frame| {
+                    let _ = render::render(frame, &mut rig.app, &rig.services);
+                })
                 .unwrap();
         }
 
@@ -16927,7 +19053,8 @@ mod tests {
             rig.press(KeyCode::Char('X'));
             assert_eq!(
                 rig.app
-                    .bindings
+                    .settings
+                    .key_bindings
                     .summary_for(render::summary_state(&rig.app), false),
                 "y Delete  any other key Cancel"
             );
@@ -17309,7 +19436,9 @@ mod tests {
             );
             let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
             terminal
-                .draw(|frame| render::render(frame, &mut rig.app, &rig.services))
+                .draw(|frame| {
+                    let _ = render::render(frame, &mut rig.app, &rig.services);
+                })
                 .unwrap();
         }
     }
@@ -17575,7 +19704,8 @@ mod tests {
                 rig.press(KeyCode::Char('X'));
                 assert_eq!(
                     rig.app
-                        .bindings
+                        .settings
+                        .key_bindings
                         .summary_for(render::summary_state(&rig.app), false),
                     expected
                 );
@@ -18259,7 +20389,8 @@ mod tests {
                 rig.press(KeyCode::Char('X'));
                 assert_eq!(
                     rig.app
-                        .bindings
+                        .settings
+                        .key_bindings
                         .summary_for(render::summary_state(&rig.app), false),
                     "k Remove session, keep workspace  any other key Cancel"
                 );
@@ -18670,6 +20801,89 @@ mod tests {
                 // The detach key is the manager's own: it asks the host for nothing (SC-004).
                 rig.only_the_read_happened(Handle::of(SessionId(2)));
             }
+        }
+
+        #[test]
+        fn final_output_delete_and_detach_follow_bindings() {
+            let bindings = KeyBindings::default()
+                .with(Action::Remove, Key::parse("D").unwrap())
+                .with(Action::Detach, Key::parse("Ctrl+\\").unwrap());
+
+            // The lines view: the new Detach key leaves in both encodings, the old one does not.
+            for (code, modifiers) in [
+                (KeyCode::Char('\\'), KeyModifiers::CONTROL),
+                (KeyCode::Char('4'), KeyModifiers::CONTROL),
+            ] {
+                let mut rig = Rig::new();
+                rig.app.settings.key_bindings = bindings;
+                rig.open_old(&["Error: not logged in"]);
+                let opened = rig.app.mode.clone();
+                rig.press_with(KeyCode::Char(']'), KeyModifiers::CONTROL);
+                rig.press_with(KeyCode::Char('5'), KeyModifiers::CONTROL);
+                assert_eq!(rig.app.mode, opened, "the former Detach key does nothing");
+
+                rig.press_with(code, modifiers);
+
+                assert_eq!(rig.app.mode, Mode::Browse, "{code:?}");
+                assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+                rig.only_the_read_happened(Handle::of(SessionId(2)));
+            }
+
+            // The "no longer available" view: the new Delete key opens the question, the old
+            // one (`X`) does nothing, Esc and the new Detach key leave.
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = bindings;
+            rig.open_old_gone();
+            rig.press_with(KeyCode::Char('X'), KeyModifiers::NONE);
+            rig.press_with(KeyCode::Char('X'), KeyModifiers::SHIFT);
+            assert_eq!(
+                rig.app.mode,
+                gone_view(),
+                "the former Delete key does nothing"
+            );
+            rig.press_with(KeyCode::Char('D'), KeyModifiers::NONE);
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(2) })
+            );
+
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = bindings;
+            rig.open_old_gone();
+            rig.press_with(KeyCode::Char('D'), KeyModifiers::SHIFT);
+            assert_eq!(
+                rig.app.mode,
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(2) }),
+                "Shift+d is the key D"
+            );
+
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = bindings;
+            rig.open_old_gone();
+            rig.press_with(KeyCode::Char('\\'), KeyModifiers::CONTROL);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = bindings;
+            rig.open_old_gone();
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+        }
+
+        #[test]
+        fn shared_delete_and_detach_key_leaves_output_gone() {
+            // Delete and Detach may hold the same key; Detach is checked first (KB-13).
+            let shared = Key::parse("Ctrl+t").unwrap();
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = KeyBindings::default()
+                .with(Action::Remove, shared)
+                .with(Action::Detach, shared);
+            rig.open_old_gone();
+
+            rig.press_with(KeyCode::Char('t'), KeyModifiers::CONTROL);
+
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+            rig.only_the_read_happened(Handle::of(SessionId(2)));
         }
 
         #[test]
@@ -19196,7 +21410,7 @@ mod tests {
                 (3, 1, "older", SessionStatus::Exited),
                 (4, 1, "oldest", SessionStatus::Exited),
             ]);
-            rig.services.limit = 1;
+            rig.app.settings.session_limit = crate::settings::SessionLimit::parse("1").unwrap();
             assert_eq!(rig.app.sessions.live_count(), 1);
 
             rig.app.selected = Some(Selected::Session(SessionId(2)));
@@ -19497,7 +21711,7 @@ mod tests {
             .unwrap();
 
             assert_eq!(
-                screen.calls(),
+                screen.calls_without_mouse(),
                 ["suspend after 0 host calls", "resume after 1 host calls"]
             );
             assert_eq!(
@@ -19506,6 +21720,7 @@ mod tests {
                     HostCall::Attach {
                         handle: scratch(),
                         hint: "Ctrl+] Detach  scratch · Unassigned".to_string(),
+                        detach: Key::default_detach(),
                     },
                     HostCall::Liveness,
                 ]
@@ -20858,7 +23073,7 @@ mod tests {
         fn missing_refusal_comes_before_limit_and_no_tool() {
             let mut rig = Rig::new(&[API]);
             rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
-            rig.services.limit = 1;
+            rig.app.settings.session_limit = crate::settings::SessionLimit::parse("1").unwrap();
             rig.services.tools = ToolLookup::for_sessions(Some("/nonexistent".into()));
             rig.mark(1);
             rig.app.selected = Some(Selected::Project(ProjectId(1)));
@@ -20871,7 +23086,7 @@ mod tests {
             // The same state in an available project is the limit, then the tool.
             let mut rig = Rig::new(&[API]);
             rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
-            rig.services.limit = 1;
+            rig.app.settings.session_limit = crate::settings::SessionLimit::parse("1").unwrap();
             rig.press('n');
             assert!(rig.app.notices[0].lines[0].starts_with("Cannot create a session: 1 of 1"));
         }
@@ -21333,7 +23548,7 @@ mod tests {
     // ---- the same results for both session tools (012, US2, SC-004) ----
 
     mod both_tools {
-        use super::new_session::{Rig as FormRig, limit_text};
+        use super::new_session::{Rig as FormRig, limit_text, limit_text_for};
         use super::stop::Rig as StopRig;
         use super::*;
 
@@ -21585,6 +23800,26 @@ mod tests {
         type UnderTestRow<'a> = (usize, u64, &'a str, SessionStatus);
 
         #[test]
+        fn both_tools_count_toward_limit() {
+            // Two Claude Code sessions and one Antigravity session against a limit of 3.
+            let mut rig = form_rig(&[
+                (0, 1, "s1", SessionStatus::Working),
+                (0, 2, "s2", SessionStatus::Working),
+                (1, 3, "s3", SessionStatus::Working),
+            ]);
+            rig.app.settings.session_limit = crate::settings::SessionLimit::parse("3").unwrap();
+            rig.press(KeyCode::Char('n'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.notice_text(), limit_text_for(3, 3));
+
+            // Raised to 4 the same sessions leave room.
+            rig.app.notices.clear();
+            rig.app.settings.session_limit = crate::settings::SessionLimit::parse("4").unwrap();
+            rig.press(KeyCode::Char('n'));
+            assert!(matches!(rig.app.mode, Mode::NewSession(_)));
+        }
+
+        #[test]
         fn the_limit_counts_live_sessions_of_both_tools_together() {
             let mut live: Vec<UnderTestRow> = (1..=10)
                 .map(|id| (usize::from(id % 2 == 0), id, "s", SessionStatus::Working))
@@ -21667,6 +23902,2663 @@ mod tests {
             assert_eq!(rig.status(2), SessionStatus::Exited);
             assert_eq!(rig.status(1), SessionStatus::Working);
             assert_eq!(rig.signals.calls(), [(102, GroupSignal::Hangup)]);
+        }
+    }
+
+    /// Mouse presses on the list, matched to what the last draw put on screen.
+    mod click {
+        use super::*;
+
+        use crate::process::RecordingSignals;
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::{ScriptedHost, listing, listing_named};
+        use crate::ui::mouse::DOUBLE_CLICK;
+        use crate::ui::testing::{FakeTimer, services_full, sessions, unassigned_rows};
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        const WIDTH: u16 = 80;
+        const HEIGHT: u16 = 20;
+
+        struct Rig {
+            app: App,
+            services: Services,
+            sink: MemorySink,
+            timer: FakeTimer,
+            terminal: Terminal<TestBackend>,
+        }
+
+        impl Rig {
+            /// Project `/work/api`: `one` and `two` Working, `old` Exited. Frame rows: 0 is the
+            /// header, 1 to 3 are the sessions.
+            fn new() -> Self {
+                Self::over(MemorySink::default(), &["/work/api"])
+            }
+
+            fn over(sink: MemorySink, paths: &[&str]) -> Self {
+                let timer = FakeTimer::default();
+                let services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/work/api"),
+                    ScriptedHost::new(),
+                    RecordingSignals::new(),
+                    timer.clone(),
+                );
+                let mut app = app_over(paths);
+                app.sessions = sessions(&[
+                    (1, 1, "one", SessionStatus::Working),
+                    (2, 1, "two", SessionStatus::Working),
+                    (3, 1, "old", SessionStatus::Exited),
+                ]);
+                Self {
+                    app,
+                    services,
+                    sink,
+                    timer,
+                    terminal: Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap(),
+                }
+            }
+
+            /// The run loop draws after every event, so the hit geometry is the last frame.
+            fn draw(&mut self) {
+                let (app, services) = (&mut self.app, &self.services);
+                self.terminal
+                    .draw(|frame| {
+                        let _ = render::render(frame, app, services);
+                    })
+                    .unwrap();
+            }
+
+            fn mouse(&mut self, kind: MouseEventKind, row: u16, modifiers: KeyModifiers) {
+                self.draw();
+                self.app.handle_event(
+                    &Event::Mouse(MouseEvent {
+                        kind,
+                        column: 3,
+                        row,
+                        modifiers,
+                    }),
+                    &mut self.services,
+                );
+            }
+
+            fn press(&mut self, row: u16) {
+                self.mouse(
+                    MouseEventKind::Down(MouseButton::Left),
+                    row,
+                    KeyModifiers::NONE,
+                );
+            }
+
+            fn key(&mut self, code: KeyCode) {
+                self.draw();
+                self.app
+                    .handle_event(&super::key(code, KeyModifiers::NONE), &mut self.services);
+            }
+
+            fn advance(&self, by: Duration) {
+                self.timer.advance(by);
+            }
+
+            fn selected(&self) -> Option<Selected> {
+                self.app.selected.clone()
+            }
+
+            fn folded(&self) -> bool {
+                self.app.projects.projects[0].folded
+            }
+        }
+
+        fn session_row(id: u64) -> Option<Selected> {
+            Some(Selected::Session(SessionId(id)))
+        }
+
+        #[test]
+        fn left_press_on_a_session_row_selects_it_and_nothing_else() {
+            let mut rig = Rig::new();
+            rig.draw();
+            let (projects, sessions) = (rig.app.projects.clone(), rig.app.sessions.clone());
+
+            rig.press(2);
+
+            assert_eq!(rig.selected(), session_row(2));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert_eq!(rig.app.projects, projects);
+            assert_eq!(rig.app.sessions, sessions);
+            assert_eq!(rig.app.offset, 0);
+            assert_eq!(rig.app.effect, None);
+            assert!(rig.app.notices.is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn modifiers_do_not_change_a_press() {
+            for modifiers in [
+                KeyModifiers::SHIFT,
+                KeyModifiers::CONTROL,
+                KeyModifiers::ALT,
+                KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ] {
+                let mut rig = Rig::new();
+                rig.mouse(MouseEventKind::Down(MouseButton::Left), 2, modifiers);
+                assert_eq!(rig.selected(), session_row(2), "{modifiers:?}");
+                assert_eq!(rig.app.effect, None, "{modifiers:?}");
+            }
+        }
+
+        #[test]
+        fn left_press_on_a_header_selects_and_toggles_fold() {
+            let mut rig = Rig::new();
+            rig.press(2);
+
+            rig.press(0);
+            assert_eq!(rig.selected(), Some(Selected::Project(ProjectId(1))));
+            assert!(rig.folded());
+            assert_eq!(rig.sink.saved().len(), 1);
+
+            // Past the double-click window, so this is a single click again.
+            rig.advance(DOUBLE_CLICK + Duration::from_millis(1));
+            rig.press(0);
+            assert!(!rig.folded());
+            assert_eq!(rig.sink.saved().len(), 2);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn header_press_on_a_missing_project_folds() {
+            let mut rig = Rig::new();
+            rig.app.missing.insert(ProjectId(1));
+
+            rig.press(0);
+
+            assert!(rig.folded());
+            assert_eq!(rig.selected(), Some(Selected::Project(ProjectId(1))));
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn header_press_save_failure_keeps_fold_and_raises_notice() {
+            let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+            let mut rig = Rig::over(sink, &["/work/api"]);
+
+            rig.press(0);
+
+            assert!(!rig.folded());
+            assert_eq!(
+                rig.app.notices,
+                [Notice::save_failed(
+                    &location(),
+                    &io::Error::other("No space left on device (os error 28)")
+                )]
+            );
+        }
+
+        #[test]
+        fn presses_outside_rows_do_nothing() {
+            let mut rig = Rig::new();
+            rig.app.unassigned = unassigned_rows(&[("host-a", 100, false)]);
+            rig.app.notices.push(Notice::project_missing("api", "/p"));
+            rig.app.observations.insert(
+                SessionId(1),
+                crate::status::Observation {
+                    hash: Some(1),
+                    preview: Preview {
+                        tail: vec!["one".to_string(), "two".to_string()],
+                        question: None,
+                    },
+                    ..Default::default()
+                },
+            );
+            rig.app.selected = session_row(1);
+            rig.draw();
+            let drawn = rig.app.drawn.clone();
+            let preview = drawn
+                .lines
+                .iter()
+                .position(|line| *line == mouse::DrawnLine::Preview)
+                .map(|index| drawn.top + index as u16)
+                .expect("a preview line is drawn");
+            let unassigned_header = drawn
+                .lines
+                .iter()
+                .position(|line| *line == mouse::DrawnLine::Row(ListRow::UnassignedHeader))
+                .map(|index| drawn.top + index as u16)
+                .expect("the Unassigned header is drawn");
+            let below_rows = drawn.top + drawn.lines.len() as u16;
+            let notice_row = drawn.top + drawn.height;
+            let summary_row = HEIGHT - 1;
+            assert!(below_rows < drawn.top + drawn.height, "blank space exists");
+
+            let before = rig.app.clone();
+            for row in [
+                preview,
+                unassigned_header,
+                below_rows,
+                notice_row,
+                summary_row,
+            ] {
+                rig.press(row);
+                assert_eq!(rig.app.selected, before.selected, "row {row}");
+                assert_eq!(rig.app.notices, before.notices, "row {row}");
+                assert_eq!(rig.app.projects, before.projects, "row {row}");
+                assert_eq!(rig.app.effect, None, "row {row}");
+                assert_eq!(rig.app.click, None, "row {row}");
+            }
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn an_acting_press_dismisses_next_key_notices() {
+            let mut rig = Rig::new();
+            rig.app.notices.push(Notice::project_missing("api", "/p"));
+            rig.press(2);
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn pair_within_500_ms_attaches() {
+            let mut rig = Rig::new();
+            rig.press(2);
+            assert_eq!(rig.app.effect, None);
+            rig.advance(Duration::from_millis(120));
+
+            rig.press(2);
+
+            assert_eq!(rig.app.effect, Some(Effect::Attach(SessionId(2))));
+            assert_eq!(rig.app.click, None);
+        }
+
+        #[test]
+        fn pair_at_500_ms_attaches_501_does_not() {
+            let mut rig = Rig::new();
+            rig.press(2);
+            rig.advance(Duration::from_millis(500));
+            rig.press(2);
+            assert_eq!(rig.app.effect, Some(Effect::Attach(SessionId(2))));
+
+            let mut rig = Rig::new();
+            rig.press(2);
+            rig.advance(Duration::from_millis(501));
+            rig.press(2);
+            assert_eq!(rig.app.effect, None);
+            // The late press starts a new pair.
+            rig.advance(Duration::from_millis(10));
+            rig.press(2);
+            assert_eq!(rig.app.effect, Some(Effect::Attach(SessionId(2))));
+        }
+
+        #[test]
+        fn press_on_other_row_between_breaks_the_pair() {
+            let mut rig = Rig::new();
+            rig.press(1);
+            rig.press(2);
+            rig.press(1);
+            assert_eq!(rig.app.effect, None);
+            assert_eq!(rig.selected(), session_row(1));
+        }
+
+        #[test]
+        fn key_between_breaks_the_pair() {
+            let mut rig = Rig::new();
+            rig.press(2);
+            rig.key(KeyCode::Esc);
+            rig.press(2);
+            assert_eq!(rig.app.effect, None);
+        }
+
+        #[test]
+        fn resize_between_breaks_the_pair() {
+            let mut rig = Rig::new();
+            rig.press(2);
+            rig.app
+                .handle_event(&Event::Resize(WIDTH, HEIGHT), &mut rig.services);
+            rig.press(2);
+            assert_eq!(rig.app.effect, None);
+        }
+
+        #[test]
+        fn third_press_is_a_single_click() {
+            let mut rig = Rig::new();
+            rig.press(2);
+            rig.press(2);
+            assert_eq!(rig.app.effect.take(), Some(Effect::Attach(SessionId(2))));
+
+            rig.press(2);
+
+            assert_eq!(rig.app.effect, None);
+            assert!(rig.app.click.is_some());
+        }
+
+        #[test]
+        fn pair_on_a_header_toggles_once() {
+            let mut rig = Rig::new();
+            rig.press(0);
+            rig.press(0);
+            assert!(rig.folded());
+            assert_eq!(rig.sink.saved().len(), 1);
+            assert_eq!(rig.app.effect, None);
+            assert_eq!(rig.app.click, None);
+        }
+
+        #[test]
+        fn pair_on_ended_session_opens_final_output() {
+            let mut rig = Rig::new();
+            rig.press(3);
+            rig.press(3);
+            assert!(matches!(rig.app.mode, Mode::FinalOutput(_)));
+            assert_eq!(rig.app.effect, None);
+        }
+
+        #[test]
+        fn pair_on_stopping_session_shows_stopping_notice() {
+            let mut rig = Rig::new();
+            rig.app
+                .stopping
+                .insert(SessionId(2), stopping(2, Duration::from_secs(60)));
+            rig.press(2);
+            rig.press(2);
+            assert_eq!(rig.app.effect, None);
+            assert_eq!(rig.app.notices, [Notice::session_stopping("two")]);
+        }
+
+        #[test]
+        fn pair_on_unassigned_row_attaches_like_enter() {
+            let mut rig = Rig::new();
+            rig.app.unassigned = unassigned_rows(&[("host-a", 100, false)]);
+            // Rows: header, three sessions, the Unassigned header, its row.
+            rig.press(5);
+            assert_eq!(
+                rig.selected(),
+                Some(Selected::Unassigned(Handle::listed("host-a")))
+            );
+            rig.press(5);
+            assert_eq!(
+                rig.app.effect,
+                Some(Effect::AttachUnassigned(Handle::listed("host-a")))
+            );
+        }
+
+        #[test]
+        fn pair_survives_a_redraw_that_moves_the_row() {
+            let mut rig = Rig::over(MemorySink::default(), &["/work/api", "/work/web"]);
+            rig.app.sessions = sessions(&[
+                (1, 1, "one", SessionStatus::Working),
+                (2, 2, "two", SessionStatus::Working),
+            ]);
+            // Rows: header 1, `one`, header 2, `two`.
+            rig.press(3);
+            assert_eq!(rig.selected(), session_row(2));
+            rig.app.sessions = rig.app.sessions.with_added(crate::ui::testing::session(
+                3,
+                1,
+                "three",
+                SessionStatus::Idle,
+            ));
+
+            // `two` is now on row 4.
+            rig.press(4);
+
+            assert_eq!(rig.app.effect, Some(Effect::Attach(SessionId(2))));
+        }
+
+        #[test]
+        fn attach_clears_the_pending_click() {
+            let mut rig = Rig::new();
+            rig.press(2);
+            assert!(rig.app.click.is_some());
+            rig.app.after_attach(
+                SessionId(2),
+                listing(&[(2, 7, false)]),
+                true,
+                &mut rig.services,
+            );
+            assert_eq!(rig.app.click, None);
+            rig.press(2);
+            assert_eq!(rig.app.effect, None);
+
+            let mut rig = Rig::new();
+            rig.app.unassigned = unassigned_rows(&[("host-a", 100, false)]);
+            rig.press(5);
+            assert!(rig.app.click.is_some());
+            rig.app.after_attach_unassigned(
+                &Handle::listed("host-a"),
+                &listing_named(&[("host-a", 100, false, None)]),
+                true,
+                &rig.services,
+            );
+            assert_eq!(rig.app.click, None);
+            rig.press(5);
+            assert_eq!(rig.app.effect, None);
+        }
+    }
+
+    /// Wheel notches on a list longer than the screen, matched to the last draw.
+    mod wheel {
+        use super::*;
+
+        use crate::ui::testing::{services, sessions};
+        use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+
+        const WIDTH: u16 = 80;
+        const HEIGHT: u16 = 10;
+
+        struct Rig {
+            app: App,
+            services: Services,
+            terminal: Terminal<TestBackend>,
+        }
+
+        impl Rig {
+            /// One project `/work/api` with `count` Working sessions: `count + 1` display rows.
+            fn with_sessions(count: u64) -> Self {
+                let names: Vec<String> = (1..=count).map(|id| format!("s{id}")).collect();
+                let rows: Vec<(u64, u64, &str, SessionStatus)> = (1..=count)
+                    .zip(&names)
+                    .map(|(id, name)| (id, 1, name.as_str(), SessionStatus::Working))
+                    .collect();
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions(&rows);
+                let mut rig = Self {
+                    app,
+                    services: services(),
+                    terminal: Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap(),
+                };
+                rig.draw();
+                rig
+            }
+
+            fn draw(&mut self) {
+                let (app, services) = (&mut self.app, &self.services);
+                self.terminal
+                    .draw(|frame| {
+                        let _ = render::render(frame, app, services);
+                    })
+                    .unwrap();
+            }
+
+            /// One notch, handled without a draw in between; the pointer is on the last row, over
+            /// the key summary (A-MS4).
+            fn notch_undrawn(&mut self, down: bool) {
+                let kind = if down {
+                    MouseEventKind::ScrollDown
+                } else {
+                    MouseEventKind::ScrollUp
+                };
+                self.app.handle_event(
+                    &Event::Mouse(MouseEvent {
+                        kind,
+                        column: 70,
+                        row: HEIGHT - 1,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    &mut self.services,
+                );
+            }
+
+            /// The run loop draws after every event.
+            fn notch(&mut self, down: bool) {
+                self.notch_undrawn(down);
+                self.draw();
+            }
+
+            fn key(&mut self, c: char) {
+                self.app.handle_event(&char_key(c), &mut self.services);
+                self.draw();
+            }
+
+            fn window(&self) -> usize {
+                usize::from(self.app.drawn.height)
+            }
+
+            fn selected_index(&self) -> usize {
+                let selected = self.app.selected.as_ref();
+                self.app
+                    .display_rows()
+                    .iter()
+                    .position(|row| row.selection().as_ref() == selected)
+                    .expect("the selection is a listed row")
+            }
+
+            fn assert_selection_in_view(&self, context: &str) {
+                let index = self.selected_index();
+                let (offset, window) = (self.app.offset, self.window());
+                assert!(
+                    (offset..offset + window).contains(&index),
+                    "{context}: row {index} outside [{offset}, {})",
+                    offset + window
+                );
+            }
+        }
+
+        #[test]
+        fn wheel_scrolls_three_rows_and_moves_selection_into_view() {
+            let mut rig = Rig::with_sessions(25);
+            let window = rig.window();
+            assert!(window > 3 && window < 26, "a list that does not fit");
+            assert_eq!(rig.app.offset, 0);
+            assert_eq!(rig.selected_index(), 0);
+
+            rig.notch(true);
+            assert_eq!(rig.app.offset, 3);
+            assert_eq!(rig.selected_index(), 3, "the first row now in view");
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(3))));
+
+            rig.notch(true);
+            assert_eq!(rig.app.offset, 6);
+            assert_eq!(rig.selected_index(), 6);
+
+            for _ in 0..10 {
+                rig.notch(true);
+            }
+            assert_eq!(rig.app.offset, 26 - window, "stops at the last row");
+            assert_eq!(
+                rig.selected_index(),
+                26 - window,
+                "the selection follows the window to its first row"
+            );
+
+            rig.notch(false);
+            assert_eq!(rig.app.offset, 26 - window - 3);
+            assert_eq!(
+                rig.selected_index(),
+                26 - window,
+                "still in view, so not moved"
+            );
+
+            for _ in 0..12 {
+                rig.notch(false);
+            }
+            assert_eq!(rig.app.offset, 0, "stops at the first row");
+            assert_eq!(rig.selected_index(), window - 1);
+            rig.assert_selection_in_view("after the last notch");
+        }
+
+        #[test]
+        fn a_selection_that_stays_in_view_is_not_moved() {
+            let mut rig = Rig::with_sessions(25);
+            rig.app.selected = Some(Selected::Session(SessionId(5)));
+            rig.draw();
+            rig.notch(true);
+            assert_eq!(rig.app.offset, 3);
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(5))));
+        }
+
+        #[test]
+        fn wheel_on_a_list_that_fits_does_nothing() {
+            let mut rig = Rig::with_sessions(3);
+            rig.app.notices.push(Notice::project_missing("api", "/p"));
+            rig.draw();
+            let before = rig.app.clone();
+
+            rig.notch(true);
+            rig.notch(false);
+
+            assert_eq!(rig.app, before);
+        }
+
+        #[test]
+        fn wheel_then_j_moves_one_row() {
+            let mut rig = Rig::with_sessions(25);
+            rig.notch(true);
+            let from = rig.selected_index();
+
+            rig.key('j');
+
+            assert_eq!(rig.selected_index(), from + 1);
+            rig.assert_selection_in_view("after j");
+        }
+
+        #[test]
+        fn a_burst_of_notches_equals_the_same_notches_one_at_a_time() {
+            let script = [
+                true, true, true, true, false, true, true, true, false, false, true, true, true,
+                true, true, true, true, false,
+            ];
+            let mut burst = Rig::with_sessions(25);
+            for down in script {
+                burst.notch_undrawn(down);
+            }
+            burst.draw();
+
+            let mut single = Rig::with_sessions(25);
+            for down in script {
+                single.notch(down);
+            }
+
+            assert_eq!(burst.app.offset, single.app.offset);
+            assert_eq!(burst.app.selected, single.app.selected);
+            burst.assert_selection_in_view("burst");
+        }
+
+        #[test]
+        fn a_notch_that_scrolls_dismisses_notices_and_one_that_does_nothing_does_not() {
+            let mut rig = Rig::with_sessions(25);
+            rig.app.notices.push(Notice::project_missing("api", "/p"));
+            rig.notch(false);
+            assert_eq!(rig.app.notices.len(), 1, "already at the first row");
+
+            rig.notch(true);
+            assert!(rig.app.notices.is_empty(), "the notch scrolled");
+        }
+
+        #[test]
+        fn a_notch_keeps_the_pending_click() {
+            let mut rig = Rig::with_sessions(25);
+            let pair = mouse::ClickPair {
+                target: Selected::Session(SessionId(1)),
+                at: Duration::ZERO,
+            };
+            rig.app.click = Some(pair.clone());
+            rig.notch(true);
+            assert_eq!(rig.app.click, Some(pair));
+        }
+    }
+
+    /// The Mouse item of Settings in force on the list (contracts/settings-screen.md §3).
+    mod mouse_setting {
+        use super::*;
+
+        use crate::process::RecordingSignals;
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::ScriptedHost;
+        use crate::ui::testing::{
+            FakeTimer, RecordingScreen, ScriptedEvents, Step, services_full, sessions,
+        };
+        use ratatui::backend::TestBackend;
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        const WIDTH: u16 = 60;
+        const HEIGHT: u16 = 8;
+
+        struct Rig {
+            app: App,
+            services: Services,
+            host: ScriptedHost,
+        }
+
+        impl Rig {
+            /// Project `/work/api` with 12 Working sessions, the first selected: a list that does
+            /// not fit in the 8 rows. Frame row 0 is the header, row 1 the first session.
+            fn new() -> Self {
+                let host = ScriptedHost::new();
+                let services = services_full(
+                    MemorySink::default(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    RecordingSignals::new(),
+                    FakeTimer::default(),
+                );
+                let names: Vec<String> = (1..=12).map(|id| format!("s{id}")).collect();
+                let rows: Vec<(u64, u64, &str, SessionStatus)> = (1..=12)
+                    .zip(&names)
+                    .map(|(id, name)| (id, 1, name.as_str(), SessionStatus::Working))
+                    .collect();
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions(&rows);
+                app.selected = Some(Selected::Session(SessionId(1)));
+                Self {
+                    app,
+                    services,
+                    host,
+                }
+            }
+
+            /// Runs `steps` and then `q`; returns the screen's log.
+            fn run(&mut self, steps: Vec<Step>) -> RecordingScreen {
+                let screen = RecordingScreen::over(&self.host);
+                let quit = Step::Event(key(KeyCode::Char('q'), KeyModifiers::NONE));
+                let mut events =
+                    ScriptedEvents::new(&FakeTimer::default(), steps.into_iter().chain([quit]));
+                let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+                run_with_screen(
+                    &mut self.app,
+                    &mut self.services,
+                    &mut events,
+                    &mut terminal,
+                    &screen,
+                )
+                .unwrap();
+                screen
+            }
+        }
+
+        fn plain(code: KeyCode) -> Step {
+            Step::Event(key(code, KeyModifiers::NONE))
+        }
+
+        fn mouse(kind: MouseEventKind, row: u16) -> Step {
+            Step::Event(Event::Mouse(MouseEvent {
+                kind,
+                column: 3,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }))
+        }
+
+        fn click(row: u16) -> Step {
+            mouse(MouseEventKind::Down(MouseButton::Left), row)
+        }
+
+        fn notch() -> Step {
+            mouse(MouseEventKind::ScrollDown, 3)
+        }
+
+        fn mouse_steps(screen: &RecordingScreen) -> Vec<String> {
+            screen
+                .calls()
+                .into_iter()
+                .map(|call| call.split(" after ").next().unwrap().to_string())
+                .filter(|step| step.starts_with("mouse "))
+                .collect()
+        }
+
+        /// Settings, Down to Mouse, Enter, then `extra`, then Esc.
+        fn toggle_then_leave(extra: &[KeyCode]) -> Vec<Step> {
+            [KeyCode::Char('s'), KeyCode::Down, KeyCode::Enter]
+                .iter()
+                .chain(extra)
+                .chain([&KeyCode::Esc])
+                .map(|code| plain(*code))
+                .collect()
+        }
+
+        #[test]
+        fn mouse_off_in_settings_stops_reports_and_the_mouse_does_nothing() {
+            let mut rig = Rig::new();
+            let mut steps = toggle_then_leave(&[]);
+            steps.extend([click(3), notch()]);
+
+            let screen = rig.run(steps);
+
+            assert!(!rig.app.settings.mouse_enabled);
+            // The list asks once; from the toggle on every draw releases (US3-3).
+            let mouse = mouse_steps(&screen);
+            assert_eq!(mouse.first().map(String::as_str), Some("mouse on"));
+            assert!(
+                mouse[1..].iter().all(|step| step == "mouse off"),
+                "{mouse:?}"
+            );
+            // The press and the notch changed nothing (US3-4).
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert_eq!(rig.app.offset, 0);
+            assert_eq!(rig.app.click, None);
+        }
+
+        #[test]
+        fn mouse_on_again_makes_the_mouse_work_from_the_next_draw() {
+            let mut rig = Rig::new();
+            let mut steps = toggle_then_leave(&[KeyCode::Enter]);
+            steps.extend([click(3), notch()]);
+
+            let screen = rig.run(steps);
+
+            assert!(rig.app.settings.mouse_enabled);
+            let mouse = mouse_steps(&screen);
+            assert_eq!(mouse.last().map(String::as_str), Some("mouse on"));
+            assert_eq!(mouse.iter().filter(|s| *s == "mouse off").count(), 4);
+            // Row 3 is the third session, and the notch scrolled the list (US3-5).
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(3))));
+            assert_eq!(rig.app.offset, 3);
+        }
+
+        #[test]
+        fn the_off_value_is_honored_at_the_first_draw() {
+            let mut rig = Rig::new();
+            rig.app.settings.mouse_enabled = false;
+
+            let screen = rig.run(vec![click(3), notch()]);
+
+            let mouse = mouse_steps(&screen);
+            assert!(mouse.iter().all(|step| step == "mouse off"), "{mouse:?}");
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert_eq!(rig.app.offset, 0);
+        }
+    }
+
+    /// The binding set decides every main-list key (FR-002, FR-017, SC-005): a remapped action acts
+    /// on its new key and not on its old one. The default rows guard SC-008.
+    mod rebinding {
+        use super::new_session::Rig;
+        use super::*;
+
+        use crate::projects::ProjectId;
+        use crate::session_host::fake::{HostCall, listing_named};
+        use crate::sessions::SessionStatus;
+        use crate::ui::testing::{
+            FakeTimer, ScriptedEvents, Step, char_key, key_with, unassigned_rows,
+        };
+        use ratatui::backend::TestBackend;
+
+        /// The key the remapped action moves to: free in the defaults.
+        fn moved_key() -> Key {
+            Key::parse("F6").unwrap()
+        }
+
+        fn press_key(rig: &mut Rig, key_pressed: Key) {
+            let event = Event::Key(key_with(key_pressed.code, key_pressed.modifiers));
+            rig.app.handle_event(&event, &mut rig.services);
+        }
+
+        /// A rig over `bindings` with three sessions of project 1 (`one`, `two` Working and
+        /// `three` Waiting), and the row that makes `action` observable selected.
+        fn prepared(action: Action, bindings: KeyBindings) -> Rig {
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = bindings;
+            rig.seed(&[
+                (1, "one", SessionStatus::Working),
+                (2, "two", SessionStatus::Working),
+                (3, "three", SessionStatus::Waiting),
+            ]);
+            rig.app.selected = Some(match action {
+                Action::SelectUp => Selected::Session(SessionId(2)),
+                Action::Fold | Action::AddProject | Action::Rename => {
+                    Selected::Project(ProjectId(1))
+                }
+                _ => Selected::Session(SessionId(1)),
+            });
+            rig
+        }
+
+        /// Whether the manager did what `action` does.
+        fn acted(action: Action, rig: &Rig) -> bool {
+            match action {
+                Action::SelectUp => rig.app.selected == Some(Selected::Session(SessionId(1))),
+                Action::SelectDown => rig.app.selected == Some(Selected::Session(SessionId(2))),
+                Action::NextWaiting => rig.app.selected == Some(Selected::Session(SessionId(3))),
+                Action::Fold => rig.sink.saved().len() == 1,
+                Action::AddProject | Action::Rename => matches!(rig.app.mode, Mode::Input(_)),
+                Action::NewSession => matches!(rig.app.mode, Mode::NewSession(_)),
+                Action::QuickPrompt => matches!(rig.app.mode, Mode::QuickPrompt(_)),
+                Action::Attach => rig.app.effect.is_some(),
+                Action::Stop => matches!(rig.app.mode, Mode::ConfirmStop(_)),
+                Action::Remove => matches!(rig.app.mode, Mode::ConfirmDelete(_)),
+                Action::Settings => matches!(rig.app.mode, Mode::Settings(_)),
+                Action::Quit => rig.app.should_quit,
+                Action::Help => matches!(rig.app.mode, Mode::Help(_)),
+                Action::Detach => false,
+            }
+        }
+
+        #[test]
+        fn every_rebound_action_acts_on_new_key_not_old() {
+            let defaults = KeyBindings::default();
+            for action in Action::ALL {
+                if !action.is_main_list() {
+                    continue;
+                }
+                // The default keys act (SC-008).
+                for held in defaults.keys_of(action).iter() {
+                    let mut rig = prepared(action, defaults);
+                    press_key(&mut rig, held);
+                    assert!(acted(action, &rig), "{action:?} on its default {held:?}");
+                }
+                // After the remap, the new key acts and no old key does.
+                let remapped = defaults.with(action, moved_key());
+                let mut rig = prepared(action, remapped);
+                press_key(&mut rig, moved_key());
+                assert!(acted(action, &rig), "{action:?} on its new key");
+                for held in defaults.keys_of(action).iter() {
+                    let mut rig = prepared(action, remapped);
+                    press_key(&mut rig, held);
+                    assert!(!acted(action, &rig), "{action:?} on its old key {held:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_remapped_key_matches_in_every_encoding_the_capture_accepts() {
+            // `Shift+x` arrives as `x` with Shift on a kitty terminal and as `X` on another.
+            let remapped = KeyBindings::default().with(Action::Stop, Key::parse("Z").unwrap());
+            for event in [
+                key(KeyCode::Char('Z'), KeyModifiers::NONE),
+                key(KeyCode::Char('Z'), KeyModifiers::SHIFT),
+                key(KeyCode::Char('z'), KeyModifiers::SHIFT),
+            ] {
+                let mut rig = prepared(Action::Stop, remapped);
+                rig.app.handle_event(&event, &mut rig.services);
+                assert!(acted(Action::Stop, &rig), "{event:?}");
+            }
+            let mut rig = prepared(Action::Stop, remapped);
+            rig.app
+                .handle_event(&Event::Key(char_key('z')), &mut rig.services);
+            assert!(!acted(Action::Stop, &rig));
+        }
+
+        /// Enter, then `q`: the loop attaches to the selected row and quits when it is back.
+        fn attach_selected(rig: &mut Rig) {
+            let mut events = ScriptedEvents::new(
+                &FakeTimer::default(),
+                vec![
+                    Step::Event(key(KeyCode::Enter, KeyModifiers::NONE)),
+                    Step::Event(key(KeyCode::Char('q'), KeyModifiers::NONE)),
+                ],
+            );
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+            run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut terminal,
+                &crate::ui::terminal::NoScreen,
+            )
+            .unwrap();
+            rig.app.should_quit = false;
+        }
+
+        /// The Detach key of every `Attach` call the host recorded, in order.
+        fn attached_with(rig: &Rig) -> Vec<Key> {
+            rig.host
+                .calls()
+                .into_iter()
+                .filter_map(|call| match call {
+                    HostCall::Attach { detach, .. } => Some(detach),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn attach_and_create_pass_the_current_detach_key() {
+            let first = Key::parse("Ctrl+\\").unwrap();
+            let second = Key::parse("F5").unwrap();
+            let mut rig = Rig::new();
+
+            // Defaults: the default Detach key.
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.host.create_requests()[0].detach, Key::default_detach());
+
+            // A remapped Detach key is the one of the next create.
+            rig.app.settings.key_bindings = KeyBindings::default().with(Action::Detach, first);
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            assert_eq!(rig.host.create_requests()[1].detach, first);
+            assert!(
+                rig.host.create_requests()[1]
+                    .hint
+                    .starts_with("Ctrl+\\ Detach")
+            );
+
+            // The host lists every agent as running, so an attach ends with no notice to dismiss.
+            rig.host.script_liveness([listing_named(&[
+                ("oxherd-1", 7, false, None),
+                ("oxherd-2", 8, false, None),
+                ("scratch", 501, false, None),
+            ])]);
+
+            // The next attach to a session, an older one included, carries the current key; a
+            // later remap is the key of the attach after it.
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            attach_selected(&mut rig);
+            rig.app.settings.key_bindings = KeyBindings::default().with(Action::Detach, second);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            attach_selected(&mut rig);
+
+            // An Unassigned row is attached to with the current key too.
+            rig.app.unassigned = unassigned_rows(&[("scratch", 501, false)]);
+            rig.app.selected = Some(Selected::Unassigned(Handle::listed("scratch")));
+            attach_selected(&mut rig);
+
+            assert_eq!(attached_with(&rig), [first, second, second]);
+        }
+
+        /// The overlay of `rig` drawn at 120 columns by 40 rows: every line of the content.
+        fn overlay_rows(rig: &mut Rig) -> Vec<String> {
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let _ = render::render(frame, &mut rig.app, &rig.services);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..40)
+                .map(|y| {
+                    (0..120)
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect()
+        }
+
+        /// The keys the overlay shows for `action`: the text before its name column.
+        fn keys_shown(rows: &[String], action: Action) -> String {
+            let marker = format!("  {}  ", action.row_name());
+            rows.iter()
+                .find_map(|row| {
+                    let row = row.trim_start_matches('│');
+                    row.find(&marker).map(|at| row[..at].trim().to_string())
+                })
+                .unwrap_or_else(|| panic!("no entry for {action:?}: {rows:#?}"))
+        }
+
+        #[test]
+        fn every_help_entry_key_triggers_its_action() {
+            // SC-002: for the defaults and for a remapped set, each key the overlay shows for a
+            // main-list action does that action once the overlay is closed.
+            let defaults = KeyBindings::default();
+            let remapped = defaults
+                .with(Action::Stop, Key::parse("x").unwrap())
+                .with(Action::Attach, Key::parse("F6").unwrap())
+                .with(Action::Fold, Key::parse("F8").unwrap())
+                .with(Action::SelectUp, Key::parse("i").unwrap())
+                .with(Action::Quit, Key::parse("Q").unwrap())
+                .with(Action::Help, Key::parse("H").unwrap())
+                .with(Action::Detach, Key::parse("Ctrl+\\").unwrap());
+            for bindings in [defaults, remapped] {
+                for action in Action::ALL {
+                    let mut rig = prepared(action, bindings);
+                    press_key(&mut rig, bindings.first_key(Action::Help));
+                    assert!(matches!(rig.app.mode, Mode::Help(_)), "{action:?}");
+                    let shown = keys_shown(&overlay_rows(&mut rig), action);
+                    if !action.is_main_list() {
+                        assert_eq!(shown, bindings.detach().describe());
+                        continue;
+                    }
+                    assert_eq!(shown, bindings.keys_of(action).describe(), "{action:?}");
+                    if action == Action::Help {
+                        continue;
+                    }
+                    for text in shown.split(" / ") {
+                        let held = Key::parse(text).unwrap();
+                        let mut rig = prepared(action, bindings);
+                        press_key(&mut rig, bindings.first_key(Action::Help));
+                        rig.app.handle_event(
+                            &Event::Key(key_with(KeyCode::Esc, KeyModifiers::NONE)),
+                            &mut rig.services,
+                        );
+                        assert_eq!(rig.app.mode, Mode::Browse, "{action:?}");
+                        press_key(&mut rig, held);
+                        assert!(acted(action, &rig), "{action:?} on {text}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn help_key_opens_the_overlay_on_the_new_key_only() {
+            // Help is bindable: the key in force opens the overlay and the press dismisses the
+            // notices that go on the next key (KB-18); the old key does nothing.
+            let defaults = KeyBindings::default();
+            let remapped = defaults.with(Action::Help, Key::parse("H").unwrap());
+            for (bindings, pressed, opens) in [
+                (defaults, Key::parse("?").unwrap(), true),
+                (remapped, Key::parse("H").unwrap(), true),
+                (remapped, Key::parse("?").unwrap(), false),
+            ] {
+                let mut rig = prepared(Action::Help, bindings);
+                let selected = rig.app.selected.clone();
+                rig.app.notices.push(damaged_notice());
+
+                press_key(&mut rig, pressed);
+
+                assert!(rig.app.notices.is_empty(), "{pressed:?}");
+                assert_eq!(matches!(rig.app.mode, Mode::Help(_)), opens, "{pressed:?}");
+                assert_eq!(rig.app.selected, selected);
+                assert!(!rig.app.should_quit);
+                assert!(rig.app.effect.is_none());
+                assert!(rig.sink.saved().is_empty());
+                assert!(rig.host.calls().is_empty());
+            }
+        }
+    }
+
+    /// Every message and state that names a remappable key names the key in force, and the keys of
+    /// forms, text inputs, confirmations, and Settings stay fixed (FR-012, SC-009). With the
+    /// default bindings each text is the one of today (SC-008), which the exact-text tests above
+    /// guard.
+    mod key_texts {
+        use super::new_session::Rig;
+        use super::*;
+
+        use crate::settings::SessionLimit;
+        use crate::ui::keys::SummaryState;
+        use crate::ui::testing::key_with;
+        use crate::ui::{OutputContent, OutputTarget, OutputView};
+        use ratatui::backend::TestBackend;
+
+        fn key_of(text: &str) -> Key {
+            Key::parse(text).unwrap()
+        }
+
+        /// Settings, New session, Attach, Delete, and Detach moved off their defaults.
+        fn remapped() -> KeyBindings {
+            KeyBindings::default()
+                .with(Action::Settings, key_of("F6"))
+                .with(Action::NewSession, key_of("F7"))
+                .with(Action::Attach, key_of("F8"))
+                .with(Action::Remove, key_of("F9"))
+                .with(Action::Detach, key_of("F5"))
+        }
+
+        /// The former keys of the five remapped actions, as the texts write them.
+        const OLD_KEYS: [&str; 5] = ["s", "n", "Enter", "X", "Ctrl+]"];
+
+        fn location() -> StateLocation {
+            StateLocation {
+                dir: PathBuf::from("/s/oxherd"),
+                state_file: PathBuf::from("/s/oxherd/state.json"),
+                temp_file: PathBuf::from("/s/oxherd/state.json.tmp"),
+                lock_file: PathBuf::from("/s/oxherd/lock"),
+            }
+        }
+
+        fn remains() -> RemovalReport {
+            RemovalReport {
+                remaining: vec![Remaining::Folder {
+                    path: PathBuf::from("/work/api-oxherd/fix"),
+                    detail: "fatal: cannot remove".to_string(),
+                }],
+                ..RemovalReport::default()
+            }
+        }
+
+        /// Whether `text` writes `key` as a word of its own, the way a message names a key.
+        fn names_key(text: &str, key: &str) -> bool {
+            text.split_whitespace()
+                .map(|word| word.trim_matches(|c: char| ".,;:()\"".contains(c)))
+                .any(|word| word == key)
+        }
+
+        fn drawn_text(app: &App, services: &Services) -> String {
+            let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
+            let mut app = app.clone();
+            terminal
+                .draw(|frame| {
+                    let _ = render::render(frame, &mut app, services);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..12)
+                .map(|y| {
+                    (0..120)
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        fn press_key(rig: &mut Rig, code: KeyCode, modifiers: KeyModifiers) {
+            let event = Event::Key(key_with(code, modifiers));
+            rig.app.handle_event(&event, &mut rig.services);
+        }
+
+        #[test]
+        fn limit_message_names_the_settings_key() {
+            let bindings = KeyBindings::default().with(Action::Settings, key_of("F6"));
+            assert_eq!(
+                Notice::session_limit(5, 3, &bindings).lines,
+                [
+                    "Cannot create a session: 5 of 3 sessions are not Exited (limit 3). Nothing was created. Stop or delete a session, or raise the limit in Settings (press F6)."
+                ]
+            );
+            assert_eq!(
+                Notice::session_limit(5, 3, &KeyBindings::default()).lines,
+                [
+                    "Cannot create a session: 5 of 3 sessions are not Exited (limit 3). Nothing was created. Stop or delete a session, or raise the limit in Settings (press s)."
+                ]
+            );
+
+            // The refusal of the New session key reads the set in force.
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = KeyBindings::default()
+                .with(Action::Settings, key_of("F6"))
+                .with(Action::NewSession, key_of("F7"));
+            rig.app.settings.session_limit = SessionLimit::parse("1").unwrap();
+            rig.seed(&[(1, "one", SessionStatus::Working)]);
+            press_key(&mut rig, KeyCode::F(7), KeyModifiers::NONE);
+            assert!(
+                rig.notice_text().ends_with("Settings (press F6)."),
+                "{}",
+                rig.notice_text()
+            );
+        }
+
+        #[test]
+        fn no_tool_message_names_the_new_session_key() {
+            let bindings = KeyBindings::default().with(Action::NewSession, key_of("F7"));
+            assert_eq!(
+                Notice::no_tool(
+                    &["claude", "agy"],
+                    &["Claude Code", "Antigravity"],
+                    &bindings
+                )
+                .lines,
+                [
+                    "Cannot create a session: no supported agent tool is installed (looked for: claude, agy). Nothing was created. Install Claude Code or Antigravity, then press F7 again."
+                ]
+            );
+
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = bindings;
+            std::fs::remove_file(rig.claude()).unwrap();
+            press_key(&mut rig, KeyCode::F(7), KeyModifiers::NONE);
+            assert!(
+                rig.notice_text().ends_with("then press F7 again."),
+                "{}",
+                rig.notice_text()
+            );
+        }
+
+        #[test]
+        fn ended_and_delete_failed_messages_name_the_delete_key() {
+            let bindings = KeyBindings::default().with(Action::Remove, key_of("F9"));
+            assert_eq!(
+                Notice::session_ended("fix", &bindings).lines,
+                ["The agent in \"fix\" ended. The session is now Exited; press F9 to delete it."]
+            );
+            assert_eq!(
+                Notice::session_ended("fix", &KeyBindings::default()).lines,
+                ["The agent in \"fix\" ended. The session is now Exited; press X to delete it."]
+            );
+
+            let failure = io::Error::other("No space left on device");
+            let failed = Notice::delete_failed("old", &location(), &failure, &bindings);
+            assert!(
+                failed.lines[0].ends_with("/s/oxherd, then press F9 again."),
+                "{:?}",
+                failed.lines
+            );
+            let default_failed =
+                Notice::delete_failed("old", &location(), &failure, &KeyBindings::default());
+            assert!(
+                default_failed.lines[0].ends_with("/s/oxherd, then press X again."),
+                "{:?}",
+                default_failed.lines
+            );
+        }
+
+        #[test]
+        fn workspace_auto_remains_names_the_delete_key() {
+            let bindings = KeyBindings::default().with(Action::Remove, key_of("F9"));
+            let notice = Notice::workspace_auto_remains("fix", &remains(), &bindings);
+            assert_eq!(
+                notice.lines,
+                [
+                    "The agent in \"fix\" ended before it changed anything, but its workspace could not be removed. Still on disk: folder /work/api-oxherd/fix. The session is Exited; press F9 to delete it.",
+                    "fatal: cannot remove",
+                ]
+            );
+            let default =
+                Notice::workspace_auto_remains("fix", &remains(), &KeyBindings::default());
+            assert!(default.lines[0].ends_with("press X to delete it."));
+        }
+
+        #[test]
+        fn exited_message_names_attach_and_delete_keys() {
+            let bindings = KeyBindings::default()
+                .with(Action::Attach, key_of("F8"))
+                .with(Action::Remove, key_of("F9"));
+            assert_eq!(
+                Notice::session_exited("fix", &bindings).lines,
+                ["\"fix\" has exited; press F8 to view its last output, or F9 to delete it."]
+            );
+        }
+
+        /// A rig whose app is in the mode opened by `open` under the default keys, then given
+        /// `bindings`.
+        fn rig_in(select: Selected, open: char, bindings: KeyBindings) -> Rig {
+            let mut rig = Rig::new();
+            // A project can be removed only while it has no session.
+            if !matches!((&select, open), (Selected::Project(_), 'X')) {
+                rig.seed(&[(1, "one", SessionStatus::Working)]);
+            }
+            rig.app.selected = Some(select);
+            press_key(&mut rig, KeyCode::Char(open), KeyModifiers::NONE);
+            rig.app.settings.key_bindings = bindings;
+            rig
+        }
+
+        /// What a key press changed, apart from the bindings themselves.
+        fn outcome(rig: &Rig) -> String {
+            format!(
+                "{:?}",
+                (
+                    &rig.app.mode,
+                    // The texts of notices name the keys in force; what must match is that the
+                    // same notices arose.
+                    rig.app
+                        .notices
+                        .iter()
+                        .map(|notice| (notice.kind, notice.lines.len()))
+                        .collect::<Vec<_>>(),
+                    &rig.app.sessions,
+                    &rig.app.effect,
+                    rig.app.should_quit,
+                )
+            )
+        }
+
+        #[test]
+        fn remapped_keys_do_nothing_in_forms_inputs_confirmations() {
+            // Every fixed key of those screens is bound to some action in `moved`; none of the
+            // bindings may reach the screen (FR-012).
+            let moved = KeyBindings::default()
+                .with(Action::Remove, key_of("y"))
+                .with(Action::Stop, key_of("n"))
+                .with(Action::QuickPrompt, key_of("p"))
+                .with(Action::Fold, key_of("k"))
+                .with(Action::Rename, key_of("d"))
+                .with(Action::Attach, key_of("Tab"))
+                .with(Action::NewSession, key_of("Space"))
+                .with(Action::AddProject, key_of("F10"))
+                .with(Action::Quit, key_of("F11"))
+                .with(Action::Settings, key_of("F6"))
+                .with(Action::Detach, key_of("F5"));
+            let fixed = [
+                (KeyCode::Char('y'), KeyModifiers::NONE),
+                (KeyCode::Char('n'), KeyModifiers::NONE),
+                (KeyCode::Char('p'), KeyModifiers::NONE),
+                (KeyCode::Char('k'), KeyModifiers::NONE),
+                (KeyCode::Char('d'), KeyModifiers::NONE),
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Tab, KeyModifiers::NONE),
+                (KeyCode::Char(' '), KeyModifiers::NONE),
+                (KeyCode::Esc, KeyModifiers::NONE),
+                (KeyCode::Char('j'), KeyModifiers::CONTROL),
+            ];
+            let screens = [
+                ("add input", Selected::Project(ProjectId(1)), 'a'),
+                ("rename input", Selected::Project(ProjectId(1)), 'r'),
+                ("new-session form", Selected::Project(ProjectId(1)), 'n'),
+                ("quick prompt", Selected::Session(SessionId(1)), 'p'),
+                ("stop confirmation", Selected::Session(SessionId(1)), 'S'),
+                ("delete confirmation", Selected::Session(SessionId(1)), 'X'),
+                ("remove confirmation", Selected::Project(ProjectId(1)), 'X'),
+                ("settings", Selected::Project(ProjectId(1)), 's'),
+            ];
+            for (screen, select, open) in screens {
+                for (code, modifiers) in fixed {
+                    let mut defaults = rig_in(select.clone(), open, KeyBindings::default());
+                    let mut remapped = rig_in(select.clone(), open, moved);
+                    assert_ne!(defaults.app.mode, Mode::Browse, "{screen} is open");
+                    assert_eq!(
+                        outcome(&defaults),
+                        outcome(&remapped),
+                        "{screen} opens the same"
+                    );
+                    press_key(&mut defaults, code, modifiers);
+                    press_key(&mut remapped, code, modifiers);
+                    assert_eq!(
+                        outcome(&defaults),
+                        outcome(&remapped),
+                        "{screen}: {code:?} {modifiers:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn no_visible_text_names_a_removed_key() {
+            let bindings = remapped();
+            let mut texts: Vec<(String, String)> = Vec::new();
+
+            // The hint line of every state that names a remappable key (contract §3).
+            for state in [
+                SummaryState::BrowseEmpty,
+                SummaryState::Browse,
+                SummaryState::BrowseRunning,
+                SummaryState::BrowseExited,
+                SummaryState::BrowseUnassigned,
+                SummaryState::BrowseUnassignedExited,
+                SummaryState::FinalOutput,
+                SummaryState::OutputGone,
+            ] {
+                for waiting in [false, true] {
+                    texts.push((
+                        format!("summary {state:?} {waiting}"),
+                        bindings.summary_for(state, waiting),
+                    ));
+                }
+            }
+
+            // The messages that name a key (contract §4).
+            let failure = io::Error::other("No space left on device");
+            let notices = [
+                Notice::session_limit(5, 3, &bindings),
+                Notice::no_tool(&["claude"], &["Claude Code"], &bindings),
+                Notice::session_exited("fix", &bindings),
+                Notice::session_ended("fix", &bindings),
+                Notice::delete_failed("old", &location(), &failure, &bindings),
+                Notice::workspace_auto_remains("fix", &remains(), &bindings),
+            ];
+            for notice in notices {
+                texts.push(("notice".to_string(), notice.lines.join("\n")));
+            }
+            texts.push((
+                "host hint".to_string(),
+                crate::session_host::config::hint_text("fix", "api", bindings.detach()),
+            ));
+
+            // The screens: a project with no sessions (its New session hint), and both
+            // final-output messages.
+            let mut rig = Rig::new();
+            rig.app.settings.key_bindings = bindings;
+            texts.push((
+                "project row".to_string(),
+                drawn_text(&rig.app, &rig.services),
+            ));
+            for content in [OutputContent::Empty, OutputContent::Gone] {
+                let mut app = rig.app.clone();
+                app.mode = Mode::FinalOutput(OutputView {
+                    target: OutputTarget::Session(SessionId(1)),
+                    name: "session-1".to_string(),
+                    content: content.clone(),
+                });
+                texts.push((format!("{content:?}"), drawn_text(&app, &rig.services)));
+            }
+
+            for (what, text) in &texts {
+                for old in OLD_KEYS {
+                    assert!(!names_key(text, old), "{what} names {old}: {text}");
+                }
+            }
+            // The new keys are named where the contract says.
+            let all: String = texts
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for new in ["F6", "F7", "F8", "F9", "F5"] {
+                assert!(names_key(&all, new), "{new} is not named: {all}");
+            }
+        }
+    }
+
+    /// The help overlay opens from the main list and from nowhere else (FR-001), leaves the list
+    /// state alone (FR-006), and writes nothing (FR-014).
+    mod help_overlay {
+        use super::new_session::Rig;
+        use super::*;
+
+        use super::stop::Rig as StopRig;
+        use crate::session_host::Handle;
+        use crate::ui::settings_screen::{SettingsView, session_tool_ids};
+        use crate::ui::testing::{char_key, unassigned_rows};
+        use ratatui::backend::TestBackend;
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        fn help_key() -> Event {
+            Event::Key(char_key('?'))
+        }
+
+        fn is_help(app: &App) -> bool {
+            matches!(app.mode, Mode::Help(_))
+        }
+
+        /// Draws `app` once at 60 columns by 8 rows, as the run loop does after every event.
+        fn draw(app: &mut App, services: &Services) {
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let _ = render::render(frame, app, services);
+                })
+                .unwrap();
+        }
+
+        #[test]
+        fn help_key_opens_the_overlay_in_every_browse_state() {
+            // The empty list.
+            let mut services = services();
+            let mut app = App::default();
+            app.handle_event(&help_key(), &mut services);
+            assert_eq!(app.mode, Mode::Help(HelpView::new()));
+
+            let sessions = [
+                (1, "one", SessionStatus::Working),
+                (2, "two", SessionStatus::Exited),
+                (3, "three", SessionStatus::Waiting),
+            ];
+            let cases = [
+                ("header", Some(Selected::Project(ProjectId(1)))),
+                ("running", Some(Selected::Session(SessionId(1)))),
+                ("exited", Some(Selected::Session(SessionId(2)))),
+                ("waiting", Some(Selected::Session(SessionId(3)))),
+                (
+                    "unassigned",
+                    Some(Selected::Unassigned(Handle::listed("scratch"))),
+                ),
+                (
+                    "unassigned exited",
+                    Some(Selected::Unassigned(Handle::listed("old"))),
+                ),
+            ];
+            for (name, selected) in cases {
+                let mut rig = Rig::new();
+                rig.seed(&sessions);
+                rig.app.unassigned =
+                    unassigned_rows(&[("scratch", 501, false), ("old", 502, true)]);
+                rig.app.selected = selected.clone();
+                rig.app.handle_event(&help_key(), &mut rig.services);
+                assert_eq!(rig.app.mode, Mode::Help(HelpView::new()), "{name}");
+                assert_eq!(rig.app.selected, selected, "{name}");
+            }
+            // With no session Waiting at all.
+            let mut rig = Rig::new();
+            rig.seed(&[(1, "one", SessionStatus::Working)]);
+            rig.press(KeyCode::Char('?'));
+            assert!(is_help(&rig.app));
+        }
+
+        #[test]
+        fn help_key_keeps_its_old_meaning_outside_the_list() {
+            // A text input and the Quick prompt take the character.
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('a'));
+            rig.press(KeyCode::Char('?'));
+            match &rig.app.mode {
+                Mode::Input(prompt) => assert_eq!(prompt.input.text, "?"),
+                other => panic!("not the input: {other:?}"),
+            }
+            let mut rig = Rig::new();
+            rig.seed(&[(1, "one", SessionStatus::Working)]);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            rig.press(KeyCode::Char('p'));
+            assert!(matches!(rig.app.mode, Mode::QuickPrompt(_)));
+            rig.press(KeyCode::Char('?'));
+            assert!(matches!(rig.app.mode, Mode::QuickPrompt(_)));
+            // The New session form takes it too.
+            let mut rig = Rig::new();
+            rig.open_form();
+            rig.press(KeyCode::Char('?'));
+            assert!(matches!(rig.app.mode, Mode::NewSession(_)));
+            // A confirmation is cancelled by any other key.
+            for mode in [
+                Mode::ConfirmRemove(ProjectId(1)),
+                Mode::ConfirmStop(SessionId(1)),
+                Mode::ConfirmStopUnassigned(Handle::listed("scratch")),
+                Mode::ConfirmDeleteUnassigned(Handle::listed("scratch")),
+            ] {
+                let mut rig = Rig::new();
+                rig.app.mode = mode;
+                rig.press(KeyCode::Char('?'));
+                assert_eq!(rig.app.mode, Mode::Browse);
+            }
+            // Settings, its key section, and the final output do nothing with it.
+            let mut rig = Rig::new();
+            rig.app.mode = Mode::Settings(SettingsView::new(session_tool_ids()));
+            rig.press(KeyCode::Char('?'));
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
+            let mut view = SettingsView::new(session_tool_ids());
+            view.bindings = Some(crate::ui::bindings_screen::BindingsView::new());
+            rig.app.mode = Mode::Settings(view);
+            rig.press(KeyCode::Char('?'));
+            assert!(matches!(rig.app.mode, Mode::Settings(_)));
+            rig.app.mode = Mode::FinalOutput(OutputView {
+                target: OutputTarget::Session(SessionId(1)),
+                name: "session-1".to_string(),
+                content: OutputContent::Empty,
+            });
+            rig.press(KeyCode::Char('?'));
+            assert!(matches!(rig.app.mode, Mode::FinalOutput(_)));
+        }
+
+        #[test]
+        fn closing_keeps_selection_folds_and_list_offset() {
+            let mut services = services();
+            let mut app = app_over(&["/a/one", "/a/two"]);
+            let rows: Vec<(u64, u64, String, SessionStatus)> = (1..=12)
+                .map(|id| (id, 1, format!("s{id}"), SessionStatus::Working))
+                .collect();
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(id, project, name, status)| (*id, *project, name.as_str(), *status))
+                .collect();
+            app.sessions = crate::ui::testing::sessions(&rows);
+            app.projects = app.projects.with_toggled_fold(ProjectId(2));
+            app.selected = Some(Selected::Session(SessionId(10)));
+            draw(&mut app, &services);
+            assert!(app.offset > 0, "the list must be scrolled for this test");
+            let before = (app.selected.clone(), app.projects.clone(), app.offset);
+
+            app.handle_event(&help_key(), &mut services);
+            assert!(is_help(&app));
+            // The overlay is drawn at several sizes while open.
+            draw(&mut app, &services);
+            draw(&mut app, &services);
+            app.handle_event(&help_key(), &mut services);
+
+            assert_eq!(app.mode, Mode::Browse);
+            assert_eq!(
+                (app.selected.clone(), app.projects.clone(), app.offset),
+                before
+            );
+            draw(&mut app, &services);
+            assert_eq!((app.selected, app.projects, app.offset), before);
+        }
+
+        #[test]
+        fn a_selected_session_that_goes_away_is_repaired_under_the_overlay() {
+            let run = |overlay: bool| {
+                let mut services = services();
+                let mut app = app_with_sessions();
+                app.selected = Some(Selected::Session(SessionId(3)));
+                if overlay {
+                    app.handle_event(&help_key(), &mut services);
+                }
+                let rows = app.visible_rows();
+                app.sessions = app.sessions.without(SessionId(3));
+                app.reselect_after_removal(&rows, &Selected::Session(SessionId(3)));
+                draw(&mut app, &services);
+                if overlay {
+                    assert!(is_help(&app));
+                    app.handle_event(&help_key(), &mut services);
+                }
+                (app.selected.clone(), app.visible_rows())
+            };
+            let (with, rows_with) = run(true);
+            let (without, rows_without) = run(false);
+            assert_eq!(with, without);
+            assert_eq!(rows_with, rows_without);
+            assert_ne!(with, Some(Selected::Session(SessionId(3))));
+        }
+
+        #[test]
+        fn the_overlay_writes_nothing() {
+            let mut rig = Rig::new();
+            rig.seed(&[(1, "one", SessionStatus::Working)]);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            rig.press(KeyCode::Char('?'));
+            assert!(is_help(&rig.app));
+            let (app, services) = (&mut rig.app, &rig.services);
+            draw(app, services);
+            rig.press(KeyCode::Char('?'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.app.notices.is_empty());
+        }
+
+        /// A rig with a running session selected and one Unassigned row, the overlay open and
+        /// drawn once.
+        fn open_over_a_running_session() -> Rig {
+            let mut rig = Rig::new();
+            rig.seed(&[
+                (1, "one", SessionStatus::Working),
+                (2, "two", SessionStatus::Exited),
+            ]);
+            rig.app.unassigned = unassigned_rows(&[("scratch", 501, false)]);
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            rig.press(KeyCode::Char('?'));
+            assert!(is_help(&rig.app));
+            let (app, services) = (&mut rig.app, &rig.services);
+            draw(app, services);
+            rig
+        }
+
+        /// How many calls reached any gateway so far.
+        fn gateway_calls(rig: &Rig) -> usize {
+            rig.host.calls().len() + rig.sink.saved().len() + rig.signals.calls().len()
+        }
+
+        #[test]
+        fn action_keys_do_nothing_while_the_overlay_is_open() {
+            let mut rig = open_over_a_running_session();
+            let bindings = rig.app.settings.key_bindings;
+            let before = rig.app.clone();
+            let calls = gateway_calls(&rig);
+
+            let mut presses = Vec::new();
+            // The default keys of the 14 actions other than Help. An unmodified `Up` or `Down`
+            // scrolls and is covered by `scroll_keys_drive_the_view_after_a_draw`.
+            for action in Action::ALL.into_iter().filter(|a| *a != Action::Help) {
+                for key in bindings.keys_of(action).iter() {
+                    let scrolls =
+                        key.modifiers.is_empty() && matches!(key.code, KeyCode::Up | KeyCode::Down);
+                    if !scrolls {
+                        presses.push((key.code, key.modifiers));
+                    }
+                }
+            }
+            assert!(presses.len() >= 13, "{presses:?}");
+            presses.extend(
+                ['a', 'x', 'y', 'N', 'Z', '1']
+                    .into_iter()
+                    .map(|c| (KeyCode::Char(c), KeyModifiers::NONE)),
+            );
+            presses.extend([
+                (KeyCode::Tab, KeyModifiers::NONE),
+                (KeyCode::BackTab, KeyModifiers::SHIFT),
+                (KeyCode::F(5), KeyModifiers::NONE),
+                (KeyCode::Up, KeyModifiers::SHIFT),
+                (KeyCode::Down, KeyModifiers::CONTROL),
+            ]);
+            for (code, modifiers) in presses {
+                rig.app
+                    .handle_event(&key(code, modifiers), &mut rig.services);
+                // A draw follows every event, as in the run loop.
+                let (app, services) = (&mut rig.app, &rig.services);
+                draw(app, services);
+                assert_eq!(rig.app, before, "{code:?} {modifiers:?}");
+                assert_eq!(gateway_calls(&rig), calls, "{code:?} {modifiers:?}");
+                assert!(rig.app.notices.is_empty(), "{code:?} {modifiers:?}");
+            }
+            assert!(!rig.app.should_quit);
+        }
+
+        #[test]
+        fn mouse_and_paste_do_nothing_while_the_overlay_is_open() {
+            let mouse = |kind: MouseEventKind, row: u16| {
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 3,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                })
+            };
+            let events = [
+                mouse(MouseEventKind::Down(MouseButton::Left), 1),
+                // A second press on the same row is a double click on the list.
+                mouse(MouseEventKind::Down(MouseButton::Left), 1),
+                mouse(MouseEventKind::Down(MouseButton::Right), 2),
+                mouse(MouseEventKind::ScrollDown, 2),
+                mouse(MouseEventKind::ScrollUp, 2),
+                Event::Paste("some pasted text".to_string()),
+            ];
+            for enabled in [true, false] {
+                let mut rig = open_over_a_running_session();
+                rig.app.settings.mouse_enabled = enabled;
+                let before = rig.app.clone();
+                let calls = gateway_calls(&rig);
+                for event in &events {
+                    rig.app.handle_event(event, &mut rig.services);
+                    assert_eq!(rig.app, before, "enabled {enabled}, {event:?}");
+                    assert_eq!(gateway_calls(&rig), calls, "enabled {enabled}, {event:?}");
+                }
+                assert!(rig.app.notices.is_empty());
+                // The overlay still closes, with the list as it was.
+                rig.press(KeyCode::Esc);
+                assert_eq!(rig.app.mode, Mode::Browse);
+                assert_eq!(rig.app.selected, before.selected);
+            }
+        }
+
+        #[test]
+        fn ctrl_c_quits_from_the_overlay() {
+            let mut rig = open_over_a_running_session();
+            rig.app.handle_event(
+                &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut rig.services,
+            );
+            assert!(rig.app.should_quit);
+            // Sessions keep running: nothing was stopped or deleted.
+            assert!(rig.signals.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn keys_in_the_overlay_dismiss_next_key_notices() {
+            let notice = || Notice::project_missing("api", "/work/api");
+            assert_eq!(notice().dismiss, Dismiss::OnNextNonQuitKey);
+            // A closing key, a scrolling key, and an inert key each remove the notice.
+            for code in [
+                KeyCode::Esc,
+                KeyCode::Char('?'),
+                KeyCode::Down,
+                KeyCode::Char('x'),
+            ] {
+                let mut rig = open_over_a_running_session();
+                rig.app.notices.push(notice());
+                rig.press(code);
+                assert!(rig.app.notices.is_empty(), "{code:?}");
+            }
+            // The overlay adds no notice of its own on an inert key.
+            let mut rig = open_over_a_running_session();
+            rig.press(KeyCode::Char('S'));
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn help_press_that_opens_dismisses_next_key_notices() {
+            let mut rig = Rig::new();
+            rig.seed(&[(1, "one", SessionStatus::Working)]);
+            rig.app
+                .notices
+                .push(Notice::project_missing("api", "/work/api"));
+            rig.press(KeyCode::Char('?'));
+            assert!(is_help(&rig.app));
+            assert!(rig.app.notices.is_empty());
+        }
+
+        #[test]
+        fn an_action_key_runs_after_the_overlay_closes() {
+            let mut rig = open_over_a_running_session();
+            // Inert while open.
+            rig.press(KeyCode::Char('S'));
+            assert!(is_help(&rig.app));
+            rig.press(KeyCode::Char('a'));
+            assert!(is_help(&rig.app));
+            // Closed, the same keys act.
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+            rig.press(KeyCode::Char('S'));
+            assert_eq!(rig.app.mode, Mode::ConfirmStop(SessionId(1)));
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Char('a'));
+            assert!(matches!(rig.app.mode, Mode::Input(_)), "{:?}", rig.app.mode);
+        }
+
+        /// Settings, Key bindings, the row of `action`, Enter, then `pressed`, and back to the
+        /// list: the remap is saved and in force.
+        fn remap(rig: &mut StopRig, action: Action, pressed: KeyCode) {
+            rig.press(KeyCode::Char('s'));
+            for _ in 0..6 {
+                rig.press(KeyCode::Down);
+            }
+            rig.press(KeyCode::Enter);
+            for _ in 0..action.index() {
+                rig.press(KeyCode::Down);
+            }
+            rig.press(KeyCode::Enter);
+            rig.press(pressed);
+            rig.press(KeyCode::Esc);
+            rig.press(KeyCode::Esc);
+            assert_eq!(rig.app.mode, Mode::Browse);
+        }
+
+        /// The text of the overlay drawn at 100 columns by 36 rows.
+        fn overlay_text(rig: &mut StopRig) -> String {
+            let mut terminal = Terminal::new(TestBackend::new(100, 36)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let _ = render::render(frame, &mut rig.app, &rig.services);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..36)
+                .map(|y| {
+                    (0..100)
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        #[test]
+        fn overlay_shows_bindings_changed_in_settings_without_restart() {
+            let mut rig = StopRig::new();
+            // Before the change the overlay shows the defaults.
+            rig.press(KeyCode::Char('?'));
+            let before = overlay_text(&mut rig);
+            assert!(before.contains("Enter     Attach"), "{before}");
+            assert!(before.contains("Ctrl+]    Detach"), "{before}");
+            rig.press(KeyCode::Esc);
+
+            remap(&mut rig, Action::Attach, KeyCode::F(6));
+            remap(&mut rig, Action::Detach, KeyCode::F(7));
+            // The same app, with no restart: the next open reads the bindings in force.
+            rig.press(KeyCode::Char('?'));
+            let after = overlay_text(&mut rig);
+            assert!(after.contains("F6        Attach"), "{after}");
+            assert!(after.contains("F7        Detach"), "{after}");
+            assert!(!after.contains("Enter     Attach"), "{after}");
+            assert!(!after.contains("Ctrl+]"), "{after}");
+            // The summary row follows too.
+            assert!(
+                after
+                    .lines()
+                    .last()
+                    .unwrap_or_default()
+                    .contains("↑↓ Scroll  ?/Esc Close"),
+                "{after}"
+            );
+        }
+
+        #[test]
+        fn a_remapped_help_key_opens_and_closes_the_overlay_and_the_old_one_does_nothing() {
+            let mut rig = StopRig::new();
+            remap(&mut rig, Action::Help, KeyCode::Char('H'));
+            // The old key does nothing on the list.
+            rig.press(KeyCode::Char('?'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+            // The new key opens, and the summary row names it.
+            rig.press(KeyCode::Char('H'));
+            assert!(is_help(&rig.app));
+            let text = overlay_text(&mut rig);
+            assert!(
+                text.lines()
+                    .last()
+                    .unwrap_or_default()
+                    .contains("↑↓ Scroll  H/Esc Close"),
+                "{text}"
+            );
+            assert!(text.contains("H         Help"), "{text}");
+            // The old key does nothing in the overlay; the new one closes it.
+            rig.press(KeyCode::Char('?'));
+            assert!(is_help(&rig.app));
+            rig.press(KeyCode::Char('H'));
+            assert_eq!(rig.app.mode, Mode::Browse);
+        }
+
+        #[test]
+        fn key_repeat_does_not_close_the_overlay() {
+            let mut rig = Rig::new();
+            rig.press(KeyCode::Char('?'));
+            assert!(is_help(&rig.app));
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                let event = key_of_kind(KeyCode::Char('?'), KeyModifiers::NONE, kind);
+                rig.app.handle_event(&event, &mut rig.services);
+                assert!(is_help(&rig.app), "{kind:?}");
+            }
+        }
+
+        /// One scroll key through `handle_event`, then the draw that follows every event.
+        fn scroll(app: &mut App, services: &mut Services, code: KeyCode) {
+            app.handle_event(
+                &Event::Key(crate::ui::testing::key_with(code, KeyModifiers::NONE)),
+                services,
+            );
+            draw(app, services);
+        }
+
+        fn view_of(app: &App) -> HelpView {
+            match &app.mode {
+                Mode::Help(view) => view.clone(),
+                other => panic!("not the help overlay: {other:?}"),
+            }
+        }
+
+        #[test]
+        fn reopening_starts_at_the_top() {
+            let mut services = services();
+            let mut app = App::default();
+            app.handle_event(&help_key(), &mut services);
+            draw(&mut app, &services);
+            scroll(&mut app, &mut services, KeyCode::End);
+            let view = view_of(&app);
+            assert!(view.last > 0 && view.top == view.last, "{view:?}");
+            // Close, then open again: the view is new and the top is 0.
+            app.handle_event(&help_key(), &mut services);
+            assert_eq!(app.mode, Mode::Browse);
+            app.handle_event(&help_key(), &mut services);
+            assert_eq!(app.mode, Mode::Help(HelpView::new()));
+            draw(&mut app, &services);
+            assert_eq!(view_of(&app).top, 0);
+            // Esc closes a scrolled overlay the same way.
+            scroll(&mut app, &mut services, KeyCode::PageDown);
+            assert!(view_of(&app).top > 0);
+            scroll(&mut app, &mut services, KeyCode::Esc);
+            assert_eq!(app.mode, Mode::Browse);
+            app.handle_event(&help_key(), &mut services);
+            assert_eq!(app.mode, Mode::Help(HelpView::new()));
+        }
+
+        #[test]
+        fn scroll_keys_drive_the_view_after_a_draw() {
+            let mut services = services();
+            let mut app = App::default();
+            app.handle_event(&help_key(), &mut services);
+            draw(&mut app, &services);
+            let first = view_of(&app);
+            assert!(first.page > 0 && first.last > first.page, "{first:?}");
+
+            scroll(&mut app, &mut services, KeyCode::Down);
+            assert_eq!(view_of(&app).top, 1);
+            scroll(&mut app, &mut services, KeyCode::PageDown);
+            assert_eq!(view_of(&app).top, 1 + first.page);
+            scroll(&mut app, &mut services, KeyCode::PageUp);
+            assert_eq!(view_of(&app).top, 1);
+            scroll(&mut app, &mut services, KeyCode::Up);
+            assert_eq!(view_of(&app).top, 0);
+            scroll(&mut app, &mut services, KeyCode::Up);
+            assert_eq!(view_of(&app).top, 0);
+            scroll(&mut app, &mut services, KeyCode::End);
+            assert_eq!(view_of(&app).top, first.last);
+            scroll(&mut app, &mut services, KeyCode::Down);
+            scroll(&mut app, &mut services, KeyCode::PageDown);
+            assert_eq!(view_of(&app).top, first.last);
+            scroll(&mut app, &mut services, KeyCode::Home);
+            assert_eq!(view_of(&app).top, 0);
+            // Scrolling never leaves the overlay, and the list state stays as it was.
+            assert!(is_help(&app));
+            assert_eq!(app.selected, None);
+        }
+
+        #[test]
+        fn scroll_before_the_first_draw_scrolls_nothing() {
+            let mut services = services();
+            let mut app = App::default();
+            app.handle_event(&help_key(), &mut services);
+            for code in [KeyCode::End, KeyCode::PageDown, KeyCode::Down] {
+                app.handle_event(
+                    &Event::Key(crate::ui::testing::key_with(code, KeyModifiers::NONE)),
+                    &mut services,
+                );
+                assert_eq!(app.mode, Mode::Help(HelpView::new()), "{code:?}");
+            }
+            // The first draw then shows the top.
+            draw(&mut app, &services);
+            assert_eq!(view_of(&app).top, 0);
+        }
+    }
+
+    /// Regression guards for the keyboard and for inertness outside the list (FR-006, FR-007,
+    /// FR-012). They guard rules the click, wheel, and setting code already keeps, so they pass
+    /// on first run; each was proved by breaking its rule locally (plan.md Complexity Tracking).
+    mod keyboard_parity {
+        use super::*;
+
+        use crate::process::RecordingSignals;
+        use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::fake::ScriptedHost;
+        use crate::ui::terminal::TerminalControl;
+        use crate::ui::testing::{
+            FakeTimer, ScriptedEvents, Step, services_full, sessions, unassigned_rows,
+        };
+        use crate::workspace::fake::ScriptedWorkspaces;
+        use ratatui::backend::TestBackend;
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const WIDTH: u16 = 60;
+        const HEIGHT: u16 = 8;
+
+        /// Project `/work/api` with 12 sessions, so the list does not fit in the frame, and one
+        /// Unassigned row. Every gateway is a double the test keeps a handle on.
+        struct Rig {
+            app: App,
+            services: Services,
+            host: ScriptedHost,
+            sink: MemorySink,
+            signals: RecordingSignals,
+            workspaces: ScriptedWorkspaces,
+            terminal: Terminal<TestBackend>,
+        }
+
+        impl Rig {
+            fn new(mouse_enabled: bool) -> Self {
+                let host = ScriptedHost::new();
+                let sink = MemorySink::default();
+                let signals = RecordingSignals::new();
+                let workspaces = ScriptedWorkspaces::new();
+                let mut services = services_full(
+                    sink.clone(),
+                    ScriptedProbe::ok("/work/api"),
+                    host.clone(),
+                    signals.clone(),
+                    FakeTimer::default(),
+                );
+                services.workspaces = Box::new(workspaces.clone());
+                let names: Vec<String> = (1..=12).map(|id| format!("s{id}")).collect();
+                let rows: Vec<(u64, u64, &str, SessionStatus)> = (1..=12)
+                    .zip(&names)
+                    .map(|(id, name)| (id, 1, name.as_str(), SessionStatus::Working))
+                    .collect();
+                let mut app = app_over(&["/work/api"]);
+                app.sessions = sessions(&rows);
+                app.unassigned = unassigned_rows(&[("host-a", 100, false)]);
+                app.selected = Some(Selected::Session(SessionId(1)));
+                app.settings.mouse_enabled = mouse_enabled;
+                Self {
+                    app,
+                    services,
+                    host,
+                    sink,
+                    signals,
+                    workspaces,
+                    terminal: Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap(),
+                }
+            }
+
+            /// The run loop draws after every event, so the hit geometry is the last frame.
+            fn draw(&mut self) {
+                let (app, services) = (&mut self.app, &self.services);
+                self.terminal
+                    .draw(|frame| {
+                        let _ = render::render(frame, app, services);
+                    })
+                    .unwrap();
+            }
+
+            fn send(&mut self, event: &Event) {
+                self.draw();
+                self.app.handle_event(event, &mut self.services);
+            }
+
+            /// How many calls reached any gateway so far.
+            fn gateway_calls(&self) -> usize {
+                self.host.calls().len()
+                    + self.sink.saved().len()
+                    + self.signals.calls().len()
+                    + self.workspaces.calls().len()
+            }
+
+            /// The text of the last frame, one line per row.
+            fn text(&self) -> String {
+                let buffer = self.terminal.backend().buffer();
+                (0..buffer.area.height)
+                    .map(|y| {
+                        (0..buffer.area.width)
+                            .map(|x| buffer[(x, y)].symbol().to_string())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+
+        fn mouse_event(kind: MouseEventKind, row: u16, modifiers: KeyModifiers) -> Event {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 3,
+                row,
+                modifiers,
+            })
+        }
+
+        /// What `app` shows apart from the setting under test.
+        fn without_setting(app: &App) -> App {
+            let mut app = app.clone();
+            app.settings.mouse_enabled = true;
+            app
+        }
+
+        #[test]
+        fn keyboard_results_equal_with_mouse_on_and_off() {
+            let script = [
+                KeyCode::Char('j'),
+                KeyCode::Char('S'),
+                KeyCode::Char('n'),
+                KeyCode::Char('j'),
+                KeyCode::Char('k'),
+                KeyCode::Down,
+                KeyCode::Up,
+                KeyCode::Char('f'),
+                KeyCode::Char('f'),
+                KeyCode::Char('w'),
+                KeyCode::Char('n'),
+                KeyCode::Esc,
+                KeyCode::Char('a'),
+                KeyCode::Char('x'),
+                KeyCode::Esc,
+                KeyCode::Char('r'),
+                KeyCode::Esc,
+                KeyCode::Char('X'),
+                KeyCode::Char('n'),
+                KeyCode::Char('S'),
+                KeyCode::Char('n'),
+                KeyCode::Char('p'),
+                KeyCode::Esc,
+                KeyCode::Char('s'),
+                KeyCode::Down,
+                KeyCode::Esc,
+            ];
+            let mut runs = Vec::new();
+            for mouse_enabled in [true, false] {
+                let mut rig = Rig::new(mouse_enabled);
+                let mut apps = Vec::new();
+                for code in script {
+                    rig.send(&key(code, KeyModifiers::NONE));
+                    apps.push(without_setting(&rig.app));
+                }
+                runs.push((apps, rig.host.calls().len(), rig.sink.saved().len()));
+            }
+
+            let (off, on) = (runs.pop().unwrap(), runs.pop().unwrap());
+            assert_eq!(on.0, off.0, "App after some key differs");
+            assert_eq!((on.1, on.2), (off.1, off.2));
+            // The script reaches the modes it is meant to cover.
+            let modes: Vec<&Mode> = on.0.iter().map(|app| &app.mode).collect();
+            assert!(modes.iter().any(|m| matches!(m, Mode::Input(_))));
+            assert!(modes.iter().any(|m| matches!(m, Mode::ConfirmStop(_))));
+            assert!(modes.iter().any(|m| matches!(m, Mode::Settings(_))));
+            assert!(on.2 > 0, "the fold key saved");
+        }
+
+        /// A terminal that accepts everything except the mouse requests, and counts them.
+        #[derive(Default)]
+        struct RefusingMouse {
+            requests: AtomicUsize,
+        }
+
+        impl TerminalControl for RefusingMouse {
+            fn enable_raw_mode(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn enter_alternate_screen(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn hide_cursor(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn leave_alternate_screen(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn disable_raw_mode(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn show_cursor(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn enable_bracketed_paste(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn disable_bracketed_paste(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn enable_mouse_reports(&self) -> io::Result<()> {
+                self.requests.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::other("mouse refused"))
+            }
+            fn disable_mouse_reports(&self) -> io::Result<()> {
+                Err(io::Error::other("mouse refused"))
+            }
+        }
+
+        #[test]
+        fn run_without_mouse_events_shows_no_notice() {
+            let mut rig = Rig::new(true);
+            let control = Arc::new(RefusingMouse::default());
+            let keys = [
+                KeyCode::Char('s'),
+                KeyCode::Esc,
+                KeyCode::Char('j'),
+                KeyCode::Char('k'),
+            ];
+            let quit = Step::Event(key(KeyCode::Char('q'), KeyModifiers::NONE));
+            let steps = keys
+                .into_iter()
+                .map(|code| Step::Event(key(code, KeyModifiers::NONE)))
+                .chain([quit]);
+            let mut events = ScriptedEvents::new(&FakeTimer::default(), steps);
+
+            // Opening the session replaces the panic hook for the whole process.
+            let hook = std::panic::take_hook();
+            let session = TerminalSession::open(control.clone()).unwrap();
+            let result = run_with_screen(
+                &mut rig.app,
+                &mut rig.services,
+                &mut events,
+                &mut rig.terminal,
+                &session,
+            );
+            drop(session);
+            std::panic::set_hook(hook);
+
+            result.unwrap();
+            assert!(rig.app.should_quit);
+            assert!(rig.app.notices.is_empty(), "{:?}", rig.app.notices);
+            // One request on entering the list and one on coming back from Settings; the refused
+            // request is not repeated at every draw.
+            assert_eq!(control.requests.load(Ordering::SeqCst), 2);
+            // Settings still shows the saved value.
+            assert!(rig.app.settings.mouse_enabled);
+            rig.send(&key(KeyCode::Char('s'), KeyModifiers::NONE));
+            rig.draw();
+            assert!(
+                rig.text()
+                    .lines()
+                    .any(|line| line.trim_end() == "  Mouse             on"),
+                "{}",
+                rig.text()
+            );
+        }
+
+        #[test]
+        fn mouse_does_nothing_in_every_other_mode() {
+            let form = SessionForm::new(
+                ProjectId(1),
+                vec![ToolChoice {
+                    id: ToolId::ClaudeCode,
+                    display_name: "Claude Code",
+                }],
+                "s13".to_string(),
+                false,
+            );
+            let modes = [
+                Mode::Input(Prompt::add_path()),
+                Mode::NewSession(form.clone()),
+                Mode::QuickPrompt(QuickPrompt::new(SessionId(1), "s1".to_string())),
+                Mode::ConfirmRemove(ProjectId(1)),
+                Mode::ConfirmStop(SessionId(1)),
+                Mode::ConfirmDelete(DeleteDecision::Plain { id: SessionId(1) }),
+                Mode::ConfirmStopUnassigned(Handle::listed("host-a")),
+                Mode::ConfirmDeleteUnassigned(Handle::listed("host-a")),
+                Mode::CreateFailed(CreateFailure {
+                    form,
+                    name: "s13".to_string(),
+                    what: "create the workspace".to_string(),
+                    detail: None,
+                    leftovers: RollbackReport::default(),
+                }),
+                Mode::FinalOutput(OutputView {
+                    target: OutputTarget::Session(SessionId(1)),
+                    name: "s1".to_string(),
+                    content: OutputContent::Empty,
+                }),
+                Mode::Settings(SettingsView::new(Vec::new())),
+            ];
+            let events = [
+                // A press on the first session row and on the header.
+                mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    3,
+                    KeyModifiers::NONE,
+                ),
+                mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    0,
+                    KeyModifiers::NONE,
+                ),
+                mouse_event(MouseEventKind::ScrollDown, 3, KeyModifiers::NONE),
+                mouse_event(MouseEventKind::ScrollUp, 3, KeyModifiers::CONTROL),
+            ];
+            for mode in modes {
+                let mut rig = Rig::new(true);
+                rig.app
+                    .notices
+                    .push(Notice::project_missing("api", "/work/api"));
+                // The list was drawn in Browse, so its rows are on record and would be hit.
+                rig.draw();
+                assert!(!rig.app.drawn.lines.is_empty());
+                rig.app.mode = mode.clone();
+                rig.app.click = Some(ClickPair {
+                    target: Selected::Session(SessionId(2)),
+                    at: Duration::ZERO,
+                });
+                let mut expected = rig.app.clone();
+                expected.click = None;
+                let calls = rig.gateway_calls();
+
+                for event in &events {
+                    rig.app.handle_event(event, &mut rig.services);
+                    assert_eq!(rig.app, expected, "{mode:?} after {event:?}");
+                    assert_eq!(rig.gateway_calls(), calls, "{mode:?} after {event:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn inert_mouse_events_change_nothing_and_keep_notices() {
+            let mut rig = Rig::new(true);
+            rig.app
+                .notices
+                .push(Notice::project_missing("api", "/work/api"));
+            assert_eq!(rig.app.notices[0].dismiss, Dismiss::OnNextNonQuitKey);
+            rig.draw();
+            let before = rig.app.clone();
+            let calls = rig.gateway_calls();
+
+            let kinds = [
+                MouseEventKind::Up(MouseButton::Left),
+                MouseEventKind::Drag(MouseButton::Left),
+                MouseEventKind::Moved,
+                MouseEventKind::Down(MouseButton::Right),
+                MouseEventKind::Down(MouseButton::Middle),
+                MouseEventKind::ScrollLeft,
+                MouseEventKind::ScrollRight,
+            ];
+            for kind in kinds {
+                for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT | KeyModifiers::ALT] {
+                    rig.app
+                        .handle_event(&mouse_event(kind, 3, modifiers), &mut rig.services);
+                    assert_eq!(rig.app, before, "{kind:?} {modifiers:?}");
+                }
+            }
+            assert_eq!(rig.gateway_calls(), calls);
+            assert_eq!(rig.app.notices.len(), 1);
+        }
+    }
+
+    /// Browse below 30×6 shows the enlarge message and nothing acts but Quit (feature 018, US2).
+    mod too_small {
+        use super::bell;
+        use super::new_session::Rig;
+        use super::*;
+
+        use crate::session_host::fake::HostCall;
+        use crate::ui::keys::{Action, Key, KeyBindings};
+        use crate::ui::testing::{services, sessions};
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        /// One draw of `app` at `width`×`height` on a fresh terminal; the screen as text rows.
+        fn draw_at(app: &mut App, services: &Services, width: u16, height: u16) -> Vec<String> {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let _ = render::render(frame, app, services);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..height)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        }
+
+        /// Project `/work/api` with fifteen sessions and the folded project `/work/web`, a
+        /// session far down the list selected.
+        fn long_list() -> App {
+            let mut app = app_over(&["/work/api", "/work/web"]);
+            let names: Vec<String> = (1..=15).map(|id| format!("s{id}")).collect();
+            let rows: Vec<(u64, u64, &str, SessionStatus)> = (1_u64..)
+                .zip(&names)
+                .map(|(id, name)| (id, 1, name.as_str(), SessionStatus::Working))
+                .collect();
+            app.sessions = sessions(&rows);
+            let web = app.projects.projects[1].id;
+            app.projects = app.projects.with_toggled_fold(web);
+            app.selected = Some(Selected::Session(SessionId(12)));
+            app
+        }
+
+        #[test]
+        fn restoring_the_size_keeps_selection_folds_and_offset() {
+            let services = services();
+            let mut app = long_list();
+            let screen = draw_at(&mut app, &services, 80, 10);
+            assert!(!app.too_small);
+            assert!(screen.concat().contains("> "), "{screen:?}");
+            let (selected, projects, offset) =
+                (app.selected.clone(), app.projects.clone(), app.offset);
+            assert!(offset > 0, "the list is scrolled");
+
+            for (width, height) in [(29, 24), (30, 5), (1, 1)] {
+                let screen = draw_at(&mut app, &services, width, height);
+                assert!(app.too_small, "{width}x{height}");
+                assert!(
+                    screen.concat().contains('W'),
+                    "{width}x{height}: {screen:?}"
+                );
+                assert!(!screen.concat().contains("s12"), "{width}x{height}");
+                assert_eq!(app.selected, selected, "{width}x{height}");
+                assert_eq!(app.projects, projects, "{width}x{height}");
+                assert_eq!(
+                    app.offset, offset,
+                    "{width}x{height}: no scroll on the message"
+                );
+                assert_eq!(app.drawn, DrawnList::default(), "{width}x{height}");
+            }
+
+            let screen = draw_at(&mut app, &services, 80, 10);
+            assert!(!app.too_small);
+            assert!(
+                screen
+                    .iter()
+                    .any(|row| row.starts_with(">     ") && row.contains("s12")),
+                "{screen:?}"
+            );
+            assert_eq!(app.selected, selected);
+            assert_eq!(app.projects, projects);
+            assert_eq!(app.offset, offset);
+        }
+
+        /// A rig with sessions in `/work/api`, a notice, and the message drawn at 20×5.
+        fn small_rig() -> Rig {
+            let mut rig = Rig::new();
+            rig.seed(&[
+                (1, "one", SessionStatus::Working),
+                (2, "two", SessionStatus::Waiting),
+                (3, "old", SessionStatus::Exited),
+            ]);
+            rig.app.notices = vec![Notice {
+                kind: NoticeKind::Session,
+                lines: vec!["A notice".to_string()],
+                dismiss: Dismiss::OnNextNonQuitKey,
+            }];
+            draw_at(&mut rig.app, &rig.services, 20, 5);
+            assert!(rig.app.too_small);
+            rig
+        }
+
+        fn press_key(rig: &mut Rig, key: Key) {
+            let event = Event::Key(KeyEvent::new(key.code, key.modifiers));
+            rig.app.handle_event(&event, &mut rig.services);
+        }
+
+        #[test]
+        fn keys_other_than_quit_do_nothing() {
+            let mut rig = small_rig();
+            let before = rig.app.clone();
+            let bindings = KeyBindings::default();
+            let mut keys: Vec<Key> = Action::ALL
+                .into_iter()
+                .filter(|action| *action != Action::Quit)
+                .map(|action| Key::parse(&bindings.key_for(action).unwrap()).unwrap())
+                .collect();
+            keys.extend(
+                [
+                    KeyCode::Down,
+                    KeyCode::Up,
+                    KeyCode::Enter,
+                    KeyCode::Esc,
+                    KeyCode::Tab,
+                    KeyCode::Char('z'),
+                    KeyCode::Char('y'),
+                ]
+                .map(|code| Key {
+                    code,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            );
+            for key in keys {
+                press_key(&mut rig, key);
+                assert_eq!(rig.app, before, "{key:?}");
+                assert!(!rig.app.should_quit, "{key:?}");
+            }
+            assert!(rig.host.calls().is_empty(), "{:?}", rig.host.calls());
+            assert!(rig.sink.saved().is_empty());
+            assert!(rig.signals.calls().is_empty());
+        }
+
+        #[test]
+        fn quit_and_ctrl_c_quit() {
+            for event in [
+                key(KeyCode::Char('q'), KeyModifiers::NONE),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ] {
+                let mut rig = small_rig();
+                rig.app.handle_event(&event, &mut rig.services);
+                assert!(rig.app.should_quit, "{event:?}");
+                assert!(rig.host.calls().is_empty(), "no stop call");
+                assert!(rig.signals.calls().is_empty());
+            }
+        }
+
+        #[test]
+        fn mouse_does_nothing() {
+            let mut rig = Rig::new();
+            rig.seed(&[
+                (1, "one", SessionStatus::Working),
+                (2, "two", SessionStatus::Working),
+            ]);
+            // A frame at a usable size gives rows a press could hit.
+            draw_at(&mut rig.app, &rig.services, 80, 20);
+            assert!(rig.app.drawn.height > 0);
+            draw_at(&mut rig.app, &rig.services, 20, 5);
+            let before = rig.app.clone();
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Down(MouseButton::Right),
+                MouseEventKind::ScrollDown,
+                MouseEventKind::ScrollUp,
+                MouseEventKind::Drag(MouseButton::Left),
+                MouseEventKind::Moved,
+            ] {
+                for row in [0, 1, 2, 3] {
+                    let event = Event::Mouse(MouseEvent {
+                        kind,
+                        column: 3,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    });
+                    rig.app.handle_event(&event, &mut rig.services);
+                    assert_eq!(rig.app, before, "{kind:?} on row {row}");
+                }
+            }
+            assert_eq!(rig.app.click, None);
+            assert!(rig.host.calls().is_empty());
+            assert!(rig.sink.saved().is_empty());
+        }
+
+        #[test]
+        fn ticks_and_the_bell_continue() {
+            let mut rig = bell::Rig::new();
+            rig.settle("working");
+            draw_at(&mut rig.app, &rig.services, 20, 5);
+            assert!(rig.app.too_small);
+            rig.show("waiting");
+            assert_eq!(rig.tick(1500), 0, "first sighting only");
+            draw_at(&mut rig.app, &rig.services, 20, 5);
+            assert_eq!(rig.tick(2000), 1, "the tick that shows the row");
+            assert_eq!(rig.status(), SessionStatus::Waiting);
+            assert_eq!(rig.tick(2500), 0);
+            assert!(
+                draw_at(&mut rig.app, &rig.services, 20, 5)
+                    .concat()
+                    .contains("Window")
+            );
+            assert_eq!(rig.bell.rings(), 1);
+            let screen = draw_at(&mut rig.app, &rig.services, 80, 24);
+            assert!(!rig.app.too_small);
+            assert!(
+                screen.iter().any(|row| row.contains("◆ Waiting")),
+                "{screen:?}"
+            );
+        }
+
+        #[test]
+        fn resizing_to_1x1_and_back_writes_no_state() {
+            let mut rig = Rig::new();
+            rig.seed(&[(1, "one", SessionStatus::Working)]);
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            for (width, height) in [(80, 24), (1, 1), (80, 24)] {
+                terminal.backend_mut().resize(width, height);
+                let (app, services) = (&mut rig.app, &rig.services);
+                terminal
+                    .draw(|frame| {
+                        let _ = render::render(frame, app, services);
+                    })
+                    .unwrap();
+                assert_eq!(rig.app.too_small, width == 1);
+                rig.app
+                    .handle_event(&Event::Resize(width, height), &mut rig.services);
+                let now = rig.services.timer.now();
+                rig.app.tick(now, &mut rig.services);
+            }
+            // The run loop over a terminal that is 1×1, with a resize and a stray key.
+            let mut small = Terminal::new(TestBackend::new(1, 1)).unwrap();
+            let mut events = VecDeque::from([
+                Event::Resize(1, 1),
+                key(KeyCode::Char('x'), KeyModifiers::NONE),
+                key(KeyCode::Char('q'), KeyModifiers::NONE),
+            ]);
+            run(&mut rig.app, &mut rig.services, &mut events, &mut small).unwrap();
+            assert!(rig.sink.saved().is_empty(), "{:?}", rig.sink.saved());
+            assert!(
+                rig.host
+                    .calls()
+                    .iter()
+                    .all(|call| matches!(call, HostCall::Liveness))
+            );
         }
     }
 }

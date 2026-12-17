@@ -140,7 +140,7 @@ fn isolated_session_runs_in_its_worktree(tool: ToolCase) {
     // Saved state holds the workspace.
     let state = rig.state();
     let session = &state["sessions"][0];
-    assert_eq!(state["version"], 8);
+    assert_eq!(state["version"], 11);
     assert_eq!(session["isolated"], true);
     assert_eq!(
         session["workspace"]["path"],
