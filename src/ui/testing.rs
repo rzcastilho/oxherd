@@ -13,7 +13,11 @@ use crate::clock::{Clock, FixedClock};
 use crate::control::{CONTROL_EXPIRY, RequestId};
 use crate::diagnostics::shipped_terminal_facts;
 use crate::process::{PollTimer, RecordingSignals};
+use crate::settings::SessionLimit;
 use crate::workspace::fake::ScriptedWorkspaces;
+use crate::workspace::{
+    Availability, CreateError, CreatePlan, CreateStep, Ledger, ObjectId, RollbackReport, Workspace,
+};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
 use crate::projects::ProjectId;
@@ -707,7 +711,11 @@ impl ControlInbox for MemoryInbox {
                 state.deleted.push(name);
                 continue;
             }
-            let bytes = state.requests[&name].bytes.clone();
+            // The same bound as `ControlDir::read`: 256 KiB + 1 bytes, whatever the verb.
+            let bytes = state.requests[&name].bytes.clone().map(|mut bytes| {
+                bytes.truncate(crate::control::MAX_ACTION_REQUEST_BYTES + 1);
+                bytes
+            });
             scan.pending.push(Pending { id, bytes });
         }
         scan
@@ -723,6 +731,15 @@ impl ControlInbox for MemoryInbox {
         state
             .written
             .push((id.as_str().to_string(), bytes.to_vec()));
+        let name = format!("{}.json", id.as_str());
+        if state.requests.remove(&name).is_some() {
+            state.deleted.push(name);
+        }
+        Ok(())
+    }
+
+    fn discard(&mut self, id: &RequestId) -> io::Result<()> {
+        let mut state = self.inner.borrow_mut();
         let name = format!("{}.json", id.as_str());
         if state.requests.remove(&name).is_some() {
             state.deleted.push(name);
@@ -750,6 +767,148 @@ pub(crate) fn services_with_bell() -> (Services, RecordingBell) {
         ..services()
     };
     (services, bell)
+}
+
+/// Executables called `commands` in a fresh folder, which becomes the only place `services` looks
+/// for the session tools (`claude`, `agy`). The test keeps the folder alive.
+pub(crate) fn install_tools(services: &mut Services, commands: &[&str]) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = tempfile::tempdir().expect("a folder for the tools");
+    for command in commands {
+        let path = bin.path().join(command);
+        std::fs::write(&path, "#!/bin/sh\n").expect("a tool file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("a tool permission");
+    }
+    services.tools = ToolLookup::for_sessions(Some(bin.path().as_os_str().to_owned()));
+    bin
+}
+
+/// The tool the new-session form and `spawn` start when none is named.
+pub(crate) fn set_default_tool(app: &mut App, tool: Option<ToolId>) {
+    app.settings.default_tool = tool;
+}
+
+/// The most sessions that may be live at once.
+pub(crate) fn set_session_limit(app: &mut App, limit: u16) {
+    app.settings.session_limit =
+        SessionLimit::parse(&limit.to_string()).expect("a limit from 1 to 9999");
+}
+
+/// Whether a new session is isolated by default where isolation is available.
+pub(crate) fn set_default_isolation(app: &mut App, on: bool) {
+    app.settings.default_isolation = on;
+}
+
+/// What the directory check finds for a registered project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectDir {
+    Present,
+    Missing,
+    /// The check fails with `EACCES`, so it can say neither.
+    Inconclusive,
+}
+
+/// Registers the repository at `path` as the last project of `app` and makes the directory check
+/// of `services` find `dir` for every path. Returns the id of the project.
+pub(crate) fn register_project(
+    app: &mut App,
+    services: &mut Services,
+    path: &str,
+    dir: ProjectDir,
+) -> ProjectId {
+    app.projects = app
+        .projects
+        .with_added(path, true)
+        .expect("a project that is not registered yet");
+    set_project_dir(services, dir);
+    app.projects
+        .projects
+        .last()
+        .map(|project| project.id)
+        .expect("the project just added")
+}
+
+/// Makes the directory check of `services` find `dir` for every path.
+pub(crate) fn set_project_dir(services: &mut Services, dir: ProjectDir) {
+    use crate::projects::probe::fake::Fault;
+
+    let mut probe = ScriptedProbe::ok("/work/api");
+    probe.metadata_is_dir = match dir {
+        ProjectDir::Present => Ok(true),
+        ProjectDir::Missing => Err(Fault::new(
+            io::ErrorKind::NotFound,
+            "No such file or directory (os error 2)",
+        )),
+        ProjectDir::Inconclusive => Err(Fault::denied()),
+    };
+    services.dirs = Box::new(probe);
+}
+
+/// Isolation is available from the commit `a…a`.
+pub(crate) fn isolation_available() -> Availability {
+    Availability::Available {
+        base: ObjectId::parse(&"a".repeat(40)).expect("an object id"),
+    }
+}
+
+/// The plan the gateway receives to create the workspace of `name` in `project`.
+fn workspace_plan(project: &str, name: &str) -> CreatePlan {
+    CreatePlan {
+        project: project.into(),
+        name: name.to_string(),
+        worktrees: location().worktrees,
+    }
+}
+
+/// What `create` answers for `name` in `project`: the workspace on the branch and in the folder
+/// its ledger names, and the ledger of what the attempt made.
+pub(crate) fn made_workspace(project: &str, name: &str) -> (Workspace, Ledger) {
+    let mut ledger = Ledger::for_plan(&workspace_plan(project, name));
+    ledger.root_created = true;
+    ledger.target_existed = false;
+    ledger.branch_created = true;
+    ledger.worktree_added = true;
+    let workspace = Workspace {
+        path: ledger.target.clone(),
+        branch: ledger.branch.clone(),
+        base: ObjectId::parse(&"a".repeat(40)).expect("an object id"),
+        removed: false,
+    };
+    (workspace, ledger)
+}
+
+/// What `create` answers when the worktree step of `name` in `project` fails with `what` and
+/// `detail`, and undoing it left `rollback`.
+pub(crate) fn failed_workspace(
+    project: &str,
+    name: &str,
+    what: &str,
+    detail: Option<&str>,
+    rollback: RollbackReport,
+) -> CreateError {
+    CreateError {
+        step: CreateStep::Worktree,
+        what: what.to_string(),
+        detail: detail.map(str::to_string),
+        ledger: Box::new(Ledger::for_plan(&workspace_plan(project, name))),
+        rollback,
+    }
+}
+
+/// Puts a fake workspace gateway in `services` that reports `availability` and answers `create`
+/// with `answers` in order. Returns a clone of it to read the calls.
+pub(crate) fn script_workspaces(
+    services: &mut Services,
+    availability: Availability,
+    answers: Vec<Result<(Workspace, Ledger), CreateError>>,
+) -> ScriptedWorkspaces {
+    let workspaces = ScriptedWorkspaces::new()
+        .with_availability(vec![availability])
+        .with_create(answers);
+    services.workspaces = Box::new(workspaces.clone());
+    workspaces
 }
 
 #[cfg(test)]
@@ -828,6 +987,26 @@ mod tests {
         inbox.fail_answers(false);
         inbox.answer(&scan.pending[0].id, b"x").unwrap();
         assert!(inbox.requests_left().is_empty());
+    }
+
+    #[test]
+    fn the_inbox_reads_one_byte_past_the_action_cap_and_discards_without_an_answer() {
+        let mut inbox = MemoryInbox::default();
+        let cap = crate::control::MAX_ACTION_REQUEST_BYTES;
+        inbox.add_request("big", &vec![b'a'; cap * 2], secs(999));
+        inbox.add_request("full", &vec![b'a'; cap], secs(999));
+        let scan = inbox.check(secs(1000), 16);
+        let lengths: Vec<usize> = scan
+            .pending
+            .iter()
+            .map(|p| p.bytes.as_ref().unwrap().len())
+            .collect();
+        assert_eq!(lengths, [cap + 1, cap]);
+        inbox.discard(&scan.pending[0].id).unwrap();
+        inbox.discard(&scan.pending[0].id).unwrap();
+        assert_eq!(inbox.requests_left(), ["full.json"]);
+        assert_eq!(inbox.deleted(), ["big.json"]);
+        assert!(inbox.answers().is_empty());
     }
 
     #[test]

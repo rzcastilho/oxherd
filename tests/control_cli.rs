@@ -48,7 +48,29 @@ fn every_invalid_form_prints_usage_and_touches_nothing() {
         &["ctl", "output", ""],
         &["ctl", "list", "x"],
         &["ctl", "output", "a", "b"],
-        &["ctl", "stop", "x"],
+        &["ctl", "stop"],
+        // contracts/cli.md §1 "anything else" (US6-1 … US6-3).
+        &["ctl", "send"],
+        &["ctl", "send", "x"],
+        &["ctl", "send", "x", "a", "b"],
+        &["ctl", "send", "", "p"],
+        &["ctl", "stop", "a", "b"],
+        &["ctl", "stop", ""],
+        &["ctl", "spawn"],
+        &["ctl", "spawn", "p"],
+        &["ctl", "spawn", "p", "n", "extra"],
+        &["ctl", "spawn", "", "n"],
+        &["ctl", "spawn", "p", ""],
+        &["ctl", "spawn", "p", "n", "--tool"],
+        &["ctl", "spawn", "p", "n", "--prompt"],
+        &[
+            "ctl", "spawn", "p", "n", "--tool", "claude", "--tool", "claude",
+        ],
+        &["ctl", "spawn", "p", "n", "--no-isolation", "--no-isolation"],
+        &["ctl", "spawn", "p", "n", "--verbose"],
+        &["ctl", "delete", "x"],
+        &["ctl", "cleanup"],
+        &["ctl", "settings"],
         &["list"],
         &["--help"],
         &["-h"],
@@ -68,6 +90,72 @@ fn every_invalid_form_prints_usage_and_touches_nothing() {
             snapshot_dir(&env.home()),
             before,
             "{form:?}: the disk was touched"
+        );
+    }
+}
+
+/// US6-6, FR-009, SC-007: with no manager an action ends with the message that says it may still
+/// have been carried out, and leaves no request behind. The real binary waits for its timeout, so
+/// this is the one action that does.
+#[test]
+fn with_no_manager_ctl_stop_says_the_action_may_still_have_been_carried_out() {
+    let env = TempEnv::new();
+
+    let run = common::ctl_stop(&env, "x");
+
+    assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr);
+    assert_eq!(run.stdout, "");
+    assert_eq!(
+        run.stderr,
+        "error: the manager did not answer\n\
+         unchanged: the action may still have been carried out\n\
+         next: run oxherd ctl list to check, then run the command again if needed\n"
+    );
+    let requests = env.home().join(".oxherd/control/requests");
+    let left: Vec<_> = fs::read_dir(&requests)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "requests left behind: {left:?}");
+}
+
+/// US6-1: the forms that look odd but are valid reach the manager, which refuses them with its own
+/// message and not with the usage text. `ctl send x --help` takes `--help` as the prompt.
+#[test]
+fn the_passed_through_forms_are_served_by_the_manager_not_refused_as_usage() {
+    let run = ManagerRun::new();
+    run.start();
+    run.wait_for_text("the project list", "▾ ");
+    let forms: &[(&[&str], &str)] = &[
+        (&["send", "x", ""], "error: no session matches \"x\"\n"),
+        (
+            &["send", "x", "--help"],
+            "error: no session matches \"x\"\n",
+        ),
+        (
+            &["spawn", "api", "n", "--prompt", ""],
+            "error: the initial prompt is empty\n",
+        ),
+        (
+            &["spawn", "api", "n", "--tool", "vim"],
+            "error: the tool \"vim\" is not installed\n",
+        ),
+    ];
+    for (args, expected) in forms {
+        let output = run.env.run_ctl(args);
+
+        assert_eq!(
+            output.code(),
+            Some(1),
+            "{args:?}: stderr: {}",
+            output.stderr
+        );
+        assert_eq!(output.stdout, "", "{args:?}");
+        assert_ne!(output.stderr, USAGE, "{args:?}");
+        assert!(
+            output.stderr.starts_with(expected),
+            "{args:?}: {}",
+            output.stderr
         );
     }
 }
@@ -112,14 +200,28 @@ impl ManagerRun {
     /// One project shown as `name`, whose directory `api` is created below `HOME`.
     fn with_project(name: &str) -> Self {
         let env = TempEnv::new();
-        let agents = FakeAgentDir::new();
-        symlink(real_tmux(), agents.path().join("tmux")).unwrap();
-        // A second tool that is installed, so no missing-tool notice takes rows of the screen.
-        common::write_executable(&agents.path().join("agy"), "#!/bin/sh\nexit 0\n", 0o755);
         let path = env.home().join("api");
         fs::create_dir_all(&path).unwrap();
         let path = canonical(&path).to_string_lossy().into_owned();
         seed_sessions(&env, &[(1, name, path.as_str(), false, false)], &[]);
+        Self::over(env)
+    }
+
+    /// One project `api`: a git repository with a commit, registered in the saved state of a
+    /// fresh environment.
+    fn with_repository() -> (Self, common::RegisteredRepo) {
+        let env = TempEnv::new();
+        let repository = common::register_repository(&env, "api");
+        (Self::over(env), repository)
+    }
+
+    /// The run over `env`, whose saved state is seeded: fake agents next to the real tmux, and a
+    /// private tmux server for the pane that runs the binary.
+    fn over(env: TempEnv) -> Self {
+        let agents = FakeAgentDir::new();
+        symlink(real_tmux(), agents.path().join("tmux")).unwrap();
+        // A second tool that is installed, so no missing-tool notice takes rows of the screen.
+        common::write_executable(&agents.path().join("agy"), "#!/bin/sh\nexit 0\n", 0o755);
         let guard = HostGuard::for_binary();
         let server = TmuxTestServer::new(&env);
         Self {
@@ -323,4 +425,366 @@ fn ctl_documents_read_back_names_and_lines_with_special_characters() {
         .map(|line| line.as_str().unwrap())
         .collect();
     assert!(lines.contains(&LINE), "{lines:?}");
+}
+
+/// A fake `claude` that draws a screen the detection reads as Idle, then records every byte typed
+/// into its pane in the returned file. The row of the session reads Idle once the manager has seen
+/// the screen twice, so a prompt sent after that goes out at once.
+fn idle_recording_agent(run: &ManagerRun) -> PathBuf {
+    let screen = run.env.root().join("idle-screen");
+    fs::write(&screen, common::sample_body("idle-empty")).unwrap();
+    let record = run.env.root().join("agent-input");
+    common::write_executable(
+        &run.agents.claude(),
+        format!(
+            "#!/bin/sh\nprintf '\\033[H\\033[2J'\ncat '{screen}'\n: >> '{record}'\nstty raw -echo\nexec cat >> '{record}'\n",
+            screen = screen.display(),
+            record = record.display(),
+        ),
+        0o755,
+    );
+    record
+}
+
+/// US1-1, US1-12, FR-012, FR-024, quickstart §3 End to end: `ctl send` of a prompt with quotes,
+/// `$(…)`, backticks, a line break, and non-ASCII text reaches the agent unchanged and prints one
+/// `sent` document with exit 0; a refusal exits 1 with an empty stdout, and no prompt text reaches
+/// the activity log.
+#[test]
+fn ctl_send_types_the_prompt_into_the_agent_unchanged() {
+    const TEXT: &str =
+        "say \"hi\" 'there' $(echo pwned) `echo pwned2` ${HOME}\nline two — café 日本";
+    let run = ManagerRun::new();
+    let record = idle_recording_agent(&run);
+    run.start();
+    run.wait_for_text("the project list", "▾ ");
+    run.create_session("session-1");
+    run.wait_for_text("the Idle row", "Idle  session-1");
+
+    let sent = run.env.run_ctl(&["send", "session-1", TEXT]);
+
+    assert_eq!(sent.code(), Some(0), "stderr: {}", sent.stderr);
+    assert_eq!(sent.stderr, "");
+    assert!(sent.stdout.ends_with('\n'), "{}", sent.stdout);
+    assert_eq!(sent.stdout.lines().count(), 1, "{}", sent.stdout);
+    let document: serde_json::Value = serde_json::from_str(&sent.stdout).unwrap();
+    assert_eq!(
+        document,
+        serde_json::json!({"version": 1, "session": "api/session-1", "delivery": "sent"})
+    );
+    // The paste and one Enter: the text as given, then a carriage return.
+    let expected = format!("{TEXT}\r");
+    wait_until_observed(
+        "the agent to receive the prompt",
+        || fs::read(&record).unwrap_or_default(),
+        |received| received.len() >= expected.len(),
+    );
+    assert_eq!(fs::read(&record).unwrap(), expected.as_bytes());
+    assert_eq!(response_files(&run.env), Vec::<String>::new());
+
+    let empty = run.env.run_ctl(&["send", "session-1", ""]);
+
+    assert_eq!(empty.code(), Some(1), "stderr: {}", empty.stderr);
+    assert_eq!(empty.stdout, "");
+    assert!(
+        empty.stderr.starts_with("error: the prompt is empty\n"),
+        "{}",
+        empty.stderr
+    );
+    assert!(
+        empty.stderr.contains("nothing was sent"),
+        "{}",
+        empty.stderr
+    );
+    let unknown = run.env.run_ctl(&["send", "nope", "hello"]);
+    assert_eq!(unknown.code(), Some(1), "stderr: {}", unknown.stderr);
+    assert_eq!(unknown.stdout, "");
+    assert!(
+        unknown
+            .stderr
+            .starts_with("error: no session matches \"nope\"\n"),
+        "{}",
+        unknown.stderr
+    );
+    // Nothing more reached the agent.
+    assert_eq!(fs::read(&record).unwrap(), expected.as_bytes());
+
+    let entries = run.control_entries();
+    let shown: Vec<(&str, &str, Option<&str>)> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry["verb"].as_str().unwrap(),
+                entry["outcome"].as_str().unwrap(),
+                entry["reason"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("send", "ok", None),
+            ("send", "failed", Some("bad_prompt")),
+            ("send", "failed", Some("unknown_session")),
+        ]
+    );
+    let log = fs::read_to_string(state_dir(&run.env).join("activity.log")).unwrap_or_default();
+    assert!(!log.contains("pwned"), "the prompt reached the log: {log}");
+    assert!(
+        !log.contains("line two"),
+        "the prompt reached the log: {log}"
+    );
+}
+
+/// The branches `oxherd` made in `repository`, one name per line.
+fn oxherd_branches(repository: &Path) -> String {
+    common::git_output(repository, &["branch", "--list", "oxherd/*"])
+        .lines()
+        .map(|line| line.trim_start_matches(['*', '+', ' ']))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// US2-1, US2-14, FR-012, quickstart §3 End to end: `ctl spawn api fix-login --prompt …` against a
+/// real repository exits 0 and prints one `spawn` document; `ctl list` shows the session on its own
+/// branch, the branch and the worktree exist, and the agent receives the prompt at its first Idle.
+#[test]
+fn ctl_spawn_starts_a_session_on_its_own_branch_and_delivers_the_prompt() {
+    const PROMPT: &str = "fix the login test, \"quoted\" $(echo pwned) café";
+    let (run, repository) = ManagerRun::with_repository();
+    let record = idle_recording_agent(&run);
+    run.start();
+    run.wait_for_text("the project list", "▾ ");
+
+    let spawned = common::ctl_spawn(&run.env, "api", "fix-login", &["--prompt", PROMPT]);
+
+    assert_eq!(spawned.code(), Some(0), "stderr: {}", spawned.stderr);
+    assert_eq!(spawned.stderr, "");
+    assert!(spawned.stdout.ends_with('\n'), "{}", spawned.stdout);
+    assert_eq!(spawned.stdout.lines().count(), 1, "{}", spawned.stdout);
+    let document: serde_json::Value = serde_json::from_str(&spawned.stdout).unwrap();
+    assert_eq!(document["version"], 1);
+    assert_eq!(document["session"], "api/fix-login");
+    assert_eq!(document["project"], "api");
+    assert_eq!(document["project_path"], repository.path.to_str().unwrap());
+    assert_eq!(document["tool"], "claude");
+    assert_eq!(document["prompt_pending"], true);
+    let location = &document["location"];
+    assert_eq!(location["kind"], "workspace");
+    assert_eq!(location["removed"], false);
+    let branch = location["branch"].as_str().unwrap().to_string();
+    assert!(branch.starts_with("oxherd/fix-login"), "{branch}");
+    let workspace = PathBuf::from(location["path"].as_str().unwrap());
+    assert!(workspace.is_dir(), "{}", workspace.display());
+    assert_eq!(oxherd_branches(&repository.path), branch);
+    assert_eq!(response_files(&run.env), Vec::<String>::new());
+
+    let listed = run.env.run_ctl(&["list"]);
+    assert_eq!(listed.code(), Some(0), "stderr: {}", listed.stderr);
+    let list: serde_json::Value = serde_json::from_str(&listed.stdout).unwrap();
+    let sessions = list["projects"][0]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{list}");
+    assert_eq!(sessions[0]["name"], "fix-login");
+    assert_eq!(sessions[0]["location"]["kind"], "workspace");
+    assert_eq!(sessions[0]["location"]["branch"], branch.as_str());
+
+    // The prompt reaches the agent once, at its first Idle: the text, then one Enter.
+    let expected = format!("{PROMPT}\r");
+    wait_until_observed(
+        "the agent to receive the initial prompt",
+        || fs::read(&record).unwrap_or_default(),
+        |received| received.len() >= expected.len(),
+    );
+    assert_eq!(fs::read(&record).unwrap(), expected.as_bytes());
+    let entries = run.control_entries();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[0]["verb"], "spawn");
+    assert_eq!(entries[0]["outcome"], "ok");
+    let log = fs::read_to_string(state_dir(&run.env).join("activity.log")).unwrap_or_default();
+    assert!(!log.contains("pwned"), "the prompt reached the log: {log}");
+}
+
+/// US2-3: `--no-isolation` runs in the project directory and creates no branch and no worktree.
+#[test]
+fn ctl_spawn_without_isolation_creates_no_branch() {
+    let (run, repository) = ManagerRun::with_repository();
+    idle_recording_agent(&run);
+    run.start();
+    run.wait_for_text("the project list", "▾ ");
+
+    let spawned = common::ctl_spawn(&run.env, "api", "quick-look", &["--no-isolation"]);
+
+    assert_eq!(spawned.code(), Some(0), "stderr: {}", spawned.stderr);
+    let document: serde_json::Value = serde_json::from_str(&spawned.stdout).unwrap();
+    assert_eq!(document["session"], "api/quick-look");
+    assert_eq!(document["prompt_pending"], false);
+    assert_eq!(
+        document["location"],
+        serde_json::json!({"kind": "directory", "path": repository.path.to_str().unwrap()})
+    );
+    assert_eq!(oxherd_branches(&repository.path), "");
+    let worktrees = common::git_output(&repository.path, &["worktree", "list", "--porcelain"]);
+    assert_eq!(worktrees.matches("worktree ").count(), 1, "{worktrees}");
+}
+
+/// Everything a refused `spawn` must leave as it was: the repository (the files and the refs), the
+/// worktrees folder, the saved state, and the panes of the host.
+fn before_and_after(run: &ManagerRun, repository: &Path) -> impl PartialEq + std::fmt::Debug {
+    let state = fs::read(state_dir(&run.env).join("state.json")).unwrap();
+    (
+        snapshot_dir(repository),
+        common::git_output(repository, &["for-each-ref"]),
+        common::git_output(repository, &["worktree", "list", "--porcelain"]),
+        snapshot_dir(&common::oxherd_dir(&run.env).join("worktrees")),
+        state,
+        run.guard.pane_count(),
+    )
+}
+
+/// US2-7, SC-005, FR-014: a branch that makes the workspace impossible makes `spawn` exit 1 with
+/// the reason, and the repository, the saved state, and the host are as before.
+#[test]
+fn ctl_spawn_that_cannot_make_its_workspace_changes_nothing() {
+    const PROMPT: &str = "secret prompt text";
+    let (run, repository) = ManagerRun::with_repository();
+    idle_recording_agent(&run);
+    // A branch called `oxherd` stands in the way of every `oxherd/<name>` branch.
+    common::git_output(&repository.path, &["branch", "oxherd"]);
+    run.start();
+    run.wait_for_text("the project list", "▾ ");
+    let before = before_and_after(&run, &repository.path);
+
+    let refused = common::ctl_spawn(&run.env, "api", "fix-login", &["--prompt", PROMPT]);
+
+    assert_eq!(refused.code(), Some(1), "stderr: {}", refused.stderr);
+    assert_eq!(refused.stdout, "");
+    assert!(
+        refused
+            .stderr
+            .starts_with("error: the workspace for api/fix-login could not be created\n"),
+        "{}",
+        refused.stderr
+    );
+    assert!(
+        refused.stderr.contains("branch oxherd already exists"),
+        "{}",
+        refused.stderr
+    );
+    assert!(
+        refused.stderr.contains("nothing was created"),
+        "{}",
+        refused.stderr
+    );
+    assert!(!refused.stderr.contains(PROMPT), "{}", refused.stderr);
+    assert!(
+        before == before_and_after(&run, &repository.path),
+        "the repository, the saved state, or the host changed"
+    );
+    let listed = run.env.run_ctl(&["list"]);
+    let list: serde_json::Value = serde_json::from_str(&listed.stdout).unwrap();
+    assert_eq!(list["projects"][0]["sessions"], serde_json::json!([]));
+    let entries = run.control_entries();
+    assert_eq!(entries[0]["verb"], "spawn");
+    assert_eq!(entries[0]["outcome"], "failed");
+    assert_eq!(entries[0]["reason"], "workspace_failed");
+    let log = fs::read_to_string(state_dir(&run.env).join("activity.log")).unwrap_or_default();
+    assert!(!log.contains(PROMPT), "the prompt reached the log: {log}");
+}
+
+/// US3-1, US3-2, US3-6, FR-016, quickstart §3 End to end: `ctl stop` of a live fake agent that
+/// ignores the hang-up exits 0 with `stopping`; a repeat during the grace period exits 0 with
+/// `already_stopping`; `ctl list` later shows the session `exited`; `ctl stop` of the Exited
+/// session exits 1 with the message.
+#[test]
+fn ctl_stop_ends_the_session_and_a_repeat_or_a_late_stop_says_so() {
+    let run = ManagerRun::new();
+    // The agent ignores the hang-up, so the stop is still running when the repeat arrives and the
+    // kill after the grace period ends it.
+    common::write_executable(
+        &run.agents.claude(),
+        "#!/bin/sh\ntrap '' HUP\necho stop-e2e-marker\nwhile :; do sleep 1; done\n",
+        0o755,
+    );
+    run.start();
+    run.wait_for_text("the project list", "▾ ");
+    run.create_session("session-1");
+    wait_until("the agent of session-1 to print its marker", || {
+        run.guard
+            .tmux(&["capture-pane", "-p", "-t", "=oxherd-1:"])
+            .contains("stop-e2e-marker")
+    });
+
+    let stopped = run.env.run_ctl(&["stop", "session-1"]);
+
+    assert_eq!(stopped.code(), Some(0), "stderr: {}", stopped.stderr);
+    assert_eq!(stopped.stderr, "");
+    assert_eq!(stopped.stdout.lines().count(), 1, "{}", stopped.stdout);
+    let document: serde_json::Value = serde_json::from_str(&stopped.stdout).unwrap();
+    assert_eq!(
+        document,
+        serde_json::json!({"version": 1, "session": "api/session-1", "outcome": "stopping"})
+    );
+
+    let repeat = run.env.run_ctl(&["stop", "session-1"]);
+
+    assert_eq!(repeat.code(), Some(0), "stderr: {}", repeat.stderr);
+    assert_eq!(repeat.stderr, "");
+    let document: serde_json::Value = serde_json::from_str(&repeat.stdout).unwrap();
+    assert_eq!(
+        document,
+        serde_json::json!({"version": 1, "session": "api/session-1", "outcome": "already_stopping"})
+    );
+
+    // The kill follows the grace period, and the next observation shows the session Exited.
+    wait_until_observed(
+        "the session to be exited",
+        || run.env.run_ctl(&["list"]).stdout,
+        |listed| {
+            serde_json::from_str::<serde_json::Value>(listed)
+                .map(|list| list["projects"][0]["sessions"][0]["status"] == "exited")
+                .unwrap_or(false)
+        },
+    );
+
+    let late = run.env.run_ctl(&["stop", "session-1"]);
+
+    assert_eq!(late.code(), Some(1), "stderr: {}", late.stderr);
+    assert_eq!(late.stdout, "");
+    assert!(
+        late.stderr
+            .starts_with("error: the session api/session-1 has ended\n"),
+        "{}",
+        late.stderr
+    );
+    assert!(
+        late.stderr.contains("the session is unchanged"),
+        "{}",
+        late.stderr
+    );
+    assert_eq!(response_files(&run.env), Vec::<String>::new());
+
+    let shown: Vec<(String, String, Option<String>)> = run
+        .control_entries()
+        .iter()
+        .filter(|entry| entry["verb"] == "stop")
+        .map(|entry| {
+            (
+                entry["verb"].as_str().unwrap().to_string(),
+                entry["outcome"].as_str().unwrap().to_string(),
+                entry["reason"].as_str().map(str::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("stop".to_string(), "ok".to_string(), None),
+            ("stop".to_string(), "ok".to_string(), None),
+            (
+                "stop".to_string(),
+                "failed".to_string(),
+                Some("session_ended".to_string())
+            ),
+        ]
+    );
 }

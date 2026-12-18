@@ -4,7 +4,9 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use super::args::CtlVerb;
-use super::{Answer, CTL_POLL, CTL_TIMEOUT, Request, RequestId};
+use super::{
+    Answer, CTL_POLL, CTL_TIMEOUT, ErrorMessage, MAX_ACTION_REQUEST_BYTES, Request, RequestId,
+};
 use crate::clock::Clock;
 use crate::error::UserMessage;
 use crate::process::PollTimer;
@@ -31,12 +33,30 @@ pub fn run(
     let request = match verb {
         CtlVerb::List => Request::list(),
         CtlVerb::Output { session } => Request::output(session),
+        CtlVerb::Send { session, prompt } => Request::send(session, prompt),
+        CtlVerb::Spawn {
+            project,
+            name,
+            tool,
+            isolation,
+            prompt,
+        } => Request::spawn(
+            project,
+            name,
+            tool.as_deref(),
+            *isolation,
+            prompt.as_deref(),
+        ),
+        CtlVerb::Stop { session } => Request::stop(session),
     };
+    // The manager must not be handed a request it refuses as malformed for a reason the caller
+    // can fix (C-19), so the size is checked before anything is written.
+    let bytes = request.encode();
+    if bytes.len() > MAX_ACTION_REQUEST_BYTES {
+        return print_message(err, &ErrorMessage::prompt_too_large());
+    }
     let id = RequestId::new(clock);
-    if let Err(cause) = mailbox
-        .prepare()
-        .and_then(|()| mailbox.submit(&id, &request.encode()))
-    {
+    if let Err(cause) = mailbox.prepare().and_then(|()| mailbox.submit(&id, &bytes)) {
         let next = format!(
             "check that {} is a folder you own, then run the command again",
             mailbox.control_dir().display()
@@ -59,15 +79,17 @@ pub fn run(
             }
         }
         if timer.now().saturating_sub(started) >= CTL_TIMEOUT {
-            return give_up(&id, mailbox, out, err);
+            return give_up(verb, &id, mailbox, out, err);
         }
         timer.sleep(CTL_POLL);
     }
 }
 
 /// The wait is over: withdraws the request, so the manager does not serve it later, then looks
-/// once more, because the manager may have answered in between. No answer means no manager.
+/// once more, because the manager may have answered in between. No answer to a read means no
+/// manager; no answer to an action means the action may still have been carried out (CA-15).
 fn give_up(
+    verb: &CtlVerb,
     id: &RequestId,
     mailbox: &mut dyn Mailbox,
     out: &mut dyn Write,
@@ -78,6 +100,7 @@ fn give_up(
     let _ = mailbox.withdraw(id);
     match mailbox.take_answer(id) {
         Ok(Some(bytes)) => print_answer(id, &bytes, out, err),
+        Ok(None) if verb.acts() => print_message(err, &ErrorMessage::manager_did_not_answer()),
         Ok(None) => fail(
             err,
             "the manager is not running",
@@ -86,6 +109,15 @@ fn give_up(
         ),
         Err(_) => unreadable(err),
     }
+}
+
+/// Writes `message` to `err` and exits 1.
+fn print_message(err: &mut dyn Write, message: &ErrorMessage) -> ExitCode {
+    // A failed write to stderr leaves nothing else to report to.
+    let _ = err
+        .write_all(message.to_user_message().render().as_bytes())
+        .and_then(|()| err.flush());
+    ExitCode::FAILURE
 }
 
 /// Prints the answer `bytes` to `id`: its document as one compact line and `\n` on `out`, or its
@@ -165,7 +197,9 @@ mod tests {
     use super::*;
     use crate::clock::FixedClock;
     use crate::control::args::CtlVerb;
-    use crate::control::{Answer, CTL_POLL, ErrorMessage, Request, RequestId};
+    use crate::control::{
+        Answer, CTL_POLL, ErrorMessage, MAX_ACTION_REQUEST_BYTES, Request, RequestId,
+    };
     use crate::process::PollTimer;
     use crate::store::control::Mailbox;
     use crate::ui::testing::FakeTimer;
@@ -360,6 +394,148 @@ mod tests {
         assert_eq!(submitted[0].1, Request::list().encode());
     }
 
+    /// The request the client writes for `verb`, as the manager would parse it.
+    fn submitted_for(verb: &CtlVerb) -> (Vec<u8>, Request) {
+        let mut mailbox = FakeMailbox::replying(json!({"version": 1}), 0);
+        let timer = FakeTimer::default();
+        let clock = FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_287));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let _ = run(verb, &mut mailbox, &timer, &clock, &mut out, &mut err);
+        let submitted = mailbox.submitted();
+        assert_eq!(submitted.len(), 1, "{verb:?}");
+        let bytes = submitted[0].1.clone();
+        let request = Request::parse(&bytes).expect("a request the manager parses");
+        (bytes, request)
+    }
+
+    #[test]
+    fn each_acting_verb_is_encoded_into_its_request() {
+        let send = CtlVerb::Send {
+            session: "api/fix-login".to_string(),
+            prompt: "yes, run the tests".to_string(),
+        };
+        let (bytes, request) = submitted_for(&send);
+        assert_eq!(
+            bytes,
+            Request::send("api/fix-login", "yes, run the tests").encode()
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"version": 1, "verb": "send", "session": "api/fix-login",
+                   "prompt": "yes, run the tests"})
+        );
+        assert_eq!(
+            request,
+            Request::send("api/fix-login", "yes, run the tests")
+        );
+
+        let stop = CtlVerb::Stop {
+            session: "fix-login".to_string(),
+        };
+        let (bytes, request) = submitted_for(&stop);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"version": 1, "verb": "stop", "session": "fix-login"})
+        );
+        assert_eq!(request, Request::stop("fix-login"));
+    }
+
+    #[test]
+    fn spawn_writes_only_the_options_that_were_given() {
+        let plain = CtlVerb::Spawn {
+            project: "api".to_string(),
+            name: "fix-login".to_string(),
+            tool: None,
+            isolation: true,
+            prompt: None,
+        };
+        let (bytes, _) = submitted_for(&plain);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"version": 1, "verb": "spawn", "project": "api", "name": "fix-login"})
+        );
+
+        let full = CtlVerb::Spawn {
+            project: "/home/u/src/api".to_string(),
+            name: "quick-look".to_string(),
+            tool: Some("antigravity".to_string()),
+            isolation: false,
+            prompt: Some("read the README".to_string()),
+        };
+        let (bytes, request) = submitted_for(&full);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"version": 1, "verb": "spawn", "project": "/home/u/src/api",
+                   "name": "quick-look", "tool": "antigravity", "isolation": false,
+                   "prompt": "read the README"})
+        );
+        assert_eq!(
+            request,
+            Request::spawn(
+                "/home/u/src/api",
+                "quick-look",
+                Some("antigravity"),
+                false,
+                Some("read the README")
+            )
+        );
+    }
+
+    #[test]
+    fn no_isolation_alone_writes_isolation_false_and_no_other_option() {
+        let verb = CtlVerb::Spawn {
+            project: "p".to_string(),
+            name: "n".to_string(),
+            tool: None,
+            isolation: false,
+            prompt: None,
+        };
+        let (bytes, _) = submitted_for(&verb);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"version": 1, "verb": "spawn", "project": "p", "name": "n",
+                   "isolation": false})
+        );
+    }
+
+    #[test]
+    fn non_ascii_text_is_written_as_raw_utf8() {
+        let verb = CtlVerb::Send {
+            session: "projeto/sessão".to_string(),
+            prompt: "corrija o botão — 日本語 🚀\n\"citado\"".to_string(),
+        };
+        let (bytes, request) = submitted_for(&verb);
+        let text = String::from_utf8(bytes).unwrap();
+        for raw in ["sessão", "botão", "—", "日本語", "🚀"] {
+            assert!(text.contains(raw), "{raw} in {text}");
+        }
+        assert!(!text.contains("\\u"), "{text}");
+        assert_eq!(
+            request,
+            Request::send("projeto/sessão", "corrija o botão — 日本語 🚀\n\"citado\"")
+        );
+    }
+
+    #[test]
+    fn an_acting_verb_prints_the_document_it_is_answered_with() {
+        let answer = json!({"version": 1, "session": "api/fix", "delivery": "sent"});
+        let mut mailbox = FakeMailbox::replying(answer.clone(), 0);
+        let timer = FakeTimer::default();
+        let clock = FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_287));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let verb = CtlVerb::Send {
+            session: "api/fix".to_string(),
+            prompt: "go".to_string(),
+        };
+        let code = run(&verb, &mut mailbox, &timer, &clock, &mut out, &mut err);
+        assert!(succeeded(code));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{}\n", serde_json::to_string(&answer).unwrap())
+        );
+        assert!(err.is_empty());
+    }
+
     #[test]
     fn the_document_is_printed_as_one_compact_line_and_the_exit_is_zero() {
         let mut mailbox = FakeMailbox::replying(document(), 0);
@@ -509,6 +685,162 @@ mod tests {
         assert_eq!(run.out_lines(), 1);
         assert!(run.err.is_empty());
         assert!(mailbox.events().contains(&"withdraw".to_string()));
+    }
+
+    const NOT_ANSWERED: &str = "error: the manager did not answer\n\
+                                unchanged: the action may still have been carried out\n\
+                                next: run oxherd ctl list to check, then run the command again if needed\n";
+
+    const TOO_LARGE: &str = "error: the prompt is too large to send\n\
+                             unchanged: nothing was sent\n\
+                             next: shorten the prompt to at most 50000 characters\n";
+
+    fn run_verb(verb: &CtlVerb, mailbox: &mut FakeMailbox) -> Run {
+        let timer = FakeTimer::default();
+        let clock = FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_287));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(verb, mailbox, &timer, &clock, &mut out, &mut err);
+        Run {
+            code,
+            out,
+            err,
+            timer,
+        }
+    }
+
+    fn acting_verbs() -> Vec<CtlVerb> {
+        vec![
+            CtlVerb::Send {
+                session: "api/fix-login".to_string(),
+                prompt: "yes".to_string(),
+            },
+            CtlVerb::Spawn {
+                project: "api".to_string(),
+                name: "fix-login".to_string(),
+                tool: None,
+                isolation: true,
+                prompt: None,
+            },
+            CtlVerb::Stop {
+                session: "api/fix-login".to_string(),
+            },
+        ]
+    }
+
+    /// CA-15, FR-009, US6-6: an action that gets no answer may still have been carried out.
+    #[test]
+    fn no_answer_to_an_action_says_it_may_still_have_been_carried_out() {
+        for verb in acting_verbs() {
+            let mut mailbox = FakeMailbox::silent();
+            let run = run_verb(&verb, &mut mailbox);
+            assert!(!succeeded(run.code), "{verb:?}");
+            assert_eq!(run.timer.now(), CTL_TIMEOUT, "{verb:?}");
+            assert!(run.out.is_empty(), "{verb:?}");
+            assert_eq!(
+                String::from_utf8(run.err).unwrap(),
+                NOT_ANSWERED,
+                "{verb:?}"
+            );
+            let events = mailbox.events();
+            assert_eq!(
+                events.iter().filter(|event| *event == "withdraw").count(),
+                1,
+                "{verb:?}"
+            );
+            assert_eq!(events.last().map(String::as_str), Some("take"), "{verb:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_to_an_action_that_appears_at_the_deadline_is_used() {
+        let polls_in_the_loop = (CTL_TIMEOUT.as_millis() / CTL_POLL.as_millis()) as usize + 1;
+        for verb in acting_verbs() {
+            let mut mailbox = FakeMailbox::replying(
+                json!({"version": 1, "outcome": "stopping"}),
+                polls_in_the_loop,
+            );
+            let run = run_verb(&verb, &mut mailbox);
+            assert!(succeeded(run.code), "{verb:?}");
+            assert_eq!(run.out_lines(), 1, "{verb:?}");
+            assert!(run.err.is_empty(), "{verb:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_keeps_the_manager_is_not_running_message() {
+        let verb = CtlVerb::Output {
+            session: "api/fix-login".to_string(),
+        };
+        let mut mailbox = FakeMailbox::silent();
+        let run = run_verb(&verb, &mut mailbox);
+        assert!(!succeeded(run.code));
+        assert_eq!(String::from_utf8(run.err).unwrap(), NOT_RUNNING);
+    }
+
+    /// C-19, CA-04: a request over 262,144 bytes is not written.
+    #[test]
+    fn an_encoded_request_over_the_bound_prints_too_large_and_submits_nothing() {
+        let too_big = |verb: CtlVerb| {
+            let mut mailbox = FakeMailbox::silent();
+            let run = run_verb(&verb, &mut mailbox);
+            assert!(!succeeded(run.code), "{verb:?}");
+            assert!(run.out.is_empty(), "{verb:?}");
+            assert_eq!(String::from_utf8(run.err).unwrap(), TOO_LARGE);
+            assert!(mailbox.submitted().is_empty());
+            assert!(mailbox.events().is_empty(), "{:?}", mailbox.events());
+            assert_eq!(run.timer.now(), Duration::ZERO);
+        };
+        too_big(CtlVerb::Send {
+            session: "api/x".to_string(),
+            prompt: "a".repeat(MAX_ACTION_REQUEST_BYTES),
+        });
+        too_big(CtlVerb::Spawn {
+            project: "api".to_string(),
+            name: "x".to_string(),
+            tool: None,
+            isolation: true,
+            prompt: Some("a".repeat(MAX_ACTION_REQUEST_BYTES)),
+        });
+    }
+
+    #[test]
+    fn a_request_of_exactly_the_bound_is_written() {
+        let overhead = Request::send("api/x", "").encode().len();
+        let prompt = "a".repeat(MAX_ACTION_REQUEST_BYTES - overhead);
+        let verb = CtlVerb::Send {
+            session: "api/x".to_string(),
+            prompt,
+        };
+        let mut mailbox = FakeMailbox::replying(json!({"version": 1}), 0);
+        run_verb(&verb, &mut mailbox);
+        let submitted = mailbox.submitted();
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(submitted[0].1.len(), MAX_ACTION_REQUEST_BYTES);
+    }
+
+    /// A prompt that obeys the prompt rules (at most 50,000 characters, no control characters
+    /// other than line break and tab) always fits, in the worst cases for the encoding.
+    #[test]
+    fn a_prompt_that_obeys_the_prompt_rules_always_fits() {
+        let worst = ["\u{1F600}", "\"", "\\", "\n", "\t"];
+        for unit in worst {
+            let prompt = unit.repeat(50_000);
+            assert_eq!(prompt.chars().count(), 50_000);
+            let verb = CtlVerb::Send {
+                session: "a".repeat(512),
+                prompt,
+            };
+            let mut mailbox = FakeMailbox::replying(json!({"version": 1}), 0);
+            let run = run_verb(&verb, &mut mailbox);
+            assert!(succeeded(run.code), "{unit:?}");
+            let submitted = mailbox.submitted();
+            assert_eq!(submitted.len(), 1, "{unit:?}");
+            assert!(
+                submitted[0].1.len() <= MAX_ACTION_REQUEST_BYTES,
+                "{unit:?}: {}",
+                submitted[0].1.len()
+            );
+        }
     }
 
     #[test]

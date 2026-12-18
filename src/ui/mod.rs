@@ -1,6 +1,7 @@
 //! Main screen state and event loop.
 
 pub mod bindings_screen;
+mod control_actions;
 pub mod editor;
 pub mod form;
 pub mod help_screen;
@@ -728,24 +729,39 @@ impl CreateFailure {
     /// M-W-CREATE-FAILED followed by the verbatim text, or M-W-ROLLBACK followed by the verbatim
     /// text of each undo step that failed.
     pub fn lines(&self) -> Vec<String> {
-        let name = &self.name;
-        let what = &self.what;
-        if self.leftovers.is_clean() {
-            let summary = format!(
-                "Could not create an isolated workspace for \"{name}\": {what}. Nothing was created and the repository is unchanged."
-            );
-            return match &self.detail {
-                Some(detail) => with_detail_lines(summary, detail),
-                None => vec![summary],
-            };
-        }
-        let mut lines = vec![format!(
-            "Could not create an isolated workspace for \"{name}\": {what}. Undoing the attempt also failed; these remain: {}. Remove them yourself, or press n or p to continue without them.",
-            remaining_items(&self.leftovers.remaining),
-        )];
-        lines.extend(remaining_detail_lines(&self.leftovers.remaining));
-        lines
+        create_failure_lines(
+            &self.name,
+            &self.what,
+            self.detail.as_deref(),
+            &self.leftovers,
+        )
     }
+}
+
+/// The lines of the creation-failure dialog for the workspace of `name` that failed with `what`
+/// and the verbatim `detail`, after undoing it left `leftovers`: M-W-CREATE-FAILED followed by the
+/// verbatim text, or M-W-ROLLBACK followed by the verbatim text of each undo step that failed.
+fn create_failure_lines(
+    name: &str,
+    what: &str,
+    detail: Option<&str>,
+    leftovers: &RollbackReport,
+) -> Vec<String> {
+    if leftovers.is_clean() {
+        let summary = format!(
+            "Could not create an isolated workspace for \"{name}\": {what}. Nothing was created and the repository is unchanged."
+        );
+        return match detail {
+            Some(detail) => with_detail_lines(summary, detail),
+            None => vec![summary],
+        };
+    }
+    let mut lines = vec![format!(
+        "Could not create an isolated workspace for \"{name}\": {what}. Undoing the attempt also failed; these remain: {}. Remove them yourself, or press n or p to continue without them.",
+        remaining_items(&leftovers.remaining),
+    )];
+    lines.extend(remaining_detail_lines(&leftovers.remaining));
+    lines
 }
 
 /// The sentence that ends the summary line of a start that failed after its workspace existed.
@@ -822,6 +838,29 @@ fn record_remaining(
             },
         );
     }
+}
+
+/// What a stop that was asked for did (research CA-12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopBegun {
+    /// The hang-up was sent and the escalation runs.
+    Stopping,
+    /// An escalation was already running; nothing more was sent.
+    AlreadyStopping,
+    /// The agent had already ended, and the session is now Exited.
+    Exited,
+}
+
+/// Why a stop that was asked for did not begin. The session is unchanged, and the failures are
+/// already recorded as `error` entries.
+#[derive(Debug)]
+enum StopRefusal {
+    /// There is no live agent to stop: the session is Exited, or is gone.
+    Ended,
+    /// The session host could not be asked whether the agent runs.
+    HostFailed(HostFailure),
+    /// The hang-up could not be sent.
+    SignalFailed(io::Error),
 }
 
 /// The action of the `error` entry for a stop that ends as `then`.
@@ -1477,6 +1516,46 @@ pub struct Services {
     pub terminal_facts: fn(MouseReporting, DiagnosticsThemeSignal) -> TerminalFacts,
 }
 
+/// Why the target of a prompt is not written to (data-model.md §5, step 4).
+#[derive(Debug)]
+enum TargetRefusal {
+    /// A stop is under way.
+    Stopping,
+    /// The row is Exited, the session left the list, or its pane ended.
+    Gone,
+    /// The host could not be asked; the text is its own reason.
+    HostUnreachable(String),
+}
+
+impl TargetRefusal {
+    /// The fixed reason the activity log records.
+    fn failure(&self) -> PromptFailure {
+        match self {
+            Self::Stopping => PromptFailure::Stopping,
+            Self::Gone => PromptFailure::SessionGone,
+            Self::HostUnreachable(_) => PromptFailure::HostUnreachable,
+        }
+    }
+
+    /// The line the Quick prompt input shows for `name`.
+    fn line(&self, name: &str) -> String {
+        match self {
+            Self::Stopping => session_stopping_line(name),
+            Self::Gone => prompt_exited_line(name),
+            Self::HostUnreachable(detail) => prompt_send_failed_line(name, detail),
+        }
+    }
+}
+
+/// Why a prompt for a Starting session is not held.
+#[derive(Debug)]
+enum HoldError {
+    /// The session already holds one.
+    AlreadyHeld,
+    /// The save did not commit.
+    NotSaved(SaveError),
+}
+
 /// What [`App::commit`] did with a change.
 #[derive(Debug)]
 pub enum CommitOutcome {
@@ -1738,8 +1817,9 @@ impl App {
     /// Answers what the control inbox holds, when the check is due (feature 021, research CR-08,
     /// CR-09): at once on the first call, then every `control_check` from when it ran. The inbox
     /// has already dropped what expired and what was answered; a request that is not answered
-    /// here, because its answer could not be written, is returned by the next check. Serving
-    /// changes nothing in the app and saves nothing (FR-010).
+    /// here, because its answer could not be written, is returned by the next check; an acting
+    /// verb is discarded instead (feature 022, research CA-20). Serving a read changes nothing in
+    /// the app and saves nothing (FR-010).
     fn serve_control(&mut self, now: Duration, services: &mut Services) {
         if matches!(self.next_control, Some(due) if now < due) {
             return;
@@ -1780,18 +1860,55 @@ impl App {
                         Answer::ok(pending.id.clone(), self.list_document(services)),
                         ControlOutcome::Ok,
                     ),
-                    RequestVerb::Output => {
-                        let argument = request.session.unwrap_or_default();
+                    RequestVerb::Output { session: argument } => {
                         let (answer, outcome) =
                             self.output_answer(&pending.id, &argument, services);
                         (ControlVerb::Output, Some(argument), answer, outcome)
                     }
+                    RequestVerb::Send { session, prompt } => {
+                        let (answer, outcome) =
+                            self.send_answer(&pending.id, &session, &prompt, services);
+                        (ControlVerb::Send, Some(session), answer, outcome)
+                    }
+                    RequestVerb::Spawn {
+                        project,
+                        name,
+                        tool,
+                        isolation,
+                        prompt,
+                    } => {
+                        let entry_session = format!("{project}/{name}");
+                        let spawn = control_actions::SpawnRequest {
+                            project: &project,
+                            name: &name,
+                            tool: tool.as_deref(),
+                            isolation,
+                            prompt: prompt.as_deref(),
+                        };
+                        let (answer, outcome) = self.spawn_answer(&pending.id, &spawn, services);
+                        (ControlVerb::Spawn, Some(entry_session), answer, outcome)
+                    }
+                    RequestVerb::Stop { session } => {
+                        let (answer, outcome) = self.stop_answer(&pending.id, &session, services);
+                        (ControlVerb::Stop, Some(session), answer, outcome)
+                    }
                 },
             };
-            // On failure the request stays and the next check answers it; the entry says so.
+            // The action of an acting verb is done by now, so a request whose answer cannot be
+            // written is deleted at once and never served twice (research CA-20). A read stays
+            // and the next check answers it; the entry says so.
+            let acting = matches!(
+                verb,
+                ControlVerb::Send | ControlVerb::Spawn | ControlVerb::Stop
+            );
             let outcome = match services.control.answer(&pending.id, &answer.encode()) {
                 Ok(()) => outcome,
-                Err(_) => ControlOutcome::Failed(ControlFailure::AnswerNotWritten),
+                Err(_) => {
+                    if acting {
+                        let _ = services.control.discard(&pending.id);
+                    }
+                    ControlOutcome::Failed(ControlFailure::AnswerNotWritten)
+                }
             };
             Self::record_control(services, verb, session, outcome);
         }
@@ -3524,30 +3641,62 @@ impl App {
             return;
         };
         let (target, name) = (quick.target, quick.name.clone());
-        if let Err((line, failure)) = self.check_prompt_target(target, &name, services) {
-            self.record_prompt_failed(services, target, &name, failure);
-            self.quick_prompt_errors(vec![line]);
+        if let Err(refusal) = self.check_prompt_target(target, services) {
+            self.record_prompt_failed(services, target, &name, refusal.failure());
+            self.quick_prompt_errors(vec![refusal.line(&name)]);
             return;
         }
         let Some(session) = self.sessions.get(target) else {
             return;
         };
         if session.status == SessionStatus::Starting {
-            self.hold_quick_prompt(target, &name, prompt, services);
+            match self.hold_prompt(target, &name, prompt, services) {
+                Ok(unconfirmed) => {
+                    self.notices.extend(unconfirmed);
+                    self.close_quick_prompt(target, Notice::prompt_held(&name));
+                }
+                Err(HoldError::AlreadyHeld) => {
+                    self.quick_prompt_errors(vec![prompt_already_held_line(&name)]);
+                }
+                Err(HoldError::NotSaved(error)) => {
+                    self.quick_prompt_errors(save_failed_lines(&services.location, &error.source));
+                }
+            }
             return;
         }
-        match services.host.send_text(&session.handle, &prompt) {
+        match self.deliver_prompt(target, &name, &prompt, services) {
+            Ok(()) => self.close_quick_prompt(target, Notice::prompt_sent(&name)),
+            Err(failure) => {
+                self.quick_prompt_errors(vec![prompt_send_failed_line(&name, &failure.detail)]);
+            }
+        }
+    }
+
+    /// Sends `prompt` to the live, not Starting session `target` called `name` and records the
+    /// outcome: `PromptSent`, or `PromptFailed` with the host's refusal (research CA-07). It
+    /// touches nothing on the screen; the key path and the control path add what they show.
+    fn deliver_prompt(
+        &mut self,
+        target: SessionId,
+        name: &str,
+        prompt: &PromptText,
+        services: &mut Services,
+    ) -> Result<(), HostFailure> {
+        let Some(session) = self.sessions.get(target) else {
+            return Ok(());
+        };
+        match services.host.send_text(&session.handle, prompt) {
             Ok(()) => {
                 let entry = Entry::PromptSent {
-                    session: name.clone(),
+                    session: name.to_string(),
                     project: self.project_name_of(session),
                 };
                 Self::record(services, &entry);
-                self.close_quick_prompt(target, Notice::prompt_sent(&name));
+                Ok(())
             }
             Err(failure) => {
-                self.record_prompt_failed(services, target, &name, PromptFailure::HostRefused);
-                self.quick_prompt_errors(vec![prompt_send_failed_line(&name, &failure.detail)]);
+                self.record_prompt_failed(services, target, name, PromptFailure::HostRefused);
+                Err(failure)
             }
         }
     }
@@ -3577,69 +3726,63 @@ impl App {
         );
     }
 
-    /// Rows 2 to 4 of contracts/main-screen.md §4: the line that refuses the send, or `Ok` when
-    /// the target may be written to. The host is asked once and nothing is written (research
-    /// Q-12): an ended pane, no server, an Exited row, or a vanished session is "exited", and a
-    /// listing that failed is a host failure with the host's own text. The refusal comes with its fixed
+    /// Rows 2 to 4 of contracts/main-screen.md §4: why the send is refused, or `Ok` when the
+    /// target may be written to. The host is asked once and nothing is written (research Q-12):
+    /// an ended pane, no server, an Exited row, or a vanished session is "gone", and a listing
+    /// that failed is a host failure with the host's own text. The refusal gives its fixed
     /// reason for the activity log (P3 to P5).
     fn check_prompt_target(
         &self,
         target: SessionId,
-        name: &str,
         services: &Services,
-    ) -> Result<(), (String, PromptFailure)> {
-        let gone = || (prompt_exited_line(name), PromptFailure::SessionGone);
+    ) -> Result<(), TargetRefusal> {
         if self.is_being_stopped(target) {
-            return Err((session_stopping_line(name), PromptFailure::Stopping));
+            return Err(TargetRefusal::Stopping);
         }
         let Some(session) = self.sessions.get(target) else {
-            return Err(gone());
+            return Err(TargetRefusal::Gone);
         };
         if session.status == SessionStatus::Exited {
-            return Err(gone());
+            return Err(TargetRefusal::Gone);
         }
         match services.host.liveness() {
-            Liveness::Unknown(failure, _) => Err((
-                prompt_send_failed_line(name, &failure.detail),
-                PromptFailure::HostUnreachable,
-            )),
+            Liveness::Unknown(failure, _) => Err(TargetRefusal::HostUnreachable(failure.detail)),
             liveness => match liveness.state_of(&session.handle) {
                 AgentState::Alive(_) => Ok(()),
-                AgentState::Ended | AgentState::Unknown => Err(gone()),
+                AgentState::Ended | AgentState::Unknown => Err(TargetRefusal::Gone),
             },
         }
     }
 
     /// Rows 5 and 6 of contracts/main-screen.md §4: a prompt for a Starting session becomes its
     /// pending prompt, saved before it is announced (Q-10). A second one is refused, and a save
-    /// that did not commit holds nothing; both keep the input open with the text.
-    fn hold_quick_prompt(
+    /// that did not commit holds nothing; both record their `PromptFailed` entry. The `Ok` holds
+    /// the warning of a save that committed but could not be confirmed, for the caller to raise
+    /// (research CA-07, P-A3). It touches nothing on the screen.
+    fn hold_prompt(
         &mut self,
         target: SessionId,
         name: &str,
         prompt: PromptText,
         services: &mut Services,
-    ) {
+    ) -> Result<Option<Notice>, HoldError> {
         let already = self
             .sessions
             .get(target)
             .is_some_and(|session| session.pending_prompt.is_some());
         if already {
             self.record_prompt_failed(services, target, name, PromptFailure::AlreadyHeld);
-            self.quick_prompt_errors(vec![prompt_already_held_line(name)]);
-            return;
+            return Err(HoldError::AlreadyHeld);
         }
         let next = self.sessions.with_pending(target, Some(prompt));
         match self.commit_sessions(services, next) {
-            CommitOutcome::Applied => {}
-            CommitOutcome::AppliedUnconfirmed(notice) => self.notices.push(notice),
+            CommitOutcome::Applied => Ok(None),
+            CommitOutcome::AppliedUnconfirmed(notice) => Ok(Some(notice)),
             CommitOutcome::NotApplied(error) => {
                 self.record_prompt_failed(services, target, name, PromptFailure::NotSaved);
-                self.quick_prompt_errors(save_failed_lines(&services.location, &error.source));
-                return;
+                Err(HoldError::NotSaved(error))
             }
         }
-        self.close_quick_prompt(target, Notice::prompt_held(name));
     }
 
     /// Closes the Quick prompt input after a send or a hold: the target is selected, the list has
@@ -3714,12 +3857,23 @@ impl App {
             ));
             return;
         }
-        match self.start_session(&form, &project, &name, services) {
-            Ok(()) => {}
-            Err(StartError::Inline(lines)) => self.show_form_errors(lines),
+        let subject = session_subject(&name, Some(&project.name));
+        let Some(tool) = form.chosen_tool() else {
+            let lines = missing_tool_lines(&name, None, &services.tools);
+            record_failed(services, ErrorAction::CreateSession, &subject, &lines);
+            self.show_form_errors(lines);
+            return;
+        };
+        let spec = StartSpec {
+            tool: tool.id,
+            isolated: form.isolated,
+            prompt: form.prompt.submission(),
+        };
+        match self.start_session(spec, &project, &name, Origin::Screen, services) {
+            Ok(_) => {}
+            Err(StartError::Inline { lines, .. }) => self.show_form_errors(lines),
             Err(StartError::Workspace(error)) => {
                 let failure = CreateFailure::new(&form, &name, error);
-                let subject = session_subject(&name, Some(&project.name));
                 record_failed(
                     services,
                     ErrorAction::CreateWorkspace,
@@ -3766,28 +3920,34 @@ impl App {
         self.confirm_session(services);
     }
 
-    /// Steps 3 to 8 of S-03: the tool and the directory are checked, a workspace is made when the
-    /// switch is on, the host is asked for a free id, the agent is started, and the record is
-    /// saved. A failure after the workspace exists ends the agent again and rolls the workspace
-    /// back. `Err` carries the inline lines; the form stays open.
+    /// Steps 3 to 8 of S-03: the tool and the directory are checked, a workspace is made when
+    /// `spec.isolated` is on, the host is asked for a free id, the agent is started, and the record
+    /// is saved. A failure after the workspace exists ends the agent again and rolls the workspace
+    /// back. `Err` carries the inline lines; for `Origin::Screen` the form stays open. On success
+    /// the id of the new session is returned. `Origin::Control` changes nothing on the screen.
     fn start_session(
         &mut self,
-        form: &SessionForm,
+        spec: StartSpec,
         project: &Project,
         name: &str,
+        origin: Origin,
         services: &mut Services,
-    ) -> Result<(), StartError> {
+    ) -> Result<SessionId, StartError> {
         let subject = session_subject(name, Some(&project.name));
-        let program = match self.check_start(form, project, name, services) {
+        let program = match self.check_start(spec.tool, project, name, services) {
             Ok(program) => program,
             Err(lines) => {
                 record_failed(services, ErrorAction::CreateSession, &subject, &lines);
-                return Err(StartError::Inline(lines));
+                return Err(StartError::Inline {
+                    lines,
+                    cause: StartCause::Check,
+                    remains: None,
+                });
             }
         };
         // The switch is only ever on while isolation was available when the form opened; the
         // gateway checks again, so a project that stopped qualifying fails here (FR-002).
-        let made = if form.isolated {
+        let made = if spec.isolated {
             let plan = CreatePlan {
                 project: PathBuf::from(&project.path),
                 name: name.to_string(),
@@ -3805,76 +3965,92 @@ impl App {
         let workspace = made
             .as_ref()
             .map(|((workspace, _), made_at)| (workspace, *made_at));
-        match self.start_agent(form, program, project, name, workspace, services) {
-            Ok(()) => Ok(()),
-            Err(failure) => Err(StartError::Inline(match made {
-                None => {
-                    record_failed(
-                        services,
-                        ErrorAction::CreateSession,
-                        &subject,
-                        &failure.lines,
-                    );
-                    failure.lines
-                }
-                Some(((workspace, ledger), made_at)) => {
-                    if failure.agent_may_run {
-                        // The agent may still be using the folder: leave it, and say so.
-                        Self::record_at(
+        match self.start_agent(spec, program, project, name, workspace, origin, services) {
+            Ok(id) => Ok(id),
+            Err(failure) => {
+                let cause = failure.cause;
+                let mut remains = None;
+                let lines = match made {
+                    None => {
+                        record_failed(
                             services,
-                            made_at,
-                            &Entry::WorkspaceCreated {
-                                session: name.to_string(),
-                                project: project.name.clone(),
-                                branch: workspace.branch.clone(),
-                                path: workspace.path.clone(),
-                            },
+                            ErrorAction::CreateSession,
+                            &subject,
+                            &failure.lines,
                         );
-                        let mut lines = failure.lines;
-                        if let Some(summary) = lines.first_mut() {
-                            summary.push_str(&format!(
-                                " Its isolated workspace {} was left in place.",
+                        failure.lines
+                    }
+                    Some(((workspace, ledger), made_at)) => {
+                        if failure.agent_may_run {
+                            // The agent may still be using the folder: leave it, and say so.
+                            Self::record_at(
+                                services,
+                                made_at,
+                                &Entry::WorkspaceCreated {
+                                    session: name.to_string(),
+                                    project: project.name.clone(),
+                                    branch: workspace.branch.clone(),
+                                    path: workspace.path.clone(),
+                                },
+                            );
+                            let mut lines = failure.lines;
+                            if let Some(summary) = lines.first_mut() {
+                                summary.push_str(&format!(
+                                    " Its isolated workspace {} was left in place.",
+                                    workspace.path.display()
+                                ));
+                            }
+                            record_failed(services, ErrorAction::CreateSession, &subject, &lines);
+                            remains = Some(format!(
+                                "the agent may still be running, so its isolated workspace {} was left in place",
                                 workspace.path.display()
                             ));
+                            lines
+                        } else {
+                            let rollback = services.workspaces.rollback(&ledger);
+                            let lines = with_rollback_outcome(failure.lines, &rollback);
+                            record_failed(services, ErrorAction::CreateSession, &subject, &lines);
+                            record_remaining(
+                                services,
+                                ErrorAction::RollbackWorkspace,
+                                &subject,
+                                &rollback.remaining,
+                            );
+                            if !rollback.is_clean() {
+                                remains = Some(format!(
+                                    "the isolated workspace could not be removed again; these remain: {}. Remove them yourself",
+                                    remaining_items(&rollback.remaining)
+                                ));
+                            }
+                            lines
                         }
-                        record_failed(services, ErrorAction::CreateSession, &subject, &lines);
-                        lines
-                    } else {
-                        let rollback = services.workspaces.rollback(&ledger);
-                        let lines = with_rollback_outcome(failure.lines, &rollback);
-                        record_failed(services, ErrorAction::CreateSession, &subject, &lines);
-                        record_remaining(
-                            services,
-                            ErrorAction::RollbackWorkspace,
-                            &subject,
-                            &rollback.remaining,
-                        );
-                        lines
                     }
-                }
-            })),
+                };
+                Err(StartError::Inline {
+                    lines,
+                    cause,
+                    remains,
+                })
+            }
         }
     }
 
-    /// Steps 3 and 4 of S-03: the program of the chosen tool, and the project directory. `Err`
-    /// carries the inline lines.
+    /// Steps 3 and 4 of S-03: the program of `tool`, and the project directory. `Err` carries the
+    /// inline lines.
     fn check_start(
         &mut self,
-        form: &SessionForm,
+        tool: ToolId,
         project: &Project,
         name: &str,
         services: &Services,
     ) -> Result<PathBuf, Vec<String>> {
-        let tool = form
-            .chosen_tool()
-            .ok_or_else(|| missing_tool_lines(name, None, &services.tools))?;
         let program = services
             .tools
             .installed()
             .into_iter()
-            .find(|presence| ToolId::parse(presence.id) == Some(tool.id))
+            .find(|presence| ToolId::parse(presence.id) == Some(tool))
             .and_then(|presence| presence.found)
-            .ok_or_else(|| missing_tool_lines(name, Some(tool.id), &services.tools))?;
+            .ok_or_else(|| missing_tool_lines(name, Some(tool), &services.tools))?;
         match dir_state(services.dirs.as_ref(), Path::new(&project.path)) {
             DirState::Present => Ok(program),
             DirState::Missing => {
@@ -3886,23 +4062,25 @@ impl App {
     }
 
     /// Steps 5 to 8 of S-03: the host is asked for a free id, the agent is started in the
-    /// workspace folder (or the project directory), and the record is saved, with the form's
-    /// initial prompt held when it has one. A save that did not commit ends the agent again.
+    /// workspace folder (or the project directory), and the record is saved, with the initial
+    /// prompt held when `spec` has one. A save that did not commit ends the agent again. Only
+    /// `Origin::Screen` unfolds the project, selects the new row, and warns about a save that is
+    /// not confirmed.
+    #[allow(clippy::too_many_arguments)]
     fn start_agent(
         &mut self,
-        form: &SessionForm,
+        spec: StartSpec,
         program: PathBuf,
         project: &Project,
         name: &str,
         workspace: Option<(&Workspace, SystemTime)>,
+        origin: Origin,
         services: &mut Services,
-    ) -> Result<(), StartFailure> {
+    ) -> Result<SessionId, StartFailure> {
         let made_workspace = workspace;
         let workspace = workspace.map(|(workspace, _)| workspace);
-        let tool = form
-            .chosen_tool()
-            .ok_or_else(|| StartFailure::ended(missing_tool_lines(name, None, &services.tools)))?;
-        let pending_prompt = form.prompt.submission();
+        let tool = spec.tool;
+        let pending_prompt = spec.prompt;
         // A name an Unassigned row still shows is never given to a new record, whether or not the
         // listing has it (R-09).
         let shown = |id| self.unassigned.holds(Handle::of(id).as_str());
@@ -3938,7 +4116,7 @@ impl App {
             id,
             project: project.id,
             name: name.to_string(),
-            tool: tool.id,
+            tool,
             isolated: workspace.is_some(),
             workspace: workspace.cloned(),
             handle: handle.clone(),
@@ -3949,7 +4127,7 @@ impl App {
             pending_prompt,
         };
         let sessions = self.sessions.with_added(session);
-        let projects = if project.folded {
+        let projects = if origin == Origin::Screen && project.folded {
             self.projects.with_toggled_fold(project.id)
         } else {
             self.projects.clone()
@@ -3959,9 +4137,12 @@ impl App {
             .save(&SavedState::from((&projects, &sessions, &self.settings)))
         {
             Ok(()) => {}
-            Err(error) if error.committed => self
-                .notices
-                .push(Notice::save_unconfirmed(&services.location, &error.source)),
+            Err(error) if error.committed => {
+                if origin == Origin::Screen {
+                    self.notices
+                        .push(Notice::save_unconfirmed(&services.location, &error.source));
+                }
+            }
             Err(error) => {
                 // The record never existed, so the agent that was just started must not outlive
                 // it: end it, then drop its host entry.
@@ -3973,18 +4154,17 @@ impl App {
                         if services.host.remove(&handle).is_err() {
                             self.schedule_recheck(services);
                         }
-                        StartFailure::ended(start_save_lines(
-                            name,
-                            &services.location,
-                            &error.source,
-                        ))
+                        StartFailure::not_saved(
+                            start_save_lines(name, &services.location, &error.source),
+                            false,
+                        )
                     }
                     Err(kill) => {
                         self.schedule_recheck(services);
-                        StartFailure {
-                            lines: rollback_lines(name, &services.location, &kill, &error.source),
-                            agent_may_run: true,
-                        }
+                        StartFailure::not_saved(
+                            rollback_lines(name, &services.location, &kill, &error.source),
+                            true,
+                        )
                     }
                 });
             }
@@ -3994,8 +4174,10 @@ impl App {
         if workspace.is_some() {
             self.unobserved.insert(id);
         }
-        self.selected = Some(Selected::Session(id));
-        self.mode = Mode::Browse;
+        if origin == Origin::Screen {
+            self.selected = Some(Selected::Session(id));
+            self.mode = Mode::Browse;
+        }
         if let Some((workspace, made_at)) = made_workspace {
             Self::record_at(
                 services,
@@ -4013,10 +4195,10 @@ impl App {
             &Entry::SessionCreated {
                 session: name.to_string(),
                 project: project.name.clone(),
-                tool: tool.id,
+                tool,
             },
         );
-        Ok(())
+        Ok(id)
     }
 
     /// `Enter` on a session row: a Working session is attached by the run loop; an Exited one
@@ -4173,25 +4355,67 @@ impl App {
     /// because the agent may have ended since the key. A live agent gets the hang-up and a stop
     /// that ends as `then` says; an ended one is finished at once; a failed query changes nothing
     /// (contracts/main-screen.md §5). The workspace service is never called and nothing is saved.
+    /// The notices are the key's; the work is [`App::begin_unassigned_stop`].
     fn end_unassigned(&mut self, handle: &Handle, then: StopThen, services: &mut Services) {
         if self.unassigned.get(handle).is_none() {
             return;
         }
         let name = display_host_name(handle.as_str());
-        if self.unassigned_stops.contains_key(handle) {
-            self.notices.push(Notice::session_stopping(&name));
-            return;
+        match self.begin_unassigned_stop(handle, then, services) {
+            Ok(StopBegun::AlreadyStopping) => {
+                self.notices.push(Notice::session_stopping(&name));
+            }
+            Ok(StopBegun::Stopping | StopBegun::Exited) => {}
+            Err(StopRefusal::HostFailed(failure)) => self.raise_host_query(&failure),
+            Err(StopRefusal::SignalFailed(error)) => {
+                self.notices
+                    .push(Notice::kill_failed(&name, Some(&error.to_string())));
+            }
+            // The row was Working when the question opened; a stop that finds nothing to end
+            // has nothing to say here.
+            Err(StopRefusal::Ended) => {}
         }
+    }
+
+    /// The core of Stop and Delete on an Unassigned session, with no confirmation and no notice
+    /// (research CA-07, CA-12). A session whose stop is running is `AlreadyStopping`. Otherwise
+    /// the host is asked: an ended agent is finished at once, a live one gets the hang-up and a
+    /// stop that ends as `then` says, and a failed query or signal is recorded as an `error`
+    /// entry and returned. The caller says how it reaches the user.
+    fn begin_unassigned_stop(
+        &mut self,
+        handle: &Handle,
+        then: StopThen,
+        services: &mut Services,
+    ) -> Result<StopBegun, StopRefusal> {
+        if self.unassigned.get(handle).is_none() {
+            return Err(StopRefusal::Ended);
+        }
+        if self.unassigned_stops.contains_key(handle) {
+            return Ok(StopBegun::AlreadyStopping);
+        }
+        let name = display_host_name(handle.as_str());
         let liveness = services.host.liveness();
         let subject = session_subject(&name, None);
         let action = failed_action(then);
         match liveness.state_of(handle) {
-            AgentState::Ended => self.finish_unassigned(handle, then, &liveness, services),
-            AgentState::Unknown => {
-                if let Liveness::Unknown(failure, _) = &liveness {
-                    self.raise_host_query_failed(services, action, &subject, failure);
-                }
+            AgentState::Ended => {
+                self.finish_unassigned(handle, then, &liveness, services);
+                Ok(StopBegun::Exited)
             }
+            AgentState::Unknown => match liveness {
+                Liveness::Unknown(failure, _) => {
+                    record_failed(
+                        services,
+                        action,
+                        &subject,
+                        &Notice::host_query(&failure).lines,
+                    );
+                    Err(StopRefusal::HostFailed(failure))
+                }
+                // `Unknown` is only ever the state of a failed query.
+                _ => Err(StopRefusal::Ended),
+            },
             AgentState::Alive(pid) => match send_signal(services.signals.as_ref(), pid, false) {
                 // `Gone` is the group having ended already: the next listing confirms it.
                 Ok(_) => {
@@ -4203,10 +4427,12 @@ impl App {
                         then,
                     );
                     self.unassigned_stops.insert(handle.clone(), stop);
+                    Ok(StopBegun::Stopping)
                 }
                 Err(error) => {
-                    let notice = Notice::kill_failed(&name, Some(&error.to_string()));
-                    self.raise_failed(services, action, &subject, notice);
+                    let lines = Notice::kill_failed(&name, Some(&error.to_string())).lines;
+                    record_failed(services, action, &subject, &lines);
+                    Err(StopRefusal::SignalFailed(error))
                 }
             },
         }
@@ -4483,48 +4709,81 @@ impl App {
     /// `y` in the stop confirmation: the host is asked first, because the agent may have ended
     /// since `S`. An ended agent becomes Exited with one write; a live one gets the hang-up and a
     /// stop in progress; a failed query changes nothing. The key leaves the confirmation either way.
+    /// The notices are the key's; the work is [`App::begin_stop`].
     fn stop_confirmed(&mut self, id: SessionId, services: &mut Services) {
         self.mode = Mode::Browse;
         let Some(session) = self.sessions.get(id) else {
             return;
         };
         let name = session.name.clone();
-        let subject = session_subject(&name, Some(&self.project_name_of(session)));
+        match self.begin_stop(id, services) {
+            Ok(StopBegun::AlreadyStopping) => {
+                self.notices.push(Notice::session_stopping(&name));
+            }
+            Ok(StopBegun::Stopping) => {}
+            Ok(StopBegun::Exited) | Err(StopRefusal::Ended) => {
+                self.notices
+                    .push(Notice::session_exited(&name, &self.settings.key_bindings));
+            }
+            Err(StopRefusal::HostFailed(failure)) => self.raise_host_query(&failure),
+            Err(StopRefusal::SignalFailed(error)) => {
+                self.notices
+                    .push(Notice::kill_failed(&name, Some(&error.to_string())));
+            }
+        }
+    }
+
+    /// The core of Stop on a session record, with no confirmation, no notice, and no change to the
+    /// mode (research CA-07, CA-12). An Exited session has `Ended`; one whose stop is running is
+    /// `AlreadyStopping`. Otherwise the host is asked: an ended agent is recorded as stopped and
+    /// the session becomes Exited with one write; a live one gets the hang-up, a stop in progress,
+    /// and its held prompt discarded; a failed query or signal is recorded as an `error` entry and
+    /// returned, with the session unchanged. The caller says how it reaches the user.
+    fn begin_stop(
+        &mut self,
+        id: SessionId,
+        services: &mut Services,
+    ) -> Result<StopBegun, StopRefusal> {
+        let Some(session) = self.sessions.get(id) else {
+            return Err(StopRefusal::Ended);
+        };
         if !session.status.is_live() {
-            self.notices
-                .push(Notice::session_exited(&name, &self.settings.key_bindings));
-            return;
+            return Err(StopRefusal::Ended);
         }
         if self.stopping.contains_key(&id) {
-            self.notices.push(Notice::session_stopping(&name));
-            return;
+            return Ok(StopBegun::AlreadyStopping);
         }
+        let name = session.name.clone();
+        let handle = session.handle.clone();
+        let subject = session_subject(&name, Some(&self.project_name_of(session)));
         let liveness = services.host.liveness();
-        match liveness.state_of(&session.handle) {
+        match liveness.state_of(&handle) {
             AgentState::Ended => {
                 // Before the change to Exited, which follows the action (contract R3 and FR-010).
                 let project = self.project_name_of(session);
                 Self::record(
                     services,
                     &Entry::SessionStopped {
-                        session: name.clone(),
+                        session: name,
                         project: Some(project),
                     },
                 );
                 self.mark_exited(&[id], services);
-                self.notices
-                    .push(Notice::session_exited(&name, &self.settings.key_bindings));
+                Ok(StopBegun::Exited)
             }
-            AgentState::Unknown => {
-                if let Liveness::Unknown(failure, _) = &liveness {
-                    self.raise_host_query_failed(
+            AgentState::Unknown => match liveness {
+                Liveness::Unknown(failure, _) => {
+                    record_failed(
                         services,
                         ErrorAction::StopSession,
                         &subject,
-                        failure,
+                        &Notice::host_query(&failure).lines,
                     );
+                    Err(StopRefusal::HostFailed(failure))
                 }
-            }
+                // `Unknown` is only ever the state of a failed query.
+                _ => Err(StopRefusal::Ended),
+            },
             AgentState::Alive(pid) => match send_signal(services.signals.as_ref(), pid, false) {
                 // `Gone` is the group having ended already: the next listing confirms it.
                 Ok(_) => {
@@ -4537,10 +4796,12 @@ impl App {
                     );
                     self.stopping.insert(id, stopping);
                     self.discard_held_prompt(id, services);
+                    Ok(StopBegun::Stopping)
                 }
                 Err(error) => {
-                    let notice = Notice::kill_failed(&name, Some(&error.to_string()));
-                    self.raise_failed(services, ErrorAction::StopSession, &subject, notice);
+                    let lines = Notice::kill_failed(&name, Some(&error.to_string())).lines;
+                    record_failed(services, ErrorAction::StopSession, &subject, &lines);
+                    Err(StopRefusal::SignalFailed(error))
                 }
             },
         }
@@ -4968,33 +5229,72 @@ pub fn terminal_size() -> (u16, u16) {
     ratatui::crossterm::terminal::size().unwrap_or((80, 24))
 }
 
+/// What a new session starts with: the tool, whether it gets an isolated workspace, and the
+/// prompt that waits for its first Idle. It is what the form and a control request both boil down
+/// to (research CA-07).
+struct StartSpec {
+    tool: ToolId,
+    isolated: bool,
+    prompt: Option<PromptText>,
+}
+
+/// Who asked for a start. A start for the screen unfolds the project, selects the new row, closes
+/// the form, and warns about a save that is not confirmed; one for a control request changes
+/// nothing the user sees (spec C-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Screen,
+    Control,
+}
+
+/// What stopped a start, for the answer to a control request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartCause {
+    /// The tool or the project directory did not pass the check of the start.
+    Check,
+    /// The host could not be asked, or could not start the agent.
+    Host,
+    /// The record could not be saved.
+    NotSaved,
+}
+
 /// Why `start_session` did not start the agent.
 enum StartError {
-    /// The form stays open and shows these lines.
-    Inline(Vec<String>),
+    /// The form stays open and shows `lines`. `remains` says what the attempt left behind that
+    /// could not be removed, for the answer to a control request (FR-014).
+    Inline {
+        lines: Vec<String>,
+        cause: StartCause,
+        remains: Option<String>,
+    },
     /// The workspace could not be created: the creation-failure dialog takes over.
     Workspace(CreateError),
 }
 
-impl From<Vec<String>> for StartError {
-    fn from(lines: Vec<String>) -> Self {
-        Self::Inline(lines)
-    }
-}
-
-/// A start that failed after the first host query: the inline lines, and whether the agent that
-/// was started could not be ended (so nothing it may be using can be removed).
+/// A start that failed after the first host query: the inline lines, why, and whether the agent
+/// that was started could not be ended (so nothing it may be using can be removed).
 struct StartFailure {
     lines: Vec<String>,
+    cause: StartCause,
     agent_may_run: bool,
 }
 
 impl StartFailure {
-    /// No agent runs any more.
+    /// The host failed, and no agent runs any more.
     fn ended(lines: Vec<String>) -> Self {
         Self {
             lines,
+            cause: StartCause::Host,
             agent_may_run: false,
+        }
+    }
+
+    /// The record could not be saved; `agent_may_run` says the agent could not be ended.
+    fn not_saved(lines: Vec<String>, agent_may_run: bool) -> Self {
+        Self {
+            lines,
+            cause: StartCause::NotSaved,
+            agent_may_run,
         }
     }
 }
@@ -28170,12 +28470,12 @@ mod tests {
         #[test]
         fn an_unknown_verb_is_answered_with_its_text() {
             let mut rig = Rig::new();
-            rig.request("a", br#"{"verb":"stop"}"#, 1);
+            rig.request("a", br#"{"verb":"restart"}"#, 1);
             rig.tick(Duration::ZERO);
             let answers = decoded(&rig.inbox);
             let error = answers[0].error.as_ref().unwrap();
-            assert_eq!(error.failed, "unknown verb \"stop\"");
-            assert_eq!(error.next, "use list or output");
+            assert_eq!(error.failed, "unknown verb \"restart\"");
+            assert_eq!(error.next, "use list, output, send, spawn, or stop");
             assert_eq!(error.unchanged, "nothing was changed");
         }
 
@@ -28896,7 +29196,10 @@ mod tests {
         #[test]
         fn an_unknown_verb_is_recorded_as_unknown_with_no_session() {
             assert_eq!(
-                recorded_for(Rig::new(), br#"{"version":1,"verb":"stop","session":"x"}"#),
+                recorded_for(
+                    Rig::new(),
+                    br#"{"version":1,"verb":"restart","session":"x"}"#
+                ),
                 [(
                     at(BASE),
                     ControlVerb::Unknown,
@@ -29380,7 +29683,7 @@ mod tests {
             );
             assert_eq!(
                 answers[0].error.as_ref().unwrap().next,
-                "use list or output"
+                "use list, output, send, spawn, or stop"
             );
         }
 

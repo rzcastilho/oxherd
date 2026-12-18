@@ -701,6 +701,103 @@ pub fn write_request_file(env: &TempEnv, name: &str, bytes: &[u8]) {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
+// ---- acting control verbs (feature 022): `ctl send`, `ctl spawn`, `ctl stop` ----
+
+/// A project the test registered: its display name and its repository directory.
+#[derive(Debug, Clone)]
+pub struct RegisteredRepo {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// Creates `<root>/<name>` as a git repository, with one empty commit when `with_commit` and
+/// with none otherwise (an unborn branch), and registers every one of `repos` as a project of
+/// `env` in a fresh `state.json`, with ids from 1 in the order given. Each item is
+/// `(name, with_commit)`; the name is also the project's display name.
+pub fn register_repositories(env: &TempEnv, repos: &[(&str, bool)]) -> Vec<RegisteredRepo> {
+    let registered: Vec<RegisteredRepo> = repos
+        .iter()
+        .map(|&(name, with_commit)| {
+            let path = env.root().join(name);
+            fs::create_dir_all(&path).unwrap();
+            if with_commit {
+                git_init(&path);
+            } else {
+                git(&path, &["init", "-q"]);
+            }
+            RegisteredRepo {
+                name: name.to_string(),
+                path,
+            }
+        })
+        .collect();
+    let paths: Vec<String> = registered
+        .iter()
+        .map(|repo| repo.path.to_str().unwrap().to_string())
+        .collect();
+    let projects: Vec<(u64, &str, &str, bool, bool)> = registered
+        .iter()
+        .zip(&paths)
+        .enumerate()
+        .map(|(index, (repo, path))| {
+            (
+                index as u64 + 1,
+                repo.name.as_str(),
+                path.as_str(),
+                true,
+                false,
+            )
+        })
+        .collect();
+    seed_state(env, &state_json(projects.len() as u64 + 1, &projects));
+    registered
+}
+
+/// One repository with an initial commit, registered as a project (see
+/// [`register_repositories`]).
+pub fn register_repository(env: &TempEnv, name: &str) -> RegisteredRepo {
+    register_repositories(env, &[(name, true)]).remove(0)
+}
+
+/// One repository with no commit, registered as a project (see [`register_repositories`]).
+pub fn register_repository_without_commit(env: &TempEnv, name: &str) -> RegisteredRepo {
+    register_repositories(env, &[(name, false)]).remove(0)
+}
+
+/// Runs `oxherd ctl send <session> <prompt>`, capturing stdout, stderr and the exit code.
+pub fn ctl_send(env: &TempEnv, session: &str, prompt: &str) -> BinaryRun {
+    env.run_ctl(&["send", session, prompt])
+}
+
+/// Runs `oxherd ctl spawn <project> <name> <options…>`, capturing stdout, stderr and the exit
+/// code. `options` are passed as given, for example `["--no-isolation", "--prompt", "go"]`.
+pub fn ctl_spawn(env: &TempEnv, project: &str, name: &str, options: &[&str]) -> BinaryRun {
+    let mut args = vec!["spawn", project, name];
+    args.extend_from_slice(options);
+    env.run_ctl(&args)
+}
+
+/// Runs `oxherd ctl stop <session>`, capturing stdout, stderr and the exit code.
+pub fn ctl_stop(env: &TempEnv, session: &str) -> BinaryRun {
+    env.run_ctl(&["stop", session])
+}
+
+/// What a test compares before and after a command that must change nothing: every entry under
+/// the repository (the `.git` folder included) and under the `HOME` tree of the environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoAndHomeSnapshot {
+    pub repository: DirSnapshot,
+    pub home: DirSnapshot,
+}
+
+/// The names, modes and bytes under `repository` and under `env`'s `HOME`.
+pub fn snapshot_repo_and_home(env: &TempEnv, repository: &Path) -> RepoAndHomeSnapshot {
+    RepoAndHomeSnapshot {
+        repository: snapshot_dir(repository),
+        home: snapshot_dir(&env.home()),
+    }
+}
+
 // ---- main screen helpers shared by `tui_e2e` and `budgets` ----
 
 /// Pane name used by the throwaway server.

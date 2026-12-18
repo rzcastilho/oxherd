@@ -24,7 +24,8 @@ const TEMP_SUFFIX: &str = ".json.tmp";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pending {
     pub id: RequestId,
-    /// At most `MAX_REQUEST_BYTES` + 1 bytes of the file, or why it could not be read.
+    /// At most `MAX_ACTION_REQUEST_BYTES` + 1 bytes of the file, whatever the verb, or why it
+    /// could not be read.
     pub bytes: Result<Vec<u8>, io::ErrorKind>,
 }
 
@@ -47,6 +48,10 @@ pub trait ControlInbox: Debug {
     /// Write the answer to `id`, then delete its request. An error means no answer was written,
     /// and the request stays.
     fn answer(&mut self, id: &RequestId, bytes: &[u8]) -> io::Result<()>;
+
+    /// Delete the request `id`; a request that is gone is fine. The manager uses it for an action
+    /// whose answer could not be written, so the action is never served twice (research CA-20).
+    fn discard(&mut self, id: &RequestId) -> io::Result<()>;
 }
 
 /// The `ctl` side of the control folder.
@@ -225,6 +230,10 @@ impl ControlInbox for ControlDir {
         let _ = remove(&self.requests.join(file_name(id)));
         Ok(())
     }
+
+    fn discard(&mut self, id: &RequestId) -> io::Result<()> {
+        remove(&self.requests.join(file_name(id)))
+    }
 }
 
 /// The real mailbox of the `ctl` command.
@@ -305,7 +314,7 @@ impl Mailbox for ClientMailbox {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::{CONTROL_BATCH, MAX_REQUEST_BYTES};
+    use crate::control::{CONTROL_BATCH, MAX_ACTION_REQUEST_BYTES};
     use crate::store::{StateLocation, prepare_dir};
     use std::fs::{self, File};
     use std::os::unix::fs::PermissionsExt;
@@ -484,20 +493,135 @@ mod tests {
         assert_eq!(scan.pending.len(), 2);
     }
 
+    /// The bound is the one of the biggest verb and does not depend on the verb (CA-03,
+    /// contracts/control-channel.md §1): the manager reads 262,145 bytes of any request file.
     #[test]
-    fn a_read_stops_one_byte_past_the_request_cap() {
+    fn a_read_stops_one_byte_past_the_action_request_cap_whatever_the_verb() {
+        let (_tmp, location) = prepared();
+        for (name, body) in [
+            ("list.json", r#"{"verb":"list"}"#),
+            ("send.json", r#"{"verb":"send","session":"s","prompt":"p"}"#),
+            ("spawn.json", r#"{"verb":"spawn","project":"p","name":"n"}"#),
+        ] {
+            let mut bytes = body.as_bytes().to_vec();
+            bytes.resize(MAX_ACTION_REQUEST_BYTES * 3, b' ');
+            put(&location.requests, name, &bytes, 1);
+        }
+        let scan = ControlDir::new(&location).check(now(), CONTROL_BATCH);
+        assert_eq!(scan.pending.len(), 3);
+        for pending in &scan.pending {
+            assert_eq!(
+                pending.bytes.as_ref().unwrap().len(),
+                MAX_ACTION_REQUEST_BYTES + 1
+            );
+        }
+    }
+
+    /// US7-2 and US7-4: an oversize request file is read to the bound and no further, is
+    /// malformed whatever its verb allows, and does not stop the next request from being read.
+    #[test]
+    fn an_oversize_request_is_read_to_the_bound_is_malformed_and_the_next_one_is_read() {
+        use crate::control::{MAX_REQUEST_BYTES, Request, RequestError};
+
+        let (_tmp, location) = prepared();
+        for (name, body, size, age) in [
+            (
+                "a-send.json",
+                r#"{"verb":"send","session":"s","prompt":"p"}"#,
+                MAX_ACTION_REQUEST_BYTES + 1,
+                4,
+            ),
+            (
+                "b-stop.json",
+                r#"{"verb":"stop","session":"s"}"#,
+                MAX_REQUEST_BYTES + 1,
+                3,
+            ),
+            ("c-list.json", r#"{"verb":"list"}"#, 100 * 1024, 2),
+        ] {
+            let mut bytes = body.as_bytes().to_vec();
+            bytes.resize(size, b' ');
+            put(&location.requests, name, &bytes, age);
+        }
+        put(&location.requests, "d-valid.json", br#"{"verb":"list"}"#, 1);
+
+        let scan = ControlDir::new(&location).check(now(), CONTROL_BATCH);
+        assert_eq!(ids(&scan), ["a-send", "b-stop", "c-list", "d-valid"]);
+        for pending in &scan.pending {
+            let bytes = pending.bytes.as_ref().unwrap();
+            assert!(bytes.len() <= MAX_ACTION_REQUEST_BYTES + 1);
+            let parsed = Request::parse(bytes);
+            match pending.id.as_str() {
+                // Exactly one byte over the cap of its verb, and over the cap of every verb.
+                "a-send" => assert_eq!(bytes.len(), MAX_ACTION_REQUEST_BYTES + 1),
+                _ => assert!(bytes.len() <= MAX_ACTION_REQUEST_BYTES),
+            }
+            match pending.id.as_str() {
+                "d-valid" => assert!(parsed.is_ok()),
+                _ => assert_eq!(parsed.unwrap_err(), RequestError::Malformed),
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_of_exactly_the_action_cap_is_read_whole() {
         let (_tmp, location) = prepared();
         put(
             &location.requests,
-            "big.json",
-            &vec![b'a'; MAX_REQUEST_BYTES * 3],
+            "full.json",
+            &vec![b'a'; MAX_ACTION_REQUEST_BYTES],
             1,
         );
         let scan = ControlDir::new(&location).check(now(), CONTROL_BATCH);
         assert_eq!(
             scan.pending[0].bytes.as_ref().unwrap().len(),
-            MAX_REQUEST_BYTES + 1
+            MAX_ACTION_REQUEST_BYTES
         );
+    }
+
+    #[test]
+    fn discard_deletes_the_request_and_leaves_the_others() {
+        let (_tmp, location) = prepared();
+        let gone = put(&location.requests, "gone.json", b"{}", 1);
+        let kept = put(&location.requests, "kept.json", b"{}", 1);
+        let mut inbox = ControlDir::new(&location);
+        inbox.discard(&id("gone")).unwrap();
+        assert!(!gone.exists());
+        assert!(kept.exists());
+        assert_eq!(ids(&inbox.check(now(), CONTROL_BATCH)), ["kept"]);
+    }
+
+    #[test]
+    fn discard_succeeds_when_the_request_is_absent() {
+        let (_tmp, location) = prepared();
+        let mut inbox = ControlDir::new(&location);
+        inbox.discard(&id("never-there")).unwrap();
+        let path = put(&location.requests, "once.json", b"{}", 1);
+        inbox.discard(&id("once")).unwrap();
+        inbox.discard(&id("once")).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn discard_leaves_an_answer_that_was_written() {
+        let (_tmp, location) = prepared();
+        put(&location.requests, "a.json", b"{}", 1);
+        let answer = put(&location.responses, "a.json", b"answer", 1);
+        ControlDir::new(&location).discard(&id("a")).unwrap();
+        assert_eq!(fs::read(answer).unwrap(), b"answer");
+    }
+
+    #[test]
+    fn a_request_that_is_kept_is_returned_again_but_a_discarded_one_is_not() {
+        // A read whose answer could not be written stays for the next check (021); an action
+        // that was carried out is discarded so it is never served twice (CA-20).
+        let (_tmp, location) = prepared();
+        put(&location.requests, "read.json", b"{}", 1);
+        put(&location.requests, "act.json", b"{}", 2);
+        let mut inbox = ControlDir::new(&location);
+        assert_eq!(ids(&inbox.check(now(), CONTROL_BATCH)), ["act", "read"]);
+        inbox.discard(&id("act")).unwrap();
+        assert_eq!(ids(&inbox.check(now(), CONTROL_BATCH)), ["read"]);
     }
 
     #[test]

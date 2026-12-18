@@ -264,11 +264,17 @@ fn input_is_sent_only_by_session_host_send() {
     }
 }
 
-/// The tool names are known only to the adapters and to `ToolId` (L-05, FR-008).
+/// The tool names are known only to the adapters and to `ToolId` (L-05, FR-008). The one other
+/// place is the usage text of `ctl spawn --tool <claude|antigravity>` in `src/control/args.rs`
+/// (feature 022, contracts/cli.md §3), which lists the values a user may type.
 #[test]
 fn adapters_named_only_where_allowed() {
     for (rel, code) in production_sources() {
-        if is_under(&rel, "adapters") || rel == "sessions/mod.rs" || rel == "ui/testing.rs" {
+        if is_under(&rel, "adapters")
+            || rel == "sessions/mod.rs"
+            || rel == "ui/testing.rs"
+            || rel == "control/args.rs"
+        {
             continue;
         }
         for word in ["ClaudeCode", "Antigravity", "claude_code", "antigravity"] {

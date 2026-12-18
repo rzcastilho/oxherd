@@ -770,6 +770,72 @@ mod tests {
         }
     }
 
+    /// The five example lines of contracts/activity-log.md §1 (feature 022).
+    #[test]
+    fn control_request_lines_of_the_acting_verbs_match_the_contract_examples() {
+        let at = |millis: u64| UNIX_EPOCH + Duration::from_millis(1_797_501_600_000 + millis);
+        let cases = [
+            (
+                at(0),
+                control(ControlVerb::Send, Some("fix-login"), ControlOutcome::Ok),
+                r#"{"time":"2026-12-17T10:00:00.000Z","kind":"control_request","verb":"send","session":"fix-login","outcome":"ok"}"#,
+            ),
+            (
+                at(1000),
+                control(
+                    ControlVerb::Spawn,
+                    Some("api/fix-login"),
+                    ControlOutcome::Ok,
+                ),
+                r#"{"time":"2026-12-17T10:00:01.000Z","kind":"control_request","verb":"spawn","session":"api/fix-login","outcome":"ok"}"#,
+            ),
+            (
+                at(2000),
+                control(
+                    ControlVerb::Spawn,
+                    Some("api/x y"),
+                    ControlOutcome::Failed(ControlFailure::SessionLimit),
+                ),
+                r#"{"time":"2026-12-17T10:00:02.000Z","kind":"control_request","verb":"spawn","session":"api/x y","outcome":"failed","reason":"session_limit"}"#,
+            ),
+            (
+                at(3000),
+                control(ControlVerb::Stop, Some("fix-login"), ControlOutcome::Ok),
+                r#"{"time":"2026-12-17T10:00:03.000Z","kind":"control_request","verb":"stop","session":"fix-login","outcome":"ok"}"#,
+            ),
+            (
+                at(4000),
+                control(
+                    ControlVerb::Send,
+                    Some("old"),
+                    ControlOutcome::Failed(ControlFailure::SessionEnded),
+                ),
+                r#"{"time":"2026-12-17T10:00:04.000Z","kind":"control_request","verb":"send","session":"old","outcome":"failed","reason":"session_ended"}"#,
+            ),
+        ];
+        for (time, entry, expected) in cases {
+            let line = String::from_utf8(encode(time, &entry)).unwrap();
+            assert_eq!(line, format!("{expected}\n"));
+        }
+    }
+
+    #[test]
+    fn every_control_verb_writes_its_value() {
+        let verbs = [
+            (ControlVerb::List, "list"),
+            (ControlVerb::Output, "output"),
+            (ControlVerb::Send, "send"),
+            (ControlVerb::Spawn, "spawn"),
+            (ControlVerb::Stop, "stop"),
+            (ControlVerb::Unknown, "unknown"),
+        ];
+        for (verb, written) in verbs {
+            let value: serde_json::Value =
+                serde_json::from_str(&text(&control(verb, None, ControlOutcome::Ok))).unwrap();
+            assert_eq!(value["verb"], written);
+        }
+    }
+
     #[test]
     fn every_control_failure_writes_its_reason() {
         let reasons = [
@@ -781,6 +847,21 @@ mod tests {
             (ControlFailure::UnknownVerb, "unknown_verb"),
             (ControlFailure::BadName, "bad_name"),
             (ControlFailure::AnswerNotWritten, "answer_not_written"),
+            (ControlFailure::SessionEnded, "session_ended"),
+            (ControlFailure::SessionStopping, "session_stopping"),
+            (ControlFailure::PromptAlreadyHeld, "prompt_already_held"),
+            (ControlFailure::UnassignedSession, "unassigned_session"),
+            (ControlFailure::BadPrompt, "bad_prompt"),
+            (ControlFailure::UnknownProject, "unknown_project"),
+            (ControlFailure::AmbiguousProject, "ambiguous_project"),
+            (ControlFailure::ProjectMissing, "project_missing"),
+            (ControlFailure::ToolUnavailable, "tool_unavailable"),
+            (ControlFailure::SessionLimit, "session_limit"),
+            (ControlFailure::InvalidName, "invalid_name"),
+            (ControlFailure::WorkspaceFailed, "workspace_failed"),
+            (ControlFailure::HostFailed, "host_failed"),
+            (ControlFailure::SignalFailed, "signal_failed"),
+            (ControlFailure::NotSaved, "not_saved"),
         ];
         for (failure, reason) in reasons {
             let entry = control(ControlVerb::Unknown, None, ControlOutcome::Failed(failure));
@@ -814,5 +895,27 @@ mod tests {
             .collect();
         names.sort_unstable();
         assert_eq!(names, ["kind", "outcome", "session", "time", "verb"]);
+    }
+
+    /// A failed acting entry has the same fields plus the reason: nothing can hold prompt text.
+    #[test]
+    fn an_acting_control_line_has_no_field_for_prompt_text() {
+        let entry = control(
+            ControlVerb::Send,
+            Some("web/fix"),
+            ControlOutcome::Failed(ControlFailure::BadPrompt),
+        );
+        let value: serde_json::Value = serde_json::from_str(&text(&entry)).unwrap();
+        let mut names: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["kind", "outcome", "reason", "session", "time", "verb"]
+        );
     }
 }

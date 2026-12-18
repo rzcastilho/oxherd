@@ -1,6 +1,6 @@
 //! Resolving the session name of a request to one session.
 
-use crate::projects::{Project, ProjectList};
+use crate::projects::{PathKey, Project, ProjectId, ProjectList};
 use crate::session_host::Handle;
 use crate::sessions::unassigned::UnassignedList;
 use crate::sessions::{Session, SessionId, SessionList};
@@ -31,6 +31,50 @@ pub enum ResolveError {
         argument: String,
         candidates: Vec<Candidate>,
     },
+}
+
+/// Why an argument names no single project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectResolveError {
+    Unknown {
+        argument: String,
+    },
+    /// `paths` holds the directory of every project the argument could mean.
+    Ambiguous {
+        argument: String,
+        paths: Vec<String>,
+    },
+}
+
+/// The project `argument` names, by display name or by directory (research CA-10, spec C-8).
+pub fn resolve_project(
+    argument: &str,
+    projects: &ProjectList,
+) -> Result<ProjectId, ProjectResolveError> {
+    let found: Vec<&Project> = projects
+        .projects
+        .iter()
+        .filter(|project| names_project(project, argument))
+        .collect();
+    match found.as_slice() {
+        [] => Err(ProjectResolveError::Unknown {
+            argument: argument.to_string(),
+        }),
+        [only] => Ok(only.id),
+        _ => Err(ProjectResolveError::Ambiguous {
+            argument: argument.to_string(),
+            paths: found.iter().map(|project| project.path.clone()).collect(),
+        }),
+    }
+}
+
+/// Whether `argument` names `project`: its display name ignoring ASCII case, or its directory
+/// with one trailing `/` removed, compared by [`PathKey`] so that letter case is ignored
+/// (constitution IV). The one predicate of both resolvers.
+fn names_project(project: &Project, argument: &str) -> bool {
+    let directory = argument.strip_suffix('/').unwrap_or(argument);
+    project.name.eq_ignore_ascii_case(argument)
+        || PathKey::of(&project.path) == PathKey::of(directory)
 }
 
 /// The session `argument` names (research CR-14, spec C-6).
@@ -67,9 +111,8 @@ pub fn resolve(
         }
         Some((owner, name)) => {
             // Session names never contain `/`, so the last one always ends the project part.
-            let directory = owner.strip_suffix('/').unwrap_or(owner);
             for project in &projects.projects {
-                if !(project.name.eq_ignore_ascii_case(owner) || project.path == directory) {
+                if !names_project(project, owner) {
                     continue;
                 }
                 for session in sessions.in_project(project.id) {
@@ -302,12 +345,10 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_is_compared_exactly_not_ignoring_case() {
+    fn a_directory_is_compared_ignoring_letter_case() {
         assert_eq!(
             resolved("/HOME/u/src/api/docs", &UnassignedList::default()),
-            Err(ResolveError::Unknown {
-                argument: "/HOME/u/src/api/docs".to_string()
-            })
+            Ok(Target::Record(SessionId(3)))
         );
     }
 
@@ -351,5 +392,119 @@ mod tests {
                 "{argument:?}"
             );
         }
+    }
+
+    /// `web` (/home/u/src/web), `api` (/home/u/src/api), and `Café` (/home/u/src/Café).
+    fn registered() -> ProjectList {
+        projects(&[
+            project(1, "web", "/home/u/src/web"),
+            project(2, "api", "/home/u/src/api"),
+            project(3, "Café", "/home/u/src/Café"),
+        ])
+    }
+
+    #[test]
+    fn a_project_display_name_matches_ignoring_ascii_case() {
+        for argument in ["api", "API", "Api"] {
+            assert_eq!(
+                resolve_project(argument, &registered()),
+                Ok(ProjectId(2)),
+                "{argument:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_display_name_ignores_ascii_case_only() {
+        assert_eq!(resolve_project("café", &registered()), Ok(ProjectId(3)));
+        assert_eq!(
+            resolve_project("CAFÉ", &registered()),
+            Err(ProjectResolveError::Unknown {
+                argument: "CAFÉ".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn a_project_directory_matches_by_path_key_ignoring_letter_case() {
+        for argument in [
+            "/home/u/src/api",
+            "/HOME/U/SRC/API",
+            "/Home/u/Src/Api",
+            "/home/u/src/api/",
+        ] {
+            assert_eq!(
+                resolve_project(argument, &registered()),
+                Ok(ProjectId(2)),
+                "{argument:?}"
+            );
+        }
+        assert_eq!(
+            resolve_project("/HOME/U/SRC/CAFÉ", &registered()),
+            Ok(ProjectId(3))
+        );
+    }
+
+    #[test]
+    fn only_one_trailing_slash_is_removed_from_a_project_directory() {
+        assert_eq!(
+            resolve_project("/home/u/src/api//", &registered()),
+            Err(ProjectResolveError::Unknown {
+                argument: "/home/u/src/api//".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn a_project_argument_that_matches_nothing_is_unknown_and_quoted_as_given() {
+        for argument in ["", "ap", "/home/u/src", "/", "api "] {
+            assert_eq!(
+                resolve_project(argument, &registered()),
+                Err(ProjectResolveError::Unknown {
+                    argument: argument.to_string()
+                }),
+                "{argument:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_display_name_held_by_two_projects_is_ambiguous_with_every_path() {
+        let list = projects(&[project(1, "web", "/a/web"), project(2, "Web", "/b/web")]);
+        assert_eq!(
+            resolve_project("WEB", &list),
+            Err(ProjectResolveError::Ambiguous {
+                argument: "WEB".to_string(),
+                paths: vec!["/a/web".to_string(), "/b/web".to_string()],
+            })
+        );
+    }
+
+    #[test]
+    fn a_name_equal_to_another_projects_directory_is_ambiguous() {
+        let list = projects(&[project(1, "/b/web", "/a/web"), project(2, "web", "/b/web")]);
+        assert_eq!(
+            resolve_project("/b/web", &list),
+            Err(ProjectResolveError::Ambiguous {
+                argument: "/b/web".to_string(),
+                paths: vec!["/a/web".to_string(), "/b/web".to_string()],
+            })
+        );
+    }
+
+    #[test]
+    fn one_project_matching_by_name_and_by_directory_is_one_match() {
+        let list = projects(&[project(1, "/w", "/w")]);
+        assert_eq!(resolve_project("/w", &list), Ok(ProjectId(1)));
+    }
+
+    #[test]
+    fn no_registered_project_is_unknown() {
+        assert_eq!(
+            resolve_project("api", &ProjectList::default()),
+            Err(ProjectResolveError::Unknown {
+                argument: "api".to_string()
+            })
+        );
     }
 }
