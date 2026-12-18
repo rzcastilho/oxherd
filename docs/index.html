@@ -1,0 +1,596 @@
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>oxherd</title>
+<meta name="description" content="oxherd is a terminal manager for AI coding agents. Start, watch and answer several Claude Code and Antigravity sessions from one screen, each in its own git worktree.">
+<meta property="og:title" content="oxherd">
+<meta property="og:description" content="One terminal screen for all your AI coding agents, each in its own git worktree.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="https://rzcastilho.github.io/oxherd/assets/logo.png">
+<link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: the page wears oxherd's own two palettes (src/ui/theme.rs). One left-aligned
+   column, a full-width replica of the main screen as the hero, hairline grids instead of cards. */
+:root {
+  --bg: #FAFAFC;
+  --surface: #EFF0F6;
+  --surface-2: #E6E8F2;
+  --border: #C9CCDA;
+  --text: #1E2130;
+  --muted: #4E5468;
+  --accent: #5528C2;
+  --accent-ink: #FFFFFF;
+  --focus: #3E5FD6;
+  --st-starting: #2453C8;
+  --st-working: #8A5600;
+  --st-waiting: #AE1C38;
+  --st-idle: #17672B;
+  --st-exited: #6B7083;
+  --font-display: "Bricolage Grotesque", "Avenir Next", "Segoe UI", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --wrap: 1120px;
+  --gutter: clamp(16px, 4vw, 32px);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14161F;
+    --surface: #1D2030;
+    --surface-2: #262A3D;
+    --border: #353A52;
+    --text: #E4E7F2;
+    --muted: #A3AAC6;
+    --accent: #B79CFF;
+    --accent-ink: #14161F;
+    --focus: #8AA4FF;
+    --st-starting: #82AFFF;
+    --st-working: #F2C46B;
+    --st-waiting: #FF7F96;
+    --st-idle: #8FDB8A;
+    --st-exited: #7A82AA;
+    color-scheme: dark;
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 76px; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 400 1.0625rem/1.6 var(--font-body);
+  -webkit-font-smoothing: antialiased;
+}
+img, svg { max-width: 100%; }
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: 4px; }
+code, kbd, pre { font-family: var(--font-mono); }
+.wrap { max-width: var(--wrap); margin: 0 auto; padding: 0 var(--gutter); }
+
+/* ---------- nav ---------- */
+.nav {
+  position: sticky; top: 0; z-index: 10;
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border);
+}
+.nav .wrap { display: flex; align-items: center; gap: 12px 24px; min-height: 60px; flex-wrap: wrap; padding-block: 8px; }
+.brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font: 700 1.15rem/1 var(--font-mono); letter-spacing: -0.01em; }
+.brand img { width: 32px; height: 32px; display: block; }
+.nav-links { display: flex; gap: 22px; margin-left: auto; font-size: 0.94rem; }
+.nav-links a { text-decoration: none; color: var(--muted); }
+.nav-links a:hover { color: var(--text); }
+.nav-tools { display: flex; align-items: center; gap: 12px; }
+.lang { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; padding: 2px; background: var(--surface); }
+.lang button {
+  font: 500 0.78rem/1 var(--font-mono); color: var(--muted);
+  background: none; border: 0; padding: 7px 9px; border-radius: 6px; cursor: pointer;
+}
+.lang button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
+.btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  font: 600 0.95rem/1 var(--font-body); text-decoration: none;
+  padding: 12px 18px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--text);
+  transition: transform .12s ease, border-color .12s ease;
+}
+.btn:hover { border-color: var(--muted); transform: translateY(-1px); }
+.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.btn.small { padding: 8px 12px; font-size: 0.86rem; }
+.btn svg { width: 16px; height: 16px; flex: none; }
+@media (max-width: 760px) { .nav-links { display: none; } .nav-tools { margin-left: auto; } }
+
+/* ---------- hero ---------- */
+.hero { position: relative; padding: clamp(40px, 7vw, 84px) 0 clamp(40px, 6vw, 72px); overflow: hidden; }
+.hero::before {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background-image: radial-gradient(var(--border) 1px, transparent 1.4px);
+  background-size: 22px 22px;
+  mask-image: linear-gradient(to bottom, #000 0, transparent 62%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0, transparent 62%);
+  opacity: .7;
+}
+.hero .wrap { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: clamp(28px, 4vw, 48px); }
+.eyebrow { font: 500 0.82rem/1.4 var(--font-mono); color: var(--muted); margin: 0 0 18px; display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.eyebrow b { color: var(--accent); font-weight: 500; }
+h1, h2, h3 { font-family: var(--font-display); text-wrap: balance; margin: 0; letter-spacing: -0.02em; }
+h1 { font-size: clamp(2.3rem, 6vw, 4.5rem); line-height: 1.02; font-weight: 700; max-width: 17ch; }
+h1 em { font-style: normal; color: var(--accent); }
+.lede { font-size: clamp(1.08rem, 1.6vw, 1.28rem); color: var(--muted); max-width: 58ch; margin: 22px 0 0; }
+.cta { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
+
+/* ---------- terminal replica ---------- */
+.term {
+  border: 1px solid var(--border); border-radius: 12px; background: var(--bg);
+  box-shadow: 0 24px 60px -30px color-mix(in srgb, var(--accent) 55%, transparent);
+  overflow: hidden;
+}
+.term-bar { display: flex; align-items: center; gap: 7px; padding: 10px 14px; background: var(--surface); border-bottom: 1px solid var(--border); font: 400 0.75rem/1 var(--font-mono); color: var(--muted); }
+.term-bar i { width: 10px; height: 10px; border-radius: 50%; background: var(--surface-2); border: 1px solid var(--border); }
+.term-bar span { margin-left: 8px; }
+.term-scroll { overflow-x: auto; }
+.tui { min-width: 700px; padding: 10px 12px 0; font: 400 clamp(11px, 1.15vw, 13.5px)/1.55 var(--font-mono); white-space: pre; }
+.tui-head { display: flex; gap: 2ch; padding: 0 1ch 4px; }
+.tui-head .ver { margin-left: auto; color: var(--muted); }
+.tui-head strong { font-weight: 700; }
+.panes { display: grid; grid-template-columns: minmax(26ch, 30%) 1fr; gap: 0; }
+.pane { position: relative; border: 1px solid var(--st-exited); border-radius: 8px; padding: 0.75em 0 0.4em; margin-top: 0.7em; min-width: 0; }
+.pane.focus { border-color: var(--focus); }
+.pane-title { position: absolute; top: -0.85em; left: 1.5ch; padding: 0 1ch; background: var(--bg); }
+.row { padding-right: 1ch; overflow: hidden; text-overflow: ellipsis; }
+.row.sel { background: var(--surface-2); }
+.edge { color: var(--accent); }
+.nm { color: var(--accent); font-weight: 700; }
+.dim { color: var(--muted); }
+.s-start { color: var(--st-starting); }
+.s-work { color: var(--st-working); }
+.s-wait { color: var(--st-waiting); font-weight: 700; }
+.s-idle { color: var(--st-idle); }
+.s-exit { color: var(--st-exited); }
+.preview { position: relative; border: 1px solid var(--st-exited); border-radius: 8px; background: var(--surface); margin: 1.1em 1ch 0.3em; padding: 0.7em 1ch 0.4em; }
+.preview .pane-title { background: var(--bg); }
+.tui-foot { display: flex; gap: 2ch; margin: 6px -12px 0; padding: 3px 12px; background: var(--surface); overflow: hidden; }
+.pill { background: var(--accent); color: var(--accent-ink); font-weight: 700; padding: 0 1ch; }
+.tui-foot b { font-weight: 700; }
+.tui-foot span span { color: var(--muted); }
+.caption { font-size: 0.86rem; color: var(--muted); margin: 12px 2px 0; }
+
+/* ---------- sections ---------- */
+section { padding: clamp(48px, 7vw, 88px) 0; border-top: 1px solid var(--border); }
+.kicker { font: 500 0.8rem/1 var(--font-mono); color: var(--accent); text-transform: uppercase; letter-spacing: 0.12em; margin: 0 0 14px; }
+h2 { font-size: clamp(1.7rem, 3.4vw, 2.6rem); line-height: 1.08; font-weight: 700; max-width: 22ch; }
+.sub { color: var(--muted); max-width: 62ch; margin: 16px 0 0; }
+h3 { font-size: 1.14rem; line-height: 1.25; font-weight: 700; letter-spacing: -0.01em; }
+
+.pairs { margin-top: 36px; border-top: 1px solid var(--border); }
+.pair { display: grid; grid-template-columns: 1fr 1.4fr; gap: 10px 40px; padding: 22px 0; border-bottom: 1px solid var(--border); }
+.pair p { margin: 0; }
+.pair .before { color: var(--muted); }
+.pair .before strong { display: block; color: var(--text); font-family: var(--font-display); font-size: 1.14rem; margin-bottom: 4px; }
+.pair .after { padding-left: 18px; border-left: 3px solid var(--accent); }
+@media (max-width: 720px) { .pair { grid-template-columns: 1fr; } }
+
+.grid { margin-top: 36px; display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 1px; background: var(--border); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+.cell { background: var(--bg); padding: 24px 22px 26px; display: grid; gap: 8px; align-content: start; }
+.cell p { margin: 0; color: var(--muted); font-size: 0.97rem; }
+.glyph { font: 500 1.25rem/1 var(--font-mono); color: var(--accent); margin-bottom: 6px; }
+
+.legend { margin-top: 32px; display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; padding: 0; list-style: none; }
+.legend li { border: 1px solid var(--border); border-left-width: 3px; border-radius: 8px; padding: 14px 16px; background: var(--surface); }
+.legend b { font: 700 0.98rem/1.3 var(--font-mono); display: block; }
+.legend span { font-size: 0.9rem; color: var(--muted); display: block; margin-top: 4px; }
+.legend .l-start { border-left-color: var(--st-starting); } .legend .l-start b { color: var(--st-starting); }
+.legend .l-work { border-left-color: var(--st-working); } .legend .l-work b { color: var(--st-working); }
+.legend .l-wait { border-left-color: var(--st-waiting); } .legend .l-wait b { color: var(--st-waiting); }
+.legend .l-idle { border-left-color: var(--st-idle); } .legend .l-idle b { color: var(--st-idle); }
+.legend .l-exit { border-left-color: var(--st-exited); } .legend .l-exit b { color: var(--st-exited); }
+
+.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: clamp(28px, 5vw, 64px); align-items: start; }
+@media (max-width: 860px) { .split { grid-template-columns: minmax(0, 1fr); } }
+.split ul { padding-left: 1.1em; margin: 18px 0 0; color: var(--muted); display: grid; gap: 8px; }
+.split li::marker { color: var(--accent); }
+.split code, .sub code, .cell code, .steps code, .pair code { font-size: 0.88em; background: var(--surface); border: 1px solid var(--border); border-radius: 5px; padding: 1px 5px; color: var(--text); }
+.code { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); overflow: hidden; }
+.code-title { font: 500 0.76rem/1 var(--font-mono); color: var(--muted); padding: 11px 16px; border-bottom: 1px solid var(--border); }
+.code pre { margin: 0; padding: 16px; overflow-x: auto; font-size: 0.84rem; line-height: 1.65; }
+.code + .code { margin-top: 16px; }
+.c { color: var(--muted); } .p { color: var(--accent); } .k { color: var(--st-idle); } .w { color: var(--st-waiting); font-weight: 700; } .y { color: var(--st-working); }
+
+.steps { margin: 36px 0 0; padding: 0; list-style: none; counter-reset: step; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 20px; }
+.steps li { counter-increment: step; display: grid; gap: 10px; align-content: start; min-width: 0; }
+.steps li::before { content: counter(step, decimal-leading-zero); font: 700 0.85rem/1 var(--font-mono); color: var(--accent); }
+.steps p { margin: 0; color: var(--muted); font-size: 0.97rem; }
+.steps pre { margin: 4px 0 0; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); overflow-x: auto; font-size: 0.82rem; line-height: 1.6; }
+
+.keys-wrap { margin-top: 32px; overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; }
+table.keys { width: 100%; border-collapse: collapse; font-size: 0.95rem; min-width: 520px; }
+.keys th, .keys td { text-align: left; padding: 11px 18px; border-bottom: 1px solid var(--border); }
+.keys tr:last-child td { border-bottom: 0; }
+.keys th { font: 500 0.76rem/1 var(--font-mono); text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); background: var(--surface); }
+.keys td:first-child { white-space: nowrap; width: 1%; }
+.keys td:last-child { color: var(--muted); }
+kbd { font-size: 0.82rem; font-weight: 500; background: var(--surface); border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 6px; padding: 2px 7px; }
+
+.docs { margin-top: 36px; display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+.doc { display: grid; gap: 10px; padding: 26px 24px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); text-decoration: none; transition: border-color .12s ease, transform .12s ease; }
+.doc:hover { border-color: var(--accent); transform: translateY(-2px); }
+.doc .file { font: 700 1.2rem/1.2 var(--font-mono); color: var(--accent); }
+.doc p { margin: 0; color: var(--muted); font-size: 0.97rem; }
+.doc .go { font: 500 0.86rem/1 var(--font-mono); margin-top: 6px; }
+
+footer { border-top: 1px solid var(--border); padding: 32px 0 44px; color: var(--muted); font-size: 0.9rem; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 12px 28px; align-items: center; }
+footer .brand { font-size: 1rem; color: var(--text); }
+footer .brand img { width: 26px; height: 26px; }
+footer nav { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-left: auto; }
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .btn, .doc { transition: none; }
+  .btn:hover, .doc:hover { transform: none; }
+}
+</style>
+</head>
+<body>
+
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="#top" aria-label="oxherd"><img src="assets/logo.svg" alt="" width="32" height="32">oxherd</a>
+    <nav class="nav-links" aria-label="Sections">
+      <a href="#why" data-i18n="nav.why">Why</a>
+      <a href="#features" data-i18n="nav.features">Features</a>
+      <a href="#control" data-i18n="nav.control">Control</a>
+      <a href="#start" data-i18n="nav.start">Get started</a>
+      <a href="#docs" data-i18n="nav.docs">Docs</a>
+    </nav>
+    <div class="nav-tools">
+      <div class="lang" role="group" aria-label="Language / Idioma">
+        <button type="button" id="lang-en" data-lang="en-US" aria-pressed="true" title="English (US)">EN</button>
+        <button type="button" id="lang-pt" data-lang="pt-BR" aria-pressed="false" title="Português (Brasil)">PT</button>
+      </div>
+      <a class="btn small" href="https://github.com/rzcastilho/oxherd">
+        <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.33c-2.23.48-2.7-1.07-2.7-1.07-.36-.93-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.72 1.22 1.88.87 2.33.66.07-.52.28-.87.5-1.07-1.77-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.01.08-2.11 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.03 2.2-.82 2.2-.82.44 1.1.16 1.91.08 2.11.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.19c0 .21.15.46.55.38A8 8 0 0 0 8 0Z"/></svg>
+        GitHub
+      </a>
+    </div>
+  </div>
+</header>
+
+<main id="top">
+
+<div class="hero">
+  <div class="wrap">
+    <div>
+      <p class="eyebrow"><b>v0.1.0</b><span>Rust</span><span>tmux</span><span>git worktrees</span><span>Linux · macOS</span></p>
+      <h1 data-i18n="hero.title">Herd your coding agents from <em>one terminal screen</em>.</h1>
+      <p class="lede" data-i18n="hero.lede">oxherd starts, watches and answers several Claude Code and Antigravity sessions at once. Every session gets its own git worktree, keeps running when you close the manager, and rings a bell the moment it needs you.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/rzcastilho/oxherd/blob/main/QUICKSTART.md" data-i18n="hero.cta1">Read the quickstart</a>
+        <a class="btn" href="https://github.com/rzcastilho/oxherd" data-i18n="hero.cta2">View on GitHub</a>
+      </div>
+    </div>
+
+    <div>
+      <div class="term" role="img" aria-label="The oxherd main screen: a Projects pane listing Main, web, api and infra, and a Sessions pane for the web project with three sessions. The selected session, checkout-flow, is Waiting and its preview shows the question the agent asked." data-i18n-aria="hero.termAria">
+        <div class="term-bar"><i></i><i></i><i></i><span>oxherd</span></div>
+        <div class="term-scroll">
+<div class="tui" aria-hidden="true"><div class="tui-head"><strong>oxherd</strong><span class="s-work">● 3 working</span><span class="s-wait">◆ 1 waiting</span><span class="s-exit">○ 1 exited</span><span class="ver">v0.1.0</span></div><div class="panes"><div class="pane"><span class="pane-title">Projects</span><div class="row">   Main  <span class="s-start">◌0</span> <span class="s-work">●0</span> <span class="s-wait">◆0</span> <span class="s-idle">◇1</span> <span class="s-exit">○0</span></div><div class="row"><span class="edge">▌</span>▾ <span class="nm">web</span>  <span class="s-start">◌0</span> <span class="s-work">●2</span> <span class="s-wait">◆1</span> <span class="s-idle">◇0</span> <span class="s-exit">○0</span></div><div class="row"> ▾ <span class="nm">api</span>  <span class="s-start">◌0</span> <span class="s-work">●1</span> <span class="s-wait">◆0</span> <span class="s-idle">◇0</span> <span class="s-exit">○1</span></div><div class="row"> ▸ <span class="nm">infra</span>  <span class="s-start">◌0</span> <span class="s-work">●0</span> <span class="s-wait">◆0</span> <span class="s-idle">◇0</span> <span class="s-exit">○0</span></div></div><div class="pane focus"><span class="pane-title">Sessions · web</span><div class="row">  <span class="s-work">● Working</span>  <span class="nm">fix-login</span></div><div class="row dim">    Claude Code  oxherd/fix-login-873780b3  4m</div><div class="row sel"><span class="edge">▌</span> <span class="s-wait">◆ Waiting</span>  <span class="nm">checkout-flow</span></div><div class="row sel dim">    Claude Code  oxherd/checkout-flow-873780b3  38s</div><div class="row">  <span class="s-work">● Working</span>  <span class="nm">docs</span></div><div class="row dim">    Antigravity  project dir  12m</div><div class="preview"><span class="pane-title">Preview</span><div class="row">Do you want to run `npm test`?</div><div class="row">❯ 1. Yes</div><div class="row">  2. Yes, and don't ask again for npm test</div><div class="row">  3. No, and tell the agent what to do differently</div></div></div></div><div class="tui-foot"><span class="pill">BROWSE</span><span><b>?</b> <span>Help</span></span><span><b>n</b> <span>New session</span></span><span><b>p</b> <span>Quick prompt</span></span><span><b>Enter</b> <span>Attach</span></span><span><b>S</b> <span>Stop</span></span><span><b>X</b> <span>Delete</span></span><span><b>↑↓</b> <span>Select</span></span><span><b>f</b> <span>Fold</span></span></div></div>
+        </div>
+      </div>
+      <p class="caption" data-i18n="hero.caption">An illustration of the main screen, drawn with the app's own layout and color palette. This page follows your system theme, as oxherd follows your terminal.</p>
+    </div>
+  </div>
+</div>
+
+<section id="why">
+  <div class="wrap">
+    <p class="kicker" data-i18n="why.kicker">Why</p>
+    <h2 data-i18n="why.title">One tab per agent stops working at three agents.</h2>
+    <p class="sub" data-i18n="why.sub">Running agents in parallel is easy. Keeping track of them is the hard part. oxherd fixes the three problems that show up every time.</p>
+    <div class="pairs">
+      <div class="pair">
+        <p class="before"><strong data-i18n="why.p1.t">No overview</strong><span data-i18n="why.p1.b">To learn which agent finished and which one is stuck, you visit every tab.</span></p>
+        <p class="after" data-i18n="why.p1.a">One list shows every session with its live status: Starting, Working, Waiting, Idle or Exited. A preview shows the last lines of the selected session without attaching to it.</p>
+      </div>
+      <div class="pair">
+        <p class="before"><strong data-i18n="why.p2.t">Idle agents</strong><span data-i18n="why.p2.b">An agent that asked a question stays blocked until you happen to look at it.</span></p>
+        <p class="after" data-i18n="why.p2.a">A session that starts waiting rings the terminal bell and is marked in the list. Press <kbd>w</kbd> to jump to the next one that needs you.</p>
+      </div>
+      <div class="pair">
+        <p class="before"><strong data-i18n="why.p3.t">Colliding changes</strong><span data-i18n="why.p3.b">Agents that share one working directory overwrite each other's files and mix unrelated changes in one branch.</span></p>
+        <p class="after" data-i18n="why.p3.a">Each session works in its own git worktree, on its own <code>oxherd/&lt;name&gt;</code> branch, under <code>~/.oxherd/worktrees</code>. Your checkout stays untouched.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+    <p class="kicker" data-i18n="feat.kicker">Features</p>
+    <h2 data-i18n="feat.title">Everything a herd of agents needs, and nothing else.</h2>
+    <p class="sub" data-i18n="feat.sub">oxherd wraps the agent tools you already have installed. It never touches their credentials, subscriptions or configuration, and it opens no network service of its own.</p>
+
+    <div class="grid">
+      <div class="cell"><div class="glyph" aria-hidden="true">●</div><h3 data-i18n="f1.t">Live status</h3><p data-i18n="f1.b">The status of every session is read from the agent's own screen and refreshed continuously, with the time spent in that status.</p></div>
+      <div class="cell"><div class="glyph" aria-hidden="true">◆</div><h3 data-i18n="f2.t">Attention bell</h3><p data-i18n="f2.b">A terminal bell when a session needs input. It stays quiet while you are attached to that session, and you can turn it off.</p></div>
+      <div class="cell"><div class="glyph" aria-hidden="true">⑂</div><h3 data-i18n="f3.t">Isolated workspaces</h3><p data-i18n="f3.b">One git worktree and branch per session, created and removed for you. Isolation can be turned off per session.</p></div>
+      <div class="cell"><div class="glyph" aria-hidden="true">❯</div><h3 data-i18n="f4.t">Quick prompt</h3><p data-i18n="f4.b">Send a prompt to a running session, or start a new session with a prompt, without leaving the list.</p></div>
+      <div class="cell"><div class="glyph" aria-hidden="true">↻</div><h3 data-i18n="f5.t">Sessions that survive</h3><p data-i18n="f5.b">Sessions live in a private tmux server. Quit oxherd and they keep running; open it again and they are back in the list.</p></div>
+      <div class="cell"><div class="glyph" aria-hidden="true">▌</div><h3 data-i18n="f6.t">Main session</h3><p data-i18n="f6.b">An always-on agent, pinned at the top, that manages the other sessions for you and escalates only what needs a person.</p></div>
+      <div class="cell"><div class="glyph" aria-hidden="true">{}</div><h3 data-i18n="f7.t">Control from the shell</h3><p data-i18n="f7.b"><code>oxherd ctl</code> lists, reads, prompts, starts and stops sessions, and answers in JSON for scripts and agents.</p></div>
+      <div class="cell"><div class="glyph" aria-hidden="true">◐</div><h3 data-i18n="f8.t">Yours to shape</h3><p data-i18n="f8.b">Light and dark themes, mouse support, a layout that adapts to the terminal size, and every key binding remappable.</p></div>
+    </div>
+
+    <ul class="legend" aria-label="Session statuses" data-i18n-aria="legend.aria">
+      <li class="l-start"><b>◌ Starting</b><span data-i18n="st.start">The agent tool is launching.</span></li>
+      <li class="l-work"><b>● Working</b><span data-i18n="st.work">The agent is busy.</span></li>
+      <li class="l-wait"><b>◆ Waiting</b><span data-i18n="st.wait">The agent asked something and needs you.</span></li>
+      <li class="l-idle"><b>◇ Idle</b><span data-i18n="st.idle">The agent finished and is ready for a prompt.</span></li>
+      <li class="l-exit"><b>○ Exited</b><span data-i18n="st.exit">The agent ended. Its final output stays readable.</span></li>
+    </ul>
+  </div>
+</section>
+
+<section id="control">
+  <div class="wrap split">
+    <div>
+      <p class="kicker" data-i18n="ctl.kicker">Control</p>
+      <h2 data-i18n="ctl.title">Let an agent run the herd.</h2>
+      <p class="sub" data-i18n="ctl.sub">The main session is an ordinary Claude Code or Antigravity agent that oxherd starts in <code>~/.oxherd/main</code>, with instructions on how to manage the other sessions through <code>oxherd ctl</code>.</p>
+      <ul>
+        <li data-i18n="ctl.l1">It is told when a session stops working, in one line: which session, and from which status to which.</li>
+        <li data-i18n="ctl.l2">A heartbeat every 15 minutes reports the sessions that started, ended, or are still waiting. Nothing to report, nothing sent.</li>
+        <li data-i18n="ctl.l3">Messages are delivered only while the main session is idle and you are not attached to it, so nothing is typed over your own input.</li>
+        <li data-i18n="ctl.l4">When it needs you, it ends its reply with a <code>NEED:</code> line. The Main row turns to Waiting and the bell rings.</li>
+        <li data-i18n="ctl.l5">Edit <code>POLICY.md</code> to decide what it may answer by itself. Your edits are kept.</li>
+      </ul>
+    </div>
+    <div>
+      <div class="code">
+        <div class="code-title" data-i18n="ctl.c1">From any shell, while the manager runs</div>
+<pre><span class="p">$</span> oxherd ctl list
+<span class="c">{"version":1,"projects":[{"name":"web","sessions":[
+  {"name":"fix-login","tool":"claude","status":"waiting",
+   "status_seconds":90,"location":{"kind":"workspace", …}}]}]}</span>
+
+<span class="p">$</span> oxherd ctl output web/fix-login
+<span class="p">$</span> oxherd ctl send fix-login <span class="k">"run the tests again"</span>
+<span class="p">$</span> oxherd ctl spawn web docs --tool antigravity \
+    --no-isolation --prompt <span class="k">"update the README"</span>
+<span class="p">$</span> oxherd ctl stop docs</pre>
+      </div>
+      <div class="code">
+        <div class="code-title" data-i18n="ctl.c2">What the main session receives, and how it asks for you</div>
+<pre><span class="y">[EVENT]</span> web/fix-login: working -&gt; waiting
+
+<span class="w">NEED:</span> <span data-i18n="ctl.need">fix-login wants to drop the users table. Approve?</span></pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="start">
+  <div class="wrap">
+    <p class="kicker" data-i18n="start.kicker">Get started</p>
+    <h2 data-i18n="start.title">From clone to first session in three steps.</h2>
+    <p class="sub" data-i18n="start.sub">You need Linux or macOS, tmux, git, Rust 1.100 or newer, and at least one agent tool installed and signed in: <code>claude</code> (Claude Code) or <code>agy</code> (Antigravity).</p>
+    <ol class="steps">
+      <li>
+        <h3 data-i18n="s1.t">Build and install</h3>
+        <p data-i18n="s1.b">oxherd is one binary with no runtime service.</p>
+<pre>git clone https://github.com/rzcastilho/oxherd
+cd oxherd
+cargo install --path . --locked</pre>
+      </li>
+      <li>
+        <h3 data-i18n="s2.t">Open the manager</h3>
+        <p data-i18n="s2.b">Run it in any terminal. Press <kbd>a</kbd> and type the path of a git repository to add it as a project.</p>
+<pre>oxherd</pre>
+      </li>
+      <li>
+        <h3 data-i18n="s3.t">Start a session</h3>
+        <p data-i18n="s3.b">Press <kbd>n</kbd>, pick the tool, name the session and press <kbd>Enter</kbd>. Attach with <kbd>Enter</kbd>, come back with <kbd>Ctrl</kbd>+<kbd>]</kbd>.</p>
+      </li>
+    </ol>
+
+    <div class="keys-wrap">
+      <table class="keys">
+        <thead><tr><th data-i18n="k.key">Key</th><th data-i18n="k.action">Action</th><th data-i18n="k.what">What it does</th></tr></thead>
+        <tbody>
+          <tr><td><kbd>a</kbd></td><td data-i18n="k.a.n">Add project</td><td data-i18n="k.a.d">Add a project from a directory</td></tr>
+          <tr><td><kbd>n</kbd></td><td data-i18n="k.n.n">New session</td><td data-i18n="k.n.d">Start a session in the selected project</td></tr>
+          <tr><td><kbd>p</kbd></td><td data-i18n="k.p.n">Quick prompt</td><td data-i18n="k.p.d">Start a session with a prompt, or send a prompt to the selected session</td></tr>
+          <tr><td><kbd>Enter</kbd></td><td data-i18n="k.enter.n">Attach</td><td data-i18n="k.enter.d">Attach to the selected session</td></tr>
+          <tr><td><kbd>Ctrl</kbd>+<kbd>]</kbd></td><td data-i18n="k.detach.n">Detach</td><td data-i18n="k.detach.d">Leave the attached session and return to the list</td></tr>
+          <tr><td><kbd>w</kbd></td><td data-i18n="k.w.n">Jump to next Waiting</td><td data-i18n="k.w.d">Select the next session that is waiting for you</td></tr>
+          <tr><td><kbd>S</kbd> / <kbd>X</kbd></td><td data-i18n="k.sx.n">Stop / Delete</td><td data-i18n="k.sx.d">Stop or delete the selected session (asks first)</td></tr>
+          <tr><td><kbd>s</kbd> / <kbd>?</kbd></td><td data-i18n="k.sh.n">Settings / Help</td><td data-i18n="k.sh.d">Open Settings, or show every key binding</td></tr>
+          <tr><td><kbd>q</kbd></td><td data-i18n="k.q.n">Quit</td><td data-i18n="k.q.d">Quit the manager; sessions keep running</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section id="docs">
+  <div class="wrap">
+    <p class="kicker" data-i18n="docs.kicker">Docs</p>
+    <h2 data-i18n="docs.title">Two files tell you the rest.</h2>
+    <p class="sub" data-i18n="docs.sub">Both live at the root of the repository and are written in English.</p>
+    <div class="docs">
+      <a class="doc" href="https://github.com/rzcastilho/oxherd/blob/main/README.md">
+        <span class="file">README.md</span>
+        <p data-i18n="docs.readme">What oxherd is, how it works, every feature, the control commands, the settings, and how to build and test it.</p>
+        <span class="go" data-i18n="docs.readme.go">Open README.md →</span>
+      </a>
+      <a class="doc" href="https://github.com/rzcastilho/oxherd/blob/main/QUICKSTART.md">
+        <span class="file">QUICKSTART.md</span>
+        <p data-i18n="docs.quick">A ten-minute walk from installing the requirements to running, prompting and cleaning up your first sessions.</p>
+        <span class="go" data-i18n="docs.quick.go">Open QUICKSTART.md →</span>
+      </a>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="assets/logo.svg" alt="" width="26" height="26">oxherd</a>
+    <span data-i18n="foot.line">A terminal manager for AI coding agents, written in Rust.</span>
+    <nav aria-label="Footer">
+      <a href="https://github.com/rzcastilho/oxherd/blob/main/README.md">README.md</a>
+      <a href="https://github.com/rzcastilho/oxherd/blob/main/QUICKSTART.md">QUICKSTART.md</a>
+      <a href="https://github.com/rzcastilho/oxherd">GitHub</a>
+    </nav>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var PT = {
+    "meta.description": "oxherd é um gerenciador de terminal para agentes de código com IA. Inicie, acompanhe e responda várias sessões do Claude Code e do Antigravity em uma única tela, cada uma no seu próprio git worktree.",
+    "nav.why": "Por quê",
+    "nav.features": "Recursos",
+    "nav.control": "Controle",
+    "nav.start": "Como começar",
+    "nav.docs": "Documentação",
+    "hero.title": "Conduza seus agentes de código em <em>uma única tela de terminal</em>.",
+    "hero.lede": "O oxherd inicia, acompanha e responde várias sessões do Claude Code e do Antigravity ao mesmo tempo. Cada sessão tem o seu próprio git worktree, continua rodando quando você fecha o gerenciador e toca um alerta sonoro no momento em que precisa de você.",
+    "hero.cta1": "Ler o guia rápido",
+    "hero.cta2": "Ver no GitHub",
+    "hero.termAria": "A tela principal do oxherd: um painel Projects com Main, web, api e infra, e um painel Sessions do projeto web com três sessões. A sessão selecionada, checkout-flow, está em Waiting e a prévia mostra a pergunta feita pelo agente.",
+    "hero.caption": "Uma ilustração da tela principal, desenhada com o layout e a paleta de cores do próprio aplicativo. Esta página segue o tema do seu sistema, assim como o oxherd segue o do seu terminal.",
+    "why.kicker": "Por quê",
+    "why.title": "Uma aba por agente deixa de funcionar no terceiro agente.",
+    "why.sub": "Rodar agentes em paralelo é fácil. Difícil é acompanhar todos eles. O oxherd resolve os três problemas que sempre aparecem.",
+    "why.p1.t": "Sem visão geral",
+    "why.p1.b": "Para saber qual agente terminou e qual travou, você precisa visitar todas as abas.",
+    "why.p1.a": "Uma única lista mostra todas as sessões com o status ao vivo: Starting, Working, Waiting, Idle ou Exited. Uma prévia mostra as últimas linhas da sessão selecionada, sem precisar entrar nela.",
+    "why.p2.t": "Agentes parados",
+    "why.p2.b": "Um agente que fez uma pergunta fica bloqueado até você olhar para ele por acaso.",
+    "why.p2.a": "Uma sessão que passa a esperar por você toca o alerta sonoro do terminal e fica marcada na lista. Pressione <kbd>w</kbd> para ir à próxima que precisa de você.",
+    "why.p3.t": "Alterações em conflito",
+    "why.p3.b": "Agentes que dividem o mesmo diretório de trabalho sobrescrevem os arquivos uns dos outros e misturam alterações sem relação na mesma branch.",
+    "why.p3.a": "Cada sessão trabalha no seu próprio git worktree, na sua própria branch <code>oxherd/&lt;nome&gt;</code>, em <code>~/.oxherd/worktrees</code>. O seu checkout fica intacto.",
+    "feat.kicker": "Recursos",
+    "feat.title": "Tudo o que um rebanho de agentes precisa, e nada além disso.",
+    "feat.sub": "O oxherd envolve as ferramentas de agente que você já tem instaladas. Ele nunca toca nas credenciais, assinaturas ou configurações delas, e não abre nenhum serviço de rede próprio.",
+    "f1.t": "Status ao vivo",
+    "f1.b": "O status de cada sessão é lido da própria tela do agente e atualizado continuamente, com o tempo decorrido naquele status.",
+    "f2.t": "Alerta sonoro",
+    "f2.b": "O terminal toca um alerta quando uma sessão precisa de resposta. Ele fica em silêncio enquanto você está dentro daquela sessão, e pode ser desligado.",
+    "f3.t": "Workspaces isolados",
+    "f3.b": "Um git worktree e uma branch por sessão, criados e removidos para você. O isolamento pode ser desligado em cada sessão.",
+    "f4.t": "Prompt rápido",
+    "f4.b": "Envie um prompt para uma sessão em andamento, ou inicie uma sessão nova com um prompt, sem sair da lista.",
+    "f5.t": "Sessões que sobrevivem",
+    "f5.b": "As sessões vivem em um servidor tmux privado. Feche o oxherd e elas continuam rodando; abra de novo e elas voltam para a lista.",
+    "f6.t": "Sessão principal",
+    "f6.b": "Um agente sempre ativo, fixado no topo, que gerencia as outras sessões para você e só encaminha o que precisa de uma pessoa.",
+    "f7.t": "Controle pelo shell",
+    "f7.b": "<code>oxherd ctl</code> lista, lê, envia prompts, inicia e encerra sessões, e responde em JSON para scripts e agentes.",
+    "f8.t": "Do seu jeito",
+    "f8.b": "Temas claro e escuro, suporte a mouse, um layout que se adapta ao tamanho do terminal e todos os atalhos de teclado remapeáveis.",
+    "legend.aria": "Status das sessões",
+    "st.start": "A ferramenta do agente está iniciando.",
+    "st.work": "O agente está ocupado.",
+    "st.wait": "O agente perguntou algo e precisa de você.",
+    "st.idle": "O agente terminou e está pronto para um prompt.",
+    "st.exit": "O agente encerrou. A saída final continua disponível.",
+    "ctl.kicker": "Controle",
+    "ctl.title": "Deixe um agente conduzir o rebanho.",
+    "ctl.sub": "A sessão principal é um agente comum do Claude Code ou do Antigravity que o oxherd inicia em <code>~/.oxherd/main</code>, com instruções de como gerenciar as outras sessões usando <code>oxherd ctl</code>.",
+    "ctl.l1": "Ela é avisada quando uma sessão para de trabalhar, em uma linha: qual sessão, de qual status e para qual.",
+    "ctl.l2": "A cada 15 minutos, um heartbeat informa as sessões que iniciaram, encerraram ou continuam esperando. Sem novidades, nada é enviado.",
+    "ctl.l3": "As mensagens só são entregues enquanto a sessão principal está ociosa e você não está dentro dela, então nada é digitado por cima do que você escreve.",
+    "ctl.l4": "Quando precisa de você, ela termina a resposta com uma linha <code>NEED:</code>. A linha Main passa para Waiting e o alerta toca.",
+    "ctl.l5": "Edite o <code>POLICY.md</code> para definir o que ela pode responder sozinha. Suas edições são preservadas.",
+    "ctl.c1": "De qualquer shell, enquanto o gerenciador está aberto",
+    "ctl.c2": "O que a sessão principal recebe, e como ela chama você",
+    "ctl.need": "fix-login quer apagar a tabela users. Aprovar?",
+    "start.kicker": "Como começar",
+    "start.title": "Do clone à primeira sessão em três passos.",
+    "start.sub": "Você precisa de Linux ou macOS, tmux, git, Rust 1.100 ou mais recente, e pelo menos uma ferramenta de agente instalada e autenticada: <code>claude</code> (Claude Code) ou <code>agy</code> (Antigravity).",
+    "s1.t": "Compile e instale",
+    "s1.b": "O oxherd é um único binário, sem serviço em execução.",
+    "s2.t": "Abra o gerenciador",
+    "s2.b": "Execute em qualquer terminal. Pressione <kbd>a</kbd> e digite o caminho de um repositório git para adicioná-lo como projeto.",
+    "s3.t": "Inicie uma sessão",
+    "s3.b": "Pressione <kbd>n</kbd>, escolha a ferramenta, dê um nome à sessão e pressione <kbd>Enter</kbd>. Entre na sessão com <kbd>Enter</kbd> e volte com <kbd>Ctrl</kbd>+<kbd>]</kbd>.",
+    "k.key": "Tecla",
+    "k.action": "Ação",
+    "k.what": "O que faz",
+    "k.a.n": "Adicionar projeto",
+    "k.a.d": "Adiciona um projeto a partir de um diretório",
+    "k.n.n": "Nova sessão",
+    "k.n.d": "Inicia uma sessão no projeto selecionado",
+    "k.p.n": "Prompt rápido",
+    "k.p.d": "Inicia uma sessão com um prompt, ou envia um prompt para a sessão selecionada",
+    "k.enter.n": "Entrar",
+    "k.enter.d": "Entra na sessão selecionada",
+    "k.detach.n": "Sair da sessão",
+    "k.detach.d": "Deixa a sessão e volta para a lista",
+    "k.w.n": "Próxima em Waiting",
+    "k.w.d": "Seleciona a próxima sessão que está esperando por você",
+    "k.sx.n": "Parar / Excluir",
+    "k.sx.d": "Para ou exclui a sessão selecionada (pede confirmação)",
+    "k.sh.n": "Configurações / Ajuda",
+    "k.sh.d": "Abre as configurações, ou mostra todos os atalhos",
+    "k.q.n": "Fechar",
+    "k.q.d": "Fecha o gerenciador; as sessões continuam rodando",
+    "docs.kicker": "Documentação",
+    "docs.title": "Dois arquivos contam o resto.",
+    "docs.sub": "Os dois ficam na raiz do repositório e estão escritos em inglês.",
+    "docs.readme": "O que é o oxherd, como ele funciona, todos os recursos, os comandos de controle, as configurações e como compilar e testar.",
+    "docs.readme.go": "Abrir README.md →",
+    "docs.quick": "Um passo a passo de dez minutos, da instalação dos requisitos até rodar, enviar prompts e limpar as suas primeiras sessões.",
+    "docs.quick.go": "Abrir QUICKSTART.md →",
+    "foot.line": "Um gerenciador de terminal para agentes de código com IA, escrito em Rust."
+  };
+
+  var meta = document.querySelector('meta[name="description"]');
+  var nodes = document.querySelectorAll("[data-i18n]");
+  var arias = document.querySelectorAll("[data-i18n-aria]");
+  var EN = { "meta.description": meta.content };
+  nodes.forEach(function (n) { EN[n.dataset.i18n] = n.innerHTML; });
+  arias.forEach(function (n) { EN[n.dataset.i18nAria] = n.getAttribute("aria-label"); });
+
+  function apply(lang) {
+    var dict = lang === "pt-BR" ? PT : EN;
+    var text = function (key) { return dict[key] != null ? dict[key] : EN[key]; };
+    nodes.forEach(function (n) { n.innerHTML = text(n.dataset.i18n); });
+    arias.forEach(function (n) { n.setAttribute("aria-label", text(n.dataset.i18nAria)); });
+    meta.content = text("meta.description");
+    document.documentElement.lang = lang;
+    document.querySelectorAll(".lang button").forEach(function (b) {
+      b.setAttribute("aria-pressed", String(b.dataset.lang === lang));
+    });
+  }
+
+  function stored() { try { return localStorage.getItem("oxherd-lang"); } catch (e) { return null; } }
+  function initial() {
+    var asked = new URLSearchParams(location.search).get("lang") || stored();
+    if (asked) { return /^pt/i.test(asked) ? "pt-BR" : "en-US"; }
+    return /^pt/i.test(navigator.language || "") ? "pt-BR" : "en-US";
+  }
+
+  document.querySelectorAll(".lang button").forEach(function (b) {
+    b.addEventListener("click", function () {
+      apply(b.dataset.lang);
+      try { localStorage.setItem("oxherd-lang", b.dataset.lang); } catch (e) { /* private mode */ }
+    });
+  });
+
+  var first = initial();
+  if (first !== "en-US") { apply(first); }
+})();
+</script>
+</body>
+</html>
