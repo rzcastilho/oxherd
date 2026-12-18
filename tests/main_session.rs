@@ -111,6 +111,7 @@ impl Rig {
     }
 
     /// `(session name, pane pid, dead)` of every pane of the host; empty when there is no server.
+    /// The pid is 0 for a dead pane that tmux lists without one (macOS).
     fn panes(&self) -> Vec<(String, u32, bool)> {
         if self.guard.pane_count() == 0 {
             return Vec::new();
@@ -126,8 +127,16 @@ impl Rig {
             .map(|line| {
                 let mut fields = line.split(' ');
                 let name = fields.next().unwrap().to_string();
-                let pid = fields.next().unwrap().parse().unwrap();
-                (name, pid, fields.next() == Some("1"))
+                let pid = fields.next().unwrap();
+                let dead = fields.next() == Some("1");
+                let pid = match pid.parse() {
+                    Ok(pid) => pid,
+                    Err(_) => {
+                        assert!(dead, "a live pane has a pid: {line:?}");
+                        0
+                    }
+                };
+                (name, pid, dead)
             })
             .collect()
     }

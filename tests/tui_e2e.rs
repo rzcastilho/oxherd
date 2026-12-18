@@ -123,9 +123,10 @@ fn a_second_instance_is_refused_and_the_first_is_unaffected() {
     // Second instance in pane B: same `HOME`, its own exit file.
     let second_exit = env.root().join("exit-second");
     let command = format!(
-        "env -i PATH='{path}' HOME='{home}' TERM=xterm-256color NO_COLOR=1 '{bin}'; echo exit=$? > '{exit}'; sleep 30",
+        "env -i PATH='{path}' HOME='{home}' TERM=xterm-256color NO_COLOR=1 TMUX_TMPDIR='{tmpdir}' '{bin}'; echo exit=$? > '{exit}'; sleep 30",
         path = env.path_value().to_string_lossy(),
         home = env.home_value().to_string_lossy(),
+        tmpdir = server.tmux_tmpdir().display(),
         bin = env!("CARGO_BIN_EXE_oxherd"),
         exit = second_exit.display(),
     );

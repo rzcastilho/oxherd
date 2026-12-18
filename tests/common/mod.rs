@@ -478,6 +478,13 @@ impl TmuxTestServer {
         &self.socket
     }
 
+    /// The private `TMUX_TMPDIR` of this server. A binary started in one of its panes is given
+    /// it too, so its session host (socket `oxherd`) is private to the test: never the one of
+    /// the developer, and never the one of another test.
+    pub fn tmux_tmpdir(&self) -> &Path {
+        self.tmux_tmpdir.path()
+    }
+
     /// Runs `tmux -L <socket> <args>` and returns stdout; panics on a non-zero exit.
     pub fn tmux(&self, args: &[&str]) -> String {
         let output = self.tmux_output(args);
@@ -533,6 +540,14 @@ impl TmuxTestServer {
 impl Drop for TmuxTestServer {
     fn drop(&mut self) {
         let _ = self.tmux_output(&["kill-server"]);
+        // The session host of a binary started in a pane, when it made one.
+        let _ = Command::new(real_tmux())
+            .env_clear()
+            .env("TMUX_TMPDIR", self.tmux_tmpdir.path())
+            .env("PATH", "/usr/bin:/bin")
+            .args(["-L", "oxherd", "kill-server"])
+            .stdin(Stdio::null())
+            .output();
     }
 }
 
@@ -902,9 +917,10 @@ pub fn exit_file(env: &TempEnv) -> std::path::PathBuf {
 pub fn start_oxherd(env: &TempEnv, server: &TmuxTestServer, width: u16, height: u16) {
     env.seed_main_off_unless_opted_in();
     let command = format!(
-        "env -i PATH='{path}' HOME='{home}' TERM=xterm-256color NO_COLOR=1 '{bin}'; echo exit=$? > '{exit}'; sleep 30",
+        "env -i PATH='{path}' HOME='{home}' TERM=xterm-256color NO_COLOR=1 TMUX_TMPDIR='{tmpdir}' '{bin}'; echo exit=$? > '{exit}'; sleep 30",
         path = env.path_value().to_string_lossy(),
         home = env.home_value().to_string_lossy(),
+        tmpdir = server.tmux_tmpdir().display(),
         bin = env!("CARGO_BIN_EXE_oxherd"),
         exit = exit_file(env).display(),
     );
