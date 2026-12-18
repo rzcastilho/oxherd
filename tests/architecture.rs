@@ -475,6 +475,33 @@ fn oxherd_home_named_only_in_platform() {
     );
 }
 
+/// Process arguments are read once, in `src/main.rs`, before anything touches the disk (feature 021
+/// FR-013, research CR-01): the rest of the crate receives them as a parsed value.
+#[test]
+fn process_arguments_are_read_only_in_main() {
+    for needle in ["args_os", "env::args"] {
+        let found = production_violations(needle, "main.rs");
+        assert!(
+            found.is_empty(),
+            "`{needle}` may appear in production code only in src/main.rs, found at: {found:?}"
+        );
+    }
+}
+
+/// The control folders are named in one place (feature 021 plan Constraints): production code spells
+/// `"control"`, `"requests"` and `"responses"` only in `src/store/mod.rs`, where `StateLocation::new`
+/// joins them onto the oxherd folder.
+#[test]
+fn control_paths_are_joined_only_in_state_location() {
+    for needle in ["\"control\"", "\"requests\"", "\"responses\""] {
+        let found = production_violations(needle, "store/mod.rs");
+        assert!(
+            found.is_empty(),
+            "`{needle}` may appear in production code only in src/store/mod.rs, found at: {found:?}"
+        );
+    }
+}
+
 #[test]
 fn scanner_helpers_behave() {
     assert_eq!(strip_line_comments("a // b\nc"), "a \nc");

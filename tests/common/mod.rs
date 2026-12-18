@@ -305,6 +305,21 @@ impl TempEnv {
     pub fn run_binary(&self) -> BinaryRun {
         run_command(self.binary_command())
     }
+
+    /// Runs `oxherd ctl <args>` with this environment's own `HOME` and captures stdout, stderr
+    /// and the exit code (feature 021).
+    pub fn run_ctl(&self, args: &[&str]) -> BinaryRun {
+        let mut command = self.binary_command();
+        command.arg("ctl").args(args);
+        run_command(command)
+    }
+
+    /// Runs `oxherd <args>` as given, for the forms that are not `ctl`.
+    pub fn run_with_args(&self, args: &[&str]) -> BinaryRun {
+        let mut command = self.binary_command();
+        command.args(args);
+        run_command(command)
+    }
 }
 
 /// Real tmux found by walking the test process `PATH` (only to locate it).
@@ -642,6 +657,48 @@ pub fn seed_state(env: &TempEnv, text: &str) {
 /// The bytes of `state.json`.
 pub fn read_state(env: &TempEnv) -> Vec<u8> {
     fs::read(state_dir(env).join("state.json")).unwrap()
+}
+
+/// The control folder the binary resolves for `env`: `$HOME/.oxherd/control`.
+pub fn control_dir(env: &TempEnv) -> PathBuf {
+    oxherd_dir(env).join("control")
+}
+
+/// The file names in `control/<folder>` (`requests` or `responses`), sorted; empty when the
+/// folder is missing.
+pub fn control_files(env: &TempEnv, folder: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(control_dir(env).join(folder)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The names in `control/requests`.
+pub fn request_files(env: &TempEnv) -> Vec<String> {
+    control_files(env, "requests")
+}
+
+/// The names in `control/responses`.
+pub fn response_files(env: &TempEnv) -> Vec<String> {
+    control_files(env, "responses")
+}
+
+/// Writes `bytes` as `control/requests/<name>` (mode `0600`), making the folders when missing,
+/// the way a client or a stray file would leave it.
+pub fn write_request_file(env: &TempEnv, name: &str, bytes: &[u8]) {
+    let dir = control_dir(env).join("requests");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let file = dir.join(name);
+    fs::write(&file, bytes).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 // ---- main screen helpers shared by `tui_e2e` and `budgets` ----

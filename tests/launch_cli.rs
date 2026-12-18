@@ -34,6 +34,39 @@ fn without_an_interactive_terminal_launch_stops_with_the_three_part_message() {
     assert!(!run.stderr.contains('\u{1b}'), "{:?}", run.stderr);
 }
 
+/// FR-001, US5-1: no arguments is the launch of feature 001, unchanged.
+#[test]
+fn a_launch_with_no_arguments_still_launches() {
+    let env = TempEnv::new();
+    env.fake_tmux_ok();
+
+    let run = env.run_with_args(&[]);
+
+    assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr);
+    assert_eq!(run.stdout, "");
+    assert!(
+        run.stderr
+            .starts_with("error: oxherd needs an interactive terminal\n"),
+        "{:?}",
+        run.stderr
+    );
+}
+
+/// US5-2: an unknown argument prints the usage text, exits 1 and does not launch.
+#[test]
+fn an_unknown_argument_prints_usage_and_does_not_launch() {
+    let env = TempEnv::new();
+    env.fake_tmux_ok();
+    let before = snapshot_dir(&env.home());
+
+    let run = env.run_with_args(&["foo"]);
+
+    assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr);
+    assert_eq!(run.stdout, "");
+    assert_eq!(run.stderr, oxherd::control::args::USAGE);
+    assert_eq!(snapshot_dir(&env.home()), before, "the disk was touched");
+}
+
 // ---- step 1: the session host probe (US2) ----
 
 const HOST_UNCHANGED: &str = "saved state was left unchanged";

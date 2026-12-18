@@ -68,6 +68,81 @@ pub enum Entry {
         project: String,
         reason: PromptFailure,
     },
+    /// One answered control request (feature 021). It has no field for screen text, output, or the
+    /// request body (FR-020).
+    ControlRequest {
+        verb: ControlVerb,
+        /// The session argument as the request gave it; `None` for `list`, a malformed request,
+        /// and a bad file name.
+        session: Option<String>,
+        outcome: ControlOutcome,
+    },
+}
+
+/// The verb of a control entry. `Unknown` covers a malformed request, an unknown verb, and a bad
+/// file name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlVerb {
+    List,
+    Output,
+    Unknown,
+}
+
+impl ControlVerb {
+    /// The written value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Output => "output",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// How a control request ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlOutcome {
+    Ok,
+    Failed(ControlFailure),
+}
+
+impl ControlOutcome {
+    /// The written value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+/// Why a control request failed. Each reason is fixed text, so no entry carries free text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlFailure {
+    UnknownSession,
+    AmbiguousSession,
+    ScreenUnreadable,
+    OutputGone,
+    MalformedRequest,
+    UnknownVerb,
+    BadName,
+    AnswerNotWritten,
+}
+
+impl ControlFailure {
+    /// The written value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownSession => "unknown_session",
+            Self::AmbiguousSession => "ambiguous_session",
+            Self::ScreenUnreadable => "screen_unreadable",
+            Self::OutputGone => "output_gone",
+            Self::MalformedRequest => "malformed_request",
+            Self::UnknownVerb => "unknown_verb",
+            Self::BadName => "bad_name",
+            Self::AnswerNotWritten => "answer_not_written",
+        }
+    }
 }
 
 /// The workspace of a deleted session that was not removed already.
@@ -287,5 +362,23 @@ mod tests {
         for (outcome, name) in outcomes {
             assert_eq!(outcome.as_str(), name);
         }
+    }
+
+    #[test]
+    fn written_names_of_control_verbs_and_outcomes() {
+        let verbs = [
+            (ControlVerb::List, "list"),
+            (ControlVerb::Output, "output"),
+            (ControlVerb::Unknown, "unknown"),
+        ];
+        for (verb, name) in verbs {
+            assert_eq!(verb.as_str(), name);
+        }
+        assert_eq!(ControlOutcome::Ok.as_str(), "ok");
+        assert_eq!(
+            ControlOutcome::Failed(ControlFailure::BadName).as_str(),
+            "failed"
+        );
+        assert_eq!(ControlFailure::BadName.as_str(), "bad_name");
     }
 }

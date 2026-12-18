@@ -22,6 +22,7 @@ use crate::ui::keys::{Action, Key, KeyBindings};
 use crate::workspace::{ObjectId, Workspace, layout_matches};
 
 mod atomic;
+pub mod control;
 mod guard;
 mod sink;
 
@@ -934,13 +935,23 @@ pub struct StateLocation {
     pub lock_file: PathBuf,
     /// `StateLocation.worktrees`: `root/worktrees`. Launch does not create it.
     pub worktrees: PathBuf,
+    /// `root/control`: where `oxherd ctl` hands requests to the manager (feature 021).
+    pub control: PathBuf,
+    /// `control/requests`: one file per request, written by the client.
+    pub requests: PathBuf,
+    /// `control/responses`: one file per answer, written by the manager.
+    pub responses: PathBuf,
 }
 
 impl StateLocation {
-    /// The one place that joins `state`, `worktrees`, and the file names onto `root`.
+    /// The one place that joins `state`, `worktrees`, `control`, and the file names onto `root`.
     pub fn new(root: PathBuf) -> Self {
         let dir = root.join("state");
+        let control = root.join("control");
         Self {
+            requests: control.join("requests"),
+            responses: control.join("responses"),
+            control,
             state_file: dir.join("state.json"),
             temp_file: dir.join("state.json.tmp"),
             lock_file: dir.join("oxherd.lock"),
@@ -951,12 +962,19 @@ impl StateLocation {
     }
 }
 
-/// Make the oxherd folder and its state folder exist, be private, and be usable (launch step 2).
+/// Make the oxherd folder, its state folder, and the control folders exist, be private, and be
+/// usable (launch step 2).
 ///
 /// Missing parents get default modes. A folder created here gets mode `0700`; an existing one
 /// loses its group and other bits. Any failure is `StateDirUnusable` naming the folder that failed.
 pub fn prepare_dir(location: &StateLocation) -> Result<(), LaunchError> {
-    for path in [&location.root, &location.dir] {
+    for path in [
+        &location.root,
+        &location.dir,
+        &location.control,
+        &location.requests,
+        &location.responses,
+    ] {
         prepare(path).map_err(|source| LaunchError::StateDirUnusable {
             path: path.clone(),
             source,
@@ -1012,6 +1030,73 @@ mod tests {
         );
         assert_eq!(loc.lock_file, PathBuf::from("/h/.oxherd/state/oxherd.lock"));
         assert_eq!(loc.worktrees, PathBuf::from("/h/.oxherd/worktrees"));
+    }
+
+    #[test]
+    fn location_names_the_control_folders() {
+        let loc = StateLocation::new(PathBuf::from("/h/.oxherd"));
+        assert_eq!(loc.control, PathBuf::from("/h/.oxherd/control"));
+        assert_eq!(loc.requests, PathBuf::from("/h/.oxherd/control/requests"));
+        assert_eq!(loc.responses, PathBuf::from("/h/.oxherd/control/responses"));
+    }
+
+    #[test]
+    fn prepare_creates_the_control_folders_0700() {
+        let tmp = tempfile::tempdir().unwrap();
+        let loc = StateLocation::new(tmp.path().join(".oxherd"));
+        prepare_dir(&loc).unwrap();
+        for folder in [&loc.control, &loc.requests, &loc.responses] {
+            assert!(folder.is_dir(), "{folder:?}");
+            assert_eq!(mode_of(folder), 0o700, "{folder:?}");
+        }
+    }
+
+    #[test]
+    fn existing_wider_control_folders_become_0700() {
+        let tmp = tempfile::tempdir().unwrap();
+        let loc = StateLocation::new(tmp.path().join(".oxherd"));
+        fs::create_dir_all(&loc.requests).unwrap();
+        fs::create_dir_all(&loc.responses).unwrap();
+        fs::set_permissions(&loc.control, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&loc.requests, fs::Permissions::from_mode(0o770)).unwrap();
+        fs::set_permissions(&loc.responses, fs::Permissions::from_mode(0o707)).unwrap();
+        prepare_dir(&loc).unwrap();
+        for folder in [&loc.control, &loc.requests, &loc.responses] {
+            assert_eq!(mode_of(folder), 0o700, "{folder:?}");
+        }
+    }
+
+    #[test]
+    fn existing_private_control_folders_are_kept_with_their_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let loc = StateLocation::new(tmp.path().join(".oxherd"));
+        prepare_dir(&loc).unwrap();
+        fs::write(loc.requests.join("a.json"), b"{}").unwrap();
+        prepare_dir(&loc).unwrap();
+        assert_eq!(fs::read(loc.requests.join("a.json")).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn a_control_folder_that_cannot_be_prepared_fails_naming_it() {
+        for broken in ["control", "requests", "responses"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let loc = StateLocation::new(tmp.path().join(".oxherd"));
+            fs::create_dir_all(&loc.requests).unwrap();
+            fs::create_dir_all(&loc.responses).unwrap();
+            let path = match broken {
+                "control" => &loc.control,
+                "requests" => &loc.requests,
+                _ => &loc.responses,
+            };
+            fs::remove_dir(path).ok();
+            fs::remove_dir_all(path).ok();
+            fs::write(path, b"x").unwrap();
+            let err = prepare_dir(&loc).unwrap_err();
+            assert!(
+                matches!(&err, LaunchError::StateDirUnusable { path: failed, .. } if failed == path),
+                "{broken}: {err:?}"
+            );
+        }
     }
 
     #[test]
