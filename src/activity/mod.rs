@@ -85,6 +85,9 @@ pub enum Entry {
 pub enum ControlVerb {
     List,
     Output,
+    Send,
+    Spawn,
+    Stop,
     Unknown,
 }
 
@@ -94,6 +97,9 @@ impl ControlVerb {
         match self {
             Self::List => "list",
             Self::Output => "output",
+            Self::Send => "send",
+            Self::Spawn => "spawn",
+            Self::Stop => "stop",
             Self::Unknown => "unknown",
         }
     }
@@ -127,6 +133,23 @@ pub enum ControlFailure {
     UnknownVerb,
     BadName,
     AnswerNotWritten,
+    SessionEnded,
+    SessionStopping,
+    PromptAlreadyHeld,
+    UnassignedSession,
+    BadPrompt,
+    UnknownProject,
+    AmbiguousProject,
+    ProjectMissing,
+    ToolUnavailable,
+    SessionLimit,
+    /// A session name that breaks a name rule; `BadName` is a request file name (feature 022,
+    /// research CA-16).
+    InvalidName,
+    WorkspaceFailed,
+    HostFailed,
+    SignalFailed,
+    NotSaved,
 }
 
 impl ControlFailure {
@@ -141,6 +164,21 @@ impl ControlFailure {
             Self::UnknownVerb => "unknown_verb",
             Self::BadName => "bad_name",
             Self::AnswerNotWritten => "answer_not_written",
+            Self::SessionEnded => "session_ended",
+            Self::SessionStopping => "session_stopping",
+            Self::PromptAlreadyHeld => "prompt_already_held",
+            Self::UnassignedSession => "unassigned_session",
+            Self::BadPrompt => "bad_prompt",
+            Self::UnknownProject => "unknown_project",
+            Self::AmbiguousProject => "ambiguous_project",
+            Self::ProjectMissing => "project_missing",
+            Self::ToolUnavailable => "tool_unavailable",
+            Self::SessionLimit => "session_limit",
+            Self::InvalidName => "invalid_name",
+            Self::WorkspaceFailed => "workspace_failed",
+            Self::HostFailed => "host_failed",
+            Self::SignalFailed => "signal_failed",
+            Self::NotSaved => "not_saved",
         }
     }
 }

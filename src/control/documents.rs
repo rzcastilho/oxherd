@@ -232,6 +232,108 @@ impl OutputDocument {
     }
 }
 
+/// How a `send` prompt was taken (data-model.md §7). Neither value says the agent read it (C-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    /// The session host accepted the input now.
+    Sent,
+    /// Kept as the pending prompt of a Starting session, delivered at its first Idle.
+    Held,
+}
+
+/// `SendDocument`: the answer to a `send` request (data-model.md §7). It holds no prompt text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SendDocument {
+    pub version: u64,
+    /// `<project>/<session>`.
+    pub session: String,
+    pub delivery: Delivery,
+}
+
+impl SendDocument {
+    pub fn of_record(project: &Project, session: &Session, delivery: Delivery) -> Self {
+        Self::named(format!("{}/{}", project.name, session.name), delivery)
+    }
+
+    /// The document of the session called `session` (`<project>/<session>`).
+    pub fn named(session: String, delivery: Delivery) -> Self {
+        Self {
+            version: VERSION,
+            session,
+            delivery,
+        }
+    }
+}
+
+/// What a `stop` request did (data-model.md §7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopOutcome {
+    /// The stop sequence started now.
+    Stopping,
+    /// A stop sequence was already running; no second signal was sent.
+    AlreadyStopping,
+    /// The agent had already ended; the session is now Exited (C-13).
+    Exited,
+}
+
+/// `StopDocument`: the answer to a `stop` request (data-model.md §7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StopDocument {
+    pub version: u64,
+    /// `<project>/<session>`, or the handle of an Unassigned session.
+    pub session: String,
+    pub outcome: StopOutcome,
+}
+
+impl StopDocument {
+    pub fn of_record(project: &Project, session: &Session, outcome: StopOutcome) -> Self {
+        Self::named(format!("{}/{}", project.name, session.name), outcome)
+    }
+
+    /// The document of the session called `session`.
+    pub fn named(session: String, outcome: StopOutcome) -> Self {
+        Self {
+            version: VERSION,
+            session,
+            outcome,
+        }
+    }
+}
+
+/// `SpawnDocument`: the answer to a `spawn` request (data-model.md §7). It holds no prompt text,
+/// only whether one is held.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpawnDocument {
+    pub version: u64,
+    /// `<project display name>/<name>`; `<name>` is the trimmed name as saved.
+    pub session: String,
+    /// The display name of the project.
+    pub project: String,
+    pub project_path: String,
+    /// The stored value of the tool that was started.
+    pub tool: String,
+    pub location: Location,
+    /// An initial prompt is held for the first Idle.
+    pub prompt_pending: bool,
+}
+
+impl SpawnDocument {
+    /// The document of the Starting `session` that was just saved in `project`.
+    pub fn of_record(project: &Project, session: &Session) -> Self {
+        Self {
+            version: VERSION,
+            session: format!("{}/{}", project.name, session.name),
+            project: project.name.clone(),
+            project_path: project.path.clone(),
+            tool: session.tool.as_str().to_string(),
+            location: Location::of(session, project),
+            prompt_pending: session.pending_prompt.is_some(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -649,5 +751,158 @@ mod tests {
             .collect();
         assert_eq!(read, rows);
         assert_eq!(back["session"], "we\"b/a\nb");
+    }
+
+    #[test]
+    fn send_document_has_the_shape_of_the_contract() {
+        let api = project(1, "api", "/home/u/src/api");
+        let one = session(1, 1, "fix-login", SessionStatus::Waiting);
+        let sent = serde_json::to_value(SendDocument::of_record(&api, &one, Delivery::Sent));
+        assert_eq!(
+            sent.unwrap(),
+            json!({"version": 1, "session": "api/fix-login", "delivery": "sent"})
+        );
+        let held = serde_json::to_value(SendDocument::of_record(&api, &one, Delivery::Held));
+        assert_eq!(
+            held.unwrap(),
+            json!({"version": 1, "session": "api/fix-login", "delivery": "held"})
+        );
+    }
+
+    #[test]
+    fn send_document_names_read_back_identical() {
+        let web = project(1, "we\"b é", "/w");
+        let one = session(1, 1, "a\"日本", SessionStatus::Idle);
+        let document = SendDocument::of_record(&web, &one, Delivery::Sent);
+        let text = serde_json::to_string(&document).unwrap();
+        assert!(!text.contains('\n'), "the printed document is one line");
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back["session"], "we\"b é/a\"日本");
+    }
+
+    fn spawned(project: &Project, session: &Session) -> Value {
+        serde_json::to_value(SpawnDocument::of_record(project, session)).unwrap()
+    }
+
+    #[test]
+    fn spawn_document_of_a_workspace_has_the_shape_of_the_contract() {
+        let api = project(1, "api", "/home/u/src/api");
+        let mut one = session(1, 1, "fix-login", SessionStatus::Starting);
+        one.isolated = true;
+        one.workspace = Some(Workspace {
+            path: "/home/u/.oxherd/worktrees/api/fix-login".into(),
+            branch: "oxherd/fix-login-1a2b3c".to_string(),
+            base: ObjectId::parse(&"a".repeat(40)).unwrap(),
+            removed: false,
+        });
+        one.pending_prompt = Some(crate::sessions::prompt::PromptText::parse("go").unwrap());
+        assert_eq!(
+            spawned(&api, &one),
+            json!({
+                "version": 1,
+                "session": "api/fix-login",
+                "project": "api",
+                "project_path": "/home/u/src/api",
+                "tool": "claude",
+                "location": {
+                    "kind": "workspace",
+                    "branch": "oxherd/fix-login-1a2b3c",
+                    "path": "/home/u/.oxherd/worktrees/api/fix-login",
+                    "removed": false
+                },
+                "prompt_pending": true
+            })
+        );
+    }
+
+    #[test]
+    fn spawn_document_of_a_project_directory_has_the_shape_of_the_contract() {
+        let api = project(1, "api", "/home/u/src/api");
+        let mut one = session(1, 1, "quick-look", SessionStatus::Starting);
+        one.tool = ToolId::Antigravity;
+        assert_eq!(
+            spawned(&api, &one),
+            json!({
+                "version": 1,
+                "session": "api/quick-look",
+                "project": "api",
+                "project_path": "/home/u/src/api",
+                "tool": "antigravity",
+                "location": {"kind": "directory", "path": "/home/u/src/api"},
+                "prompt_pending": false
+            })
+        );
+    }
+
+    #[test]
+    fn spawn_document_says_a_prompt_is_pending_only_when_one_is_held() {
+        let api = project(1, "api", "/a");
+        let mut one = session(1, 1, "x", SessionStatus::Starting);
+        assert_eq!(spawned(&api, &one)["prompt_pending"], false);
+        one.pending_prompt = Some(crate::sessions::prompt::PromptText::parse("go").unwrap());
+        assert_eq!(spawned(&api, &one)["prompt_pending"], true);
+    }
+
+    #[test]
+    fn spawn_document_holds_no_prompt_text() {
+        let api = project(1, "api", "/a");
+        let mut one = session(1, 1, "x", SessionStatus::Starting);
+        one.pending_prompt =
+            Some(crate::sessions::prompt::PromptText::parse("secret words").unwrap());
+        let text = serde_json::to_string(&spawned(&api, &one)).unwrap();
+        assert!(!text.contains("secret"), "{text}");
+    }
+
+    #[test]
+    fn spawn_document_names_read_back_identical() {
+        let web = project(1, "we\"b é", "/w \"x\"/日本");
+        let one = session(1, 1, "a\"日本", SessionStatus::Starting);
+        let text = serde_json::to_string(&SpawnDocument::of_record(&web, &one)).unwrap();
+        assert!(!text.contains('\n'), "the printed document is one line");
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back["session"], "we\"b é/a\"日本");
+        assert_eq!(back["project"], "we\"b é");
+        assert_eq!(back["project_path"], "/w \"x\"/日本");
+        assert_eq!(back["location"]["path"], "/w \"x\"/日本");
+    }
+
+    #[test]
+    fn stop_document_has_the_shapes_of_the_contract() {
+        let api = project(1, "api", "/home/u/src/api");
+        let one = session(1, 1, "fix-login", SessionStatus::Working);
+        let stopping =
+            serde_json::to_value(StopDocument::of_record(&api, &one, StopOutcome::Stopping));
+        assert_eq!(
+            stopping.unwrap(),
+            json!({"version": 1, "session": "api/fix-login", "outcome": "stopping"})
+        );
+        let already = serde_json::to_value(StopDocument::of_record(
+            &api,
+            &one,
+            StopOutcome::AlreadyStopping,
+        ));
+        assert_eq!(
+            already.unwrap(),
+            json!({"version": 1, "session": "api/fix-login", "outcome": "already_stopping"})
+        );
+        let unassigned = serde_json::to_value(StopDocument::named(
+            "oxherd-7".to_string(),
+            StopOutcome::Exited,
+        ));
+        assert_eq!(
+            unassigned.unwrap(),
+            json!({"version": 1, "session": "oxherd-7", "outcome": "exited"})
+        );
+    }
+
+    #[test]
+    fn stop_document_names_read_back_identical() {
+        let web = project(1, "we\"b é", "/w");
+        let one = session(1, 1, "a\"日本", SessionStatus::Working);
+        let document = StopDocument::of_record(&web, &one, StopOutcome::Stopping);
+        let text = serde_json::to_string(&document).unwrap();
+        assert!(!text.contains('\n'), "the printed document is one line");
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back["session"], "we\"b é/a\"日本");
     }
 }

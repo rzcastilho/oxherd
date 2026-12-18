@@ -40,10 +40,10 @@ use ratatui::crossterm::event::{
 
 use common::{
     AntigravityRig, FakeAgentDir, HostGuard, IsolatedRig, SCREEN_40X7, SESSION, TempEnv,
-    TmuxTestServer, canonical, env_with_both_tools, fake_agent_with_screens, key, launch_env,
-    launch_in_process, press, real_tmux, render_lines, seed_sessions, seed_state, serialized,
-    set_screen, set_screen_of, start_oxherd, state_json, wait_for_exit_file, wait_for_screen,
-    wait_until_observed,
+    TmuxTestServer, canonical, env_with_both_tools, exit_file, fake_agent_with_screens, key,
+    launch_env, launch_in_process, press, real_tmux, render_lines, seed_sessions, seed_state,
+    serialized, set_screen, set_screen_of, start_oxherd, state_json, wait_for_exit_file,
+    wait_for_screen, wait_until_observed,
 };
 
 /// SC-001: the interactive screen shows the hint within 1 s of the pane being spawned.
@@ -1524,4 +1524,116 @@ fn antigravity_waiting_within_2_s() {
         waiting,
         "the permission request to Waiting",
     );
+}
+
+// ---- 022: the acting control verbs (CA-19) ----
+
+/// A manager in a private tmux server over one git project `api`, with a fake `claude` that draws
+/// an idle screen and then reads its input. `oxherd ctl` runs against it. Fields drop in order:
+/// the pane that runs the binary first, then the guard, which kills every agent and the private
+/// session host, then the directories.
+struct CtlRig {
+    server: TmuxTestServer,
+    guard: HostGuard,
+    agents: FakeAgentDir,
+    env: TempEnv,
+}
+
+impl CtlRig {
+    fn new() -> Self {
+        let env = TempEnv::new();
+        common::register_repository(&env, "api");
+        let agents = FakeAgentDir::new();
+        std::os::unix::fs::symlink(real_tmux(), agents.path().join("tmux")).unwrap();
+        // A second tool that is installed, so no missing-tool notice takes rows of the screen.
+        common::write_executable(&agents.path().join("agy"), "#!/bin/sh\nexit 0\n", 0o755);
+        let screen = env.root().join("idle-screen");
+        fs::write(&screen, common::sample_body("idle-empty")).unwrap();
+        common::write_executable(
+            &agents.claude(),
+            format!(
+                "#!/bin/sh\nprintf '\\033[H\\033[2J'\ncat '{}'\nstty raw -echo\nexec cat > /dev/null\n",
+                screen.display()
+            ),
+            0o755,
+        );
+        let guard = HostGuard::for_binary();
+        let server = TmuxTestServer::new(&env);
+        Self {
+            server,
+            guard,
+            agents,
+            env,
+        }
+    }
+
+    /// `PATH` of the binary and of every agent: the fake agents, then tmux and the system tools.
+    fn path(&self) -> OsString {
+        let mut dirs = vec![self.agents.path().to_path_buf()];
+        dirs.extend(real_tmux().parent().map(Path::to_path_buf));
+        dirs.extend([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+        std::env::join_paths(dirs).unwrap()
+    }
+
+    /// Starts the manager and waits for its project list.
+    fn start(&self) {
+        let command = format!(
+            "env -i PATH='{}' HOME='{}' TERM=xterm-256color NO_COLOR=1 LANG=C.UTF-8 \
+             TMUX_TMPDIR='{}' '{}'; echo exit=$? > '{}'; sleep 30",
+            self.path().to_string_lossy(),
+            self.env.home().display(),
+            self.guard.tmux_tmpdir().unwrap().display(),
+            env!("CARGO_BIN_EXE_oxherd"),
+            exit_file(&self.env).display(),
+        );
+        self.server.new_session(SESSION, 120, 12, Some(&command));
+        self.wait_for_text("the project list", "▾ ");
+    }
+
+    fn wait_for_text(&self, what: &str, text: &str) {
+        wait_until_observed(
+            what,
+            || self.server.capture_pane(SESSION),
+            |screen| screen.contains(text),
+        );
+    }
+}
+
+/// CA-19, SC-002: `oxherd ctl spawn <project> <name> --no-isolation` is answered, with the session
+/// started, within 2 s of the command being run.
+#[test]
+fn ctl_spawn_without_isolation_is_answered_within_two_seconds() {
+    let rig = CtlRig::new();
+    rig.start();
+
+    let started = Instant::now();
+    let run = common::ctl_spawn(&rig.env, "api", "quick-look", &["--no-isolation"]);
+    let elapsed = started.elapsed();
+
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr);
+    assert_budget(
+        elapsed <= Duration::from_secs(2),
+        elapsed,
+        "ctl spawn --no-isolation",
+    );
+    rig.wait_for_text("the new session row", "quick-look");
+}
+
+/// CA-19, SC-002: `oxherd ctl send <session> <prompt>` to an Idle session is answered, with the
+/// prompt delivered, within 2 s of the command being run.
+#[test]
+fn ctl_send_is_answered_within_two_seconds() {
+    let rig = CtlRig::new();
+    rig.start();
+    rig.server.send_keys(SESSION, &["n"]);
+    rig.wait_for_text("the new-session form", "Enter Create");
+    rig.server.send_keys(SESSION, &["Enter"]);
+    rig.wait_for_text("the Idle row", "Idle  session-1");
+
+    let started = Instant::now();
+    let run = common::ctl_send(&rig.env, "session-1", "go on");
+    let elapsed = started.elapsed();
+
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr);
+    assert_budget(elapsed <= Duration::from_secs(2), elapsed, "ctl send");
 }
