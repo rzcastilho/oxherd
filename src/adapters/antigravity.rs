@@ -525,4 +525,19 @@ mod tests {
     fn ready_cue_accepts_heavy_borders_and_skips_blank_rows() {
         assert!(Antigravity::SHIPPED.is_ready(&ScreenText::from_rows(["┃ > hi ┃", "", "   "])));
     }
+
+    #[test]
+    fn last_reply_line_is_always_none() {
+        for rows in [
+            &["● NEED: approve the migration?", "────────────", "> "][..],
+            &["NEED: x"][..],
+            &[][..],
+        ] {
+            assert_eq!(
+                Antigravity::SHIPPED.last_reply_line(&ScreenText::from_rows(rows)),
+                None,
+                "{rows:?}"
+            );
+        }
+    }
 }

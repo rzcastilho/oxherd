@@ -164,6 +164,25 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+/// The two sections of US5 (EH-18, `contracts/messages.md` §4): both message formats with an
+/// example each, where they come from, and the `NEED:` rule.
+fn assert_holds_formats_and_need_rule(text: &str) {
+    for part in [
+        "## Messages from the manager",
+        "They come from the manager, not\nfrom the developer, and they are news, not orders.",
+        "`[EVENT] api/fix-login: working -> waiting`",
+        "      [HEARTBEAT] last 15 min\n      - started: web/ui\n",
+        "## Asking for the developer",
+        "end your reply with one line that starts with `NEED:`",
+    ] {
+        assert!(text.contains(part), "missing {part:?}");
+    }
+    assert!(
+        text.find("## Control commands") < text.find("## Messages from the manager")
+            && text.find("## Asking for the developer") < text.find("## What you do not do")
+    );
+}
+
 fn modified(folder: &Path) -> Vec<SystemTime> {
     FILES
         .iter()
@@ -200,6 +219,9 @@ fn e1_the_first_tick_creates_main_with_its_row_and_folder() {
         fs::read(folder.join("CLAUDE.md")).unwrap(),
         fs::read(folder.join("AGENTS.md")).unwrap()
     );
+    for file in ["CLAUDE.md", "AGENTS.md"] {
+        assert_holds_formats_and_need_rule(&fs::read_to_string(folder.join(file)).unwrap());
+    }
     let permissions: serde_json::Value =
         serde_json::from_slice(&fs::read(folder.join(".claude/settings.json")).unwrap()).unwrap();
     assert_eq!(
@@ -529,6 +551,7 @@ fn e9_edits_are_kept_and_claude_md_is_rewritten_after_the_agent_exits() {
     assert!(launched.app.main.is_some(), "{:?}", launched.app.notices);
     let folder = rig.folder();
     let managed = fs::read(folder.join("CLAUDE.md")).unwrap();
+    assert_holds_formats_and_need_rule(std::str::from_utf8(&managed).unwrap());
     fs::write(folder.join("POLICY.md"), "my own policy\n").unwrap();
     let mut learnings = fs::read_to_string(folder.join("LEARNINGS.md")).unwrap();
     learnings.push_str("- the tests are slow\n");
@@ -559,6 +582,7 @@ fn e9_edits_are_kept_and_claude_md_is_rewritten_after_the_agent_exits() {
     );
     assert_eq!(fs::read(folder.join("CLAUDE.md")).unwrap(), managed);
     assert_eq!(fs::read(folder.join("AGENTS.md")).unwrap(), managed);
+    assert_holds_formats_and_need_rule(&fs::read_to_string(folder.join("AGENTS.md")).unwrap());
 }
 
 /// E10: with Antigravity as the only tool the instruction files exist and there is no `.claude/`
@@ -808,10 +832,10 @@ fn e13_setting_off_with_a_live_main_shows_one_notice_and_leaves_the_pane_alone()
 }
 
 /// E14, US6-3 (FR-020, C-18): a state saved by the previous format opens with its project and
-/// settings, shows no loss notice and starts Main; the next save is version 15 with the record
+/// settings, shows no loss notice and starts Main; the next save is the current version with the record
 /// and the setting, written atomically and private.
 #[test]
-fn e14_a_version_14_state_starts_main_and_the_next_save_is_version_15() {
+fn e14_a_version_14_state_starts_main_and_the_next_save_is_version_16() {
     let rig = Rig::new();
     let api = rig.env.home().join("api");
     fs::create_dir_all(&api).unwrap();
@@ -835,7 +859,7 @@ fn e14_a_version_14_state_starts_main_and_the_next_save_is_version_15() {
     assert_eq!(launched.app.projects.projects.len(), 1);
     assert_eq!(rig.main_panes().len(), 1);
     let saved: serde_json::Value = serde_json::from_slice(&read_state(&rig.env)).unwrap();
-    assert_eq!(saved["version"], 15);
+    assert_eq!(saved["version"], 16);
     assert_eq!(saved["main_session"]["tool"], "claude");
     assert_eq!(saved["settings"]["main_session"], true);
     assert_eq!(saved["settings"]["bell_enabled"], false);

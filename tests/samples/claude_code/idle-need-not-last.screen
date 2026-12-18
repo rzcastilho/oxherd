@@ -1,0 +1,15 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: idle
+confidence: confident
+last-reply: Done. The plan is in PLAN.md.
+---
+> Plan the sample release
+
+● NEED: pick a release date?
+  I chose Friday for now.
+  Done. The plan is in PLAN.md.
+
+╭────────────────────────────────────────────────────╮
+│ >                                                  │
+╰────────────────────────────────────────────────────╯
+  ? for shortcuts

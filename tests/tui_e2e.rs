@@ -257,7 +257,7 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
 }
 
 #[test]
-fn the_state_file_exists_with_version_15_before_quitting() {
+fn the_state_file_exists_with_version_16_before_quitting() {
     let env = env_with_both_tools();
     let server = TmuxTestServer::new(&env);
     start_oxherd(&env, &server, 40, 7);
@@ -269,7 +269,7 @@ fn the_state_file_exists_with_version_15_before_quitting() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 15,
+            "version": 16,
             "next_project_id": 1,
             "projects": [],
             "next_session_id": 1,
@@ -285,6 +285,8 @@ fn the_state_file_exists_with_version_15_before_quitting() {
                 "session_limit": 10,
                 // `start_oxherd` seeds the setting off for a test that did not opt in (P-A8).
                 "main_session": false,
+                "main_events": true,
+                "heartbeat_minutes": 15,
                 "key_bindings": {
                     "add_project": ["a"],
                     "attach": ["Enter"],
@@ -1050,7 +1052,7 @@ fn outer_pane_mouse_flags_follow_the_setting() {
     assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
     let state = fs::read(state_dir(&run.env).join("state.json")).unwrap();
     let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
-    assert_eq!(state["version"], 15);
+    assert_eq!(state["version"], 16);
     assert_eq!(state["settings"]["mouse_enabled"], false);
     run.server.tmux(&["kill-session", "-t", SESSION]);
     fs::remove_file(exit_file(&run.env)).unwrap();
@@ -1486,7 +1488,7 @@ fn remapping_stop_to_x_is_in_force_saved_and_kept_after_a_restart() {
     assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(state_dir(&run.env).join("state.json")).unwrap()).unwrap();
-    assert_eq!(state["version"], 15);
+    assert_eq!(state["version"], 16);
     assert_eq!(
         state["settings"]["key_bindings"]["stop"],
         serde_json::json!(["x"])
@@ -1504,7 +1506,7 @@ fn remapping_stop_to_x_is_in_force_saved_and_kept_after_a_restart() {
 /// `(stored action id, key text)` of `edits`, before the binary starts.
 fn rebind_in_state(run: &AttachRun, edits: &[(&str, &str)]) {
     let project = canonical(&run.env.home().join("api"));
-    let text = common::state_json_v15(
+    let text = common::state_json_v16(
         2,
         &[(1, "api", &project.to_string_lossy(), false, false)],
         1,

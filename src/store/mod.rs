@@ -17,7 +17,7 @@ use crate::session_host::Handle;
 use crate::sessions::name::validate_session_name;
 use crate::sessions::prompt::PromptText;
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
-use crate::settings::{SessionLimit, Settings, ThemeChoice};
+use crate::settings::{HeartbeatMinutes, SessionLimit, Settings, ThemeChoice};
 use crate::ui::keys::{Action, Key, KeyBindings};
 use crate::workspace::{ObjectId, Workspace, layout_matches};
 
@@ -31,11 +31,12 @@ pub use atomic::{WriteStep, no_hook, write_atomic};
 pub use guard::InstanceGuard;
 pub use sink::{FileSink, SaveError, StateSink};
 
-/// The saved-state format this build reads and writes. Version 15 (023) is the version-14 schema
+/// The saved-state format this build reads and writes. Version 16 (024) is the version-15 schema
+/// plus `settings.main_events` and `settings.heartbeat_minutes`. Version 15 (023) is the version-14 schema
 /// plus the top-level `main_session` record and `settings.main_session`. Version 14 (020) is the version-13 schema
 /// plus `settings.animation`. Version 13 (019) has the version-12 schema; it only marks files that
 /// may hold workspaces of the new layout, which a version-12 build would reject as damaged.
-pub const CURRENT_VERSION: u32 = 15;
+pub const CURRENT_VERSION: u32 = 16;
 
 /// The contents of `state.json`. Fields this build does not know are ignored when loading.
 ///
@@ -52,7 +53,9 @@ pub const CURRENT_VERSION: u32 = 15;
 /// not the schema, and a record of either layout is valid. A file of version 1 to 13 loads with the
 /// animation on; version 14 requires `settings.animation`. A file of version 1 to 14 loads with no
 /// main session record and the main session setting on; version 15 requires both keys
-/// (contracts/state-format.md §4). `version` holds the number of the file that was read; every write
+/// (contracts/state-format.md §4). A file of version 1 to 15 loads with the main events on and a
+/// heartbeat of 15 minutes; version 16 requires both settings, and a `heartbeat_minutes` outside
+/// 0 to 1440 loads as 15 in any version. `version` holds the number of the file that was read; every write
 /// is version [`CURRENT_VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedState {
@@ -87,6 +90,11 @@ pub struct StoredSettings {
     pub session_limit: u64,
     /// Required in version 15; a file of version 1 to 14 loads with `true`.
     pub main_session: bool,
+    /// Required in version 16; a file of version 1 to 15 loads with `true`.
+    pub main_events: bool,
+    /// Required in version 16, 0 to 1440; a file of version 1 to 15 loads with 15, and so does a
+    /// value outside that range (specs/024 contracts/settings-and-state.md §4).
+    pub heartbeat_minutes: u16,
     /// Stored action id to key texts; required in version 11 (contracts/state-store.md §1).
     pub key_bindings: BTreeMap<String, Vec<String>>,
 }
@@ -108,6 +116,8 @@ impl From<&Settings> for StoredSettings {
             default_isolation: settings.default_isolation,
             session_limit: settings.session_limit.get() as u64,
             main_session: settings.main_session,
+            main_events: settings.main_events,
+            heartbeat_minutes: settings.heartbeat_minutes.get(),
             key_bindings: settings.key_bindings.to_stored(),
         }
     }
@@ -128,6 +138,9 @@ impl From<&StoredSettings> for Settings {
             session_limit: SessionLimit::parse(&stored.session_limit.to_string())
                 .unwrap_or(defaults.session_limit),
             main_session: stored.main_session,
+            main_events: stored.main_events,
+            heartbeat_minutes: HeartbeatMinutes::parse(&stored.heartbeat_minutes.to_string())
+                .unwrap_or(defaults.heartbeat_minutes),
             key_bindings: KeyBindings::from_stored(&stored.key_bindings)
                 .unwrap_or(defaults.key_bindings),
         }
@@ -720,6 +733,8 @@ pub fn load(state_file: &Path, worktrees: &Path) -> LoadOutcome {
                 insert_new_setting_defaults(settings);
             }
             insert_main_session_defaults(&mut value);
+            insert_event_defaults(&mut value);
+            normalize_heartbeat(&mut value);
             classify(value, worktrees)
         }
         // Version 9 holds the five settings of version 9 and no mouse, and version 10 the six of
@@ -741,6 +756,8 @@ pub fn load(state_file: &Path, worktrees: &Path) -> LoadOutcome {
                 }
             }
             insert_main_session_defaults(&mut value);
+            insert_event_defaults(&mut value);
+            normalize_heartbeat(&mut value);
             classify(value, worktrees)
         }
         // Version 11 holds every key binding but the Diagnostics action of version 12: it gets the
@@ -755,11 +772,14 @@ pub fn load(state_file: &Path, worktrees: &Path) -> LoadOutcome {
                 insert_diagnostics_key(bindings);
             }
             insert_main_session_defaults(&mut value);
+            insert_event_defaults(&mut value);
+            normalize_heartbeat(&mut value);
             classify(value, worktrees)
         }
         // Versions 12 and 13 have the schema of 14 without `animation`; a file of version 14
         // must hold it, so an absent or mistyped one is reported. A file of version 14 or older
-        // lacks the two keys of version 15, which a version-15 file must hold.
+        // lacks the two keys of version 15, which a version-15 file must hold; a file older than 16
+        // lacks the two settings of version 16, which a version-16 file must hold.
         _ => {
             let mut value = value;
             if found <= 13 {
@@ -768,6 +788,10 @@ pub fn load(state_file: &Path, worktrees: &Path) -> LoadOutcome {
             if found <= 14 {
                 insert_main_session_defaults(&mut value);
             }
+            if found <= 15 {
+                insert_event_defaults(&mut value);
+            }
+            normalize_heartbeat(&mut value);
             classify(value, worktrees)
         }
     }
@@ -800,6 +824,38 @@ fn insert_main_session_defaults(value: &mut serde_json::Value) {
         settings
             .entry("main_session")
             .or_insert(serde_json::Value::Bool(true));
+    }
+}
+
+/// Gives the `settings` object of a file older than version 16 the main events on and the
+/// heartbeat at 15 minutes, which version 16 added; a key the file already holds is left as it is
+/// (specs/024 data-model.md §9).
+fn insert_event_defaults(value: &mut serde_json::Value) {
+    if let Some(settings) = value.get_mut("settings").and_then(|v| v.as_object_mut()) {
+        settings
+            .entry("main_events")
+            .or_insert(serde_json::Value::Bool(true));
+        settings
+            .entry("heartbeat_minutes")
+            .or_insert(serde_json::Value::from(HeartbeatMinutes::default().get()));
+    }
+}
+
+/// Replaces a `heartbeat_minutes` that is not a whole number from 0 to 1440 with the default, so
+/// that a bad value never damages the file (specs/024 contracts/settings-and-state.md §4). An
+/// absent key is left absent: a version-16 file must hold it.
+fn normalize_heartbeat(value: &mut serde_json::Value) {
+    let Some(settings) = value.get_mut("settings").and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+    let Some(minutes) = settings.get_mut("heartbeat_minutes") else {
+        return;
+    };
+    let valid = minutes
+        .as_u64()
+        .is_some_and(|number| HeartbeatMinutes::parse(&number.to_string()).is_ok());
+    if !valid {
+        *minutes = serde_json::Value::from(HeartbeatMinutes::default().get());
     }
 }
 
@@ -1289,7 +1345,7 @@ mod tests {
     // ---- load classification ----
 
     use crate::clock::FixedClock;
-    use crate::settings::{SessionLimit, ThemeChoice};
+    use crate::settings::{HeartbeatMinutes, SessionLimit, ThemeChoice};
     use crate::ui::keys::{Action, Key, KeyBindings};
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -1338,8 +1394,8 @@ mod tests {
     #[test]
     fn a_newer_version_is_newer_whatever_else_the_file_holds() {
         assert_eq!(
-            load_bytes(b"{\"version\":16}"),
-            LoadOutcome::Newer { found: 16 }
+            load_bytes(b"{\"version\":17}"),
+            LoadOutcome::Newer { found: 17 }
         );
         assert_eq!(
             load_bytes(b"{\"version\":99,\"x\":1}"),
@@ -1412,7 +1468,7 @@ mod tests {
     const FIXED_TIMESTAMP: &str = "20261214T090807Z";
 
     /// contracts/state-store.md "Default".
-    const DEFAULT_TEXT: &str = "{\n  \"version\": 15,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"main_session\": null,\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"animation\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"main_session\": true,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n";
+    const DEFAULT_TEXT: &str = "{\n  \"version\": 16,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"main_session\": null,\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"animation\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"main_session\": true,\n    \"main_events\": true,\n    \"heartbeat_minutes\": 15,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n";
 
     fn clock() -> FixedClock {
         FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_287))
@@ -1528,21 +1584,21 @@ mod tests {
     fn a_newer_file_fails_launch_and_stays_exactly_as_it_was() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
-        fs::write(&location.state_file, b"{\"version\":16,\"x\":1}").unwrap();
+        fs::write(&location.state_file, b"{\"version\":17,\"x\":1}").unwrap();
 
         let err = load_or_create(&location, &clock()).unwrap_err();
 
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found: 16, supported: 15 }
+                LaunchError::StateFromNewerVersion { path, found: 17, supported: 16 }
                     if *path == location.state_file
             ),
             "{err:?}"
         );
         assert_eq!(
             fs::read(&location.state_file).unwrap(),
-            b"{\"version\":16,\"x\":1}"
+            b"{\"version\":17,\"x\":1}"
         );
         let names: Vec<_> = fs::read_dir(&location.dir).unwrap().collect();
         assert_eq!(names.len(), 1, "{names:?}");
@@ -1848,7 +1904,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&list, &sessions, &Settings::default())),
             SavedState {
-                version: 15,
+                version: 16,
                 ..state
             }
         );
@@ -1877,7 +1933,7 @@ mod tests {
             &SessionList::from(&loaded),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 15);
+        assert_eq!(written.version, 16);
     }
 
     // ---- version 3 ----
@@ -2287,7 +2343,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&ProjectList::from(&state), &list, &Settings::default())),
             SavedState {
-                version: 15,
+                version: 16,
                 ..state
             }
         );
@@ -2352,7 +2408,7 @@ mod tests {
         assert_eq!(
             written,
             SavedState {
-                version: 15,
+                version: 16,
                 ..state_v5(3, state.sessions.clone())
             }
         );
@@ -2684,7 +2740,7 @@ mod tests {
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
         assert!(
             text.ends_with(
-                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"main_session\":true,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
+                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"main_session\":true,\"main_events\":true,\"heartbeat_minutes\":15,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
             ),
             "{text}"
         );
@@ -2712,7 +2768,7 @@ mod tests {
     #[test]
     fn the_default_state_carries_the_bell_on() {
         let state = SavedState::default();
-        assert_eq!(state.version, 15);
+        assert_eq!(state.version, 16);
         assert!(state.settings.bell_enabled);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
     }
@@ -2726,7 +2782,7 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 15);
+            assert_eq!(state.version, 16);
             assert_eq!(state.settings.bell_enabled, bell_enabled);
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -2844,7 +2900,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&ProjectList::from(&loaded), &list, &Settings::default())),
             SavedState {
-                version: 15,
+                version: 16,
                 ..loaded
             }
         );
@@ -2907,7 +2963,7 @@ mod tests {
             &SessionList::from(&loaded.state),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 15);
+        assert_eq!(written.version, 16);
     }
 
     #[test]
@@ -2943,7 +2999,7 @@ mod tests {
             &sessions,
             &Settings::default(),
         ));
-        assert_eq!(state.version, 15);
+        assert_eq!(state.version, 16);
         assert_eq!(state.sessions[0].pending_prompt.as_deref(), Some("hello"));
         let text = serde_json::to_string(&state.sessions[0]).unwrap();
         let created = text.find("\"created_at\"").unwrap();
@@ -3146,7 +3202,7 @@ mod tests {
         let text = serde_json::to_string(&state_v9(StoredSettings::default())).unwrap();
         assert!(
             text.ends_with(
-                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"main_session\":true,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
+                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"main_session\":true,\"main_events\":true,\"heartbeat_minutes\":15,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
             ),
             "{text}"
         );
@@ -3156,7 +3212,7 @@ mod tests {
     fn every_write_carries_all_five_settings() {
         let settings = Settings::from(&non_default_settings());
         let state = SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-        assert_eq!(state.version, 15);
+        assert_eq!(state.version, 16);
         assert_eq!(state.settings, non_default_settings());
         assert_eq!(Settings::from(&state.settings), settings);
     }
@@ -3164,7 +3220,7 @@ mod tests {
     #[test]
     fn the_default_state_carries_the_five_defaults() {
         let state = SavedState::default();
-        assert_eq!(state.version, 15);
+        assert_eq!(state.version, 16);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
         assert_eq!(state.settings.theme, "system");
         assert_eq!(state.settings.default_tool, None);
@@ -3508,7 +3564,7 @@ mod tests {
         let text = serde_json::to_string(&state_v10(StoredSettings::default())).unwrap();
         assert!(
             text.ends_with(
-                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"main_session\":true,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
+                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"main_session\":true,\"main_events\":true,\"heartbeat_minutes\":15,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
             ),
             "{text}"
         );
@@ -3517,7 +3573,7 @@ mod tests {
     #[test]
     fn the_default_state_is_version_15_with_mouse_on() {
         let state = SavedState::default();
-        assert_eq!(state.version, 15);
+        assert_eq!(state.version, 16);
         assert!(state.settings.mouse_enabled);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
     }
@@ -3531,7 +3587,7 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 15);
+            assert_eq!(state.version, 16);
             assert_eq!(state.settings.mouse_enabled, mouse_enabled);
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -3717,7 +3773,7 @@ mod tests {
     #[test]
     fn default_text_is_version_15() {
         let state = SavedState::default();
-        assert_eq!(state.version, 15);
+        assert_eq!(state.version, 16);
         assert_eq!(
             state.settings.key_bindings,
             KeyBindings::default().to_stored()
@@ -3731,7 +3787,7 @@ mod tests {
     #[test]
     fn v15_round_trips_a_remapped_stop_byte_stable() {
         let state = state_with(remapped_stop());
-        assert_eq!(state.version, 15);
+        assert_eq!(state.version, 16);
         assert_eq!(state.settings.key_bindings["stop"], ["Z"]);
         let text = serde_json::to_string_pretty(&state).unwrap();
 
@@ -3756,7 +3812,7 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 15);
+            assert_eq!(state.version, 16);
             assert_eq!(state.settings.key_bindings, key_bindings.to_stored());
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -3978,28 +4034,28 @@ mod tests {
     }
 
     #[test]
-    fn version_16_is_newer() {
+    fn version_17_is_newer() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
-        fs::write(&location.state_file, b"{\"version\":16}").unwrap();
+        fs::write(&location.state_file, b"{\"version\":17}").unwrap();
 
         assert_eq!(
             load(&location.state_file, &location.worktrees),
-            LoadOutcome::Newer { found: 16 }
+            LoadOutcome::Newer { found: 17 }
         );
         let result = load_or_create(&location, &clock());
         assert!(
             matches!(
                 result,
                 Err(LaunchError::StateFromNewerVersion {
-                    found: 16,
-                    supported: 15,
+                    found: 17,
+                    supported: 16,
                     ..
                 })
             ),
             "{result:?}"
         );
-        assert_eq!(fs::read(&location.state_file).unwrap(), b"{\"version\":16}");
+        assert_eq!(fs::read(&location.state_file).unwrap(), b"{\"version\":17}");
     }
 
     /// A version-11 file: the current form without the Diagnostics binding.
@@ -4104,7 +4160,7 @@ mod tests {
         ));
         FileSink::new(location.clone()).save(&saved).unwrap();
 
-        assert_eq!(saved.version, 15);
+        assert_eq!(saved.version, 16);
         assert_eq!(
             fs::read_to_string(&location.state_file).unwrap(),
             DEFAULT_TEXT
@@ -4202,7 +4258,7 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 15);
+            assert_eq!(state.version, 16);
             let text = serde_json::to_string(&state).unwrap();
             assert!(text.contains(&format!("\"animation\":{value}")), "{text}");
         }
@@ -4225,7 +4281,7 @@ mod tests {
         FileSink::new(location.clone()).save(&saved).unwrap();
 
         let text = fs::read_to_string(&location.state_file).unwrap();
-        assert!(text.contains("\"version\": 15"), "{text}");
+        assert!(text.contains("\"version\": 16"), "{text}");
         assert!(text.contains("\"animation\": true"), "{text}");
     }
 
@@ -4265,21 +4321,23 @@ mod tests {
     /// The default state of version 15 as a version-14 file: no key of version 15, numbered 14.
     fn v14_default_text() -> String {
         DEFAULT_TEXT
-            .replacen("\"version\": 15", "\"version\": 14", 1)
+            .replacen("\"version\": 16", "\"version\": 14", 1)
             .replacen("  \"main_session\": null,\n", "", 1)
             .replacen("    \"main_session\": true,\n", "", 1)
     }
 
     #[test]
-    fn contract_state_format_3_the_default_text_is_version_15_with_both_keys_in_order() {
-        assert_eq!(CURRENT_VERSION, 15);
+    fn contract_state_format_3_the_default_text_is_version_16_with_every_key_in_order() {
+        assert_eq!(CURRENT_VERSION, 16);
         let text = serde_json::to_string_pretty(&SavedState::default()).unwrap() + "\n";
         assert_eq!(text, DEFAULT_TEXT);
         let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle}"));
         assert!(at("\"sessions\"") < at("\"main_session\": null"));
         assert!(at("\"main_session\": null") < at("\"settings\""));
         assert!(at("\"session_limit\"") < at("\"main_session\": true"));
-        assert!(at("\"main_session\": true") < at("\"key_bindings\""));
+        assert!(at("\"main_session\": true") < at("\"main_events\": true"));
+        assert!(at("\"main_events\": true") < at("\"heartbeat_minutes\": 15"));
+        assert!(at("\"heartbeat_minutes\": 15") < at("\"key_bindings\""));
     }
 
     #[test]
@@ -4405,7 +4463,7 @@ mod tests {
             );
             match load_text(&text).0 {
                 LoadOutcome::Valid(state) => {
-                    assert_eq!(state.version, 15);
+                    assert_eq!(state.version, 16);
                     assert_eq!(state.settings.main_session, value);
                     assert_eq!(Settings::from(&state.settings).main_session, value);
                 }
@@ -4488,24 +4546,243 @@ mod tests {
         }
     }
 
+    // ---- version 16 (024): `settings.main_events` and `settings.heartbeat_minutes` ----
+
+    /// The default state of version 16 as a version-15 file: neither key of version 16, numbered 15.
+    fn v15_default_text() -> String {
+        DEFAULT_TEXT
+            .replacen("\"version\": 16", "\"version\": 15", 1)
+            .replacen("    \"main_events\": true,\n", "", 1)
+            .replacen("    \"heartbeat_minutes\": 15,\n", "", 1)
+    }
+
+    /// A version-15 file holding a project, a session, a main session record and non-default
+    /// settings, with neither key version 16 added.
+    fn v15_value() -> serde_json::Value {
+        let state = SavedState {
+            version: 15,
+            next_project_id: 3,
+            projects: two_projects(),
+            next_session_id: 2,
+            sessions: vec![stored_session(1, 1, "fix")],
+            main_session: Some(main_record()),
+            settings: StoredSettings {
+                main_session: false,
+                ..non_default_settings()
+            },
+        };
+        let mut value = serde_json::to_value(state).unwrap();
+        let settings = value["settings"].as_object_mut().unwrap();
+        settings.remove("main_events");
+        settings.remove("heartbeat_minutes");
+        value
+    }
+
     #[test]
-    fn a_version_16_file_is_newer_and_stays_byte_identical() {
+    fn a_version_15_file_loads_with_the_event_defaults_and_keeps_everything() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
-        let text = DEFAULT_TEXT.replacen("\"version\": 15", "\"version\": 16", 1);
+        let text = serde_json::to_string_pretty(&v15_value()).unwrap();
+        fs::write(&location.state_file, &text).unwrap();
+
+        let loaded = load_or_create(&location, &clock()).unwrap();
+
+        assert_eq!(loaded.damaged, None);
+        let state = loaded.state;
+        assert_eq!(state.version, 15);
+        assert!(state.settings.main_events);
+        assert_eq!(state.settings.heartbeat_minutes, 15);
+        assert_eq!(state.projects, two_projects());
+        assert_eq!(state.sessions, vec![stored_session(1, 1, "fix")]);
+        assert_eq!(state.main_session, Some(main_record()));
+        assert_eq!(
+            StoredSettings {
+                main_session: false,
+                ..non_default_settings()
+            },
+            state.settings
+        );
+        assert_eq!(fs::read_to_string(&location.state_file).unwrap(), text);
+    }
+
+    #[test]
+    fn files_of_every_older_version_load_with_the_event_defaults() {
+        let v5 =
+            "{\"version\":5,\"next_project_id\":1,\"projects\":[],\"next_session_id\":1,\"sessions\":[]}"
+                .to_string();
+        let v14 = v15_default_text()
+            .replacen("\"version\": 15", "\"version\": 14", 1)
+            .replacen("  \"main_session\": null,\n", "", 1)
+            .replacen("    \"main_session\": true,\n", "", 1);
+        for (name, text) in [
+            ("v15", v15_default_text()),
+            ("v14", v14.clone()),
+            (
+                "v13",
+                v14.replacen("\"version\": 14", "\"version\": 13", 1)
+                    .replacen("    \"animation\": true,\n", "", 1),
+            ),
+            ("v5", v5),
+            ("v1", "{\"version\":1}".to_string()),
+        ] {
+            match load_text(&text).0 {
+                LoadOutcome::Valid(state) => {
+                    assert!(state.settings.main_events, "{name}");
+                    assert_eq!(state.settings.heartbeat_minutes, 15, "{name}");
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_16_file_with_both_keys_loads_as_is() {
+        for (main_events, minutes) in [(true, 15), (false, 0), (true, 1440), (false, 1)] {
+            let text = DEFAULT_TEXT
+                .replacen(
+                    "\"main_events\": true",
+                    &format!("\"main_events\": {main_events}"),
+                    1,
+                )
+                .replacen(
+                    "\"heartbeat_minutes\": 15",
+                    &format!("\"heartbeat_minutes\": {minutes}"),
+                    1,
+                );
+            match load_text(&text).0 {
+                LoadOutcome::Valid(state) => {
+                    assert_eq!(state.version, 16);
+                    assert_eq!(state.settings.main_events, main_events);
+                    assert_eq!(state.settings.heartbeat_minutes, minutes);
+                    let settings = Settings::from(&state.settings);
+                    assert_eq!(settings.main_events, main_events);
+                    assert_eq!(settings.heartbeat_minutes.get(), minutes);
+                    assert_eq!(serde_json::to_string_pretty(&state).unwrap() + "\n", text);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_invalid_heartbeat_minutes_loads_15_keeps_the_rest_and_gives_no_notice() {
+        let v16 = || {
+            serde_json::to_value(SavedState {
+                next_project_id: 3,
+                projects: two_projects(),
+                next_session_id: 2,
+                sessions: vec![stored_session(1, 1, "fix")],
+                settings: non_default_settings(),
+                ..SavedState::default()
+            })
+            .unwrap()
+        };
+        let v14 = || {
+            let mut value = v14_value();
+            value["settings"]
+                .as_object_mut()
+                .unwrap()
+                .insert("heartbeat_minutes".to_string(), serde_json::Value::Null);
+            value
+        };
+        for (version, base) in [(16, v16()), (15, v15_value()), (14, v14())] {
+            for bad in [
+                serde_json::json!(2000),
+                serde_json::json!(1441),
+                serde_json::json!(-1),
+                serde_json::json!("15"),
+                serde_json::json!(1.5),
+                serde_json::json!(null),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let location = location(&tmp);
+                let mut value = base.clone();
+                value["settings"]["heartbeat_minutes"] = bad.clone();
+                let text = serde_json::to_string_pretty(&value).unwrap();
+                fs::write(&location.state_file, &text).unwrap();
+
+                let loaded = load_or_create(&location, &clock()).unwrap();
+
+                let name = format!("v{version} {bad}");
+                assert_eq!(loaded.damaged, None, "{name}");
+                assert_eq!(loaded.state.version, version, "{name}");
+                assert_eq!(loaded.state.settings.heartbeat_minutes, 15, "{name}");
+                assert_eq!(loaded.state.settings.theme, "dark", "{name}");
+                assert_eq!(loaded.state.settings.session_limit, 7, "{name}");
+                assert_eq!(loaded.state.projects, two_projects(), "{name}");
+                assert_eq!(loaded.state.sessions.len(), 1, "{name}");
+                assert_eq!(
+                    fs::read_to_string(&location.state_file).unwrap(),
+                    text,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_16_file_missing_either_key_or_with_a_non_boolean_is_damaged_kept_aside_and_replaced_with_defaults()
+     {
+        let no_events = DEFAULT_TEXT.replacen("    \"main_events\": true,\n", "", 1);
+        let no_heartbeat = DEFAULT_TEXT.replacen("    \"heartbeat_minutes\": 15,\n", "", 1);
+        let not_boolean =
+            DEFAULT_TEXT.replacen("\"main_events\": true", "\"main_events\": \"on\"", 1);
+        for (name, text) in [
+            ("no main_events", no_events),
+            ("no heartbeat_minutes", no_heartbeat),
+            ("main_events not a boolean", not_boolean),
+        ] {
+            assert!(
+                matches!(load_text(&text).0, LoadOutcome::Damaged { .. }),
+                "{name}"
+            );
+
+            let tmp = tempfile::tempdir().unwrap();
+            let location = location(&tmp);
+            fs::write(&location.state_file, &text).unwrap();
+            let loaded = load_or_create(&location, &clock()).unwrap();
+            let damaged = loaded.damaged.unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(fs::read_to_string(&damaged.path).unwrap(), text, "{name}");
+            assert_eq!(loaded.state, SavedState::default(), "{name}");
+            assert_eq!(
+                fs::read_to_string(&location.state_file).unwrap(),
+                DEFAULT_TEXT,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_event_settings_round_trip_through_the_stored_settings() {
+        let settings = Settings {
+            main_events: false,
+            heartbeat_minutes: HeartbeatMinutes::parse("0").unwrap(),
+            ..Settings::default()
+        };
+        let stored = StoredSettings::from(&settings);
+        assert!(!stored.main_events);
+        assert_eq!(stored.heartbeat_minutes, 0);
+        assert_eq!(Settings::from(&stored), settings);
+    }
+
+    #[test]
+    fn a_version_17_file_is_newer_and_stays_byte_identical() {
+        let tmp = tempfile::tempdir().unwrap();
+        let location = location(&tmp);
+        let text = DEFAULT_TEXT.replacen("\"version\": 16", "\"version\": 17", 1);
         fs::write(&location.state_file, &text).unwrap();
 
         assert_eq!(
             load(&location.state_file, &location.worktrees),
-            LoadOutcome::Newer { found: 16 }
+            LoadOutcome::Newer { found: 17 }
         );
         let result = load_or_create(&location, &clock());
         assert!(
             matches!(
                 result,
                 Err(LaunchError::StateFromNewerVersion {
-                    found: 16,
-                    supported: 15,
+                    found: 17,
+                    supported: 16,
                     ..
                 })
             ),

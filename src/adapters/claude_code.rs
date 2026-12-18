@@ -23,6 +23,8 @@ const FRAME_WIDTH: usize = 10;
 const SPINNERS: [char; 7] = ['·', '✢', '✳', '✶', '✻', '✽', '*'];
 const POINTER: char = '❯';
 const BORDER: char = '│';
+/// The glyph that starts a reply row.
+const MARKER: char = '●';
 
 impl AgentTool for ClaudeCode {
     fn id(&self) -> &'static str {
@@ -77,6 +79,30 @@ impl AgentTool for ClaudeCode {
 
     fn is_ready(&self, _screen: &ScreenText) -> bool {
         false
+    }
+
+    /// The last non-empty row of the reply above the prompt frame (contracts/escalation-cue.md §1).
+    fn last_reply_line<'a>(&self, screen: &'a ScreenText) -> Option<&'a str> {
+        let rows = &screen.rows;
+        let non_empty: Vec<usize> = (0..rows.len())
+            .filter(|&row| !is_blank_row(&rows[row]))
+            .collect();
+        let prompt = ready_prompt_row(rows, &non_empty)?;
+        let mut above = (0..prompt)
+            .rev()
+            .filter(|&row| !is_blank_row(&rows[row]))
+            .peekable();
+        // Rows of box-drawing only count as blank; a separator with a title is the one frame row
+        // that does not.
+        let _ = above.next_if(|&row| is_frame_row(&rows[row]));
+        let line = above.find(|&row| !is_turn_summary(inner(&rows[row])))?;
+        let row = &rows[line];
+        // A titled separator that is not the prompt's own is no reply: the tool cannot tell.
+        if is_frame_row(row) {
+            return None;
+        }
+        let text = inner(row);
+        Some(text.strip_prefix(MARKER).unwrap_or(text).trim_start())
     }
 
     /// `.claude/settings.json` with the `ctl` rules under `permissions.allow` and
@@ -213,8 +239,13 @@ fn is_frame_row(row: &str) -> bool {
 /// The Ready frame cue: an empty prompt among the last [`READY_ROWS`] non-empty rows, closed by a
 /// frame row above and below it.
 fn is_ready_frame(rows: &[String], non_empty: &[usize]) -> bool {
+    ready_prompt_row(rows, non_empty).is_some()
+}
+
+/// The row index of the last prompt row of the Ready frame cue, if there is one.
+fn ready_prompt_row(rows: &[String], non_empty: &[usize]) -> Option<usize> {
     let tail = &non_empty[non_empty.len().saturating_sub(READY_ROWS)..];
-    tail.iter().any(|&prompt| {
+    tail.iter().rev().copied().find(|&prompt| {
         if !is_prompt(inner(&rows[prompt])) {
             return false;
         }
@@ -225,6 +256,17 @@ fn is_ready_frame(rows: &[String], non_empty: &[usize]) -> bool {
             .iter()
             .all(|neighbor| neighbor.is_some_and(|row| is_frame_row(&rows[row])))
     })
+}
+
+/// A turn-summary row: a spinner glyph, one space, then text with ` · ` in it
+/// (`✻ Worked for 2m · done`).
+fn is_turn_summary(inner: &str) -> bool {
+    let mut chars = inner.chars();
+    chars.next().is_some_and(|glyph| SPINNERS.contains(&glyph))
+        && chars
+            .as_str()
+            .strip_prefix(' ')
+            .is_some_and(|text| text.contains(" · "))
 }
 
 #[cfg(test)]
@@ -665,5 +707,85 @@ mod tests {
                 "{rows:?}"
             );
         }
+    }
+
+    // ---- last_reply_line (feature 024, contracts/escalation-cue.md §1) ----
+
+    const BOX_TOP: &str = "╭────────────────────────────────────────────────────╮";
+    const BOX_BOTTOM: &str = "╰────────────────────────────────────────────────────╯";
+
+    fn last_reply(rows: &[&str]) -> Option<String> {
+        let screen = ScreenText::from_rows(rows);
+        ClaudeCode.last_reply_line(&screen).map(str::to_string)
+    }
+
+    #[test]
+    fn the_reply_row_above_the_prompt_frame_is_the_last_reply_line() {
+        let rows = ["> task", "", "● Done.", "", BOX_TOP, "│ >   │", BOX_BOTTOM];
+        assert_eq!(last_reply(&rows).as_deref(), Some("Done."));
+        let rows = ["● Done.", FRAME, ">", FRAME, "  ? for shortcuts"];
+        assert_eq!(last_reply(&rows).as_deref(), Some("Done."));
+    }
+
+    #[test]
+    fn blank_rows_between_the_reply_and_the_frame_are_skipped() {
+        let rows = ["● Done.", "", "   ", "", FRAME, ">", FRAME];
+        assert_eq!(last_reply(&rows).as_deref(), Some("Done."));
+    }
+
+    #[test]
+    fn a_turn_summary_row_is_skipped() {
+        let rows = [
+            "● NEED: confirm the deploy?",
+            "",
+            "✻ Worked for 2m · done",
+            "",
+            BOX_TOP,
+            "│ >   │",
+            BOX_BOTTOM,
+        ];
+        assert_eq!(
+            last_reply(&rows).as_deref(),
+            Some("NEED: confirm the deploy?")
+        );
+    }
+
+    #[test]
+    fn a_spinner_glyph_row_without_a_summary_separator_is_the_line() {
+        let rows = ["✻ Not a summary", FRAME, ">", FRAME];
+        assert_eq!(last_reply(&rows).as_deref(), Some("✻ Not a summary"));
+    }
+
+    #[test]
+    fn one_leading_marker_and_one_border_are_stripped_and_blanks_trimmed() {
+        let rows = ["●   NEED: a", FRAME, ">", FRAME];
+        assert_eq!(last_reply(&rows).as_deref(), Some("NEED: a"));
+        let rows = ["  NEED: indented under the marker", FRAME, ">", FRAME];
+        assert_eq!(
+            last_reply(&rows).as_deref(),
+            Some("NEED: indented under the marker")
+        );
+        let rows = ["│ ● text │", FRAME, ">", FRAME];
+        assert_eq!(last_reply(&rows).as_deref(), Some("text"));
+        let rows = ["● ● twice", FRAME, ">", FRAME];
+        assert_eq!(last_reply(&rows).as_deref(), Some("● twice"));
+    }
+
+    #[test]
+    fn no_prompt_frame_gives_no_line() {
+        assert_eq!(last_reply(&["● Done.", "more output"]), None);
+        assert_eq!(last_reply(&[]), None);
+    }
+
+    #[test]
+    fn a_titled_separator_above_the_prompt_is_the_frame_row_not_the_reply() {
+        let rows = ["● Done.", "────────────── sample-app ─", ">", FRAME];
+        assert_eq!(last_reply(&rows).as_deref(), Some("Done."));
+        // Nothing but frames above the prompt: the tool cannot tell.
+        assert_eq!(last_reply(&[FRAME, ">", FRAME]), None);
+        assert_eq!(
+            last_reply(&["────────────── sample-app ─", ">", FRAME]),
+            None
+        );
     }
 }

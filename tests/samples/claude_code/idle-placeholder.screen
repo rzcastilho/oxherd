@@ -1,6 +1,7 @@
 claude-code-version: 2.0 (authored reproduction)
 expect: idle
 confidence: confident
+last-reply: cwd: /home/dev/sample-app
 ---
 ╭─── Claude Code ───────────────────────────────────╮
 │ cwd: /home/dev/sample-app                         │

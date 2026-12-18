@@ -13,6 +13,7 @@ use crate::adapters::{self, AgentTool, SUPPORTED_TOOLS, ToolLookup, ToolPresence
 use crate::clock::{Clock, SystemClock};
 use crate::diagnostics;
 use crate::error::LaunchError;
+use crate::main_feed::MainFeed;
 use crate::main_session::{LaunchPlan, MainSession, Presence, plan_launch};
 use crate::platform::{self, Os};
 use crate::process::{
@@ -427,6 +428,7 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
     app.depth = theme::ColorDepth::detect(&env.agent_env);
     app.set_theme(theme::resolve(settings.theme, &theme_signal));
     app.settings = settings;
+    app.feed = MainFeed::new(launched_at, &app.settings);
     app.missing = missing;
     let services = Services {
         sink,
@@ -732,9 +734,10 @@ mod tests {
     fn interactive_launch_with_both_tools_builds_an_empty_main_screen() {
         let machine = both_tools();
         let mut launched = run_launch(&machine.env, &interactive()).unwrap();
-        // The time of launch and the planned create of the main session (tested below) are the
-        // things a launch sets on an otherwise empty screen.
+        // The time of launch, the feed built from it (tested below) and the planned create of the
+        // main session (tested below) are the things a launch sets on an otherwise empty screen.
         launched.app.launched_at = 0;
+        launched.app.feed = MainFeed::default();
         assert!(launched.app.main_start.is_some());
         launched.app.main_start = None;
         // No `NO_COLOR` and no `COLORTERM` in the machine's environment: 256 colors. The test
@@ -1435,7 +1438,7 @@ mod tests {
         let state = fs::read_to_string(launched.location.state_file).unwrap();
         assert_eq!(
             state,
-            "{\n  \"version\": 15,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"main_session\": null,\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"animation\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"main_session\": true,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n"
+            "{\n  \"version\": 16,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"main_session\": null,\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"animation\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"main_session\": true,\n    \"main_events\": true,\n    \"heartbeat_minutes\": 15,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n"
         );
     }
 
@@ -1462,7 +1465,7 @@ mod tests {
     #[test]
     fn a_state_from_a_newer_version_stops_launch_at_step_5() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":16}");
+        write_state(&machine, b"{\"version\":17}");
 
         let err = run_launch(&machine.env, &interactive()).unwrap_err();
 
@@ -1470,8 +1473,8 @@ mod tests {
             matches!(
                 err,
                 LaunchError::StateFromNewerVersion {
-                    found: 16,
-                    supported: 15,
+                    found: 17,
+                    supported: 16,
                     ..
                 }
             ),
@@ -1913,6 +1916,22 @@ mod tests {
         assert_ne!(launched.app.launched_at, 0);
     }
 
+    #[test]
+    fn launch_builds_the_feed_from_its_time_and_the_settings_and_nobody_is_attached() {
+        let machine = both_tools();
+        let (deps, _host) = reconcile_deps([listing(&[])], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        let feed = &launched.app.feed;
+        assert_ne!(launched.app.launched_at, 0);
+        assert_eq!(feed.ledger.since, launched.app.launched_at);
+        assert_eq!(feed.heartbeat_due, Some(launched.app.launched_at + 15 * 60));
+        assert!(feed.queue.is_empty());
+        assert!(feed.waiting_seen.is_empty());
+        assert!(!launched.app.main_attached);
+    }
+
     // ---- step 5b: discovery of sessions no record claims ----
 
     /// The host names of the Unassigned rows, in display order.
@@ -1970,18 +1989,18 @@ mod tests {
     #[test]
     fn newer_state_lists_no_unassigned() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":16}");
+        write_state(&machine, b"{\"version\":17}");
         let (deps, host) = reconcile_deps([listing_named(&[("scratch", 8, false, None)])], None);
 
         let err = run_launch(&machine.env, &deps).unwrap_err();
 
         assert!(
-            matches!(err, LaunchError::StateFromNewerVersion { found: 16, .. }),
+            matches!(err, LaunchError::StateFromNewerVersion { found: 17, .. }),
             "{err:?}"
         );
         // The launch stopped before it asked the host, and the file is as it was.
         assert!(host.calls().is_empty());
-        assert_untouched(&machine, b"{\"version\":16}");
+        assert_untouched(&machine, b"{\"version\":17}");
     }
 
     #[test]
@@ -2050,7 +2069,7 @@ mod tests {
         listing_named(&[("oxherd-main", 4242, true, None)])
     }
 
-    /// Writes a version-15 state with no project, the given record and the setting.
+    /// Writes a version-16 state with no project, the given record and the setting.
     fn write_main_state(machine: &Machine, record: Option<StoredMain>, enabled: bool) {
         let mut state = crate::store::SavedState {
             main_session: record,

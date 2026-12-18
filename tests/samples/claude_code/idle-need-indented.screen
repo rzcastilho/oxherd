@@ -1,0 +1,14 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: idle
+confidence: confident
+last-reply: NEED: pick a branch name
+---
+> Start the sample refactor
+
+● I can start the refactor on a new branch.
+    NEED: pick a branch name
+
+╭────────────────────────────────────────────────────╮
+│ >                                                  │
+╰────────────────────────────────────────────────────╯
+  ? for shortcuts

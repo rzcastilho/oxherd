@@ -427,6 +427,19 @@ impl SessionRig {
         Self::assemble(count, count, false, false, true)
     }
 
+    /// `count` sessions seeded Working, each a fake `claude` that draws what [`set_screen`] sets,
+    /// with the main session on. The launch finds the same fake first on `PATH`, so Main draws the
+    /// shared `current` screen too.
+    fn with_screens_and_main(count: u64) -> Self {
+        let rig = Self::assemble(count, count, true, false, true);
+        fs::copy(
+            rig.env.bin().join("claude"),
+            rig.agents.path().join("claude"),
+        )
+        .unwrap();
+        rig
+    }
+
     fn build(count: u64, screens: bool) -> Self {
         Self::build_with(count, count, screens)
     }
@@ -632,6 +645,93 @@ fn ten_sessions_plus_main_are_interactive_within_one_second_and_answer_keys_in_t
         slowest = slowest.max(started.elapsed());
     }
     assert_key_budget(slowest, "the slowest event with the main session");
+}
+
+/// SC-010, FR-022, EH-21: with ten sessions and an Idle Main, ten changes seen in one poll keep the
+/// first interactive screen within 1 s and every key, handled and drawn while the changes are
+/// observed and delivered, within 100 ms.
+#[test]
+fn ten_sessions_plus_main_with_ten_changes_keep_budgets() {
+    let rig = SessionRig::with_screens_and_main(TEN);
+    set_screen(rig.screens(), "idle-empty");
+    for id in 1..=TEN {
+        set_screen_of(rig.screens(), id, "working-thinking");
+    }
+
+    let (mut launched, started) = rig.launch();
+    let rows = render_lines(&mut launched.app, &launched.services, 110, 16);
+    let elapsed = started.elapsed();
+    assert!(
+        rows.iter().any(|row| row.contains("session-10")),
+        "{rows:?}"
+    );
+    assert_budget(
+        elapsed <= Duration::from_secs(1),
+        elapsed,
+        "the first draw with ten sessions and the main session",
+    );
+
+    // Main is Idle and every session is a confirmed Working, so each change below is news.
+    wait_until_observed(
+        "Main Idle and ten confirmed Working sessions",
+        || {
+            launched
+                .app
+                .tick(launched.services.timer.now(), &mut launched.services);
+            let working = (1..=TEN)
+                .filter(|id| {
+                    launched
+                        .app
+                        .observations
+                        .get(&SessionId(*id))
+                        .is_some_and(|observation| observation.decided)
+                        && launched
+                            .app
+                            .sessions
+                            .get(SessionId(*id))
+                            .is_some_and(|session| session.status == SessionStatus::Working)
+                })
+                .count();
+            (
+                launched.app.main.map(|main| main.status),
+                working,
+                launched.app.feed.queue.len(),
+            )
+        },
+        |(main, working, queued)| {
+            *main == Some(SessionStatus::Idle) && *working == 10 && *queued == 0
+        },
+    );
+
+    for id in 1..=TEN {
+        set_screen_of(rig.screens(), id, "waiting-permission-bash");
+    }
+    let mut slowest = Duration::ZERO;
+    let mut events = [KeyCode::Down, KeyCode::Up].into_iter().cycle();
+    wait_until_observed(
+        "ten sessions to show Waiting",
+        || {
+            launched
+                .app
+                .tick(launched.services.timer.now(), &mut launched.services);
+            let event = press(events.next().unwrap(), KeyModifiers::NONE);
+            let pressed = Instant::now();
+            launched.app.handle_event(&event, &mut launched.services);
+            render_lines(&mut launched.app, &launched.services, 110, 16);
+            slowest = slowest.max(pressed.elapsed());
+            (1..=TEN)
+                .filter(|id| {
+                    launched
+                        .app
+                        .sessions
+                        .get(SessionId(*id))
+                        .is_some_and(|session| session.status == SessionStatus::Waiting)
+                })
+                .count()
+        },
+        |waiting| *waiting == 10,
+    );
+    assert_key_budget(slowest, "the slowest event while ten changes are delivered");
 }
 
 /// SC-007: with ten sessions on the host, half of them with no record, the launch up to and

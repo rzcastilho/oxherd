@@ -32,7 +32,7 @@ use crate::activity::{
     ActivityLog, ControlFailure, ControlOutcome, ControlVerb, DeletedWorkspace, Entry, ErrorAction,
     PromptFailure, Subject, WorkspaceOutcome,
 };
-use crate::adapters::{AgentTool, ToolLookup, ToolPresence};
+use crate::adapters::{AgentTool, Confidence, DetectedStatus, ToolLookup, ToolPresence};
 use crate::clock::Clock;
 use crate::control::documents::{ListDocument, ListSource, OutputDocument, OutputSource};
 use crate::control::resolve::{ResolveError, Target, resolve};
@@ -41,6 +41,10 @@ use crate::control::{
 };
 use crate::diagnostics::{
     self, DiagnosticsReport, MouseReporting, TerminalFacts, ThemeSignal as DiagnosticsThemeSignal,
+};
+use crate::main_feed::{
+    EventCandidate, Label, MainFeed, Queued, event_filter, event_line, has_need_cue,
+    heartbeat_text, message_text,
 };
 use crate::main_session::MainSession;
 use crate::process::{GroupSignals, PollTimer, SignalOutcome};
@@ -63,10 +67,10 @@ use crate::sessions::stop::{
 use crate::sessions::unassigned::{UnassignedList, UnassignedSession, display_host_name};
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::settings::Settings;
-use crate::status::bell::{BellState, Candidate, qualifies};
+use crate::status::bell::{BellState, Candidate, Ringer, qualifies};
 use crate::status::screen::ScreenText;
 use crate::status::wake::WakeSpan;
-use crate::status::{Displayed, HOLD, Observation, Preview};
+use crate::status::{Displayed, HOLD, Observation, Observed, Preview};
 use crate::store::control::ControlInbox;
 use crate::store::{DamagedCopy, SaveError, SavedState, StateLocation, StateSink};
 use crate::workspace::{
@@ -1584,6 +1588,12 @@ pub struct App {
     pub main_start: Option<MainStart>,
     /// What the tracker keeps of the main session's screen; never saved.
     pub main_observation: Observation,
+    /// What waits to be told to the main session: the queue, the heartbeat ledger and the
+    /// delivery gate (feature 024); never saved.
+    pub feed: MainFeed,
+    /// Whether the developer is attached to the main session through the manager; true only while
+    /// `perform_main` waits for its attach client. Never saved.
+    pub main_attached: bool,
 }
 
 /// Why the main session is started, which picks the text of a failure (`contracts/main-screen.md`
@@ -1723,6 +1733,17 @@ struct TickChanges {
     /// The sessions whose displayed change is the first one after launch: it corrects a status
     /// saved by the previous run, so the activity log does not write it (research R-07).
     baseline: Vec<SessionId>,
+    /// The displayed change of the main session in this tick, for the attention bell.
+    main: Option<MainTransition>,
+}
+
+/// A displayed status change of the main session in one tick, as the attention bell sees it.
+#[derive(Clone, Copy)]
+struct MainTransition {
+    from: SessionStatus,
+    to: SessionStatus,
+    /// Whether the baseline of Main was decided before this change (FR-012).
+    decided: bool,
 }
 
 /// A held prompt that is due for delivery in this tick.
@@ -1840,6 +1861,9 @@ impl App {
     ///
     /// When the resolved theme changes, the status line of every running session takes its
     /// colors at once, in one host call; with no session known, the host is not asked.
+    ///
+    /// The feed for the main session takes the events and heartbeat settings at once, so they
+    /// are in force at the next poll with no restart (EH-16, C-12, C-28).
     fn apply_settings(&mut self, services: &Services, next: Settings) {
         if next.theme != self.settings.theme {
             let resolved = theme::resolve(next.theme, services.theme_signal.as_ref());
@@ -1848,6 +1872,8 @@ impl App {
                 self.push_status_style(services);
             }
         }
+        self.feed
+            .settings_changed(&self.settings, &next, wall_seconds(services));
         self.settings = next;
     }
 
@@ -2320,6 +2346,26 @@ impl App {
         }
         self.recheck = false;
         let candidates = self.first_observations(&liveness);
+        // The sessions that were found Waiting at launch, before their first observation settles
+        // them: the heartbeat counts their wait from the launch (EH-12).
+        let waiting_at_launch: BTreeSet<SessionId> = self
+            .sessions
+            .sessions
+            .iter()
+            .filter(|session| {
+                session.status == SessionStatus::Waiting
+                    && self.found_at_launch.contains(&session.id)
+            })
+            .map(|session| session.id)
+            .collect();
+        // A Stop or Delete in progress is read before `advance_stops` takes a finished one out:
+        // the Exited that ends it is no news for Main (EH-03).
+        let silenced: Vec<SessionId> = self
+            .stopping
+            .keys()
+            .chain(self.pending_delete.keys())
+            .copied()
+            .collect();
         // Observed before the stops advance: a Delete that finishes in this pass removes its
         // record or row afterwards. The other way round, the listing (taken before the remove)
         // still shows the dead pane and would bring it back as an Exited Unassigned row (E-16).
@@ -2338,8 +2384,17 @@ impl App {
             self.wake = None;
         }
         changes.extend(seen.displayed);
-        self.ring_bell(&seen.transitions, now, services);
-        self.apply_tick(&changes, &removed, &liveness, &seen.baseline, services);
+        self.ring_bell(&seen.transitions, seen.main, now, services);
+        self.apply_tick(
+            &changes,
+            &removed,
+            &liveness,
+            &seen.baseline,
+            &silenced,
+            services,
+        );
+        self.queue_heartbeat(wall, &waiting_at_launch);
+        self.deliver_to_main(now, wall, &liveness, services);
         self.watch_host(&liveness);
     }
 
@@ -2393,16 +2448,30 @@ impl App {
     /// One decision of the attention bell for the tick's `transitions`, taken between the
     /// observation and the write of the changes: at most one bell, rung here and never in a draw
     /// (`contracts/bell.md`). The rows, counts, and saved state do not depend on it (FR-010).
-    fn ring_bell(&mut self, transitions: &[Transition], now: Duration, services: &mut Services) {
-        let candidates: Vec<Candidate> = transitions
+    fn ring_bell(
+        &mut self,
+        transitions: &[Transition],
+        main: Option<MainTransition>,
+        now: Duration,
+        services: &mut Services,
+    ) {
+        let mut candidates: Vec<Candidate> = transitions
             .iter()
             .map(|transition| Candidate {
-                id: transition.id,
+                id: Ringer::Session(transition.id),
                 qualifies: qualifies(transition.from, transition.to),
                 decided: transition.decided,
                 stopping: self.stopping.contains_key(&transition.id),
             })
             .collect();
+        // Main rings only for its `NEED:` cue, a change to Waiting; a change to Idle is no news
+        // for the bell (EH-14, P-A10).
+        candidates.extend(main.map(|main| Candidate {
+            id: Ringer::Main,
+            qualifies: qualifies(main.from, main.to) && main.to == SessionStatus::Waiting,
+            decided: main.decided,
+            stopping: false,
+        }));
         let ring = self.bell.decide(
             &candidates,
             now,
@@ -2476,7 +2545,7 @@ impl App {
         };
         let mut seen = TickChanges::default();
         if main_alive {
-            self.observe_main(screens.remove(&Handle::main()), wall, services);
+            seen.main = self.observe_main(screens.remove(&Handle::main()), wall, services);
         }
         for (id, tool, handle) in alive {
             let Some(screen) = screens.remove(&handle) else {
@@ -2576,14 +2645,21 @@ impl App {
     }
 
     /// Classifies the screen of the main session with the adapter of its tool and applies the
-    /// status step of a session. A change is saved; it writes no activity entry and rings no
-    /// bell (C-20, C-30, P-A10). An unknown screen resolves to Working like any session (C-27).
-    fn observe_main(&mut self, screen: Option<ScreenText>, wall: u64, services: &mut Services) {
-        let Some(main) = self.main else { return };
+    /// status step of a session. A change is saved; it writes no activity entry and queues no
+    /// event (C-20, C-30). A confident Idle whose last reply line starts with `NEED:` is Waiting
+    /// instead (EH-14). An unknown screen resolves to Working like any session (C-27). The
+    /// displayed change, if any, is returned for the attention bell.
+    fn observe_main(
+        &mut self,
+        screen: Option<ScreenText>,
+        wall: u64,
+        services: &mut Services,
+    ) -> Option<MainTransition> {
+        let main = self.main?;
         let Some(screen) = screen else {
             self.main_observation.forget_pending();
             self.main_observation.selection = false;
-            return;
+            return None;
         };
         let adapter = (services.adapter)(main.tool);
         let observation = &mut self.main_observation;
@@ -2596,23 +2672,37 @@ impl App {
             observation.preview =
                 Preview::from_screen(&screen, observation.last.and_then(|last| last.question));
         }
-        let observed = crate::status::observe(
+        let mut observed = crate::status::observe(
             main.status,
             adapter.capabilities(),
             observation.last,
             observation.ready,
         );
+        // The cue is read from the screen of every poll and never stored: it ends with the reply.
+        let confident_idle = observed == Observed::Detected(DetectedStatus::Idle)
+            && observation
+                .last
+                .is_some_and(|last| last.confidence == Confidence::Confident);
+        if confident_idle && adapter.last_reply_line(&screen).is_some_and(has_need_cue) {
+            observed = Observed::Detected(DetectedStatus::Waiting);
+        }
         let displayed = Displayed {
             status: main.status,
             low_confidence: observation.low_confidence,
         };
         let next = crate::status::step(displayed, observation.pending, observed, wall);
+        // Read before `advance`, which decides the baseline with a change (FR-012).
+        let decided = observation.decided;
         observation.advance(next);
-        let Some(change) = next.change else { return };
+        let change = next.change?;
         observation.low_confidence = change.shown.low_confidence;
-        if let Some(since) = change.since {
-            self.set_main_status(change.shown.status, since, services);
-        }
+        let since = change.since?;
+        self.set_main_status(change.shown.status, since, services);
+        Some(MainTransition {
+            from: main.status,
+            to: change.shown.status,
+            decided,
+        })
     }
 
     /// The status of the main session is `status` since `since`: kept for this run whatever the
@@ -4594,6 +4684,10 @@ impl App {
         }
         self.projects = projects;
         self.sessions = sessions;
+        // A new project session counts for the heartbeat whoever asked for it (EH-11).
+        self.feed
+            .ledger
+            .started(id, Label::new(project.name.clone(), name));
         if workspace.is_some() {
             self.unobserved.insert(id);
         }
@@ -5071,6 +5165,10 @@ impl App {
         // The time the record went; its entry is written once the workspace outcome is known.
         let deleted_at = services.clock.now();
         self.sessions = next;
+        // The label is the one it had before the record went (EH-11).
+        self.feed
+            .ledger
+            .ended(id, Label::new(project_label.clone(), name.clone()));
         self.observations.remove(&id);
         self.held_failures.remove(&id);
         if self.selected == Some(Selected::Session(id)) {
@@ -5215,7 +5313,7 @@ impl App {
                         project: Some(project),
                     },
                 );
-                self.mark_exited(&[id], services);
+                self.mark_ended(&[id], &[], &[id], services);
                 Ok(StopBegun::Exited)
             }
             AgentState::Unknown => match liveness {
@@ -5411,12 +5509,18 @@ impl App {
     /// Shows `ids` as Exited and writes the lists once. A write that fails leaves the statuses
     /// shown and says so; they are written with the next change.
     fn mark_exited(&mut self, ids: &[SessionId], services: &mut Services) {
-        self.mark_ended(ids, &[], services);
+        self.mark_ended(ids, &[], &[], services);
     }
 
     /// [`App::mark_exited`] that also records the workspaces of `removed` as removed, in the same
-    /// write.
-    fn mark_ended(&mut self, ids: &[SessionId], removed: &[SessionId], services: &mut Services) {
+    /// write, and tells Main nothing about the sessions of `silenced` (a Stop of their own).
+    fn mark_ended(
+        &mut self,
+        ids: &[SessionId],
+        removed: &[SessionId],
+        silenced: &[SessionId],
+        services: &mut Services,
+    ) {
         let now = wall_seconds(services);
         let changes: Vec<_> = ids
             .iter()
@@ -5426,7 +5530,14 @@ impl App {
             self.observations.remove(id);
         }
         // Not an observation: no agent counts as alive here, so no held prompt is delivered.
-        self.apply_tick(&changes, removed, &Liveness::NoServer, &[], services);
+        self.apply_tick(
+            &changes,
+            removed,
+            &Liveness::NoServer,
+            &[],
+            silenced,
+            services,
+        );
     }
 
     /// Shows `changes` (status and start of the time in status), records the workspaces of
@@ -5445,13 +5556,15 @@ impl App {
     ///
     /// Every displayed change is written to the activity log, in the order of `changes`, before
     /// the write and before any delivery, except the first change after launch of a session in
-    /// `baseline` (research R-07).
+    /// `baseline` (research R-07). The changes that make an event line for Main, but for the
+    /// sessions of `silenced`, are queued for it; they are not written to the log (EH-02).
     fn apply_tick(
         &mut self,
         changes: &[(SessionId, SessionStatus, u64)],
         removed: &[SessionId],
         liveness: &Liveness,
         baseline: &[SessionId],
+        silenced: &[SessionId],
         services: &mut Services,
     ) {
         let mut shown = self.sessions.with_displayed(changes);
@@ -5459,6 +5572,9 @@ impl App {
             shown = shown.with_workspace_removed(*id);
         }
         self.record_status_changes(changes, &shown, baseline, services);
+        for line in self.event_lines(changes, &shown, baseline, silenced) {
+            self.feed.queue.push(Queued::Event(line));
+        }
         // A prompt that is gone (Exited, delivered, discarded) is no longer waiting for its notice.
         self.held_failures.retain(|id| {
             shown
@@ -5525,8 +5641,11 @@ impl App {
     /// Writes a `status_changed` entry for each session of `changes` whose displayed status
     /// differs between the list now shown and `shown`, in the order of `changes`. A session in
     /// `baseline` is skipped: its change corrects the status of the previous run (T1 to T4).
+    ///
+    /// A displayed change to Exited is also an ended session for the heartbeat, whether or not a
+    /// Stop or Delete is under way (EH-11).
     fn record_status_changes(
-        &self,
+        &mut self,
         changes: &[(SessionId, SessionStatus, u64)],
         shown: &SessionList,
         baseline: &[SessionId],
@@ -5544,15 +5663,168 @@ impl App {
                 continue;
             }
             logged.push(*id);
+            let project = self.project_name_of(after);
+            let ended = (after.status == SessionStatus::Exited)
+                .then(|| Label::new(project.clone(), after.name.clone()));
             Self::record(
                 services,
                 &Entry::StatusChanged {
                     session: after.name.clone(),
-                    project: self.project_name_of(after),
+                    project,
                     from: before.status,
                     to: after.status,
                 },
             );
+            if let Some(label) = ended {
+                self.feed.ledger.ended(*id, label);
+            }
+        }
+    }
+
+    /// The event lines of the displayed changes of `changes` (`shown` is the list after them),
+    /// in list row order: projects in order, then the sessions of each (contracts/messages.md §1).
+    fn event_lines(
+        &self,
+        changes: &[(SessionId, SessionStatus, u64)],
+        shown: &SessionList,
+        baseline: &[SessionId],
+        silenced: &[SessionId],
+    ) -> Vec<String> {
+        let mut lines: Vec<(SessionId, String)> = Vec::new();
+        for (id, ..) in changes {
+            if lines.iter().any(|(seen, _)| seen == id) {
+                continue;
+            }
+            let (Some(before), Some(after)) = (self.sessions.get(*id), shown.get(*id)) else {
+                continue;
+            };
+            let candidate = EventCandidate {
+                from: before.status,
+                to: after.status,
+                baseline: baseline.contains(id),
+                silenced: silenced.contains(id),
+                // A recorded session belongs to a project: Main and Unassigned rows have no record.
+                project_session: true,
+                main_exists: self.main.is_some(),
+                events_on: self.settings.main_events,
+            };
+            if event_filter(&candidate) {
+                let label = Label::new(self.project_name_of(after), after.name.clone());
+                lines.push((*id, event_line(&label, after.status)));
+            }
+        }
+        let order: Vec<SessionId> = self
+            .projects
+            .projects
+            .iter()
+            .flat_map(|project| shown.in_project(project.id).map(|session| session.id))
+            .collect();
+        lines.sort_by_key(|(id, _)| order.iter().position(|row| row == id));
+        lines.into_iter().map(|(_, line)| line).collect()
+    }
+
+    /// The project sessions displayed Waiting, in session order, with the wall second each was
+    /// first seen Waiting in this run (contracts/messages.md §2).
+    fn waiting_sessions(&self, wall: u64) -> Vec<(Label, u64)> {
+        let mut waiting: Vec<&Session> = self
+            .sessions
+            .sessions
+            .iter()
+            .filter(|session| session.status == SessionStatus::Waiting)
+            .collect();
+        waiting.sort_by_key(|session| session.id);
+        waiting
+            .into_iter()
+            .map(|session| {
+                let seen = self.feed.waiting_seen.get(&session.id).copied();
+                (
+                    Label::new(self.project_name_of(session), session.name.clone()),
+                    seen.unwrap_or(wall),
+                )
+            })
+            .collect()
+    }
+
+    /// The heartbeat of the current state, or `None` when there is nothing to report.
+    fn heartbeat_report(&self, wall: u64) -> Option<String> {
+        heartbeat_text(&self.feed.ledger, &self.waiting_sessions(wall), wall)
+    }
+
+    /// The heartbeat step of a poll, after the events (contracts/delivery.md §1, steps 4 to 6):
+    /// notes which sessions wait, and when the deadline has passed and no heartbeat waits, queues
+    /// the marker if there is something to report. The text is built at delivery. Nothing is
+    /// queued while there is no main session (C-9).
+    fn queue_heartbeat(&mut self, wall: u64, at_launch: &BTreeSet<SessionId>) {
+        let waiting: Vec<SessionId> = self
+            .sessions
+            .sessions
+            .iter()
+            .filter(|session| session.status == SessionStatus::Waiting)
+            .map(|session| session.id)
+            .collect();
+        self.feed
+            .observe_waiting(&waiting, at_launch, self.launched_at, wall);
+        if self.main.is_none() {
+            return;
+        }
+        if self
+            .feed
+            .heartbeat_ready(wall, self.settings.heartbeat_minutes)
+            && self.heartbeat_report(wall).is_some()
+        {
+            self.feed.queue.push(Queued::Heartbeat);
+        }
+    }
+
+    /// Types the queued lines into the main session as one message, once per poll, when Main shows
+    /// Idle, nobody is attached to it through the manager, its pane is alive and the gate is open
+    /// (contracts/delivery.md §1 to §3). The heartbeat is built here from the state of the moment;
+    /// a marker with nothing to report is removed and nothing is sent for it. After a delivered
+    /// heartbeat a new window and a new deadline start. A send that fails keeps the lines and the
+    /// gate as they were, and says nothing (§5).
+    fn deliver_to_main(
+        &mut self,
+        now: Duration,
+        wall: u64,
+        liveness: &Liveness,
+        services: &mut Services,
+    ) {
+        let Some(main) = self.main else { return };
+        self.feed.gate.observe(main.status);
+        let alive = matches!(liveness.state_of(&Handle::main()), AgentState::Alive(_));
+        if main.status != SessionStatus::Idle
+            || self.main_attached
+            || !alive
+            || self.feed.queue.is_empty()
+            || !self.feed.gate.is_open(now, main.status)
+        {
+            return;
+        }
+        let heartbeat = if self.feed.queue.has_heartbeat() {
+            let report = self.heartbeat_report(wall);
+            if report.is_none() {
+                self.feed.queue.drop_heartbeat();
+            }
+            report
+        } else {
+            None
+        };
+        if self.feed.queue.is_empty() {
+            return;
+        }
+        let entries: Vec<Queued> = self.feed.queue.iter().cloned().collect();
+        let Ok(text) = PromptText::parse(&message_text(&entries, heartbeat.as_deref())) else {
+            return;
+        };
+        if services.host.send_text(&Handle::main(), &text).is_ok() {
+            self.feed.queue.take_all();
+            self.feed.gate.closed(now);
+            if heartbeat.is_some() {
+                self.feed.ledger.reset(wall);
+                let minutes = self.settings.heartbeat_minutes;
+                self.feed.heartbeat_due =
+                    (!minutes.is_off()).then(|| wall + u64::from(minutes.get()) * 60);
+            }
         }
     }
 
@@ -5999,7 +6271,7 @@ where
         project_name,
         app.settings.key_bindings.detach(),
     );
-    app.bell.attach_started(id);
+    app.bell.attach_started(Ringer::Session(id));
     screen.suspend()?;
     // A client that could not even start leaves the user on the list; the question to the host
     // below says whether the agent still runs.
@@ -6014,8 +6286,10 @@ where
     screen.resume()?;
     terminal.clear().map_err(io::Error::other)?;
     // Also after a client that did not start: the quiet window is the same.
-    app.bell
-        .detached(id, services.timer.now() + services.timing.detach_quiet);
+    app.bell.detached(
+        Ringer::Session(id),
+        services.timer.now() + services.timing.detach_quiet,
+    );
     let liveness = services.host.liveness();
     app.after_attach(id, liveness, live_before, services);
     Ok(())
@@ -6059,7 +6333,8 @@ where
 }
 
 /// An attach to the main session: the same steps as [`perform`], with the hint `Main` and group
-/// `oxherd`, and no bell bookkeeping, since a status change of Main never rings (P-A10).
+/// `oxherd`. Main is quiet for the bell while the developer is attached to it, like a session
+/// (EH-15).
 fn perform_main<B>(
     app: &mut App,
     services: &mut Services,
@@ -6074,6 +6349,10 @@ where
     let hint = hint_text("Main", "oxherd", app.settings.key_bindings.detach());
     let live_before = app.main.is_some_and(|main| main.status.is_live());
     screen.suspend()?;
+    // Nothing is typed into Main while the developer is attached; the flag drops as soon as the
+    // client is gone, with no quiet time (contracts/delivery.md §4).
+    app.main_attached = true;
+    app.bell.attach_started(Ringer::Main);
     if let Ok(mut client) = services.host.attach(
         &handle,
         &hint,
@@ -6082,8 +6361,13 @@ where
     ) {
         wait_for_client(client.as_mut(), app, services, &handle);
     }
+    app.main_attached = false;
     screen.resume()?;
     terminal.clear().map_err(io::Error::other)?;
+    app.bell.detached(
+        Ringer::Main,
+        services.timer.now() + services.timing.detach_quiet,
+    );
     let liveness = services.host.liveness();
     app.after_attach_main(&liveness, live_before, services);
     Ok(())
@@ -6099,6 +6383,9 @@ pub fn run_main_screen(app: &mut App, services: &mut Services) -> io::Result<()>
     drop(session);
     result
 }
+
+#[cfg(test)]
+mod main_feed_tests;
 
 #[cfg(test)]
 mod main_session_tests;
@@ -16762,7 +17049,7 @@ mod tests {
         use crate::session_host::fake::{
             HostCall, ScriptedClient, ScriptedHost, listing, listing_named,
         };
-        use crate::status::bell::Attached;
+        use crate::status::bell::{Attached, Ringer};
         use crate::status::wake::WakeSpan;
         use crate::ui::terminal::RecordingBell;
         use crate::ui::testing::{
@@ -17147,7 +17434,7 @@ mod tests {
             rig.settle("working");
             // The user attaches to session 1 and the machine sleeps during the attach: the
             // first poll of the attached loop sees the gap.
-            rig.app.bell.attach_started(SessionId(1));
+            rig.app.bell.attach_started(Ringer::Session(SessionId(1)));
             rig.sleep();
             rig.show_all("idle");
             let mut client = ScriptedClient::after(25);
@@ -17161,7 +17448,10 @@ mod tests {
             assert_eq!(rig.status(2), SessionStatus::Idle);
             // One bell, for session 2; the attached session stayed quiet.
             assert_eq!(rig.bell.rings(), 1);
-            assert_eq!(rig.app.bell.attached, Attached::Now(SessionId(1)));
+            assert_eq!(
+                rig.app.bell.attached,
+                Attached::Now(Ringer::Session(SessionId(1)))
+            );
         }
 
         #[test]
@@ -17873,7 +18163,7 @@ mod tests {
             assert_eq!(rig.bell.rings(), 0);
             assert_eq!(
                 rig.app.bell.attached,
-                Attached::Until(SessionId(1), ms(1000))
+                Attached::Until(Ringer::Session(SessionId(1)), ms(1000))
             );
         }
 
@@ -18497,7 +18787,7 @@ mod tests {
                 // The message is drawn under the items.
                 let rows = drawn(&app, &services, 80, 24);
                 assert!(
-                    rows[12].starts_with("Session limit must be a whole number"),
+                    rows[14].starts_with("Session limit must be a whole number"),
                     "{rows:?}"
                 );
                 press(&mut app, &mut services, &[KeyCode::Esc, KeyCode::Esc]);

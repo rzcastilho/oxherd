@@ -80,7 +80,8 @@ pub fn description(action: Action) -> &'static str {
 /// has no key of its own (`contracts/main-screen.md` §5).
 pub const MAIN_NOTE: &str = "Main is the main session, pinned above all projects. Enter or a \
                              double-click attaches to it, and starts it again when it has \
-                             exited. Stop and Delete do nothing on it.";
+                             exited. Stop and Delete do nothing on it. Main shows Waiting when \
+                             the main session ends a reply with a NEED: line to ask for you.";
 
 /// The note that ends the help content, the same on every platform.
 pub const MACOS_NOTE: &str = "On macOS, some modifier keys (for example Option as Alt) need \
@@ -248,7 +249,7 @@ mod tests {
     use crate::ui::keys::{Key, KeyBindings};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    const CONTRACT_LINES: [&str; 35] = [
+    const CONTRACT_LINES: [&str; 36] = [
         "List",
         "Up / k    Move up               Select the row above",
         "Down / j  Move down             Select the row below",
@@ -280,7 +281,8 @@ mod tests {
         "",
         "Main is the main session, pinned above all projects. Enter or a double-click",
         "attaches to it, and starts it again when it has exited. Stop and Delete do",
-        "nothing on it.",
+        "nothing on it. Main shows Waiting when the main session ends a reply with a",
+        "NEED: line to ask for you.",
         "",
         "On macOS, some modifier keys (for example Option as Alt) need terminal",
         "configuration before they reach oxherd.",
@@ -309,6 +311,20 @@ mod tests {
         let note = crate::ui::render::wrap(MACOS_NOTE, 78);
         assert_eq!(&lines[lines.len() - note.len()..], note.as_slice());
         assert_eq!(lines[lines.len() - note.len() - 1], "");
+    }
+
+    #[test]
+    fn main_note_mentions_need_cue() {
+        // The sentence of contracts/escalation-cue.md §3, however the note is wrapped.
+        let note: Vec<&str> = MAIN_NOTE.split_whitespace().collect();
+        let sentence: Vec<&str> =
+            "Main shows Waiting when the main session ends a reply with a NEED: line to ask for you."
+                .split_whitespace()
+                .collect();
+        assert!(
+            note.windows(sentence.len()).any(|words| words == sentence),
+            "{MAIN_NOTE}"
+        );
     }
 
     #[test]

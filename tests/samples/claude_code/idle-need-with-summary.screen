@@ -1,0 +1,16 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: idle
+confidence: confident
+last-reply: NEED: confirm the deploy?
+---
+> Ship the sample build
+
+● The build passed and the artifact is ready.
+  NEED: confirm the deploy?
+
+✻ Worked for 2m · done
+
+╭────────────────────────────────────────────────────╮
+│ >                                                  │
+╰────────────────────────────────────────────────────╯
+  ? for shortcuts

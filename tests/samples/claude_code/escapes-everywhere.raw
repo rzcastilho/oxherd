@@ -1,6 +1,7 @@
 claude-code-version: 2.0 (authored reproduction)
 expect: idle
 confidence: confident
+last-reply: Done. See the notes at https://example.test/notes for details.
 ---
 \x1b[H\x1b[2J\x1b]0;claude — sample-app\x07\x1b[1;1H\x1b[2K> Summarize the sample changelog\x1b[K\r
 \x1b[2;1H\x1b[2K\x1b[K\r

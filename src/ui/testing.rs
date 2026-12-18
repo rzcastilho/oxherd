@@ -25,11 +25,13 @@ use crate::projects::ProjectId;
 use crate::projects::path::PathContext;
 use crate::projects::probe::fake::ScriptedProbe;
 use crate::session_host::fake::{FixedProbe, ScriptedHost, listing_named};
-use crate::session_host::{Handle, HostFailure};
+use crate::session_host::{Handle, HostFailure, Screens};
 use crate::sessions::prompt::PromptText;
 use crate::sessions::stop::SessionTiming;
 use crate::sessions::unassigned::UnassignedList;
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
+use crate::status::HOLD;
+use crate::status::screen::ScreenText;
 use crate::store::control::{ControlInbox, InboxScan, Pending};
 use crate::store::{SaveError, SavedState, StateLocation, StateSink};
 
@@ -980,6 +982,78 @@ pub(crate) fn script_main_absent(host: &ScriptedHost) {
 /// The process id of the scripted pane of the main session.
 pub(crate) const MAIN_PANE_PID: u32 = 4242;
 
+// ---- what the main session is told (feature 024) ----
+
+/// The wall clock and the poll timer of a feed test. They start together, and [`FeedTime::advance`]
+/// moves both, as a long wait does; a suspend that only the wall clock sees is `clock.advance`.
+#[derive(Debug, Clone)]
+pub(crate) struct FeedTime {
+    pub(crate) timer: FakeTimer,
+    pub(crate) clock: SharedClock,
+}
+
+impl FeedTime {
+    /// The timer at zero and the wall clock at [`NOW_SECONDS`].
+    pub(crate) fn new() -> Self {
+        Self {
+            timer: FakeTimer::default(),
+            clock: SharedClock::new(UNIX_EPOCH + Duration::from_secs(NOW_SECONDS)),
+        }
+    }
+
+    /// Moves the timer and the wall clock forward by `by`.
+    pub(crate) fn advance(&self, by: Duration) {
+        self.timer.advance(by);
+        self.clock.advance(by);
+    }
+
+    /// The wall second the clock shows.
+    pub(crate) fn wall(&self) -> u64 {
+        self.clock
+            .now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
+    }
+}
+
+/// The next liveness answer has `oxherd-main` running, and its screen shows the scripted tool's
+/// `idle` row followed by `reply`, the last reply line the cue reads (the reading itself is the
+/// adapter's). Without `reply` the screen is the `idle` row alone.
+pub(crate) fn script_main_idle(host: &ScriptedHost, reply: Option<&str>) {
+    script_main_alive(host);
+    match reply {
+        Some(reply) => host.set_screen(&Handle::main(), &["idle", reply]),
+        None => host.set_screen(&Handle::main(), &["idle"]),
+    }
+}
+
+/// Scripts the screens of the next polls so that session `id` shows `working` for `working_polls`
+/// polls (at least [`HOLD`], so the change to Working is shown) and then `then` for every later
+/// poll. `then` is a first row of the scripted tool: `waiting`, `idle`, or `working`.
+pub(crate) fn script_working_then(host: &ScriptedHost, id: u64, working_polls: usize, then: &str) {
+    let captured = |row: &str| {
+        Screens::Captured(BTreeMap::from([(
+            Handle::of(SessionId(id)),
+            ScreenText::from_rows(&[row]),
+        )]))
+    };
+    let working_polls = working_polls.max(usize::from(HOLD));
+    host.script_screens(
+        std::iter::repeat_n("working", working_polls)
+            .map(captured)
+            .chain([captured(then)]),
+    );
+}
+
+/// What `host` was asked to type into the main session, in order.
+pub(crate) fn sent_to_main(host: &ScriptedHost) -> Vec<String> {
+    host.sent()
+        .into_iter()
+        .filter(|(handle, _)| *handle == Handle::main())
+        .map(|(_, text)| text)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1011,6 +1085,82 @@ mod tests {
             }
         );
         assert_eq!(app().settings, settings);
+    }
+
+    #[test]
+    fn feed_time_moves_the_timer_and_the_wall_clock_together() {
+        let time = FeedTime::new();
+        assert_eq!(time.wall(), NOW_SECONDS);
+        assert_eq!(time.timer.now(), Duration::ZERO);
+
+        time.advance(Duration::from_secs(90));
+
+        assert_eq!(time.wall(), NOW_SECONDS + 90);
+        assert_eq!(time.timer.now(), Duration::from_secs(90));
+
+        time.clock.advance(Duration::from_secs(3600));
+
+        assert_eq!(time.wall(), NOW_SECONDS + 3690);
+        assert_eq!(time.timer.now(), Duration::from_secs(90));
+    }
+
+    #[test]
+    fn script_main_idle_shows_the_main_pane_alive_with_the_idle_row_and_the_reply_line() {
+        let host = ScriptedHost::new();
+
+        script_main_idle(&host, Some("NEED: approve?"));
+
+        let handles = [Handle::main()];
+        assert!(matches!(
+            host.liveness(),
+            crate::session_host::Liveness::Listing(_)
+        ));
+        let Screens::Captured(screens) = host.screens(&handles) else {
+            panic!("expected captured screens");
+        };
+        let screen = screens.get(&Handle::main()).unwrap();
+        assert_eq!(screen, &ScreenText::from_rows(&["idle", "NEED: approve?"]));
+
+        script_main_idle(&host, None);
+        let Screens::Captured(screens) = host.screens(&handles) else {
+            panic!("expected captured screens");
+        };
+        assert_eq!(
+            screens.get(&Handle::main()).unwrap(),
+            &ScreenText::from_rows(&["idle"])
+        );
+    }
+
+    #[test]
+    fn script_working_then_shows_working_for_the_hold_and_then_the_status() {
+        let host = ScriptedHost::new();
+        script_working_then(&host, 3, 0, "waiting");
+        let handles = [Handle::of(SessionId(3))];
+        let first_row = |screens: Screens| {
+            let Screens::Captured(screens) = screens else {
+                panic!("expected captured screens");
+            };
+            screens[&Handle::of(SessionId(3))].rows[0].clone()
+        };
+
+        let rows: Vec<String> = (0..usize::from(HOLD) + 2)
+            .map(|_| first_row(host.screens(&handles)))
+            .collect();
+
+        let mut expected = vec!["working".to_string(); usize::from(HOLD)];
+        expected.extend(["waiting".to_string(), "waiting".to_string()]);
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn sent_to_main_lists_only_what_was_typed_into_the_main_session() {
+        let host = ScriptedHost::new();
+        host.send_text(&Handle::of(SessionId(1)), &prompt("for a project session"))
+            .unwrap();
+        host.send_text(&Handle::main(), &prompt("[EVENT] a/b: working -> idle"))
+            .unwrap();
+
+        assert_eq!(sent_to_main(&host), ["[EVENT] a/b: working -> idle"]);
     }
 
     #[test]

@@ -2422,7 +2422,7 @@ mod tests {
     use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
     use crate::session_host::{AttachClient, Handle};
-    use crate::status::bell::Attached;
+    use crate::status::bell::{Attached, Ringer};
     use crate::ui::form::FormFocus;
     use crate::ui::help_screen::HelpView;
     use crate::ui::input::TextInput;
@@ -2553,7 +2553,7 @@ mod tests {
     fn each_acting_verb_is_answered_within_two_seconds_while_the_user_is_attached() {
         for (verb, body) in ACTING {
             let mut rig = Rig::serving_all();
-            rig.app.bell.attach_started(SessionId(1));
+            rig.app.bell.attach_started(Ringer::Session(SessionId(1)));
             let (mode, selected, notices) = (
                 rig.app.mode.clone(),
                 rig.app.selected.clone(),
@@ -2584,7 +2584,11 @@ mod tests {
             assert_eq!(answers.len(), 1, "{verb}");
             assert!(answers[0].ok, "{verb}: {:?}", answers[0].error);
             // The user is still attached and nothing of the screen moved.
-            assert_eq!(rig.app.bell.attached, Attached::Now(SessionId(1)), "{verb}");
+            assert_eq!(
+                rig.app.bell.attached,
+                Attached::Now(Ringer::Session(SessionId(1))),
+                "{verb}"
+            );
             assert!(
                 rig.host
                     .calls()
@@ -2603,7 +2607,7 @@ mod tests {
     #[test]
     fn what_each_acting_verb_does_is_done_while_the_user_is_attached() {
         let mut rig = Rig::serving_all();
-        rig.app.bell.attach_started(SessionId(1));
+        rig.app.bell.attach_started(Ringer::Session(SessionId(1)));
         for (index, (_, body)) in ACTING.into_iter().enumerate() {
             let mut client = ScriptRunning::new(&rig, &format!("attached-{index}"), body);
             crate::ui::wait_for_client(
@@ -2627,7 +2631,10 @@ mod tests {
             rig.app.stopping.contains_key(&SessionId(2)),
             "the stop is in progress"
         );
-        assert_eq!(rig.app.bell.attached, Attached::Now(SessionId(1)));
+        assert_eq!(
+            rig.app.bell.attached,
+            Attached::Now(Ringer::Session(SessionId(1)))
+        );
     }
 
     /// Puts `rig` in the mode called `which`, built the way the main screen builds it.

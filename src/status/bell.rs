@@ -5,6 +5,13 @@ use std::time::Duration;
 
 use crate::sessions::{SessionId, SessionStatus};
 
+/// Who can ring the bell: a project session, or the main session (feature 024, EH-15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ringer {
+    Session(SessionId),
+    Main,
+}
+
 /// Whether a displayed change from `from` to `to` is one the user wants to hear: an agent that
 /// was working now waits for input or is idle (FR-001, FR-002). Every other pair, and every
 /// change to Exited, is silent.
@@ -15,7 +22,7 @@ pub fn qualifies(from: SessionStatus, to: SessionStatus) -> bool {
 /// One displayed change of one session in one observation tick, as the bell sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Candidate {
-    pub id: SessionId,
+    pub id: Ringer,
     /// `qualifies(from, to)`.
     pub qualifies: bool,
     /// The session's baseline was decided before this change (FR-012).
@@ -24,15 +31,15 @@ pub struct Candidate {
     pub stopping: bool,
 }
 
-/// Which session is quiet because the user is, or just was, attached to it.
+/// Who is quiet because the user is, or just was, attached to it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Attached {
     #[default]
     None,
     /// The attach is running.
-    Now(SessionId),
+    Now(Ringer),
     /// The list is back; the session stays quiet while `now ≤ until` (inclusive).
-    Until(SessionId, Duration),
+    Until(Ringer, Duration),
 }
 
 /// The refresh after a sleep: until `until`, the first ringing tick rings and every later one is
@@ -56,14 +63,14 @@ pub struct BellState {
 }
 
 impl BellState {
-    /// The attach of `id` is about to start: it is quiet until the client ends.
-    pub fn attach_started(&mut self, id: SessionId) {
-        self.attached = Attached::Now(id);
+    /// The attach of `ringer` is about to start: it is quiet until the client ends.
+    pub fn attach_started(&mut self, ringer: Ringer) {
+        self.attached = Attached::Now(ringer);
     }
 
-    /// The attach of `id` ended and the list is back: `id` stays quiet until `until`.
-    pub fn detached(&mut self, id: SessionId, until: Duration) {
-        self.attached = Attached::Until(id, until);
+    /// The attach of `ringer` ended and the list is back: `ringer` stays quiet until `until`.
+    pub fn detached(&mut self, ringer: Ringer, until: Duration) {
+        self.attached = Attached::Until(ringer, until);
     }
 
     /// The wake check ran at `now`: a ring before the sleep no longer absorbs a ring, and a new
@@ -119,7 +126,7 @@ impl BellState {
         open
     }
 
-    fn is_quiet(&self, id: SessionId) -> bool {
+    fn is_quiet(&self, id: Ringer) -> bool {
         match self.attached {
             Attached::None => false,
             Attached::Now(attached) | Attached::Until(attached, _) => attached == id,
@@ -140,7 +147,7 @@ mod tests {
 
     fn change(id: u64, from: SessionStatus, to: SessionStatus) -> Candidate {
         Candidate {
-            id: SessionId(id),
+            id: Ringer::Session(SessionId(id)),
             qualifies: qualifies(from, to),
             decided: true,
             stopping: false,
@@ -198,7 +205,7 @@ mod tests {
     fn q1_bell_off_rings_nothing_and_changes_nothing() {
         let mut state = BellState {
             last_rung: None,
-            attached: Attached::Until(SessionId(9), ms(1_000)),
+            attached: Attached::Until(Ringer::Session(SessionId(9)), ms(1_000)),
             wake: None,
         };
         let before = state.clone();
@@ -235,7 +242,7 @@ mod tests {
     #[test]
     fn q4_the_attached_session_is_silent_and_leaves_the_interval_alone() {
         let mut state = BellState::default();
-        state.attach_started(SessionId(1));
+        state.attach_started(Ringer::Session(SessionId(1)));
         assert!(!decide(&mut state, &[ringing(1)], ms(500)));
         assert_eq!(state.last_rung, None);
         assert!(decide(&mut state, &[ringing(2)], ms(600)));
@@ -262,13 +269,16 @@ mod tests {
     fn detach_window_is_inclusive() {
         // Exactly 1 s after the list came back: silent.
         let mut state = BellState::default();
-        state.detached(SessionId(1), ms(10_000) + ms(1_000));
+        state.detached(Ringer::Session(SessionId(1)), ms(10_000) + ms(1_000));
         assert!(!decide(&mut state, &[ringing(1)], ms(11_000)));
-        assert_eq!(state.attached, Attached::Until(SessionId(1), ms(11_000)));
+        assert_eq!(
+            state.attached,
+            Attached::Until(Ringer::Session(SessionId(1)), ms(11_000))
+        );
 
         // 1 ms later: rings, and the window is gone.
         let mut state = BellState::default();
-        state.detached(SessionId(1), ms(11_000));
+        state.detached(Ringer::Session(SessionId(1)), ms(11_000));
         assert!(decide(&mut state, &[ringing(1)], ms(11_001)));
         assert_eq!(state.attached, Attached::None);
     }
@@ -276,7 +286,7 @@ mod tests {
     #[test]
     fn until_expiry_resets_to_none_even_without_a_candidate() {
         let mut state = BellState::default();
-        state.detached(SessionId(1), ms(11_000));
+        state.detached(Ringer::Session(SessionId(1)), ms(11_000));
         assert!(!decide(&mut state, &[], ms(11_001)));
         assert_eq!(state.attached, Attached::None);
     }
@@ -284,16 +294,16 @@ mod tests {
     #[test]
     fn the_window_is_only_for_the_session_that_was_attached() {
         let mut state = BellState::default();
-        state.detached(SessionId(1), ms(11_000));
+        state.detached(Ringer::Session(SessionId(1)), ms(11_000));
         assert!(decide(&mut state, &[ringing(2)], ms(10_500)));
     }
 
     #[test]
     fn a_new_attach_replaces_the_window() {
         let mut state = BellState::default();
-        state.detached(SessionId(1), ms(11_000));
-        state.attach_started(SessionId(2));
-        assert_eq!(state.attached, Attached::Now(SessionId(2)));
+        state.detached(Ringer::Session(SessionId(1)), ms(11_000));
+        state.attach_started(Ringer::Session(SessionId(2)));
+        assert_eq!(state.attached, Attached::Now(Ringer::Session(SessionId(2))));
         assert!(decide(&mut state, &[ringing(1)], ms(10_500)));
     }
 
@@ -342,7 +352,7 @@ mod tests {
     fn attached_change_does_not_touch_the_interval() {
         // A attached and B in the same tick: one ring, for B.
         let mut state = BellState::default();
-        state.attach_started(SessionId(1));
+        state.attach_started(Ringer::Session(SessionId(1)));
         assert_eq!(
             bells(&mut state, &[(500, vec![ringing(1), ringing(2)])]),
             [500]
@@ -350,7 +360,7 @@ mod tests {
 
         // A first, B half a second later: B rings at once, A started no interval.
         let mut state = BellState::default();
-        state.attach_started(SessionId(1));
+        state.attach_started(Ringer::Session(SessionId(1)));
         assert_eq!(
             bells(
                 &mut state,
@@ -471,7 +481,7 @@ mod tests {
 
     #[test]
     fn quiet_change_does_not_use_up_wake_bell() {
-        let attached = |state: &mut BellState| state.attach_started(SessionId(1));
+        let attached = |state: &mut BellState| state.attach_started(Ringer::Session(SessionId(1)));
         let stopping = Candidate {
             stopping: true,
             ..ringing(3)
@@ -580,12 +590,12 @@ mod tests {
 
         // US2-3: list back at 10.0 s, change at 11.0 s.
         let mut state = BellState::default();
-        state.detached(SessionId(1), ms(10_000) + ms(1_000));
+        state.detached(Ringer::Session(SessionId(1)), ms(10_000) + ms(1_000));
         assert!(bells(&mut state, &[(11_000, vec![ringing(1)])]).is_empty());
 
         // US2-4: list back at 10.0 s, change at 11.5 s.
         let mut state = BellState::default();
-        state.detached(SessionId(1), ms(11_000));
+        state.detached(Ringer::Session(SessionId(1)), ms(11_000));
         assert_eq!(bells(&mut state, &[(11_500, vec![ringing(1)])]), [11_500]);
 
         // US4-7: relaunch, the first held verdict is Idle: the baseline was not decided.
@@ -610,5 +620,93 @@ mod tests {
         // US5-2: off.
         let mut state = BellState::default();
         assert!(!state.decide(&[ringing(1)], ms(500), false, COALESCE));
+    }
+
+    // ---- the main session as a ringer (feature 024, EH-15) ----
+
+    fn main_candidate(from: SessionStatus, to: SessionStatus) -> Candidate {
+        Candidate {
+            id: Ringer::Main,
+            ..change(1, from, to)
+        }
+    }
+
+    /// Main changes from Working to Waiting: the change of its `NEED:` cue.
+    fn main_ringing() -> Candidate {
+        main_candidate(Working, Waiting)
+    }
+
+    #[test]
+    fn main_rings_like_a_session() {
+        let mut state = BellState::default();
+        assert!(decide(&mut state, &[main_ringing()], ms(500)));
+        assert_eq!(state.last_rung, Some(ms(500)));
+    }
+
+    #[test]
+    fn main_attached_quiet_leaves_the_interval_alone() {
+        let mut state = BellState::default();
+        state.attach_started(Ringer::Main);
+        assert!(!decide(&mut state, &[main_ringing()], ms(500)));
+        assert_eq!(state.last_rung, None);
+        // The quiet window after the detach, inclusive, then the bell is free again.
+        state.detached(Ringer::Main, ms(11_000));
+        assert!(!decide(&mut state, &[main_ringing()], ms(11_000)));
+        assert!(decide(&mut state, &[main_ringing()], ms(11_001)));
+        assert_eq!(state.attached, Attached::None);
+    }
+
+    #[test]
+    fn attaching_to_main_does_not_quiet_a_session_and_the_reverse() {
+        let mut state = BellState::default();
+        state.attach_started(Ringer::Main);
+        assert!(decide(&mut state, &[ringing(1)], ms(500)));
+        let mut state = BellState::default();
+        state.attach_started(Ringer::Session(SessionId(1)));
+        assert!(decide(&mut state, &[main_ringing()], ms(500)));
+    }
+
+    #[test]
+    fn a_session_with_the_same_number_as_nothing_is_not_main() {
+        let mut state = BellState::default();
+        state.attach_started(Ringer::Session(SessionId(0)));
+        assert!(decide(&mut state, &[main_ringing()], ms(500)));
+    }
+
+    #[test]
+    fn a_main_baseline_does_not_ring() {
+        let mut state = BellState::default();
+        let undecided = Candidate {
+            decided: false,
+            ..main_ringing()
+        };
+        assert!(!decide(&mut state, &[undecided], ms(500)));
+        assert_eq!(state.last_rung, None);
+    }
+
+    #[test]
+    fn the_interval_absorbs_a_second_ring_of_main_or_a_session() {
+        let mut state = BellState::default();
+        assert!(decide(&mut state, &[main_ringing()], ms(500)));
+        assert!(!decide(&mut state, &[ringing(1)], ms(900)));
+        assert!(!decide(&mut state, &[main_ringing()], ms(1_500)));
+        assert!(decide(&mut state, &[main_ringing()], ms(2_501)));
+    }
+
+    #[test]
+    fn the_bell_off_keeps_main_silent() {
+        let mut state = BellState::default();
+        assert!(!state.decide(&[main_ringing()], ms(500), false, COALESCE));
+        assert_eq!(state.last_rung, None);
+    }
+
+    #[test]
+    fn main_going_idle_is_the_callers_to_filter_not_the_bells() {
+        // `qualifies` is unchanged: Working -> Idle qualifies for every ringer, and the caller
+        // adds a Main candidate for a change to Waiting only (P-A10).
+        assert!(qualifies(Working, Idle));
+        assert!(qualifies(Working, Waiting));
+        assert!(!qualifies(Idle, Waiting));
+        assert!(!qualifies(Starting, Waiting));
     }
 }
