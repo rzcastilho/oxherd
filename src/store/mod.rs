@@ -24,16 +24,18 @@ use crate::workspace::{ObjectId, Workspace, layout_matches};
 mod atomic;
 pub mod control;
 mod guard;
+pub mod main_folder;
 mod sink;
 
 pub use atomic::{WriteStep, no_hook, write_atomic};
 pub use guard::InstanceGuard;
 pub use sink::{FileSink, SaveError, StateSink};
 
-/// The saved-state format this build reads and writes. Version 14 (020) is the version-13 schema
+/// The saved-state format this build reads and writes. Version 15 (023) is the version-14 schema
+/// plus the top-level `main_session` record and `settings.main_session`. Version 14 (020) is the version-13 schema
 /// plus `settings.animation`. Version 13 (019) has the version-12 schema; it only marks files that
 /// may hold workspaces of the new layout, which a version-12 build would reject as damaged.
-pub const CURRENT_VERSION: u32 = 14;
+pub const CURRENT_VERSION: u32 = 15;
 
 /// The contents of `state.json`. Fields this build does not know are ignored when loading.
 ///
@@ -48,8 +50,10 @@ pub const CURRENT_VERSION: u32 = 14;
 /// loads with its key bindings plus a key for Diagnostics (contracts/state-store.md "Load
 /// classification"). A version-12 file loads as it is: version 13 changed where new workspaces go,
 /// not the schema, and a record of either layout is valid. A file of version 1 to 13 loads with the
-/// animation on; version 14 requires `settings.animation`. `version` holds the number of the file that was read; every write is version
-/// [`CURRENT_VERSION`].
+/// animation on; version 14 requires `settings.animation`. A file of version 1 to 14 loads with no
+/// main session record and the main session setting on; version 15 requires both keys
+/// (contracts/state-format.md §4). `version` holds the number of the file that was read; every write
+/// is version [`CURRENT_VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedState {
     pub version: u32,
@@ -57,6 +61,10 @@ pub struct SavedState {
     pub projects: Vec<StoredProject>,
     pub next_session_id: u64,
     pub sessions: Vec<StoredSession>,
+    /// The main session's record (data-model.md `SavedState.main_session`): required in version 15,
+    /// `null` until a main session is created; a file of version 1 to 14 loads with `null`.
+    #[serde(deserialize_with = "present_or_null")]
+    pub main_session: Option<StoredMain>,
     /// Required in version 6, with all seven fields in version 11; a file of version 1 to 5 has none.
     pub settings: StoredSettings,
 }
@@ -77,6 +85,8 @@ pub struct StoredSettings {
     pub default_tool: Option<String>,
     pub default_isolation: bool,
     pub session_limit: u64,
+    /// Required in version 15; a file of version 1 to 14 loads with `true`.
+    pub main_session: bool,
     /// Stored action id to key texts; required in version 11 (contracts/state-store.md §1).
     pub key_bindings: BTreeMap<String, Vec<String>>,
 }
@@ -97,6 +107,7 @@ impl From<&Settings> for StoredSettings {
             default_tool: settings.default_tool.map(|tool| tool.as_str().to_string()),
             default_isolation: settings.default_isolation,
             session_limit: settings.session_limit.get() as u64,
+            main_session: settings.main_session,
             key_bindings: settings.key_bindings.to_stored(),
         }
     }
@@ -116,6 +127,7 @@ impl From<&StoredSettings> for Settings {
             default_isolation: stored.default_isolation,
             session_limit: SessionLimit::parse(&stored.session_limit.to_string())
                 .unwrap_or(defaults.session_limit),
+            main_session: stored.main_session,
             key_bindings: KeyBindings::from_stored(&stored.key_bindings)
                 .unwrap_or(defaults.key_bindings),
         }
@@ -196,6 +208,19 @@ pub struct StoredProject {
     pub folded: bool,
 }
 
+/// The main session as `state.json` holds it (data-model.md `StoredMain`). There is no handle: it
+/// is always `oxherd-main`. Strings stay strings so that one this build does not know drops the
+/// record instead of failing to deserialize.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredMain {
+    pub tool: String,
+    pub status: String,
+    /// The key is present; the value may be `null`.
+    #[serde(deserialize_with = "present_or_null")]
+    pub status_since: Option<u64>,
+    pub created_at: u64,
+}
+
 impl Default for SavedState {
     fn default() -> Self {
         Self {
@@ -204,6 +229,7 @@ impl Default for SavedState {
             projects: Vec::new(),
             next_session_id: 1,
             sessions: Vec::new(),
+            main_session: None,
             settings: StoredSettings::default(),
         }
     }
@@ -253,8 +279,18 @@ impl From<(&ProjectList, &SessionList, &Settings)> for SavedState {
                         .map(|prompt| prompt.as_str().to_string()),
                 })
                 .collect(),
+            main_session: None,
             settings: StoredSettings::from(settings),
         }
+    }
+}
+
+impl SavedState {
+    /// This state with the record of the main session (`None`: no record). The `From` of the
+    /// lists leaves it out, so a write that holds the main session's record says so here.
+    pub fn with_main(mut self, main: Option<&crate::main_session::MainSession>) -> Self {
+        self.main_session = main.map(StoredMain::from);
+        self
     }
 }
 
@@ -417,6 +453,18 @@ impl SavedState {
         Ok(())
     }
 
+    /// Drops a main session record this build cannot use: a tool it does not know, or one the
+    /// version cannot hold, or a status it does not know. No notice; the rest of the file loads
+    /// (contracts/state-format.md §4).
+    fn drop_invalid_main_session(&mut self) {
+        let valid = self.main_session.as_ref().is_none_or(|record| {
+            self.accepts_tool(&record.tool) && SessionStatus::parse(&record.status).is_some()
+        });
+        if !valid {
+            self.main_session = None;
+        }
+    }
+
     /// Whether a file of this version may hold `tool` (contracts/state-store.md §2).
     fn accepts_tool(&self, tool: &str) -> bool {
         ToolId::parse(tool).is_some_and(|tool| self.version >= tool.first_format_version())
@@ -559,8 +607,10 @@ impl SavedState {
     }
 }
 
-/// What reading `state.json` found (contracts/state-store.md "Load classification").
+/// What reading `state.json` found (contracts/state-store.md "Load classification"). One value is
+/// made per launch, so the size of `SavedState` costs nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum LoadOutcome {
     /// No file: first launch.
     Missing,
@@ -669,13 +719,8 @@ pub fn load(state_file: &Path, worktrees: &Path) -> LoadOutcome {
             if let Some(settings) = value.get_mut("settings").and_then(|v| v.as_object_mut()) {
                 insert_new_setting_defaults(settings);
             }
-            match serde_json::from_value::<SavedState>(value) {
-                Ok(state) => match state.validate(worktrees) {
-                    Ok(()) => LoadOutcome::Valid(state),
-                    Err(reason) => damaged(reason),
-                },
-                Err(err) => damaged(err.to_string()),
-            }
+            insert_main_session_defaults(&mut value);
+            classify(value, worktrees)
         }
         // Version 9 holds the five settings of version 9 and no mouse, and version 10 the six of
         // version 10 and no key bindings: only what the file lacks is filled in, so a missing or
@@ -695,13 +740,8 @@ pub fn load(state_file: &Path, worktrees: &Path) -> LoadOutcome {
                     settings.insert("key_bindings".to_string(), key_bindings);
                 }
             }
-            match serde_json::from_value::<SavedState>(value) {
-                Ok(state) => match state.validate(worktrees) {
-                    Ok(()) => LoadOutcome::Valid(state),
-                    Err(reason) => damaged(reason),
-                },
-                Err(err) => damaged(err.to_string()),
-            }
+            insert_main_session_defaults(&mut value);
+            classify(value, worktrees)
         }
         // Version 11 holds every key binding but the Diagnostics action of version 12: it gets the
         // first key no other action of the file holds, so a remapped set stays valid.
@@ -714,29 +754,52 @@ pub fn load(state_file: &Path, worktrees: &Path) -> LoadOutcome {
             {
                 insert_diagnostics_key(bindings);
             }
-            match serde_json::from_value::<SavedState>(value) {
-                Ok(state) => match state.validate(worktrees) {
-                    Ok(()) => LoadOutcome::Valid(state),
-                    Err(reason) => damaged(reason),
-                },
-                Err(err) => damaged(err.to_string()),
-            }
+            insert_main_session_defaults(&mut value);
+            classify(value, worktrees)
         }
         // Versions 12 and 13 have the schema of 14 without `animation`; a file of version 14
-        // must hold it, so an absent or mistyped one is reported.
+        // must hold it, so an absent or mistyped one is reported. A file of version 14 or older
+        // lacks the two keys of version 15, which a version-15 file must hold.
         _ => {
             let mut value = value;
             if found <= 13 {
                 insert_animation_default(&mut value);
             }
-            match serde_json::from_value::<SavedState>(value) {
-                Ok(state) => match state.validate(worktrees) {
-                    Ok(()) => LoadOutcome::Valid(state),
-                    Err(reason) => damaged(reason),
-                },
-                Err(err) => damaged(err.to_string()),
+            if found <= 14 {
+                insert_main_session_defaults(&mut value);
+            }
+            classify(value, worktrees)
+        }
+    }
+}
+
+/// Reads `value` as the current schema, drops a main session record that cannot be used, and
+/// validates the rest.
+fn classify(value: serde_json::Value, worktrees: &Path) -> LoadOutcome {
+    match serde_json::from_value::<SavedState>(value) {
+        Ok(mut state) => {
+            state.drop_invalid_main_session();
+            match state.validate(worktrees) {
+                Ok(()) => LoadOutcome::Valid(state),
+                Err(reason) => damaged(reason),
             }
         }
+        Err(err) => damaged(err.to_string()),
+    }
+}
+
+/// Gives a file older than version 15 no main session record and the main session setting on,
+/// which version 15 added; a key the file already holds is left as it is (data-model.md §9).
+fn insert_main_session_defaults(value: &mut serde_json::Value) {
+    if let Some(object) = value.as_object_mut() {
+        object
+            .entry("main_session")
+            .or_insert(serde_json::Value::Null);
+    }
+    if let Some(settings) = value.get_mut("settings").and_then(|v| v.as_object_mut()) {
+        settings
+            .entry("main_session")
+            .or_insert(serde_json::Value::Bool(true));
     }
 }
 
@@ -941,6 +1004,9 @@ pub struct StateLocation {
     pub requests: PathBuf,
     /// `control/responses`: one file per answer, written by the manager.
     pub responses: PathBuf,
+    /// `root/main`: the main session's folder (feature 023, contracts/main-folder.md §1). Launch
+    /// does not create it; a create of the main session does.
+    pub main: PathBuf,
 }
 
 impl StateLocation {
@@ -956,6 +1022,7 @@ impl StateLocation {
             temp_file: dir.join("state.json.tmp"),
             lock_file: dir.join("oxherd.lock"),
             worktrees: root.join("worktrees"),
+            main: root.join("main"),
             dir,
             root,
         }
@@ -983,7 +1050,7 @@ pub fn prepare_dir(location: &StateLocation) -> Result<(), LaunchError> {
     Ok(())
 }
 
-fn prepare(dir: &Path) -> io::Result<()> {
+pub(crate) fn prepare(dir: &Path) -> io::Result<()> {
     match fs::metadata(dir) {
         Ok(meta) if !meta.is_dir() => {
             return Err(io::Error::new(
@@ -1271,8 +1338,8 @@ mod tests {
     #[test]
     fn a_newer_version_is_newer_whatever_else_the_file_holds() {
         assert_eq!(
-            load_bytes(b"{\"version\":15}"),
-            LoadOutcome::Newer { found: 15 }
+            load_bytes(b"{\"version\":16}"),
+            LoadOutcome::Newer { found: 16 }
         );
         assert_eq!(
             load_bytes(b"{\"version\":99,\"x\":1}"),
@@ -1345,7 +1412,7 @@ mod tests {
     const FIXED_TIMESTAMP: &str = "20261214T090807Z";
 
     /// contracts/state-store.md "Default".
-    const DEFAULT_TEXT: &str = "{\n  \"version\": 14,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"animation\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n";
+    const DEFAULT_TEXT: &str = "{\n  \"version\": 15,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"main_session\": null,\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"animation\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"main_session\": true,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n";
 
     fn clock() -> FixedClock {
         FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_287))
@@ -1461,21 +1528,21 @@ mod tests {
     fn a_newer_file_fails_launch_and_stays_exactly_as_it_was() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
-        fs::write(&location.state_file, b"{\"version\":15,\"x\":1}").unwrap();
+        fs::write(&location.state_file, b"{\"version\":16,\"x\":1}").unwrap();
 
         let err = load_or_create(&location, &clock()).unwrap_err();
 
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found: 15, supported: 14 }
+                LaunchError::StateFromNewerVersion { path, found: 16, supported: 15 }
                     if *path == location.state_file
             ),
             "{err:?}"
         );
         assert_eq!(
             fs::read(&location.state_file).unwrap(),
-            b"{\"version\":15,\"x\":1}"
+            b"{\"version\":16,\"x\":1}"
         );
         let names: Vec<_> = fs::read_dir(&location.dir).unwrap().collect();
         assert_eq!(names.len(), 1, "{names:?}");
@@ -1581,6 +1648,7 @@ mod tests {
                 projects: two_projects(),
                 next_session_id: 1,
                 sessions: Vec::new(),
+                main_session: None,
                 settings: StoredSettings::default(),
             })
         );
@@ -1610,6 +1678,7 @@ mod tests {
             projects: two_projects(),
             next_session_id: 2,
             sessions: vec![stored_session(1, 1, "fix-login")],
+            main_session: None,
             settings: StoredSettings::default(),
         })
         .unwrap();
@@ -1759,6 +1828,7 @@ mod tests {
                     ..stored_session(4, 2, "Notes-1")
                 },
             ],
+            main_session: None,
             settings: StoredSettings::default(),
         };
         let list = ProjectList::from(&state);
@@ -1778,7 +1848,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&list, &sessions, &Settings::default())),
             SavedState {
-                version: 14,
+                version: 15,
                 ..state
             }
         );
@@ -1807,7 +1877,7 @@ mod tests {
             &SessionList::from(&loaded),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 14);
+        assert_eq!(written.version, 15);
     }
 
     // ---- version 3 ----
@@ -1837,6 +1907,7 @@ mod tests {
             projects: two_projects(),
             next_session_id,
             sessions,
+            main_session: None,
             settings: StoredSettings::default(),
         })
         .unwrap();
@@ -1865,6 +1936,7 @@ mod tests {
                 projects: two_projects(),
                 next_session_id: 3,
                 sessions,
+                main_session: None,
                 settings: StoredSettings::default(),
             })
         );
@@ -1947,6 +2019,7 @@ mod tests {
             projects: Vec::new(),
             next_session_id: 0,
             sessions: Vec::new(),
+            main_session: None,
             settings: StoredSettings::default(),
         })
         .unwrap();
@@ -2146,6 +2219,7 @@ mod tests {
             projects: two_projects(),
             next_session_id,
             sessions,
+            main_session: None,
             settings: StoredSettings::default(),
         }
     }
@@ -2213,7 +2287,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&ProjectList::from(&state), &list, &Settings::default())),
             SavedState {
-                version: 14,
+                version: 15,
                 ..state
             }
         );
@@ -2278,7 +2352,7 @@ mod tests {
         assert_eq!(
             written,
             SavedState {
-                version: 14,
+                version: 15,
                 ..state_v5(3, state.sessions.clone())
             }
         );
@@ -2603,13 +2677,14 @@ mod tests {
             "\"projects\"",
             "\"next_session_id\"",
             "\"sessions\"",
+            "\"main_session\"",
             "\"settings\"",
         ];
         let at: Vec<usize> = keys.iter().map(|key| text.find(key).unwrap()).collect();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
         assert!(
             text.ends_with(
-                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
+                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"main_session\":true,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
             ),
             "{text}"
         );
@@ -2637,7 +2712,7 @@ mod tests {
     #[test]
     fn the_default_state_carries_the_bell_on() {
         let state = SavedState::default();
-        assert_eq!(state.version, 14);
+        assert_eq!(state.version, 15);
         assert!(state.settings.bell_enabled);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
     }
@@ -2651,7 +2726,7 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 14);
+            assert_eq!(state.version, 15);
             assert_eq!(state.settings.bell_enabled, bell_enabled);
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -2769,7 +2844,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&ProjectList::from(&loaded), &list, &Settings::default())),
             SavedState {
-                version: 14,
+                version: 15,
                 ..loaded
             }
         );
@@ -2832,7 +2907,7 @@ mod tests {
             &SessionList::from(&loaded.state),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 14);
+        assert_eq!(written.version, 15);
     }
 
     #[test]
@@ -2868,7 +2943,7 @@ mod tests {
             &sessions,
             &Settings::default(),
         ));
-        assert_eq!(state.version, 14);
+        assert_eq!(state.version, 15);
         assert_eq!(state.sessions[0].pending_prompt.as_deref(), Some("hello"));
         let text = serde_json::to_string(&state.sessions[0]).unwrap();
         let created = text.find("\"created_at\"").unwrap();
@@ -3071,7 +3146,7 @@ mod tests {
         let text = serde_json::to_string(&state_v9(StoredSettings::default())).unwrap();
         assert!(
             text.ends_with(
-                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
+                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"main_session\":true,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
             ),
             "{text}"
         );
@@ -3081,7 +3156,7 @@ mod tests {
     fn every_write_carries_all_five_settings() {
         let settings = Settings::from(&non_default_settings());
         let state = SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-        assert_eq!(state.version, 14);
+        assert_eq!(state.version, 15);
         assert_eq!(state.settings, non_default_settings());
         assert_eq!(Settings::from(&state.settings), settings);
     }
@@ -3089,7 +3164,7 @@ mod tests {
     #[test]
     fn the_default_state_carries_the_five_defaults() {
         let state = SavedState::default();
-        assert_eq!(state.version, 14);
+        assert_eq!(state.version, 15);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
         assert_eq!(state.settings.theme, "system");
         assert_eq!(state.settings.default_tool, None);
@@ -3433,16 +3508,16 @@ mod tests {
         let text = serde_json::to_string(&state_v10(StoredSettings::default())).unwrap();
         assert!(
             text.ends_with(
-                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
+                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"main_session\":true,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
             ),
             "{text}"
         );
     }
 
     #[test]
-    fn the_default_state_is_version_14_with_mouse_on() {
+    fn the_default_state_is_version_15_with_mouse_on() {
         let state = SavedState::default();
-        assert_eq!(state.version, 14);
+        assert_eq!(state.version, 15);
         assert!(state.settings.mouse_enabled);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
     }
@@ -3456,7 +3531,7 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 14);
+            assert_eq!(state.version, 15);
             assert_eq!(state.settings.mouse_enabled, mouse_enabled);
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -3640,9 +3715,9 @@ mod tests {
     }
 
     #[test]
-    fn default_text_is_version_14() {
+    fn default_text_is_version_15() {
         let state = SavedState::default();
-        assert_eq!(state.version, 14);
+        assert_eq!(state.version, 15);
         assert_eq!(
             state.settings.key_bindings,
             KeyBindings::default().to_stored()
@@ -3654,9 +3729,9 @@ mod tests {
     }
 
     #[test]
-    fn v14_round_trips_a_remapped_stop_byte_stable() {
+    fn v15_round_trips_a_remapped_stop_byte_stable() {
         let state = state_with(remapped_stop());
-        assert_eq!(state.version, 14);
+        assert_eq!(state.version, 15);
         assert_eq!(state.settings.key_bindings["stop"], ["Z"]);
         let text = serde_json::to_string_pretty(&state).unwrap();
 
@@ -3681,7 +3756,7 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 14);
+            assert_eq!(state.version, 15);
             assert_eq!(state.settings.key_bindings, key_bindings.to_stored());
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -3903,28 +3978,28 @@ mod tests {
     }
 
     #[test]
-    fn version_15_is_newer() {
+    fn version_16_is_newer() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
-        fs::write(&location.state_file, b"{\"version\":15}").unwrap();
+        fs::write(&location.state_file, b"{\"version\":16}").unwrap();
 
         assert_eq!(
             load(&location.state_file, &location.worktrees),
-            LoadOutcome::Newer { found: 15 }
+            LoadOutcome::Newer { found: 16 }
         );
         let result = load_or_create(&location, &clock());
         assert!(
             matches!(
                 result,
                 Err(LaunchError::StateFromNewerVersion {
-                    found: 15,
-                    supported: 14,
+                    found: 16,
+                    supported: 15,
                     ..
                 })
             ),
             "{result:?}"
         );
-        assert_eq!(fs::read(&location.state_file).unwrap(), b"{\"version\":15}");
+        assert_eq!(fs::read(&location.state_file).unwrap(), b"{\"version\":16}");
     }
 
     /// A version-11 file: the current form without the Diagnostics binding.
@@ -3994,7 +4069,7 @@ mod tests {
 
     /// The file the build before 020 wrote: the default state, numbered 13, with no `animation`.
     fn v13_text() -> String {
-        DEFAULT_TEXT
+        v14_default_text()
             .replacen("\"version\": 14", "\"version\": 13", 1)
             .replacen("    \"animation\": true,\n", "", 1)
     }
@@ -4016,7 +4091,7 @@ mod tests {
     }
 
     #[test]
-    fn first_save_writes_version_14() {
+    fn first_save_writes_version_15() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
         fs::write(&location.state_file, v12_text()).unwrap();
@@ -4029,7 +4104,7 @@ mod tests {
         ));
         FileSink::new(location.clone()).save(&saved).unwrap();
 
-        assert_eq!(saved.version, 14);
+        assert_eq!(saved.version, 15);
         assert_eq!(
             fs::read_to_string(&location.state_file).unwrap(),
             DEFAULT_TEXT
@@ -4090,8 +4165,11 @@ mod tests {
     #[test]
     fn a_version_14_file_carries_its_animation_and_loads_it() {
         for value in [true, false] {
-            let text =
-                DEFAULT_TEXT.replacen("\"animation\": true", &format!("\"animation\": {value}"), 1);
+            let text = v14_default_text().replacen(
+                "\"animation\": true",
+                &format!("\"animation\": {value}"),
+                1,
+            );
             match load_text(&text).0 {
                 LoadOutcome::Valid(state) => {
                     assert_eq!(state.version, 14);
@@ -4104,8 +4182,9 @@ mod tests {
 
     #[test]
     fn a_version_14_file_without_the_animation_or_with_a_non_boolean_is_damaged() {
-        let absent = DEFAULT_TEXT.replacen("    \"animation\": true,\n", "", 1);
-        let not_boolean = DEFAULT_TEXT.replacen("\"animation\": true", "\"animation\": \"on\"", 1);
+        let absent = v14_default_text().replacen("    \"animation\": true,\n", "", 1);
+        let not_boolean =
+            v14_default_text().replacen("\"animation\": true", "\"animation\": \"on\"", 1);
         for (name, text) in [("absent", absent), ("not a boolean", not_boolean)] {
             assert!(
                 matches!(load_text(&text).0, LoadOutcome::Damaged { .. }),
@@ -4115,7 +4194,7 @@ mod tests {
     }
 
     #[test]
-    fn s1_every_write_is_version_14_and_carries_the_animation() {
+    fn s1_every_write_is_version_15_and_carries_the_animation() {
         for value in [true, false] {
             let settings = Settings {
                 animation: value,
@@ -4123,14 +4202,14 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 14);
+            assert_eq!(state.version, 15);
             let text = serde_json::to_string(&state).unwrap();
             assert!(text.contains(&format!("\"animation\":{value}")), "{text}");
         }
     }
 
     #[test]
-    fn s2_a_version_13_file_changed_is_written_as_version_14_with_the_animation_on() {
+    fn s2_a_version_13_file_changed_is_written_as_version_15_with_the_animation_on() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
         fs::write(&location.state_file, v13_text()).unwrap();
@@ -4146,8 +4225,299 @@ mod tests {
         FileSink::new(location.clone()).save(&saved).unwrap();
 
         let text = fs::read_to_string(&location.state_file).unwrap();
-        assert!(text.contains("\"version\": 14"), "{text}");
+        assert!(text.contains("\"version\": 15"), "{text}");
         assert!(text.contains("\"animation\": true"), "{text}");
+    }
+
+    // ---- version 15 (023): `main_session` and `settings.main_session` ----
+
+    fn main_record() -> StoredMain {
+        StoredMain {
+            tool: "claude".to_string(),
+            status: "idle".to_string(),
+            status_since: Some(1_797_239_287),
+            created_at: 1_797_239_200,
+        }
+    }
+
+    /// A version-14 file holding a project, a session and non-default settings, with neither key
+    /// version 15 added.
+    fn v14_value() -> serde_json::Value {
+        let state = SavedState {
+            version: 14,
+            next_project_id: 3,
+            projects: two_projects(),
+            next_session_id: 2,
+            sessions: vec![stored_session(1, 1, "fix")],
+            main_session: None,
+            settings: non_default_settings(),
+        };
+        let mut value = serde_json::to_value(state).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("main_session");
+        object["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("main_session");
+        value
+    }
+
+    /// The default state of version 15 as a version-14 file: no key of version 15, numbered 14.
+    fn v14_default_text() -> String {
+        DEFAULT_TEXT
+            .replacen("\"version\": 15", "\"version\": 14", 1)
+            .replacen("  \"main_session\": null,\n", "", 1)
+            .replacen("    \"main_session\": true,\n", "", 1)
+    }
+
+    #[test]
+    fn contract_state_format_3_the_default_text_is_version_15_with_both_keys_in_order() {
+        assert_eq!(CURRENT_VERSION, 15);
+        let text = serde_json::to_string_pretty(&SavedState::default()).unwrap() + "\n";
+        assert_eq!(text, DEFAULT_TEXT);
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("\"sessions\"") < at("\"main_session\": null"));
+        assert!(at("\"main_session\": null") < at("\"settings\""));
+        assert!(at("\"session_limit\"") < at("\"main_session\": true"));
+        assert!(at("\"main_session\": true") < at("\"key_bindings\""));
+    }
+
+    #[test]
+    fn a_stored_main_round_trips_with_its_four_keys_in_order() {
+        for status_since in [Some(1_797_239_287), None] {
+            let state = SavedState {
+                main_session: Some(StoredMain {
+                    status_since,
+                    ..main_record()
+                }),
+                ..SavedState::default()
+            };
+            let text = serde_json::to_string_pretty(&state).unwrap();
+            let since = status_since.map_or("null".to_string(), |at| at.to_string());
+            assert!(
+                text.contains(&format!(
+                    "  \"main_session\": {{\n    \"tool\": \"claude\",\n    \"status\": \"idle\",\n    \"status_since\": {since},\n    \"created_at\": 1797239200\n  }},\n  \"settings\""
+                )),
+                "{text}"
+            );
+
+            let LoadOutcome::Valid(loaded) = load_bytes(text.as_bytes()) else {
+                panic!("expected Valid");
+            };
+
+            assert_eq!(loaded, state);
+            assert_eq!(serde_json::to_string_pretty(&loaded).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn a_stored_main_of_each_tool_and_status_loads() {
+        for tool in ["claude", "antigravity"] {
+            for status in ["starting", "working", "waiting", "idle", "exited"] {
+                let state = SavedState {
+                    main_session: Some(StoredMain {
+                        tool: tool.to_string(),
+                        status: status.to_string(),
+                        ..main_record()
+                    }),
+                    ..SavedState::default()
+                };
+                let text = serde_json::to_string_pretty(&state).unwrap();
+                assert_eq!(
+                    load_bytes(text.as_bytes()),
+                    LoadOutcome::Valid(state),
+                    "{tool} {status}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_14_file_loads_with_no_main_session_and_the_setting_on_and_keeps_everything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let location = location(&tmp);
+        let text = serde_json::to_string_pretty(&v14_value()).unwrap();
+        fs::write(&location.state_file, &text).unwrap();
+
+        let loaded = load_or_create(&location, &clock()).unwrap();
+
+        assert_eq!(loaded.damaged, None);
+        let state = loaded.state;
+        assert_eq!(state.version, 14);
+        assert_eq!(state.main_session, None);
+        assert!(state.settings.main_session);
+        assert_eq!(state.projects, two_projects());
+        assert_eq!(state.sessions, vec![stored_session(1, 1, "fix")]);
+        assert_eq!(
+            StoredSettings {
+                main_session: true,
+                ..non_default_settings()
+            },
+            state.settings
+        );
+        assert_eq!(fs::read_to_string(&location.state_file).unwrap(), text);
+    }
+
+    #[test]
+    fn files_of_every_older_version_load_with_the_main_session_defaults() {
+        let v5 =
+            "{\"version\":5,\"next_project_id\":1,\"projects\":[],\"next_session_id\":1,\"sessions\":[]}"
+                .to_string();
+        let v11 = v14_default_text()
+            .replacen("\"version\": 14", "\"version\": 11", 1)
+            .replacen("    \"animation\": true,\n", "", 1)
+            .replacen("      \"diagnostics\": [\n        \"i\"\n      ],\n", "", 1);
+        let v10 = v14_default_text()
+            .replacen("\"version\": 14", "\"version\": 10", 1)
+            .replacen("    \"animation\": true,\n", "", 1);
+        for (name, text) in [
+            ("v14", v14_default_text()),
+            (
+                "v13",
+                v14_default_text().replacen("\"version\": 14", "\"version\": 13", 1),
+            ),
+            (
+                "v12",
+                v14_default_text().replacen("\"version\": 14", "\"version\": 12", 1),
+            ),
+            ("v11", v11),
+            ("v10", v10),
+            ("v5", v5),
+            ("v1", "{\"version\":1}".to_string()),
+        ] {
+            match load_text(&text).0 {
+                LoadOutcome::Valid(state) => {
+                    assert_eq!(state.main_session, None, "{name}");
+                    assert!(state.settings.main_session, "{name}");
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_15_file_carries_its_setting_and_loads_it() {
+        for value in [true, false] {
+            let text = DEFAULT_TEXT.replacen(
+                "\"main_session\": true",
+                &format!("\"main_session\": {value}"),
+                1,
+            );
+            match load_text(&text).0 {
+                LoadOutcome::Valid(state) => {
+                    assert_eq!(state.version, 15);
+                    assert_eq!(state.settings.main_session, value);
+                    assert_eq!(Settings::from(&state.settings).main_session, value);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_15_file_missing_either_key_is_damaged_kept_aside_and_replaced_with_defaults() {
+        let no_record = DEFAULT_TEXT.replacen("  \"main_session\": null,\n", "", 1);
+        let no_setting = DEFAULT_TEXT.replacen("    \"main_session\": true,\n", "", 1);
+        let not_boolean =
+            DEFAULT_TEXT.replacen("\"main_session\": true", "\"main_session\": \"on\"", 1);
+        for (name, text) in [
+            ("no record", no_record),
+            ("no setting", no_setting),
+            ("setting not a boolean", not_boolean),
+        ] {
+            assert!(
+                matches!(load_text(&text).0, LoadOutcome::Damaged { .. }),
+                "{name}"
+            );
+
+            let tmp = tempfile::tempdir().unwrap();
+            let location = location(&tmp);
+            fs::write(&location.state_file, &text).unwrap();
+            let loaded = load_or_create(&location, &clock()).unwrap();
+            let damaged = loaded.damaged.unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(fs::read_to_string(&damaged.path).unwrap(), text, "{name}");
+            assert_eq!(loaded.state, SavedState::default(), "{name}");
+            assert_eq!(
+                fs::read_to_string(&location.state_file).unwrap(),
+                DEFAULT_TEXT,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_with_an_unknown_tool_or_status_is_dropped_with_no_notice_and_the_rest_loads() {
+        for (name, tool, status) in [
+            ("tool", "emacs", "idle"),
+            ("empty tool", "", "idle"),
+            ("status", "claude", "napping"),
+            ("empty status", "claude", ""),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let location = location(&tmp);
+            let mut value = serde_json::to_value(SavedState {
+                next_project_id: 3,
+                projects: two_projects(),
+                next_session_id: 2,
+                sessions: vec![stored_session(1, 1, "fix")],
+                settings: non_default_settings(),
+                ..SavedState::default()
+            })
+            .unwrap();
+            value["main_session"] = serde_json::json!({
+                "tool": tool,
+                "status": status,
+                "status_since": null,
+                "created_at": 1,
+            });
+            let text = serde_json::to_string_pretty(&value).unwrap();
+            fs::write(&location.state_file, &text).unwrap();
+
+            let loaded = load_or_create(&location, &clock()).unwrap();
+
+            assert_eq!(loaded.damaged, None, "{name}");
+            assert_eq!(loaded.state.main_session, None, "{name}");
+            assert_eq!(loaded.state.projects, two_projects(), "{name}");
+            assert_eq!(loaded.state.sessions.len(), 1, "{name}");
+            assert_eq!(loaded.state.settings, non_default_settings(), "{name}");
+            assert_eq!(
+                fs::read_to_string(&location.state_file).unwrap(),
+                text,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_version_16_file_is_newer_and_stays_byte_identical() {
+        let tmp = tempfile::tempdir().unwrap();
+        let location = location(&tmp);
+        let text = DEFAULT_TEXT.replacen("\"version\": 15", "\"version\": 16", 1);
+        fs::write(&location.state_file, &text).unwrap();
+
+        assert_eq!(
+            load(&location.state_file, &location.worktrees),
+            LoadOutcome::Newer { found: 16 }
+        );
+        let result = load_or_create(&location, &clock());
+        assert!(
+            matches!(
+                result,
+                Err(LaunchError::StateFromNewerVersion {
+                    found: 16,
+                    supported: 15,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(&location.state_file).unwrap(), text);
+    }
+
+    #[test]
+    fn the_location_names_the_main_folder_under_the_root() {
+        let location = StateLocation::new(PathBuf::from("/h/.oxherd"));
+        assert_eq!(location.main, PathBuf::from("/h/.oxherd/main"));
     }
 
     // ---- import_legacy (feature 019, US4) ----

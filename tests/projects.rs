@@ -20,7 +20,7 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyModifiers, MouseEvent, MouseE
 use common::{
     TempEnv, canonical, git_init, git_worktree_add, key, launch_in_process, paste, press,
     read_state, render_lines, restart, screen, seed_sessions, seed_state, selected_index,
-    snapshot_dir, state_json, state_json_v2, type_text, working_sessions,
+    snapshot_dir, state_json, state_json_v2, state_json_written, type_text, working_sessions,
 };
 
 /// The Browse summary on a 110-column screen: the full line is 126 cells wide.
@@ -672,6 +672,7 @@ fn projects_added_in_order_come_back_after_a_restart() {
             next_project_id: 3,
             next_session_id: 1,
             sessions: Vec::new(),
+            main_session: None,
             settings: Default::default(),
             projects: vec![
                 stored(1, "api", &canonical(&api), true),
@@ -894,7 +895,7 @@ fn fold_toggles_the_selected_project_keeps_its_counts_and_is_saved() {
     );
     assert_eq!(
         String::from_utf8(rig.state()).unwrap(),
-        state_json(
+        state_json_written(
             4,
             &[
                 (1, "api", "/srv/p/api", true, true),
@@ -1109,7 +1110,7 @@ fn rename_opens_prefilled_with_the_cursor_at_the_end_and_the_new_name_survives_a
     assert_eq!(selected_index(&rig.launched.app), Some(0));
     assert_eq!(
         String::from_utf8(rig.state()).unwrap(),
-        state_json(
+        state_json_written(
             4,
             &[
                 (1, "billing api", "/srv/p/api", true, false),
@@ -1271,7 +1272,7 @@ fn removing_with_y_drops_the_group_selects_the_next_one_and_survives_a_restart()
     assert_eq!(selected_index(&rig.launched.app), Some(1));
     assert_eq!(
         String::from_utf8(rig.state()).unwrap(),
-        state_json(
+        state_json_written(
             4,
             &[
                 (1, "api", "/srv/p/api", true, false),
@@ -1316,7 +1317,10 @@ fn removing_the_only_project_shows_the_hint_and_the_empty_summary() {
         "{rows:?}"
     );
     assert_eq!(rows[7], screen(110, &[SUMMARY_EMPTY])[0]);
-    assert_eq!(String::from_utf8(rig.state()).unwrap(), state_json(2, &[]));
+    assert_eq!(
+        String::from_utf8(rig.state()).unwrap(),
+        state_json_written(2, &[])
+    );
 }
 
 #[test]

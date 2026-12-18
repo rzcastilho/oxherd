@@ -1,7 +1,10 @@
 //! Claude Code adapter: launch, and the reading of its screen (contracts/tool-adapter.md "Claude
 //! Code classification"). Every cue about how Claude Code looks lives in this file.
 
-use super::{AgentTool, Capabilities, Classification, Confidence, DetectedStatus, Verdict};
+use super::{
+    AgentTool, Capabilities, Classification, Confidence, DetectedStatus, FolderFile, Verdict,
+    control_rules,
+};
 use crate::status::screen::{ScreenText, is_blank_row};
 
 /// Anthropic's Claude Code command-line agent.
@@ -74,6 +77,19 @@ impl AgentTool for ClaudeCode {
 
     fn is_ready(&self, _screen: &ScreenText) -> bool {
         false
+    }
+
+    /// `.claude/settings.json` with the `ctl` rules under `permissions.allow` and
+    /// `permissions.ask` (contracts/main-folder.md §5), pretty, with a trailing newline.
+    fn folder_permissions(&self, oxherd: &str) -> Option<FolderFile> {
+        let (allow, ask) = control_rules(oxherd);
+        let settings = serde_json::json!({ "permissions": { "allow": allow, "ask": ask } });
+        let mut text = serde_json::to_string_pretty(&settings).ok()?;
+        text.push('\n');
+        Some(FolderFile {
+            path: ".claude/settings.json",
+            text,
+        })
     }
 }
 
@@ -232,6 +248,70 @@ mod tests {
     const IDLE: Verdict = Verdict::Detected(DetectedStatus::Idle);
 
     const FRAME: &str = "────────────────────────────────────────";
+
+    // ---- folder_permissions (feature 023, research MS-10) ----
+
+    fn permissions_of(oxherd: &str) -> serde_json::Value {
+        let file = ClaudeCode.folder_permissions(oxherd).unwrap();
+        assert_eq!(file.path, ".claude/settings.json");
+        assert!(file.text.ends_with("}\n"), "{:?}", file.text);
+        assert!(!file.text.ends_with("\n\n"), "{:?}", file.text);
+        serde_json::from_str(&file.text).unwrap()
+    }
+
+    #[test]
+    fn the_permission_file_allows_list_and_output_and_asks_for_spawn_and_stop() {
+        let value = permissions_of("/opt/bin/oxherd");
+
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "permissions": {
+                    "allow": [
+                        "Bash(/opt/bin/oxherd ctl list:*)",
+                        "Bash(/opt/bin/oxherd ctl output:*)"
+                    ],
+                    "ask": [
+                        "Bash(/opt/bin/oxherd ctl spawn:*)",
+                        "Bash(/opt/bin/oxherd ctl stop:*)"
+                    ]
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn no_permission_rule_names_send() {
+        let file = ClaudeCode.folder_permissions("/opt/bin/oxherd").unwrap();
+        assert!(!file.text.contains("send"), "{}", file.text);
+    }
+
+    #[test]
+    fn the_permission_file_is_pretty_with_a_trailing_newline() {
+        let file = ClaudeCode.folder_permissions("/opt/bin/oxherd").unwrap();
+        assert_eq!(
+            file.text,
+            "{\n  \"permissions\": {\n    \"allow\": [\n      \"Bash(/opt/bin/oxherd ctl list:*)\",\n      \"Bash(/opt/bin/oxherd ctl output:*)\"\n    ],\n    \"ask\": [\n      \"Bash(/opt/bin/oxherd ctl spawn:*)\",\n      \"Bash(/opt/bin/oxherd ctl stop:*)\"\n    ]\n  }\n}\n"
+        );
+    }
+
+    #[test]
+    fn a_path_with_quotes_a_space_and_an_accent_stays_valid_json_and_reads_back_identically() {
+        let oxherd = "/home/jos\u{e9} \"x\"/it's/oxherd";
+
+        let value = permissions_of(oxherd);
+
+        for (list, verb) in [
+            ("allow", "list"),
+            ("allow", "output"),
+            ("ask", "spawn"),
+            ("ask", "stop"),
+        ] {
+            let rule = format!("Bash({oxherd} ctl {verb}:*)");
+            let rules = value["permissions"][list].as_array().unwrap();
+            assert!(rules.iter().any(|found| found == &rule), "{rule}");
+        }
+    }
 
     #[test]
     fn identity_is_unchanged() {

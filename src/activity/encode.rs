@@ -812,6 +812,24 @@ mod tests {
                 ),
                 r#"{"time":"2026-12-17T10:00:04.000Z","kind":"control_request","verb":"send","session":"old","outcome":"failed","reason":"session_ended"}"#,
             ),
+            (
+                at(5000),
+                control(
+                    ControlVerb::Send,
+                    Some("oxherd-main"),
+                    ControlOutcome::Failed(ControlFailure::MainSession),
+                ),
+                r#"{"time":"2026-12-17T10:00:05.000Z","kind":"control_request","verb":"send","session":"oxherd-main","outcome":"failed","reason":"main_session"}"#,
+            ),
+            (
+                at(6000),
+                control(
+                    ControlVerb::Stop,
+                    Some("oxherd-main"),
+                    ControlOutcome::Failed(ControlFailure::MainSession),
+                ),
+                r#"{"time":"2026-12-17T10:00:06.000Z","kind":"control_request","verb":"stop","session":"oxherd-main","outcome":"failed","reason":"main_session"}"#,
+            ),
         ];
         for (time, entry, expected) in cases {
             let line = String::from_utf8(encode(time, &entry)).unwrap();
@@ -862,6 +880,7 @@ mod tests {
             (ControlFailure::HostFailed, "host_failed"),
             (ControlFailure::SignalFailed, "signal_failed"),
             (ControlFailure::NotSaved, "not_saved"),
+            (ControlFailure::MainSession, "main_session"),
         ];
         for (failure, reason) in reasons {
             let entry = control(ControlVerb::Unknown, None, ControlOutcome::Failed(failure));

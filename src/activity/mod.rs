@@ -150,6 +150,9 @@ pub enum ControlFailure {
     HostFailed,
     SignalFailed,
     NotSaved,
+    /// `send` or `stop` named the main session, which the control interface never serves
+    /// (feature 023, research MS-14).
+    MainSession,
 }
 
 impl ControlFailure {
@@ -179,6 +182,7 @@ impl ControlFailure {
             Self::HostFailed => "host_failed",
             Self::SignalFailed => "signal_failed",
             Self::NotSaved => "not_saved",
+            Self::MainSession => "main_session",
         }
     }
 }

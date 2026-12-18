@@ -50,7 +50,7 @@ fn screen(launched: &mut Launched) -> Vec<String> {
 /// The `settings` record of `state.json`.
 fn saved_settings(env: &TempEnv) -> serde_json::Value {
     let state: serde_json::Value = serde_json::from_slice(&read_state(env)).unwrap();
-    assert_eq!(state["version"], 14);
+    assert_eq!(state["version"], 15);
     state["settings"].clone()
 }
 
@@ -74,6 +74,52 @@ fn animation_off_survives_restart() {
     character(&mut again, 's');
     let rows = screen(&mut again);
     assert_eq!(rows[5], "  Animation         off");
+}
+
+/// 023 US5: Settings has nine items, the ninth is Main session, and Enter or Space on it is saved
+/// at once, starts nothing and stops nothing, and survives a restart. The test ends with the
+/// setting off so that the relaunch starts no agent.
+#[test]
+fn main_session_toggle_is_saved_and_applies_only_at_the_next_launch() {
+    let env = TempEnv::new();
+    let mut launched = launch_in_process(&env, &env.home());
+    assert!(!launched.app.settings.main_session);
+    assert_eq!(launched.app.main_start, None);
+
+    character(&mut launched, 's');
+    keys(&mut launched, &[KeyCode::Down; 8]);
+    let rows = screen(&mut launched);
+    assert_eq!(rows[10], "> Main session      off (applies at next launch)");
+    // Nothing after the ninth item: a further Down stays on it.
+    keys(&mut launched, &[KeyCode::Down]);
+    assert_eq!(screen(&mut launched)[10], rows[10]);
+
+    keys(&mut launched, &[KeyCode::Enter]);
+    assert!(launched.app.settings.main_session);
+    assert_eq!(saved_settings(&env)["main_session"], true);
+    assert_eq!(
+        screen(&mut launched)[10],
+        "> Main session      on (applies at next launch)"
+    );
+    assert_eq!(launched.app.main_start, None);
+    assert!(launched.app.main.is_none());
+    assert!(launched.app.notices.is_empty());
+
+    keys(&mut launched, &[KeyCode::Char(' ')]);
+    assert!(!launched.app.settings.main_session);
+    assert_eq!(saved_settings(&env)["main_session"], false);
+    assert_eq!(launched.app.main_start, None);
+    keys(&mut launched, &[KeyCode::Esc]);
+    character(&mut launched, 'q');
+    assert!(launched.app.should_quit);
+
+    let mut again = restart(&env, launched);
+    assert!(!again.app.settings.main_session);
+    character(&mut again, 's');
+    assert_eq!(
+        screen(&mut again)[10],
+        "  Main session      off (applies at next launch)"
+    );
 }
 
 /// Scenario A of quickstart.md §3: change the bell, the session limit, and the default isolation,
@@ -124,6 +170,7 @@ fn values_survive_restart() {
     assert_eq!(rows[7], "  Default isolation off");
     assert_eq!(rows[8], "  Session limit     7");
     assert_eq!(rows[9], "  Key bindings");
+    assert_eq!(rows[10], "  Main session      off (applies at next launch)");
     assert_eq!(rows[23], "↑↓ Select  Enter/Space Change  Esc Back");
 }
 
@@ -447,6 +494,7 @@ fn older_file_untouched_and_defaults_shown() {
     assert_eq!(rows[7], "  Default isolation on");
     assert_eq!(rows[8], "  Session limit     10");
     assert_eq!(rows[9], "  Key bindings");
+    assert_eq!(rows[10], "  Main session      on (applies at next launch)");
     keys(&mut launched, &[KeyCode::Esc]);
     character(&mut launched, 'q');
     assert!(launched.app.should_quit);

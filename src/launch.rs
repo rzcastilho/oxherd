@@ -13,6 +13,7 @@ use crate::adapters::{self, AgentTool, SUPPORTED_TOOLS, ToolLookup, ToolPresence
 use crate::clock::{Clock, SystemClock};
 use crate::diagnostics;
 use crate::error::LaunchError;
+use crate::main_session::{LaunchPlan, MainSession, Presence, plan_launch};
 use crate::platform::{self, Os};
 use crate::process::{
     GroupSignals, PollTimer, ProcessRunner, StdForegroundRunner, StdPollTimer, StdProcessRunner,
@@ -28,13 +29,15 @@ use crate::session_host::{
 };
 use crate::sessions::stop::SessionTiming;
 use crate::sessions::unassigned::UnassignedList;
-use crate::sessions::{SessionId, SessionList, SessionStatus};
+use crate::sessions::{SessionId, SessionList, SessionStatus, ToolId};
 use crate::settings::Settings;
 use crate::store::control::{ControlDir, ControlInbox};
-use crate::store::{self, FileSink, InstanceGuard, SavedState, StateLocation, StateSink};
+use crate::store::{
+    self, FileSink, InstanceGuard, SavedState, StateLocation, StateSink, StoredMain,
+};
 use crate::ui::terminal::TerminalBell;
 use crate::ui::theme::{self, ColorFgBg};
-use crate::ui::{App, HostWatch, Notice, Services};
+use crate::ui::{App, HostWatch, MainOrigin, MainStart, Notice, Services};
 use crate::workspace::GitWorkspaces;
 
 /// Snapshot of the process environment, captured once in `main` and passed down.
@@ -52,6 +55,10 @@ pub struct LaunchEnv {
     /// The whole process environment, as it is at launch: what every agent receives (research
     /// S-05). Values only travel to tmux's client environment, never to argv or a file.
     pub agent_env: Vec<(OsString, OsString)>,
+    /// The full path of the running program, written into the main session's instruction file so
+    /// the agent can run `oxherd ctl` (feature 023, research MS-12). `None` when the system does not
+    /// tell it.
+    pub program: Option<PathBuf>,
 }
 
 impl LaunchEnv {
@@ -64,6 +71,7 @@ impl LaunchEnv {
             xdg_state_home: std::env::var_os("XDG_STATE_HOME"),
             launch_dir: std::env::current_dir().ok(),
             agent_env: std::env::vars_os().collect(),
+            program: program_path(std::env::current_exe()),
         }
     }
 
@@ -79,6 +87,11 @@ impl LaunchEnv {
             launch_dir: self.launch_dir.clone(),
         }
     }
+}
+
+/// The program path the system reported, or `None` when it could not be read (MS-12).
+fn program_path(reported: std::io::Result<PathBuf>) -> Option<PathBuf> {
+    reported.ok()
 }
 
 /// Whether standard input and output are terminals.
@@ -332,7 +345,9 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         missing,
     } = ProjectList::from(&loaded.state).checked(deps.dirs.as_ref(), &BTreeSet::new());
     let recheck_notice = if flags_changed {
-        match sink.save(&SavedState::from((&projects, &sessions, &settings))) {
+        let mut state = SavedState::from((&projects, &sessions, &settings));
+        state.main_session = loaded.state.main_session.clone();
+        match sink.save(&state) {
             Ok(()) => None,
             // The new file is in place but the directory flush failed.
             Err(error) if error.committed => {
@@ -356,18 +371,28 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         .now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
+    // Step 6 comes first here, because the main session needs the tools: a missing tool is a
+    // notice on the main screen, not a failure.
+    let tools = adapters::detect(deps.tools, env.path.as_deref());
+    let installed: Vec<ToolId> = tools
+        .iter()
+        .filter(|tool| tool.found.is_some())
+        .filter_map(|tool| ToolId::parse(tool.id))
+        .collect();
     let reconciled = reconcile_sessions(
         &projects,
         sessions,
         &settings,
+        MainInputs {
+            record: loaded.state.main_session.as_ref(),
+            installed: &installed,
+            default: settings.default_tool,
+        },
         host.as_ref(),
         sink.as_mut(),
         &location,
         launched_at,
     );
-
-    // Step 6: a missing tool is a notice on the main screen, not a failure.
-    let tools = adapters::detect(deps.tools, env.path.as_deref());
 
     // Step 7 input: the damaged-state notice goes first, as on screen.
     let notices = loaded
@@ -376,12 +401,18 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         .map(Notice::damaged_state)
         .chain(recheck_notice)
         .chain(reconciled.notices)
-        .chain(Notice::missing_tools(&tools))
+        .chain(if reconciled.no_main_tool {
+            Notice::missing_tools_without_main(&tools)
+        } else {
+            Notice::missing_tools(&tools)
+        })
         .collect();
     let mut app = App::with_projects(notices, projects);
     app.sessions = reconciled.sessions;
     app.unassigned = reconciled.unassigned;
     app.host_watch = reconciled.host_watch;
+    app.main = reconciled.main;
+    app.main_start = reconciled.main_start;
     app.launched_at = launched_at;
     app.found_at_launch = reconciled.found_at_launch;
     // The terminal's signal is the `COLORFGBG` of the captured environment: no new read of the
@@ -419,6 +450,7 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
         control: (deps.control)(&location),
         host_probe: (deps.host_probe)(env.path.clone()),
         terminal_facts: diagnostics::shipped_terminal_facts,
+        program: env.program.clone(),
     };
     Ok(Launched {
         location,
@@ -441,6 +473,23 @@ struct Reconciled {
     /// uses the launch rule for its time in status (FR-023).
     found_at_launch: BTreeSet<SessionId>,
     notices: Vec<Notice>,
+    /// The main session of a launch that found it running (feature 023).
+    main: Option<MainSession>,
+    /// The create of the main session that the first tick runs.
+    main_start: Option<MainStart>,
+    /// The setting is on and no tool is installed: the missing-tools notice says that no main
+    /// session is started (plan.md P-A5).
+    no_main_tool: bool,
+}
+
+/// What the launch decision of the main session reads besides the host's answer.
+struct MainInputs<'a> {
+    /// The record the state file held, after validation.
+    record: Option<&'a StoredMain>,
+    /// The installed tools, in `SESSION_TOOLS` order.
+    installed: &'a [ToolId],
+    /// The default tool setting.
+    default: Option<ToolId>,
 }
 
 /// Step 5b (S-18): the sessions with every live record whose handle is absent or whose pane is
@@ -451,10 +500,12 @@ struct Reconciled {
 /// run (M-S-SAVE-STATUS); a failed query keeps every status and lists nothing (M-S-HOST-QUERY).
 /// The host watch starts armed only when the host answered with a listing and something is live
 /// after reconciling (FR-018).
+#[allow(clippy::too_many_arguments)]
 fn reconcile_sessions(
     projects: &ProjectList,
     sessions: SessionList,
     settings: &Settings,
+    main: MainInputs<'_>,
     host: &dyn SessionGateway,
     sink: &mut dyn StateSink,
     location: &StateLocation,
@@ -468,6 +519,9 @@ fn reconcile_sessions(
             host_watch: HostWatch::default(),
             found_at_launch: BTreeSet::new(),
             notices: vec![Notice::host_query(failure)],
+            main: None,
+            main_start: None,
+            no_main_tool: false,
         };
     }
     let found_at_launch = sessions
@@ -488,29 +542,83 @@ fn reconcile_sessions(
     } else {
         sessions.with_displayed(&changes)
     };
+    let plan = plan_launch(
+        settings.main_session,
+        Presence::of(&liveness),
+        main.record,
+        main.installed,
+        main.default,
+    );
+    let mut main_notices = Vec::new();
+    let (main_session, main_start) = match plan {
+        LaunchPlan::Off { live_notice } => {
+            if live_notice {
+                main_notices.push(Notice::main_live_while_off());
+            }
+            (None, None)
+        }
+        LaunchPlan::HostUnknown | LaunchPlan::NoTool => (None, None),
+        LaunchPlan::Create { replace } => (
+            None,
+            Some(MainStart {
+                origin: MainOrigin::Launch,
+                replace,
+            }),
+        ),
+        // A reused session starts over as Starting: the next observation tells its status.
+        LaunchPlan::Reuse { tool, .. } => {
+            let session = match main
+                .record
+                .and_then(|stored| MainSession::try_from(stored).ok())
+            {
+                Some(saved) => MainSession {
+                    tool,
+                    status: SessionStatus::Starting,
+                    status_since: Some(launched_at),
+                    created_at: saved.created_at,
+                },
+                None => MainSession::starting(tool, launched_at),
+            };
+            (Some(session), None)
+        }
+    };
+    // A reused session with no record gets one (C-27); nothing else about the main session is
+    // written at launch.
+    let record_main = matches!(plan, LaunchPlan::Reuse { record: false, .. });
     let host_watch = HostWatch {
         live_at_last_check: matches!(liveness, Liveness::Listing(_))
             && (unassigned.any_live()
+                || main_session.is_some()
                 || sessions
                     .sessions
                     .iter()
                     .any(|session| session.status.is_live())),
     };
-    let notices = if changes.is_empty() {
+    let mut notices = if changes.is_empty() && !record_main {
         Vec::new()
     } else {
-        sink.save(&SavedState::from((projects, &sessions, settings)))
+        let mut state = SavedState::from((projects, &sessions, settings));
+        state.main_session = if record_main {
+            main_session.as_ref().map(StoredMain::from)
+        } else {
+            main.record.cloned()
+        };
+        sink.save(&state)
             .err()
             .map(|error| Notice::save_status_failed(location, &error.source))
             .into_iter()
             .collect()
     };
+    notices.extend(main_notices);
     Reconciled {
         sessions,
         unassigned,
         host_watch,
         found_at_launch,
         notices,
+        main: main_session,
+        main_start,
+        no_main_tool: plan == LaunchPlan::NoTool,
     }
 }
 
@@ -548,6 +656,7 @@ mod tests {
                 xdg_state_home: None,
                 launch_dir: None,
                 agent_env: Vec::new(),
+                program: Some(PathBuf::from("/opt/oxherd/bin/oxherd")),
             };
             fs::create_dir(tmp.path().join("home")).unwrap();
             Self { tmp, env }
@@ -623,8 +732,11 @@ mod tests {
     fn interactive_launch_with_both_tools_builds_an_empty_main_screen() {
         let machine = both_tools();
         let mut launched = run_launch(&machine.env, &interactive()).unwrap();
-        // The time of launch is the one thing a launch sets on an otherwise empty screen.
+        // The time of launch and the planned create of the main session (tested below) are the
+        // things a launch sets on an otherwise empty screen.
         launched.app.launched_at = 0;
+        assert!(launched.app.main_start.is_some());
+        launched.app.main_start = None;
         // No `NO_COLOR` and no `COLORTERM` in the machine's environment: 256 colors. The test
         // `App` is monochrome, so compare with that depth put back.
         assert_eq!(launched.app.depth, theme::ColorDepth::Indexed256);
@@ -806,6 +918,32 @@ mod tests {
         assert_eq!(env.home, std::env::var_os("HOME"));
         assert_eq!(env.xdg_state_home, std::env::var_os("XDG_STATE_HOME"));
         assert_eq!(env.launch_dir, std::env::current_dir().ok());
+        assert_eq!(env.program, std::env::current_exe().ok());
+    }
+
+    #[test]
+    fn a_test_environment_injects_a_fixed_program_path() {
+        let machine = both_tools();
+        assert_eq!(
+            machine.env.program,
+            Some(PathBuf::from("/opt/oxherd/bin/oxherd"))
+        );
+        let other = LaunchEnv {
+            program: Some(PathBuf::from("/elsewhere/oxherd")),
+            ..machine.env.clone()
+        };
+        assert_eq!(other.program, Some(PathBuf::from("/elsewhere/oxherd")));
+    }
+
+    #[test]
+    fn a_program_path_the_system_cannot_read_is_none() {
+        let reported = Err(std::io::Error::other("no /proc"));
+        assert_eq!(program_path(reported), None);
+        let reported = Ok(PathBuf::from("/usr/bin/oxherd"));
+        assert_eq!(
+            program_path(reported),
+            Some(PathBuf::from("/usr/bin/oxherd"))
+        );
     }
 
     // ---- projects ----
@@ -1297,7 +1435,7 @@ mod tests {
         let state = fs::read_to_string(launched.location.state_file).unwrap();
         assert_eq!(
             state,
-            "{\n  \"version\": 14,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"animation\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n"
+            "{\n  \"version\": 15,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"main_session\": null,\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"animation\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"main_session\": true,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n"
         );
     }
 
@@ -1324,7 +1462,7 @@ mod tests {
     #[test]
     fn a_state_from_a_newer_version_stops_launch_at_step_5() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":15}");
+        write_state(&machine, b"{\"version\":16}");
 
         let err = run_launch(&machine.env, &interactive()).unwrap_err();
 
@@ -1332,8 +1470,8 @@ mod tests {
             matches!(
                 err,
                 LaunchError::StateFromNewerVersion {
-                    found: 15,
-                    supported: 14,
+                    found: 16,
+                    supported: 15,
                     ..
                 }
             ),
@@ -1405,6 +1543,8 @@ mod tests {
         write_state(&machine, b"[]");
         let mut launched = run_launch(&machine.env, &fixed_clock_deps()).unwrap();
         assert_eq!(launched.app.depth, theme::ColorDepth::Mono);
+        // This test is about the notices: the create of the main session has its own tests.
+        launched.app.main_start = None;
         let mut terminal = Terminal::new(TestBackend::new(60, 9)).unwrap();
 
         // The first screen shows both notices; `x` dismisses the damaged one; `q` ends the run.
@@ -1830,18 +1970,18 @@ mod tests {
     #[test]
     fn newer_state_lists_no_unassigned() {
         let machine = both_tools();
-        write_state(&machine, b"{\"version\":15}");
+        write_state(&machine, b"{\"version\":16}");
         let (deps, host) = reconcile_deps([listing_named(&[("scratch", 8, false, None)])], None);
 
         let err = run_launch(&machine.env, &deps).unwrap_err();
 
         assert!(
-            matches!(err, LaunchError::StateFromNewerVersion { found: 15, .. }),
+            matches!(err, LaunchError::StateFromNewerVersion { found: 16, .. }),
             "{err:?}"
         );
         // The launch stopped before it asked the host, and the file is as it was.
         assert!(host.calls().is_empty());
-        assert_untouched(&machine, b"{\"version\":15}");
+        assert_untouched(&machine, b"{\"version\":16}");
     }
 
     #[test]
@@ -1893,5 +2033,370 @@ mod tests {
         assert_eq!(ProjectList::from(&saved[1]), launched.app.projects);
         assert!(launched.app.projects.projects[0].repository);
         assert_eq!(SessionList::from(&saved[1]), launched.app.sessions);
+    }
+
+    // ---- the main session at launch (feature 023, MS-06) ----
+
+    use crate::main_session::MainSession;
+    use crate::sessions::ToolId;
+    use crate::store::StoredMain;
+    use crate::ui::{ListRow, MainOrigin, MainStart};
+
+    fn main_alive() -> Liveness {
+        listing_named(&[("oxherd-main", 4242, false, None)])
+    }
+
+    fn main_dead() -> Liveness {
+        listing_named(&[("oxherd-main", 4242, true, None)])
+    }
+
+    /// Writes a version-15 state with no project, the given record and the setting.
+    fn write_main_state(machine: &Machine, record: Option<StoredMain>, enabled: bool) {
+        let mut state = crate::store::SavedState {
+            main_session: record,
+            ..crate::store::SavedState::default()
+        };
+        state.settings.main_session = enabled;
+        write_state(machine, serde_json::to_string(&state).unwrap().as_bytes());
+    }
+
+    fn stored(tool: &str, status: &str, created_at: u64) -> StoredMain {
+        StoredMain {
+            tool: tool.to_string(),
+            status: status.to_string(),
+            status_since: Some(created_at),
+            created_at,
+        }
+    }
+
+    #[test]
+    fn a_running_main_session_is_reused_as_starting_and_gets_its_record() {
+        let machine = both_tools();
+        let (deps, host) = reconcile_deps([main_alive()], None);
+        let deps = LaunchDeps {
+            clock: Box::new(FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_999))),
+            ..deps
+        };
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert_eq!(
+            launched.app.main,
+            Some(MainSession {
+                tool: ToolId::ClaudeCode,
+                status: SessionStatus::Starting,
+                status_since: Some(1_797_239_999),
+                created_at: 1_797_239_999,
+            })
+        );
+        assert_eq!(launched.app.main_start, None);
+        // The host is asked once, and neither created from nor removed.
+        assert_eq!(host.calls(), [HostCall::Liveness]);
+        // The record was missing: one write holds it (C-27).
+        let saved = saves();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            saved[0].main_session,
+            Some(stored("claude", "starting", 1_797_239_999))
+        );
+        // Never Unassigned, and it counts as live for the host watch.
+        assert!(launched.app.unassigned.rows().is_empty());
+        assert!(launched.app.host_watch.live_at_last_check);
+        assert!(launched.app.notices.is_empty());
+    }
+
+    #[test]
+    fn a_running_main_session_with_a_record_keeps_its_tool_and_writes_nothing() {
+        let machine = both_tools();
+        write_main_state(&machine, Some(stored("antigravity", "idle", 77)), true);
+        let (deps, _) = reconcile_deps([main_alive()], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        let main = launched.app.main.unwrap();
+        assert_eq!(main.tool, ToolId::Antigravity);
+        assert_eq!(main.status, SessionStatus::Starting);
+        assert_eq!(main.created_at, 77);
+        assert!(saves().is_empty());
+    }
+
+    #[test]
+    fn a_launch_with_no_main_session_plans_one_create_and_does_not_call_the_host() {
+        let machine = both_tools();
+        let (deps, host) = reconcile_deps([listing_named(&[])], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert_eq!(launched.app.main, None);
+        assert_eq!(
+            launched.app.main_start,
+            Some(MainStart {
+                origin: MainOrigin::Launch,
+                replace: false
+            })
+        );
+        assert_eq!(host.calls(), [HostCall::Liveness]);
+        assert!(host.create_requests().is_empty());
+        assert!(saves().is_empty());
+        assert!(launched.app.notices.is_empty());
+    }
+
+    #[test]
+    fn a_launch_on_a_version_14_state_shows_no_loss_notice_and_plans_the_main_session() {
+        let machine = both_tools();
+        let path = machine.home().join("api");
+        fs::create_dir(&path).unwrap();
+        let mut value = serde_json::to_value(crate::store::SavedState::default()).unwrap();
+        value["version"] = 14.into();
+        value["next_project_id"] = 2.into();
+        value["projects"] = serde_json::json!([{
+            "id": 1,
+            "name": "api",
+            "path": path.display().to_string(),
+            "repository": false,
+            "folded": false
+        }]);
+        value.as_object_mut().unwrap().remove("main_session");
+        value["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("main_session");
+        let text = serde_json::to_string_pretty(&value).unwrap();
+        write_state(&machine, text.as_bytes());
+        let (deps, host) = reconcile_deps([listing_named(&[])], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        // Nothing is lost and nothing is reported: the project is there, the setting loads on, and
+        // the create of Main is planned for the first frame.
+        assert!(
+            launched.app.notices.is_empty(),
+            "{:?}",
+            launched.app.notices
+        );
+        assert_eq!(launched.app.projects.projects.len(), 1);
+        assert_eq!(launched.app.projects.projects[0].name, "api");
+        assert!(launched.app.settings.main_session);
+        assert_eq!(launched.app.main, None);
+        assert_eq!(
+            launched.app.main_start,
+            Some(MainStart {
+                origin: MainOrigin::Launch,
+                replace: false
+            })
+        );
+        assert_eq!(host.calls(), [HostCall::Liveness]);
+        // The load writes nothing: the version-14 file stays as it was until the first save.
+        assert!(saves().is_empty());
+        assert_eq!(
+            fs::read(machine.state_dir().join("state.json")).unwrap(),
+            text.as_bytes()
+        );
+    }
+
+    #[test]
+    fn a_dead_main_pane_is_planned_to_be_replaced() {
+        let machine = both_tools();
+        let (deps, host) = reconcile_deps([main_dead()], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert_eq!(launched.app.main, None);
+        assert_eq!(
+            launched.app.main_start,
+            Some(MainStart {
+                origin: MainOrigin::Launch,
+                replace: true
+            })
+        );
+        assert_eq!(host.calls(), [HostCall::Liveness]);
+        assert!(launched.app.unassigned.rows().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_host_answer_plans_no_main_session_and_adds_no_notice() {
+        let machine = both_tools();
+        let (deps, _) = reconcile_deps([unknown("timed out after 2s")], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert_eq!(launched.app.main, None);
+        assert_eq!(launched.app.main_start, None);
+        assert_eq!(notice_kinds(&launched), [NoticeKind::HostQuery]);
+    }
+
+    #[test]
+    fn with_no_tool_installed_the_one_notice_says_that_no_main_session_is_started() {
+        let machine = Machine::new(&[]);
+        let (deps, host) = reconcile_deps([main_alive()], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert_eq!(launched.app.main, None);
+        assert_eq!(launched.app.main_start, None);
+        assert_eq!(notice_kinds(&launched), [NoticeKind::MissingTools]);
+        assert!(
+            launched.app.notices[0].lines[0].contains("and no main session is started"),
+            "{:?}",
+            launched.app.notices[0].lines
+        );
+        // A live `oxherd-main` is left alone, and it is not listed as Unassigned (P-A3).
+        assert!(launched.app.unassigned.rows().is_empty());
+        assert_eq!(host.calls(), [HostCall::Liveness]);
+        assert!(saves().is_empty());
+    }
+
+    #[test]
+    fn with_a_tool_missing_the_notice_keeps_its_text() {
+        let machine = Machine::new(&["claude"]);
+        let (deps, _) = reconcile_deps([listing_named(&[])], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert_eq!(notice_kinds(&launched), [NoticeKind::MissingTools]);
+        assert!(!launched.app.notices[0].lines[0].contains("main session"));
+    }
+
+    #[test]
+    fn with_the_setting_off_nothing_is_planned_and_a_live_session_is_told_once() {
+        let machine = both_tools();
+        write_main_state(&machine, Some(stored("claude", "idle", 5)), false);
+        let (deps, host) = reconcile_deps([main_alive()], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert_eq!(launched.app.main, None);
+        assert_eq!(launched.app.main_start, None);
+        assert_eq!(notice_kinds(&launched), [NoticeKind::MainSession]);
+        assert!(launched.app.unassigned.rows().is_empty());
+        assert_eq!(host.calls(), [HostCall::Liveness]);
+        assert!(saves().is_empty());
+
+        let machine = both_tools();
+        write_main_state(&machine, None, false);
+        let (deps, _) = reconcile_deps([listing_named(&[])], None);
+        let launched = run_launch(&machine.env, &deps).unwrap();
+        assert!(launched.app.notices.is_empty());
+        assert_eq!(launched.app.main_start, None);
+    }
+
+    #[test]
+    fn with_the_setting_off_and_a_live_session_the_one_notice_is_m_main_live_off() {
+        let machine = both_tools();
+        write_main_state(&machine, Some(stored("claude", "idle", 5)), false);
+        let (deps, host) = reconcile_deps([main_alive()], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert_eq!(launched.app.notices, [Notice::main_live_while_off()]);
+        // The pane is not stopped, not created again, and not an Unassigned row.
+        assert_eq!(host.calls(), [HostCall::Liveness]);
+        assert!(host.create_requests().is_empty());
+        assert!(launched.app.unassigned.rows().is_empty());
+        assert_eq!(launched.app.main, None);
+        assert_eq!(launched.app.main_start, None);
+        assert!(!launched.app.display_rows().contains(&ListRow::Main));
+    }
+
+    #[test]
+    fn with_the_setting_off_a_live_session_leaves_the_record_unchanged_and_writes_nothing() {
+        let machine = both_tools();
+        write_main_state(&machine, Some(stored("claude", "idle", 5)), false);
+        let before = fs::read(machine.state_dir().join("state.json")).unwrap();
+        let (deps, _) = reconcile_deps([main_alive()], None);
+
+        run_launch(&machine.env, &deps).unwrap();
+
+        assert!(saves().is_empty());
+        assert_eq!(
+            fs::read(machine.state_dir().join("state.json")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn with_the_setting_off_an_ended_pane_gives_no_notice_and_no_row() {
+        let machine = both_tools();
+        write_main_state(&machine, Some(stored("claude", "idle", 5)), false);
+        let (deps, host) = reconcile_deps([main_dead()], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert!(launched.app.notices.is_empty());
+        assert_eq!(launched.app.main, None);
+        assert_eq!(launched.app.main_start, None);
+        assert!(launched.app.unassigned.rows().is_empty());
+        assert!(host.create_requests().is_empty());
+        assert_eq!(host.calls(), [HostCall::Liveness]);
+    }
+
+    #[test]
+    fn with_the_setting_off_and_no_session_nothing_is_created_and_no_notice_is_raised() {
+        let machine = both_tools();
+        write_main_state(&machine, None, false);
+        let (deps, host) = reconcile_deps([listing_named(&[])], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert!(launched.app.notices.is_empty());
+        assert_eq!(launched.app.main, None);
+        assert_eq!(launched.app.main_start, None);
+        assert!(host.create_requests().is_empty());
+        assert!(!launched.app.display_rows().contains(&ListRow::Main));
+    }
+
+    #[test]
+    fn turning_the_setting_on_again_and_launching_creates_main() {
+        let machine = both_tools();
+        write_main_state(&machine, None, false);
+        let (deps, _) = reconcile_deps([listing_named(&[])], None);
+        let off = run_launch(&machine.env, &deps).unwrap();
+        assert_eq!(off.app.main_start, None);
+        // The first launch holds the lock of the state directory until it is dropped.
+        drop(off);
+
+        write_main_state(&machine, None, true);
+        let (deps, _) = reconcile_deps([listing_named(&[])], None);
+        let on = run_launch(&machine.env, &deps).unwrap();
+
+        assert_eq!(
+            on.app.main_start,
+            Some(MainStart {
+                origin: MainOrigin::Launch,
+                replace: false
+            })
+        );
+        assert!(on.app.notices.is_empty());
+    }
+
+    #[test]
+    fn a_status_write_at_launch_keeps_the_main_record() {
+        let machine = both_tools();
+        let path = machine.home().join("api");
+        fs::create_dir(&path).unwrap();
+        // A session record that the host does not show: its status is written at launch.
+        let mut state = crate::store::SavedState {
+            main_session: Some(stored("claude", "idle", 9)),
+            ..crate::store::SavedState::default()
+        };
+        state.settings.main_session = false;
+        let mut json = serde_json::to_value(&state).unwrap();
+        json["next_project_id"] = 2.into();
+        json["projects"] = serde_json::json!([{"id": 1, "name": "api", "path": path,
+            "repository": false, "folded": false}]);
+        json["next_session_id"] = 2.into();
+        json["sessions"] = serde_json::json!([{"id": 1, "project_id": 1, "name": "s1",
+            "tool": "claude", "isolated": false, "workspace": null, "handle": "oxherd-1",
+            "status": "working", "status_since": null, "created_at": 5,
+            "pending_prompt": null}]);
+        write_state(&machine, json.to_string().as_bytes());
+        let (deps, _) = reconcile_deps([listing_named(&[])], None);
+
+        let launched = run_launch(&machine.env, &deps).unwrap();
+
+        assert_eq!(status_of(&launched, 1), SessionStatus::Exited);
+        let saved = saves();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].main_session, Some(stored("claude", "idle", 9)));
     }
 }

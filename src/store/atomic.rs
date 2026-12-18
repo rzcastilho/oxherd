@@ -55,16 +55,23 @@ pub fn write_atomic(
     fs::rename(&temp, &target)?;
     hook(WriteStep::Renamed)?;
 
+    sync_dir(dir)?;
+    hook(WriteStep::DirFlushed)
+}
+
+/// Flush the directory entry list of `dir`. A file system that does not support it is ignored.
+pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
     match File::open(dir)?.sync_all() {
-        Ok(()) => {}
         Err(err)
-            if matches!(
+            if !matches!(
                 err.kind(),
                 io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-            ) => {}
-        Err(err) => return Err(err),
+            ) =>
+        {
+            Err(err)
+        }
+        _ => Ok(()),
     }
-    hook(WriteStep::DirFlushed)
 }
 
 /// A hook that never stops the write.

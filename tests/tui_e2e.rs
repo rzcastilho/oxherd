@@ -257,7 +257,7 @@ fn a_damaged_state_shows_a_notice_that_a_key_dismisses_and_a_relaunch_does_not_r
 }
 
 #[test]
-fn the_state_file_exists_with_version_14_before_quitting() {
+fn the_state_file_exists_with_version_15_before_quitting() {
     let env = env_with_both_tools();
     let server = TmuxTestServer::new(&env);
     start_oxherd(&env, &server, 40, 7);
@@ -269,11 +269,12 @@ fn the_state_file_exists_with_version_14_before_quitting() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 14,
+            "version": 15,
             "next_project_id": 1,
             "projects": [],
             "next_session_id": 1,
             "sessions": [],
+            "main_session": null,
             "settings": {
                 "theme": "system",
                 "mouse_enabled": true,
@@ -282,6 +283,8 @@ fn the_state_file_exists_with_version_14_before_quitting() {
                 "default_tool": null,
                 "default_isolation": true,
                 "session_limit": 10,
+                // `start_oxherd` seeds the setting off for a test that did not opt in (P-A8).
+                "main_session": false,
                 "key_bindings": {
                     "add_project": ["a"],
                     "attach": ["Enter"],
@@ -518,7 +521,19 @@ impl AttachRun {
     /// Like [`AttachRun::new`], with `sessions` already in saved state: `(id, project id, name,
     /// status)`, project ids counting from 1 in the order of `projects`.
     fn seeded(projects: &[(&str, &str)], sessions: &[(u64, u64, &str, &str)]) -> Self {
-        let env = TempEnv::new();
+        Self::seeded_in(TempEnv::new(), projects, sessions)
+    }
+
+    /// Like [`AttachRun::new`], with the main session on: the launch creates it (feature 023).
+    fn with_main_session(projects: &[(&str, &str)]) -> Self {
+        Self::seeded_in(TempEnv::new().with_main_session(), projects, &[])
+    }
+
+    fn seeded_in(
+        env: TempEnv,
+        projects: &[(&str, &str)],
+        sessions: &[(u64, u64, &str, &str)],
+    ) -> Self {
         let agents = FakeAgentDir::new();
         symlink(real_tmux(), agents.path().join("tmux")).unwrap();
         // A second tool that is installed, so no missing-tool notice takes rows of the screen.
@@ -849,6 +864,61 @@ fn double_click_attaches_and_detach_returns_selected() {
     assert!(!exit_file(&run.env).exists());
 }
 
+/// 023 US2 (`contracts/main-screen.md` §2): in the two-pane layout the Projects pane lists Main
+/// first, a click selects it, and a double-click attaches to it through the real mouse path. The
+/// hint names Main, and detaching returns with Main selected.
+#[test]
+fn double_click_on_the_main_row_attaches() {
+    let run = AttachRun::with_main_session(&[("api", "api")]);
+    run.agents.fake_agent_sleep();
+    run.start(120, 12, &[]);
+    run.wait_for_text("the Main entry", "Main");
+    wait_until("the list asks for mouse reports", || {
+        mouse_flags(&run.server) == ("1".to_string(), "1".to_string())
+    });
+
+    // 120×12 is two-pane. Main is the first entry of the Projects pane: row 3 (1-based), column
+    // 10. One click selects it, and the Sessions pane shows its card.
+    run.server.send_keys(SESSION, &["-l", &click_bytes(10, 3)]);
+    wait_until_observed(
+        "Main selected",
+        || run.screen(),
+        |screen| {
+            screen.contains("Sessions · Main")
+                && selected_line(screen).is_some_and(|line| line.contains("Main"))
+        },
+    );
+    run.server.send_keys(SESSION, &["Escape"]);
+
+    // Two presses on the row attach, within the budget of Enter.
+    let started = Instant::now();
+    run.server.send_keys(
+        SESSION,
+        &[
+            "-l",
+            &format!("{}{}", click_bytes(10, 3), click_bytes(10, 3)),
+        ],
+    );
+    wait_until_observed(
+        "the attached Main with the detach hint",
+        || run.screen(),
+        |screen| screen.contains("Ctrl+] Detach  Main · oxherd"),
+    );
+    let attach = started.elapsed();
+    assert!(
+        attach <= ATTACH_BUDGET,
+        "double-click attach took {attach:?}"
+    );
+
+    run.server.send_keys(SESSION, &["C-]"]);
+    wait_until_observed(
+        "the list after detaching, with Main selected",
+        || run.screen(),
+        |screen| selected_line(screen).is_some_and(|line| line.contains("Main")),
+    );
+    assert!(!exit_file(&run.env).exists());
+}
+
 /// SGR wheel notch at 1-based `(column, row)` of the pane: button 65 is down, 64 is up.
 fn wheel_bytes(down: bool) -> String {
     format!("\x1b[<{};5;3M", if down { 65 } else { 64 })
@@ -980,7 +1050,7 @@ fn outer_pane_mouse_flags_follow_the_setting() {
     assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
     let state = fs::read(state_dir(&run.env).join("state.json")).unwrap();
     let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
-    assert_eq!(state["version"], 14);
+    assert_eq!(state["version"], 15);
     assert_eq!(state["settings"]["mouse_enabled"], false);
     run.server.tmux(&["kill-session", "-t", SESSION]);
     fs::remove_file(exit_file(&run.env)).unwrap();
@@ -1416,7 +1486,7 @@ fn remapping_stop_to_x_is_in_force_saved_and_kept_after_a_restart() {
     assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(state_dir(&run.env).join("state.json")).unwrap()).unwrap();
-    assert_eq!(state["version"], 14);
+    assert_eq!(state["version"], 15);
     assert_eq!(
         state["settings"]["key_bindings"]["stop"],
         serde_json::json!(["x"])
@@ -1434,12 +1504,13 @@ fn remapping_stop_to_x_is_in_force_saved_and_kept_after_a_restart() {
 /// `(stored action id, key text)` of `edits`, before the binary starts.
 fn rebind_in_state(run: &AttachRun, edits: &[(&str, &str)]) {
     let project = canonical(&run.env.home().join("api"));
-    let text = common::state_json_v14(
+    let text = common::state_json_v15(
         2,
         &[(1, "api", &project.to_string_lossy(), false, false)],
         1,
         &[],
         true,
+        false,
     );
     let mut state: serde_json::Value = serde_json::from_str(&text).unwrap();
     for (action, key) in edits {

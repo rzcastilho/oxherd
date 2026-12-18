@@ -359,7 +359,7 @@ fn confirm_starts_the_agent_in_the_project_dir_and_selects_the_row(tool: ToolCas
     assert_eq!(read_text(&out).trim_end(), rig.project.to_str().unwrap());
 
     let state = rig.state();
-    assert_eq!(state["version"], 14);
+    assert_eq!(state["version"], 15);
     assert_eq!(state["next_session_id"], 2);
     let session = &state["sessions"][0];
     assert_eq!(session["handle"], "oxherd-1");

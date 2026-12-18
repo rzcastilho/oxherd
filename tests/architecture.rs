@@ -508,6 +508,22 @@ fn control_paths_are_joined_only_in_state_location() {
     }
 }
 
+/// The main session's host name has one home (feature 023 research MS-02, MS-20): production code
+/// spells `oxherd-main` only in `src/session_host/mod.rs`, where `MAIN_HANDLE` and `Handle::main`
+/// are; every other place asks for `Handle::main()`.
+#[test]
+fn main_handle_spelled_only_in_session_host_mod() {
+    let found = production_violations("oxherd-main", "session_host/mod.rs");
+    assert!(
+        found.is_empty(),
+        "`oxherd-main` may appear in production code only in src/session_host/mod.rs, found at: {found:?}"
+    );
+    // The one home does spell it, so the guard is not passing for want of a match. The scanner
+    // cuts that file at its first `#[cfg(test)]`, which is above the constant, so it is read whole.
+    let home = fs::read_to_string(root().join("src/session_host/mod.rs")).unwrap();
+    assert!(home.contains("pub const MAIN_HANDLE: &str = \"oxherd-main\";"));
+}
+
 #[test]
 fn scanner_helpers_behave() {
     assert_eq!(strip_line_comments("a // b\nc"), "a \nc");
@@ -560,6 +576,21 @@ fn scanner_helpers_behave() {
             "ui/x.rs",
             &strip_line_comments("// branch oxherd/<name>\n// \".oxherd\""),
             "oxherd/"
+        )
+        .is_empty()
+    );
+    // The main-handle guard flags a violating source with its `file:line`, and not a mention in a
+    // comment.
+    let handle = "fn h() -> Handle {\n    Handle::listed(\"oxherd-main\")\n}";
+    assert_eq!(
+        lines_containing("ui/x.rs", &strip_line_comments(handle), "oxherd-main"),
+        ["src/ui/x.rs:2"]
+    );
+    assert!(
+        lines_containing(
+            "ui/x.rs",
+            &strip_line_comments("// the oxherd-main session"),
+            "oxherd-main"
         )
         .is_empty()
     );

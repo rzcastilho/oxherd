@@ -22,11 +22,12 @@ pub enum SettingsItem {
     DefaultIsolation,
     SessionLimit,
     KeyBindings,
+    MainSession,
 }
 
 impl SettingsItem {
     /// Every item, top to bottom.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Theme,
         Self::Mouse,
         Self::Bell,
@@ -35,6 +36,7 @@ impl SettingsItem {
         Self::DefaultIsolation,
         Self::SessionLimit,
         Self::KeyBindings,
+        Self::MainSession,
     ];
 
     /// The text drawn before the value.
@@ -48,6 +50,7 @@ impl SettingsItem {
             Self::DefaultIsolation => "Default isolation",
             Self::SessionLimit => "Session limit",
             Self::KeyBindings => "Key bindings",
+            Self::MainSession => "Main session",
         }
     }
 
@@ -62,6 +65,7 @@ impl SettingsItem {
             Self::DefaultIsolation => "default isolation",
             Self::SessionLimit => "session limit",
             Self::KeyBindings => "key bindings",
+            Self::MainSession => "main_session",
         }
     }
 
@@ -168,6 +172,7 @@ impl SettingsView {
             SettingsItem::Mouse => next.mouse_enabled = !settings.mouse_enabled,
             SettingsItem::Bell => next.bell_enabled = !settings.bell_enabled,
             SettingsItem::Animation => next.animation = !settings.animation,
+            SettingsItem::MainSession => next.main_session = !settings.main_session,
             SettingsItem::DefaultIsolation => next.default_isolation = !settings.default_isolation,
             SettingsItem::DefaultTool => match self.next_tool(settings.default_tool) {
                 Some(tool) => next.default_tool = Some(tool),
@@ -248,6 +253,9 @@ impl SettingsView {
             SettingsItem::DefaultIsolation => on_off(settings.default_isolation).to_string(),
             SettingsItem::SessionLimit => settings.session_limit.get().to_string(),
             SettingsItem::KeyBindings => String::new(),
+            SettingsItem::MainSession => {
+                format!("{} (applies at next launch)", on_off(settings.main_session))
+            }
         }
     }
 
@@ -330,17 +338,17 @@ mod tests {
         }
         for key in down {
             view.key(&press(key), Duration::ZERO, &settings);
-            assert_eq!(view.selected, SettingsItem::KeyBindings);
+            assert_eq!(view.selected, SettingsItem::MainSession);
         }
         view.key(&press(KeyCode::Up), Duration::ZERO, &settings);
-        assert_eq!(view.selected, SettingsItem::SessionLimit);
+        assert_eq!(view.selected, SettingsItem::KeyBindings);
         view.key(&press(KeyCode::Char('k')), Duration::ZERO, &settings);
-        assert_eq!(view.selected, SettingsItem::DefaultIsolation);
+        assert_eq!(view.selected, SettingsItem::SessionLimit);
     }
 
     #[test]
-    fn all_has_eight_items_with_animation_after_bell_and_key_bindings_last() {
-        assert_eq!(SettingsItem::ALL.len(), 8);
+    fn all_has_nine_items_with_animation_after_bell_and_main_session_last() {
+        assert_eq!(SettingsItem::ALL.len(), 9);
         assert_eq!(
             SettingsItem::Animation.index(),
             SettingsItem::Bell.index() + 1
@@ -370,8 +378,10 @@ mod tests {
                 SettingsItem::DefaultIsolation,
                 SettingsItem::SessionLimit,
                 SettingsItem::KeyBindings,
+                SettingsItem::MainSession,
             ]
         );
+        assert_eq!(SettingsItem::MainSession.index(), 8);
         assert_eq!(SettingsItem::KeyBindings.index(), 7);
         assert_eq!(SettingsItem::KeyBindings.label(), "Key bindings");
         assert_eq!(SettingsItem::KeyBindings.saved_name(), "key bindings");
@@ -872,7 +882,8 @@ mod tests {
                 "Claude Code (automatic)",
                 "off",
                 "42",
-                ""
+                "",
+                "on (applies at next launch)"
             ]
         );
         let defaults: Vec<_> = SettingsItem::ALL
@@ -889,7 +900,8 @@ mod tests {
                 "Claude Code (automatic)",
                 "on",
                 "10",
-                ""
+                "",
+                "on (applies at next launch)"
             ]
         );
     }
@@ -937,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn labels_are_the_eight_items_in_order() {
+    fn labels_are_the_nine_items_in_order() {
         let labels: Vec<_> = SettingsItem::ALL.iter().map(|item| item.label()).collect();
         assert_eq!(
             labels,
@@ -949,9 +961,55 @@ mod tests {
                 "Default tool",
                 "Default isolation",
                 "Session limit",
-                "Key bindings"
+                "Key bindings",
+                "Main session"
             ]
         );
+    }
+
+    #[test]
+    fn main_session_is_item_nine_with_its_saved_name_and_value_text() {
+        assert_eq!(SettingsItem::ALL[8], SettingsItem::MainSession);
+        assert_eq!(SettingsItem::MainSession.label(), "Main session");
+        assert_eq!(SettingsItem::MainSession.saved_name(), "main_session");
+        let view = both_installed();
+        let on = Settings::default();
+        let off = Settings {
+            main_session: false,
+            ..on
+        };
+        assert_eq!(
+            view.value_text(SettingsItem::MainSession, &on),
+            "on (applies at next launch)"
+        );
+        assert_eq!(
+            view.value_text(SettingsItem::MainSession, &off),
+            "off (applies at next launch)"
+        );
+    }
+
+    #[test]
+    fn enter_and_space_toggle_main_session_and_change_nothing_else() {
+        for key in [KeyCode::Enter, KeyCode::Char(' ')] {
+            let mut view = both_installed();
+            let settings = Settings::default();
+            select(&mut view, SettingsItem::MainSession);
+            let off = Settings {
+                main_session: false,
+                ..settings
+            };
+            assert_eq!(
+                view.key(&press(key), Duration::ZERO, &settings),
+                SettingsKey::Change(off)
+            );
+            assert_eq!(
+                view.key(&press(key), Duration::ZERO, &off),
+                SettingsKey::Change(settings)
+            );
+            assert_eq!(view.selected, SettingsItem::MainSession);
+            assert!(view.entry.is_none());
+            assert!(view.bindings.is_none());
+        }
     }
 
     fn open_bindings() -> SettingsView {

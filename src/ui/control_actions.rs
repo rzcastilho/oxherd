@@ -10,6 +10,7 @@ use crate::control::resolve::{
 };
 use crate::control::{Answer, ErrorMessage, RequestId};
 use crate::projects::availability::{DirState, dir_state};
+use crate::session_host::MAIN_HANDLE;
 use crate::sessions::name::validate_session_name;
 use crate::sessions::stop::StopThen;
 use crate::sessions::{SessionStatus, ToolId};
@@ -49,6 +50,13 @@ impl App {
                 ControlOutcome::Failed(failure),
             )
         };
+        // The main session is never served, whether or not it runs (feature 023, MS-14).
+        if session.eq_ignore_ascii_case(MAIN_HANDLE) {
+            return fail(
+                ControlFailure::MainSession,
+                ErrorMessage::main_session_send(),
+            );
+        }
         let target = match resolve(session, &self.projects, &self.sessions, &self.unassigned) {
             Ok(Target::Record(target)) => target,
             Ok(Target::Unassigned(handle)) => {
@@ -365,6 +373,13 @@ impl App {
                 ControlOutcome::Failed(failure),
             )
         };
+        // The main session is never stopped through the control interface (feature 023, MS-14).
+        if session.eq_ignore_ascii_case(MAIN_HANDLE) {
+            return fail(
+                ControlFailure::MainSession,
+                ErrorMessage::main_session_stop(),
+            );
+        }
         let (full, begun) = match resolve(session, &self.projects, &self.sessions, &self.unassigned)
         {
             Ok(Target::Record(target)) => {
@@ -447,6 +462,7 @@ mod tests {
     use super::*;
     use crate::activity::{ControlVerb, Entry, ErrorAction, MemoryLog, PromptFailure};
     use crate::control::{ErrorMessage, Request};
+    use crate::main_session::MainSession;
     use std::path::PathBuf;
 
     use crate::process::{GroupSignal, RecordingSignals};
@@ -3391,5 +3407,194 @@ mod tests {
         let valid = rig.send("one", TEXT);
         assert_eq!(document(&valid)["delivery"], "sent");
         assert_eq!(rig.sent(), [TEXT]);
+    }
+
+    // ---- the main session is refused (US4, contracts/cli.md §1) ----
+
+    const MAIN_SPELLINGS: [&str; 3] = ["oxherd-main", "OXHERD-MAIN", "Oxherd-Main"];
+
+    /// `rig` with a running main session: the host lists `oxherd-main` alive next to the sessions.
+    fn rig_with_running_main() -> Rig {
+        let mut rig = Rig::over(SessionStatus::Idle, None);
+        rig.app.main = Some(MainSession::starting(ToolId::ClaudeCode, 1));
+        rig.host.script_liveness([listing_named(&[(
+            crate::session_host::MAIN_HANDLE,
+            4242,
+            false,
+            None,
+        )])]);
+        rig
+    }
+
+    /// The failure of the last control entry is `MainSession` and the main session is unchanged.
+    fn assert_main_refused(rig: &Rig, verb: ControlVerb, session: &str) {
+        let entry = rig.control_entries().pop().expect("a control entry");
+        assert_eq!(
+            entry,
+            (
+                verb,
+                Some(session.to_string()),
+                ControlOutcome::Failed(ControlFailure::MainSession)
+            )
+        );
+        assert!(rig.host.calls().is_empty(), "the host is not asked");
+        assert!(rig.host.sent().is_empty(), "nothing is typed");
+        assert!(rig.signals.calls().is_empty(), "no signal is sent");
+        assert!(rig.app.unassigned_stops.is_empty(), "no stop begins");
+        assert!(rig.sink.saved().is_empty(), "nothing is saved");
+    }
+
+    #[test]
+    fn send_refuses_the_main_session_in_any_ascii_case_before_resolution() {
+        for running in [true, false] {
+            for spelling in MAIN_SPELLINGS {
+                let mut rig = if running {
+                    rig_with_running_main()
+                } else {
+                    Rig::over(SessionStatus::Idle, None)
+                };
+                assert_eq!(rig.app.main.is_some(), running);
+                let answer = rig.send(spelling, TEXT);
+                assert_eq!(
+                    failure(&answer),
+                    &ErrorMessage::main_session_send(),
+                    "{spelling} {running}"
+                );
+                assert_main_refused(&rig, ControlVerb::Send, spelling);
+                // The refusal comes before the prompt rules: an empty text gets the same answer.
+                let answer = rig.send(spelling, "");
+                assert_eq!(failure(&answer), &ErrorMessage::main_session_send());
+            }
+        }
+    }
+
+    #[test]
+    fn stop_refuses_the_main_session_in_any_ascii_case_before_resolution() {
+        for running in [true, false] {
+            for spelling in MAIN_SPELLINGS {
+                let mut rig = if running {
+                    rig_with_running_main()
+                } else {
+                    Rig::over(SessionStatus::Idle, None)
+                };
+                let answer = rig.stop(spelling);
+                assert_eq!(
+                    Rig::error_of(&answer),
+                    &ErrorMessage::main_session_stop(),
+                    "{spelling} {running}"
+                );
+                assert_main_refused(&rig, ControlVerb::Stop, spelling);
+                assert_eq!(rig.app.main.is_some(), running);
+            }
+        }
+    }
+
+    #[test]
+    fn the_refusal_leaves_the_main_session_and_the_screen_unchanged() {
+        let mut rig = rig_with_running_main();
+        let main = rig.app.main;
+        let screen = (
+            rig.app.mode.clone(),
+            rig.app.selected.clone(),
+            rig.app.notices.clone(),
+        );
+        rig.send("oxherd-main", TEXT);
+        rig.stop("oxherd-main");
+        assert_eq!(rig.app.main, main);
+        assert_eq!(
+            (
+                rig.app.mode.clone(),
+                rig.app.selected.clone(),
+                rig.app.notices.clone()
+            ),
+            screen
+        );
+    }
+
+    #[test]
+    fn each_refusal_writes_one_failed_entry_with_no_prompt_text() {
+        let mut rig = rig_with_running_main();
+        rig.send("oxherd-main", TEXT);
+        rig.stop("oxherd-main");
+        assert_eq!(
+            rig.control_entries(),
+            [
+                (
+                    ControlVerb::Send,
+                    Some("oxherd-main".to_string()),
+                    ControlOutcome::Failed(ControlFailure::MainSession)
+                ),
+                (
+                    ControlVerb::Stop,
+                    Some("oxherd-main".to_string()),
+                    ControlOutcome::Failed(ControlFailure::MainSession)
+                ),
+            ]
+        );
+        for (_, entry) in rig.log.entries() {
+            assert!(!format!("{entry:?}").contains(TEXT), "{entry:?}");
+        }
+    }
+
+    #[test]
+    fn qualified_oxherd_main_resolves() {
+        let mut rig = Rig::new();
+        let projects = ProjectList::default()
+            .with_added("/work/api", true)
+            .expect("a project");
+        rig.app = App::with_projects(Vec::new(), projects);
+        rig.app.sessions = sessions_holding(&[(1, 1, "oxherd-main", SessionStatus::Idle, None)]);
+        rig.host.script_liveness([listing(&[(1, 7, false)])]);
+        let answer = rig.send("api/oxherd-main", TEXT);
+        assert_eq!(
+            document(&answer),
+            &json!({"version": 1, "session": "api/oxherd-main", "delivery": "sent"})
+        );
+        assert_eq!(rig.sent(), [TEXT]);
+        assert_eq!(last_outcome(&rig), ControlOutcome::Ok);
+    }
+
+    #[test]
+    fn the_bare_main_handle_is_refused_even_when_a_project_session_has_that_name() {
+        let mut rig = Rig::new();
+        let projects = ProjectList::default()
+            .with_added("/work/api", true)
+            .expect("a project");
+        rig.app = App::with_projects(Vec::new(), projects);
+        rig.app.sessions = sessions_holding(&[(1, 1, "oxherd-main", SessionStatus::Working, None)]);
+        rig.host.script_liveness([listing(&[(1, 7, false)])]);
+        let answer = rig.send("OXHERD-MAIN", TEXT);
+        assert_eq!(failure(&answer), &ErrorMessage::main_session_send());
+        let answer = rig.stop("OXHERD-MAIN");
+        assert_eq!(Rig::error_of(&answer), &ErrorMessage::main_session_stop());
+        assert!(rig.host.sent().is_empty());
+        assert!(rig.signals.calls().is_empty());
+        assert_eq!(
+            rig.app.sessions.get(SessionId(1)).expect("kept").status,
+            SessionStatus::Working
+        );
+    }
+
+    #[test]
+    fn output_of_the_main_session_is_an_unknown_session() {
+        let mut rig = rig_with_running_main();
+        let answer = rig.serve("output", Request::output("oxherd-main"));
+        assert_eq!(
+            Rig::error_of(&answer).failed,
+            "no session matches \"oxherd-main\""
+        );
+        assert_eq!(
+            last_outcome(&rig),
+            ControlOutcome::Failed(ControlFailure::UnknownSession)
+        );
+    }
+
+    #[test]
+    fn the_list_document_holds_no_entry_for_a_running_main_session() {
+        let mut rig = rig_with_running_main();
+        let answer = rig.serve("list", Request::list());
+        let text = document(&answer).to_string();
+        assert!(!text.contains("oxherd-main"), "{text}");
+        assert_eq!(last_outcome(&rig), ControlOutcome::Ok);
     }
 }

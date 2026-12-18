@@ -788,3 +788,60 @@ fn ctl_stop_ends_the_session_and_a_repeat_or_a_late_stop_says_so() {
         ]
     );
 }
+
+/// US4-1, US4-2, SC-009: `ctl send oxherd-main` and `ctl stop oxherd-main`, in any ASCII case,
+/// exit 1 with an empty stdout and the three-part message on stderr, whether or not a main session
+/// exists; the activity log gains one failed entry each, with the reason `main_session`.
+#[test]
+fn ctl_send_and_stop_refuse_the_main_session() {
+    let run = ManagerRun::new();
+    run.start();
+    run.wait_for_text("the project list", "▾ ");
+
+    let send = run.env.run_ctl(&["send", "oxherd-main", "hi"]);
+    let stop = run.env.run_ctl(&["stop", "OXHERD-MAIN"]);
+
+    assert_eq!(send.code(), Some(1), "stderr: {}", send.stderr);
+    assert_eq!(send.stdout, "");
+    assert_eq!(
+        send.stderr,
+        "error: oxherd-main is the main session; it cannot be sent to through the control interface\n\
+         unchanged: nothing was sent\n\
+         next: attach to Main in oxherd to talk to the main session\n"
+    );
+    assert_eq!(stop.code(), Some(1), "stderr: {}", stop.stderr);
+    assert_eq!(stop.stdout, "");
+    assert_eq!(
+        stop.stderr,
+        "error: oxherd-main is the main session; it cannot be stopped through the control interface\n\
+         unchanged: the session is unchanged\n\
+         next: attach to Main in oxherd and exit its agent, or turn main_session off in Settings\n"
+    );
+    let shown: Vec<(String, String, Option<String>)> = run
+        .control_entries()
+        .iter()
+        .map(|entry| {
+            (
+                entry["verb"].as_str().unwrap().to_string(),
+                entry["outcome"].as_str().unwrap().to_string(),
+                entry["reason"].as_str().map(str::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                "send".to_string(),
+                "failed".to_string(),
+                Some("main_session".to_string())
+            ),
+            (
+                "stop".to_string(),
+                "failed".to_string(),
+                Some("main_session".to_string())
+            ),
+        ]
+    );
+    assert_eq!(response_files(&run.env), Vec::<String>::new());
+}

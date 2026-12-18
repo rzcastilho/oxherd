@@ -7,6 +7,7 @@ pub mod control;
 pub mod diagnostics;
 pub mod error;
 pub mod launch;
+pub mod main_session;
 pub mod platform;
 pub mod process;
 pub mod projects;

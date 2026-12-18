@@ -21,11 +21,12 @@ use super::settings_screen::{SettingsItem, SettingsView};
 use super::theme::{Attrs, ColorDepth, PaintPlan, Role, StyledSpan};
 use super::{
     App, DeleteDecision, DiagnosticsView, ListRow, Mode, Notice, NoticeKind, NoticeLevel,
-    OutputContent, OutputView, Prompt, QuickPrompt, Selected, Services, confirm_clean_line,
-    confirm_delete_line, confirm_delete_unassigned_line, confirm_remove_line, confirm_stop_line,
-    dirty_line, missing_delete_lines, missing_plain_line, prompt_selection_line, unverified_lines,
-    wall_seconds,
+    OutputContent, OutputView, Prompt, QuickPrompt, QuickTarget, Selected, Services,
+    confirm_clean_line, confirm_delete_line, confirm_delete_unassigned_line, confirm_remove_line,
+    confirm_stop_line, dirty_line, missing_delete_lines, missing_plain_line, prompt_selection_line,
+    unverified_lines, wall_seconds,
 };
+use crate::main_session::MainSession;
 use crate::projects::{Project, ProjectId};
 use crate::session_counts::{SessionCounts, StatusCounts};
 use crate::session_host::Handle;
@@ -168,10 +169,7 @@ fn render_screen(
     let mut form_cursor = None;
     let panel = match &app.mode {
         Mode::QuickPrompt(quick) => {
-            let warning = app
-                .observations
-                .get(&quick.target)
-                .is_some_and(|observation| observation.selection);
+            let warning = quick_selection_warning(app, quick);
             Some(panel_layout(quick, warning, area, notice_height))
         }
         _ => None,
@@ -244,7 +242,7 @@ fn render_screen(
         render_help(frame, list, view, &app.settings.key_bindings);
     } else if let Mode::Diagnostics(view) = &mut app.mode {
         render_diagnostics(frame, list, view);
-    } else if app.projects.projects.is_empty() && app.unassigned.rows().is_empty() {
+    } else if nothing_listed(app) {
         render_hint(frame, list);
     } else {
         scroll_to_selection(app, usize::from(list.height));
@@ -256,6 +254,7 @@ fn render_screen(
             wall_seconds(services),
             &mut spans,
         );
+        render_hint_below(frame, list, app, lines.len());
         selected_row = row;
         if list.height > 0 {
             app.drawn = DrawnList {
@@ -394,11 +393,12 @@ fn level_icon(level: NoticeLevel) -> (char, Role) {
 }
 
 /// The notice kinds in the order their rows are drawn.
-const NOTICE_ORDER: [NoticeKind; 7] = [
+const NOTICE_ORDER: [NoticeKind; 8] = [
     NoticeKind::DamagedState,
     NoticeKind::HostLost,
     NoticeKind::StateWrite,
     NoticeKind::HostQuery,
+    NoticeKind::MainSession,
     NoticeKind::Session,
     NoticeKind::Project,
     NoticeKind::MissingTools,
@@ -574,6 +574,18 @@ struct PanelLayout {
     text_height: u16,
     /// The whole panel, borders included.
     height: u16,
+}
+
+/// Whether the agent that the Quick prompt is for shows a selection dialog, which the typed text
+/// would answer by accident (research Q-09).
+fn quick_selection_warning(app: &App, quick: &QuickPrompt) -> bool {
+    match quick.target {
+        QuickTarget::Session(id) => app
+            .observations
+            .get(&id)
+            .is_some_and(|observation| observation.selection),
+        QuickTarget::Main => app.main_observation.selection,
+    }
 }
 
 /// The size of the panel for a window `area`, under `notice_height` rows of notices: the borders,
@@ -1145,12 +1157,13 @@ fn draw_list_pane(
     if content.is_empty() {
         return None;
     }
-    if app.projects.projects.is_empty() && app.unassigned.rows().is_empty() {
+    if nothing_listed(app) {
         render_hint(frame, content);
         return None;
     }
     scroll_to_selection(app, usize::from(content.height));
     let (row, lines) = render_rows(frame, content, app, services, now, spans);
+    render_hint_below(frame, content, app, lines.len());
     if !modal {
         app.drawn = DrawnList {
             top: content.y,
@@ -1304,10 +1317,7 @@ fn render_modal(
             ShortBody::Form(lines, cursor)
         }
         Mode::QuickPrompt(quick) => {
-            let warning = app
-                .observations
-                .get(&quick.target)
-                .is_some_and(|observation| observation.selection);
+            let warning = quick_selection_warning(app, quick);
             let area = Rect::new(0, 0, modal_width, body.height);
             ShortBody::Quick(panel_layout(quick, warning, area, 0))
         }
@@ -1397,9 +1407,19 @@ fn open_modal(
 /// The group of rows the Sessions pane shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Group {
+    /// The main session: one card (feature 023).
+    Main,
     Project(ProjectId),
     Unassigned,
     Nothing,
+}
+
+/// An entry of the Projects pane: the main session, a project, or the Unassigned group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sidebar {
+    Main,
+    Project(ProjectId),
+    Unassigned,
 }
 
 /// The group that holds the selection.
@@ -1411,30 +1431,36 @@ fn pane_group(app: &App) -> Group {
             .get(*id)
             .map_or(Group::Nothing, |session| Group::Project(session.project)),
         Some(Selected::Unassigned(_)) => Group::Unassigned,
+        Some(Selected::Main) => Group::Main,
         None => Group::Nothing,
     }
 }
 
-/// The rows of the Projects pane: each project, then `None` for the Unassigned entry when it has
-/// sessions.
-pub(super) fn sidebar_entries(app: &App) -> Vec<Option<ProjectId>> {
-    let mut entries: Vec<Option<ProjectId>> = app
-        .projects
-        .projects
-        .iter()
-        .map(|project| Some(project.id))
-        .collect();
+/// The rows of the Projects pane: `Main` first when the main session exists, each project, then
+/// the Unassigned entry when it has sessions.
+pub(super) fn sidebar_entries(app: &App) -> Vec<Sidebar> {
+    let mut entries = Vec::new();
+    if app.main.is_some() {
+        entries.push(Sidebar::Main);
+    }
+    entries.extend(
+        app.projects
+            .projects
+            .iter()
+            .map(|project| Sidebar::Project(project.id)),
+    );
     if !app.unassigned.rows().is_empty() {
-        entries.push(None);
+        entries.push(Sidebar::Unassigned);
     }
     entries
 }
 
 /// The index in `entries` of the row that holds the selection.
-pub(super) fn sidebar_holder(app: &App, entries: &[Option<ProjectId>]) -> Option<usize> {
+pub(super) fn sidebar_holder(app: &App, entries: &[Sidebar]) -> Option<usize> {
     let group = match pane_group(app) {
-        Group::Project(id) => Some(id),
-        Group::Unassigned => None,
+        Group::Main => Sidebar::Main,
+        Group::Project(id) => Sidebar::Project(id),
+        Group::Unassigned => Sidebar::Unassigned,
         Group::Nothing => return None,
     };
     entries.iter().position(|entry| *entry == group)
@@ -1444,11 +1470,15 @@ pub(super) fn sidebar_holder(app: &App, entries: &[Option<ProjectId>]) -> Option
 /// folded project and for a group with no session.
 pub(super) fn pane_cards(app: &App) -> Vec<Selected> {
     let group = pane_group(app);
+    if group == Group::Main {
+        return vec![Selected::Main];
+    }
     let mut current = None;
     let mut cards = Vec::new();
     for row in app.display_rows() {
         match row {
             ListRow::Project(id) => current = Some(id),
+            ListRow::Main => {}
             ListRow::UnassignedHeader => current = None,
             ListRow::Session(id) if group == Group::Project(current.unwrap_or(ProjectId(0))) => {
                 cards.push(Selected::Session(id));
@@ -1481,13 +1511,27 @@ fn follow(offset: usize, first: usize, last: usize, height: usize, len: usize) -
 
 /// The row of the Projects pane for `entry`: `<edge><fold> <name>  <counts>  <badges>`, narrowed
 /// for `width` columns (contracts/two-pane.md §2).
-fn sidebar_parts(app: &App, entry: Option<ProjectId>, holder: bool, width: usize) -> Vec<Part> {
+fn sidebar_parts(app: &App, entry: Sidebar, holder: bool, width: usize) -> Vec<Part> {
     let edge = part(
         if holder { "▌" } else { " " },
         if holder { Ink::Edge } else { Ink::Plain },
     );
     let (fold, name, counts, folded_waiting, missing, no_isolation) = match entry {
-        Some(id) => {
+        Sidebar::Main => {
+            let Some(main) = &app.main else {
+                return vec![edge];
+            };
+            let mut counts = StatusCounts::default();
+            match main.status {
+                SessionStatus::Starting => counts.starting += 1,
+                SessionStatus::Working => counts.working += 1,
+                SessionStatus::Waiting => counts.waiting += 1,
+                SessionStatus::Idle => counts.idle += 1,
+                SessionStatus::Exited => counts.exited += 1,
+            }
+            (' ', "Main".to_string(), counts, false, false, false)
+        }
+        Sidebar::Project(id) => {
             let Some(index) = app.projects.index_of(id) else {
                 return vec![edge];
             };
@@ -1502,7 +1546,7 @@ fn sidebar_parts(app: &App, entry: Option<ProjectId>, holder: bool, width: usize
                 !project.repository,
             )
         }
-        None => {
+        Sidebar::Unassigned => {
             let mut counts = StatusCounts::default();
             for row in app.unassigned.rows() {
                 if row.status == SessionStatus::Exited {
@@ -1632,6 +1676,21 @@ fn card_parts(
                     display_host_name(handle.as_str()),
                     app.unassigned_stops.contains_key(handle),
                     vec![format_elapsed(now.saturating_sub(row.since))],
+                )
+            }
+            Selected::Main => {
+                let main = app.main.as_ref()?;
+                spinner = spinner_frame(app, services);
+                let since = main.status_since.unwrap_or(main.created_at);
+                (
+                    main.status,
+                    "",
+                    "Main".to_string(),
+                    false,
+                    vec![
+                        main.tool.display_name().to_string(),
+                        format_elapsed(now.saturating_sub(since)),
+                    ],
                 )
             }
             Selected::Project(_) => return None,
@@ -1765,10 +1824,11 @@ fn draw_two_pane(
             let parts = sidebar_parts(app, *entry, is_holder, usize::from(side_content.width));
             draw_parts(frame, spans, side_content, y, &parts);
             lines.push(DrawnLine::Row(match entry {
-                Some(id) => ListRow::Project(*id),
-                None => ListRow::UnassignedHeader,
+                Sidebar::Main => ListRow::Main,
+                Sidebar::Project(id) => ListRow::Project(*id),
+                Sidebar::Unassigned => ListRow::UnassignedHeader,
             }));
-            if is_holder && matches!(app.selected, Some(Selected::Project(_))) {
+            if is_holder && matches!(app.selected, Some(Selected::Project(_) | Selected::Main)) {
                 selected_area = Some(Rect::new(side_content.x, y, side_content.width, 1));
             }
         }
@@ -1789,6 +1849,7 @@ fn draw_two_pane(
             .index_of(id)
             .map(|index| app.projects.projects[index].name.clone()),
         Group::Unassigned => Some("Unassigned".to_string()),
+        Group::Main => Some("Main".to_string()),
         Group::Nothing => None,
     };
     let main_title = match group_name {
@@ -1838,7 +1899,7 @@ fn draw_two_pane(
                     .unwrap_or_default();
                 Some(format!("no sessions · {key} New session"))
             }
-            Group::Nothing => None,
+            Group::Main | Group::Nothing => None,
         };
         if let Some(message) = message {
             let line = truncate_name(&message, usize::from(content.width.saturating_sub(1)));
@@ -1862,9 +1923,11 @@ fn draw_two_pane(
     }
 
     // The preview box takes the bottom of the pane, leaving at least one card above it.
+    // The card of Main is not marked: its entry in the Projects pane holds the selection.
     let selected_card = app
         .selected
         .as_ref()
+        .filter(|selected| **selected != Selected::Main)
         .and_then(|selected| cards.iter().position(|card| card == selected));
     let preview: Vec<String> = match &app.selected {
         Some(Selected::Session(id)) => app
@@ -2294,6 +2357,10 @@ fn render_rows(
             .selection()
             .is_some_and(|row| app.selected.as_ref() == Some(&row));
         let line = match &row {
+            ListRow::Main => app
+                .main
+                .as_ref()
+                .map(|main| main_parts(main, selected, spinner_frame(app, services), width)),
             ListRow::Project(id) => app.projects.index_of(*id).map(|index| {
                 let project = &app.projects.projects[index];
                 header_parts(
@@ -2598,6 +2665,41 @@ fn session_parts(
     with_name(head(true), cut, stop)
 }
 
+/// The row of the main session (`contracts/main-screen.md` §1): marker, status symbol and label
+/// of a session row, the label `Main`, and the tool name. A row that is too wide drops the tool,
+/// then cuts the label with `…`: `Main` is the last part to go.
+fn main_parts(
+    main: &MainSession,
+    selected: bool,
+    spinner: Option<char>,
+    width: usize,
+) -> Vec<Part> {
+    let marker = if selected { "> " } else { "  " };
+    let (mut symbol, label, _) = status_symbol(main.status);
+    if main.status == SessionStatus::Starting {
+        symbol = spinner.unwrap_or(symbol);
+    }
+    let head = vec![
+        part(format!("{marker}    "), Ink::Plain),
+        part(format!("{symbol} {label}"), Ink::Status(main.status)),
+        part("  ", Ink::Plain),
+    ];
+    let tool = format!("  {}", main.tool.display_name());
+    let mut full = head.clone();
+    full.push(part("Main", Ink::Plain));
+    full.push(part(tool, Ink::Meta));
+    if cells(&text_of(&full)) <= width {
+        return full;
+    }
+    let head_width = cells(&text_of(&head));
+    let mut bare = head;
+    bare.push(part(
+        truncate_name("Main", width.saturating_sub(head_width)),
+        Ink::Plain,
+    ));
+    bare
+}
+
 /// The columns `text` takes on screen: the sum of `CellWidth::cell_width` over its grapheme
 /// clusters, control characters skipped. This is what `Buffer::set_stringn` fills, so a row measured
 /// here is laid out as drawn. `Span::width` differs: it counts the halfwidth katakana marks
@@ -2762,6 +2864,24 @@ fn truncate_name(name: &str, available: usize) -> String {
     cut
 }
 
+/// Whether the list has no row at all: no project, no Unassigned session and no main session.
+fn nothing_listed(app: &App) -> bool {
+    app.projects.projects.is_empty() && app.unassigned.rows().is_empty() && app.main.is_none()
+}
+
+/// With no project and no Unassigned session, the Main row stands alone: the hint on how to add a
+/// project stays below it (`contracts/main-screen.md` §1). `drawn` is the number of lines drawn.
+fn render_hint_below(frame: &mut Frame, list: Rect, app: &App, drawn: usize) {
+    if !(app.projects.projects.is_empty() && app.unassigned.rows().is_empty()) {
+        return;
+    }
+    let used = u16::try_from(drawn).unwrap_or(u16::MAX).min(list.height);
+    render_hint(
+        frame,
+        Rect::new(list.x, list.y + used, list.width, list.height - used),
+    );
+}
+
 /// Places the hint at row `floor((height - 1) / 2)` and column `floor((width - 22) / 2)` of `list`.
 fn render_hint(frame: &mut Frame, list: Rect) {
     if list.height == 0 {
@@ -2780,7 +2900,7 @@ fn render_hint(frame: &mut Frame, list: Rect) {
 }
 
 /// Every notice line wrapped to `width`, ordered by kind: `DamagedState`, `HostLost`,
-/// `StateWrite`, `HostQuery`, `Session`, `Project`, `MissingTools`.
+/// `StateWrite`, `HostQuery`, `MainSession`, `Session`, `Project`, `MissingTools`.
 fn wrapped_notice_lines(app: &App, width: u16) -> Vec<String> {
     NOTICE_ORDER
         .into_iter()
@@ -4379,7 +4499,7 @@ mod tests {
     const SETTINGS_SUMMARY: &str = "↑↓ Select  Enter/Space Change  Esc Back";
 
     #[test]
-    fn settings_lists_exactly_eight_items_snapshot() {
+    fn settings_lists_exactly_nine_items_snapshot() {
         let terminal = draw(&settings_app(SettingsItem::Theme), 80, 24);
 
         let mut lines = vec![
@@ -4393,6 +4513,7 @@ mod tests {
             "  Default isolation on",
             "  Session limit     10",
             "  Key bindings",
+            "  Main session      on (applies at next launch)",
         ];
         lines.resize(23, "");
         lines.push(SETTINGS_SUMMARY);
@@ -4427,7 +4548,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_lists_eight_items_with_mouse_second_and_key_bindings_last() {
+    fn settings_lists_nine_items_with_mouse_second_and_main_session_last() {
         let mut app = app_with_projects(&[("/a/api", true, false)], 0);
         app.mode = Mode::Settings(SettingsView::new(session_tool_ids()));
         let terminal = draw(&app, 80, 24);
@@ -4438,12 +4559,17 @@ mod tests {
             .filter(|line| line.starts_with("> ") || line.starts_with("  "))
             .filter(|line| !line.trim().is_empty())
             .collect();
-        assert_eq!(items.len(), 8, "{text}");
+        assert_eq!(items.len(), 9, "{text}");
         assert!(items[1].trim_start_matches(['>', ' ']).starts_with("Mouse"));
         assert!(
             items[7]
                 .trim_start_matches(['>', ' '])
                 .starts_with("Key bindings")
+        );
+        assert!(
+            items[8]
+                .trim_start_matches(['>', ' '])
+                .starts_with("Main session")
         );
     }
 
@@ -4549,12 +4675,12 @@ mod tests {
             .iter()
             .map(|line| line.trim_end().to_string())
             .collect();
-        assert_eq!(all.len(), 31);
+        assert_eq!(all.len(), 35);
         let mut seen: Vec<String> = Vec::new();
-        for step in 0..=10 {
+        for step in 0..=14 {
             let text = draw_text(&mut app, 80, 24);
             let view = help_view(&app);
-            assert_eq!((view.page, view.last, view.top), (21, 10, step));
+            assert_eq!((view.page, view.last, view.top), (21, 14, step));
             let rows = inner_rows(&text, 1, 22);
             // Each position shows the next window of the content.
             assert_eq!(rows, all[step..step + 21], "top {step}");
@@ -4563,7 +4689,7 @@ mod tests {
         }
         // One more press at the end changes nothing.
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 10);
+        assert_eq!(help_view(&app).top, 14);
         for line in &all {
             assert!(seen.contains(line), "never shown: {line:?}");
         }
@@ -4573,7 +4699,7 @@ mod tests {
         assert_eq!(help_view(&app).top, 0);
         press_in(&mut app, KeyCode::PageDown);
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 10);
+        assert_eq!(help_view(&app).top, 14);
     }
 
     #[test]
@@ -4586,7 +4712,7 @@ mod tests {
         assert_eq!(rows.len(), 24);
         assert_eq!(rows[0], format!("┌Help{}┐", "─".repeat(74)));
         let lines = help_lines(&KeyBindings::default(), 78);
-        for (row, line) in rows[1..22].iter().zip(&lines[10..]) {
+        for (row, line) in rows[1..22].iter().zip(&lines[14..]) {
             assert_eq!(*row, format!("│{line:<78}│"));
         }
         assert_eq!(
@@ -4691,15 +4817,15 @@ mod tests {
         draw_text(&mut app, 80, 24);
         press_in(&mut app, KeyCode::End);
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 10);
+        assert_eq!(help_view(&app).top, 14);
         // Two more rows: the end moves up by two, and the top with it.
         draw_text(&mut app, 80, 26);
-        assert_eq!((help_view(&app).top, help_view(&app).last), (8, 8));
+        assert_eq!((help_view(&app).top, help_view(&app).last), (12, 12));
         // Everything fits: the top returns to 0 and is not restored by shrinking again.
         draw_text(&mut app, 80, 50);
         assert_eq!((help_view(&app).top, help_view(&app).last), (0, 0));
         draw_text(&mut app, 80, 24);
-        assert_eq!((help_view(&app).top, help_view(&app).last), (0, 10));
+        assert_eq!((help_view(&app).top, help_view(&app).last), (0, 14));
         // A narrower terminal wraps more lines; the top stays inside the new range.
         press_in(&mut app, KeyCode::End);
         draw_text(&mut app, 80, 24);
@@ -4794,6 +4920,10 @@ mod tests {
                 SettingsItem::KeyBindings,
                 ["  Default isolation", "  Session limit", "> Key bindings"],
             ),
+            (
+                SettingsItem::MainSession,
+                ["  Session limit", "  Key bindings", "> Main session"],
+            ),
         ] {
             let terminal = draw(&settings_app(selected), 20, 6);
             let text = buffer_text(&terminal);
@@ -4801,6 +4931,31 @@ mod tests {
             assert_eq!(rows[0], "Settings", "{selected:?}");
             assert_eq!(rows[2..5], expected, "{selected:?}");
         }
+    }
+
+    /// The Main session value, with its hint, is drawn whole at every width that holds it (the
+    /// value column is 20, the text 28 characters), and cut at the width below that.
+    #[test]
+    fn settings_shows_the_main_session_value_with_its_hint_at_every_width_that_holds_it() {
+        for width in [80, 60, 48] {
+            let terminal = draw(&settings_app(SettingsItem::MainSession), width, 24);
+            let text = buffer_text(&terminal);
+            let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+            assert_eq!(
+                rows[10], "> Main session      on (applies at next launch)",
+                "{width}"
+            );
+        }
+        let mut app = settings_app(SettingsItem::MainSession);
+        app.settings.main_session = false;
+        let terminal = draw(&app, 48, 24);
+        let text = buffer_text(&terminal);
+        let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+        assert_eq!(rows[10], "> Main session      off (applies at next launch)");
+        let terminal = draw(&settings_app(SettingsItem::MainSession), 40, 24);
+        let text = buffer_text(&terminal);
+        let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+        assert_eq!(rows[10], "> Main session      on (applies at next");
     }
 
     const SETTINGS_ENTRY_SUMMARY: &str = "Enter Confirm  Esc Cancel";
@@ -4827,7 +4982,8 @@ mod tests {
         assert_eq!(rows[7], "  Default isolation on");
         assert_eq!(rows[8], "> Session limit     42");
         assert_eq!(rows[9], "  Key bindings");
-        assert_eq!(rows[10], "");
+        assert_eq!(rows[10], "  Main session      on (applies at next launch)");
+        assert_eq!(rows[11], "");
         assert_eq!(rows[23], SETTINGS_ENTRY_SUMMARY);
         // `> ` and the label take 20 columns; the cursor is after the two characters.
         terminal
@@ -4875,11 +5031,12 @@ mod tests {
 
             assert_eq!(rows[8], "> Session limit     abc");
             assert_eq!(rows[9], "  Key bindings");
-            assert_eq!(rows[10], "", "a blank line under the items");
+            assert!(rows[10].starts_with("  Main session"), "{}", rows[10]);
+            assert_eq!(rows[11], "", "a blank line under the items");
             let expected = wrap(message, usize::from(width));
             assert!(expected.len() > 1, "the message wraps at {width}");
-            assert_eq!(rows[11..11 + expected.len()], expected[..], "width {width}");
-            assert_eq!(rows[11 + expected.len()], "");
+            assert_eq!(rows[12..12 + expected.len()], expected[..], "width {width}");
+            assert_eq!(rows[12 + expected.len()], "");
             assert_eq!(rows[23], SETTINGS_ENTRY_SUMMARY);
         }
     }
@@ -11023,6 +11180,248 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    // ---- the Main row in Compact and Framed (feature 023, contracts/main-screen.md §1) ----
+
+    mod main_row {
+        use super::*;
+        use crate::main_session::MainSession;
+        use crate::sessions::ToolId;
+
+        fn main_app(status: SessionStatus, projects: &[(&str, bool, bool)]) -> App {
+            let mut app = if projects.is_empty() {
+                App::default()
+            } else {
+                app_with_projects(projects, 0)
+            };
+            app.main = Some(MainSession {
+                tool: ToolId::ClaudeCode,
+                status,
+                status_since: Some(NOW_SECONDS),
+                created_at: NOW_SECONDS,
+            });
+            app
+        }
+
+        fn rows(terminal: &Terminal<TestBackend>, width: u16, height: u16) -> Vec<String> {
+            (0..height)
+                .map(|y| row_text(terminal, width, y).trim_end().to_string())
+                .collect()
+        }
+
+        /// The framed screen (`render`), which is the one with two panes from 100 columns.
+        fn framed(app: &App, width: u16, height: u16) -> Vec<String> {
+            let mut app = app.clone();
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let _ = render(frame, &mut app, &services());
+                })
+                .unwrap();
+            rows(&terminal, width, height)
+        }
+
+        #[test]
+        fn compact_row_shows_every_status_on_one_line() {
+            for (status, symbol, label) in [
+                (SessionStatus::Starting, '◌', "Starting"),
+                (SessionStatus::Working, '●', "Working"),
+                (SessionStatus::Waiting, '◆', "Waiting"),
+                (SessionStatus::Idle, '◇', "Idle"),
+                (SessionStatus::Exited, '○', "Exited"),
+            ] {
+                let mut app = main_app(status, &[]);
+                app.selected = Some(Selected::Main);
+                let selected = rows(&draw(&app, 50, 8), 50, 8);
+                assert_eq!(
+                    selected[0],
+                    format!(">     {symbol} {label}  Main  Claude Code")
+                );
+                app.selected = None;
+                let plain = rows(&draw(&app, 50, 8), 50, 8);
+                assert_eq!(
+                    plain[0],
+                    format!("      {symbol} {label}  Main  Claude Code")
+                );
+            }
+        }
+
+        #[test]
+        fn compact_row_is_first_with_projects_folded_or_not() {
+            for folded in [false, true] {
+                let app = main_app(
+                    SessionStatus::Working,
+                    &[("/work/api", true, folded), ("/work/web", true, folded)],
+                );
+                let screen = rows(&draw(&app, 80, 8), 80, 8);
+                assert_eq!(screen[0], "      ● Working  Main  Claude Code", "{folded}");
+                // The two project headers follow, folded or not.
+                for line in &screen[1..3] {
+                    assert!(line.contains("Starting 0"), "{screen:?}");
+                }
+                assert_eq!(screen[1].contains('▸'), folded, "{screen:?}");
+            }
+        }
+
+        #[test]
+        fn with_no_project_the_row_stands_alone_and_the_add_hint_stays_below_it() {
+            let app = main_app(SessionStatus::Idle, &[]);
+            let screen = rows(&draw(&app, 50, 8), 50, 8);
+            assert_eq!(screen[0], "      ◇ Idle  Main  Claude Code");
+            assert!(
+                screen[1..]
+                    .iter()
+                    .any(|line| line.contains("Add a project to begin")),
+                "{screen:?}"
+            );
+        }
+
+        #[test]
+        fn the_row_loses_the_tool_before_the_label_at_narrow_widths() {
+            let app = main_app(SessionStatus::Working, &[]);
+            // The whole row is 34 columns: one column less drops the tool, never the label.
+            assert_eq!(
+                rows(&draw(&app, 34, 8), 34, 8)[0],
+                "      ● Working  Main  Claude Code"
+            );
+            assert_eq!(rows(&draw(&app, 33, 8), 33, 8)[0], "      ● Working  Main");
+            assert_eq!(rows(&draw(&app, 30, 8), 30, 8)[0], "      ● Working  Main");
+            // Where the label does not fit either, it is cut with `…` and is the last part to go.
+            let main = app.main.unwrap();
+            assert_eq!(
+                text_of(&main_parts(&main, false, None, 20)),
+                "      ● Working  Ma…"
+            );
+            assert_eq!(
+                text_of(&main_parts(&main, false, None, 15)),
+                "      ● Working  …"
+            );
+        }
+
+        #[test]
+        fn framed_row_is_the_first_row_of_the_list() {
+            let mut app = main_app(SessionStatus::Working, &[("/work/api", true, false)]);
+            app.selected = Some(Selected::Main);
+            let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let _ = render(frame, &mut app, &services());
+                })
+                .unwrap();
+            let screen = rows(&terminal, 80, 20);
+            let main = screen
+                .iter()
+                .position(|line| line.contains("● Working  Main  Claude Code"))
+                .unwrap_or_else(|| panic!("no Main row: {screen:?}"));
+            let project = screen
+                .iter()
+                .position(|line| line.contains("Starting 0"))
+                .unwrap_or_else(|| panic!("no project row: {screen:?}"));
+            assert!(main < project, "{screen:?}");
+            // The edge takes the place of the marker on the selected row.
+            assert!(screen[main].contains("▌"), "{:?}", screen[main]);
+        }
+
+        #[test]
+        fn two_pane_lists_main_first_and_titles_the_pane_with_one_card() {
+            let mut app = main_app(
+                SessionStatus::Working,
+                &[("/work/api", true, false), ("/work/web", true, false)],
+            );
+            app.selected = Some(Selected::Main);
+            let text = framed(&app, 120, 20);
+
+            assert!(text[1].starts_with("╭ Projects "), "{text:#?}");
+            assert!(text[1].contains("╭ Sessions · Main "), "{text:#?}");
+            // Main is the first entry of the Projects pane and holds the selection edge.
+            assert!(text[2].starts_with("│▌  Main"), "{text:#?}");
+            assert!(text[3].starts_with("│ ▾ "), "{text:#?}");
+            // One card of two rows in the Sessions pane: the status and name, then tool and time.
+            let cards: Vec<_> = text
+                .iter()
+                .filter(|row| row.contains("● Working  Main"))
+                .collect();
+            assert_eq!(cards.len(), 1, "{text:#?}");
+            assert!(text[3].contains("││    Claude Code"), "{text:#?}");
+        }
+
+        #[test]
+        fn two_pane_pane_title_follows_the_selection_away_from_main() {
+            let mut app = main_app(SessionStatus::Idle, &[("/work/api", true, false)]);
+            app.selected = Some(Selected::Project(app.projects.projects[0].id));
+            let text = framed(&app, 120, 20);
+            assert!(text[1].contains("╭ Sessions · api "), "{text:#?}");
+            // Main is still the first entry, without the selection edge.
+            assert!(text[2].starts_with("│   Main"), "{text:#?}");
+            assert!(text[3].starts_with("│▌▾ api"), "{text:#?}");
+        }
+
+        #[test]
+        fn two_pane_with_folded_projects_still_lists_main_first() {
+            let mut app = main_app(
+                SessionStatus::Waiting,
+                &[("/work/api", true, true), ("/work/web", true, true)],
+            );
+            app.selected = Some(Selected::Main);
+            let text = framed(&app, 120, 20);
+            assert!(text[2].starts_with("│▌  Main"), "{text:#?}");
+            assert!(text[3].contains('▸'), "{text:#?}");
+            assert!(text[4].contains('▸'), "{text:#?}");
+            assert!(text[1].contains("╭ Sessions · Main "), "{text:#?}");
+        }
+
+        #[test]
+        fn wide_with_no_project_shows_the_row_alone_with_the_add_hint() {
+            let app = main_app(SessionStatus::Working, &[]);
+            let text = framed(&app, 120, 12);
+            assert!(
+                text.iter()
+                    .any(|row| row.contains("● Working  Main  Claude Code")),
+                "{text:#?}"
+            );
+            assert!(
+                text.iter()
+                    .any(|row| row.contains("Add a project to begin")),
+                "{text:#?}"
+            );
+        }
+
+        #[test]
+        fn main_is_the_last_part_to_go_at_every_narrow_width() {
+            let app = main_app(SessionStatus::Working, &[("/work/api", true, true)]);
+            for width in 30..=99u16 {
+                let text = rows(&draw(&app, width, 8), width, 8);
+                assert!(text[0].contains("Main"), "width {width}: {:?}", text[0]);
+                assert!(
+                    text[0].contains("● Working"),
+                    "width {width}: {:?}",
+                    text[0]
+                );
+            }
+        }
+
+        #[test]
+        fn a_main_session_notice_is_drawn() {
+            let mut app = main_app(SessionStatus::Exited, &[]);
+            app.notices
+                .push(Notice::main_restart_failed("x", &Default::default()));
+            let text = rows(&draw(&app, 120, 12), 120, 12).join("\n");
+            assert!(
+                text.contains("The main session could not be started again: x."),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn without_a_main_session_no_row_is_drawn() {
+            let app = app_with_projects(&[("/work/api", true, false)], 0);
+            let screen = rows(&draw(&app, 50, 8), 50, 8);
+            assert!(
+                screen.iter().all(|line| !line.contains("Main")),
+                "{screen:?}"
+            );
         }
     }
 }

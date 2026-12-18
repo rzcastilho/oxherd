@@ -86,6 +86,9 @@ pub struct TempEnv {
     /// The temp folder's canonical path: on macOS the temp folder sits under the `/var` symlink, and git
     /// and the shell report `/private/var`, so every path handed out starts from this one.
     root: PathBuf,
+    /// Whether the test opted in to the main session (feature 023, P-A8): without it, the launch
+    /// helpers seed a state with the setting off, so a screen keeps the rows the test expects.
+    main_session: bool,
 }
 
 impl TempEnv {
@@ -98,7 +101,49 @@ impl TempEnv {
         let root = fs::canonicalize(dir.path()).unwrap();
         fs::create_dir(root.join("bin")).unwrap();
         fs::create_dir(root.join("home")).unwrap();
-        Self { _dir: dir, root }
+        Self {
+            _dir: dir,
+            root,
+            main_session: false,
+        }
+    }
+
+    /// Opts in to the main session: the launch helpers leave the state as the test made it, so
+    /// the setting keeps its default (on).
+    pub fn with_main_session(mut self) -> Self {
+        self.main_session = true;
+        self
+    }
+
+    /// Whether the test opted in to the main session.
+    pub fn main_session(&self) -> bool {
+        self.main_session
+    }
+
+    /// Writes the default state of version 15 with `settings.main_session` off, unless the test
+    /// opted in or already seeded a state of its own. Called by the helpers that start the manager
+    /// on a terminal (P-A8, research MS-19): [`start_oxherd`] and [`launch_in_process`].
+    fn seed_main_off_unless_opted_in(&self) {
+        if !self.main_session && !state_dir(self).join("state.json").exists() {
+            seed_state_main_off(self);
+        }
+    }
+
+    /// Writes `home/.claude/settings.json` and `home/.claude.json` with fixed content and returns
+    /// their hashes, to compare after a start (SC-006, research MS-19).
+    pub fn seed_tool_config_sentinels(&self) -> ToolConfigSentinels {
+        let home = self.home();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/settings.json"),
+            "{\"sentinel\": \"settings\"}\n",
+        )
+        .unwrap();
+        fs::write(home.join(".claude.json"), "{\"sentinel\": \"claude\"}\n").unwrap();
+        let sentinels = ToolConfigSentinels { home };
+        let before = sentinels.hashes();
+        assert!(before.iter().all(Option::is_some), "{before:?}");
+        sentinels
     }
 
     pub fn root(&self) -> &Path {
@@ -302,6 +347,9 @@ impl TempEnv {
         command
     }
 
+    /// Runs the binary with no terminal, so it never reaches the main screen and never starts a
+    /// main session: it does not seed the setting off, which would also touch the disk a launch
+    /// that fails early must leave as it was (SC-004).
     pub fn run_binary(&self) -> BinaryRun {
         run_command(self.binary_command())
     }
@@ -620,7 +668,17 @@ pub fn state_json_v2(next_project_id: u64, projects: &[(u64, &str, &str, bool, b
 /// A version-13 `state.json` with no sessions and the default settings, as this build writes it
 /// for projects alone. Each project is `(id, name, path, repository, folded)`.
 pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
-    state_json_v14(next_project_id, projects, 1, &[], true)
+    state_json_v15(next_project_id, projects, 1, &[], true, false)
+}
+
+/// What a write holds after a seeded file was loaded and a project change was saved: the file of
+/// [`state_json`], with the main session setting off as the seeds of the test helpers have it
+/// (P-A8).
+pub fn state_json_written(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+) -> String {
+    state_json_v15(next_project_id, projects, 1, &[], true, false)
 }
 
 /// The `~/.oxherd` folder the binary resolves for `env`.
@@ -631,6 +689,7 @@ pub fn oxherd_dir(env: &TempEnv) -> PathBuf {
         xdg_state_home: None,
         launch_dir: None,
         agent_env: Vec::new(),
+        program: None,
     };
     oxherd_home(&launch_env).unwrap()
 }
@@ -841,6 +900,7 @@ pub fn exit_file(env: &TempEnv) -> std::path::PathBuf {
 /// Starts the binary in a detached `width`×`height` pane. The shell records the exit status
 /// in the exit file and then lingers, so the pane (and its terminal state) stays inspectable.
 pub fn start_oxherd(env: &TempEnv, server: &TmuxTestServer, width: u16, height: u16) {
+    env.seed_main_off_unless_opted_in();
     let command = format!(
         "env -i PATH='{path}' HOME='{home}' TERM=xterm-256color NO_COLOR=1 '{bin}'; echo exit=$? > '{exit}'; sleep 30",
         path = env.path_value().to_string_lossy(),
@@ -903,6 +963,8 @@ pub fn launch_env(env: &TempEnv, launch_dir: &Path) -> LaunchEnv {
             (OsString::from("PATH"), env.path_value()),
             (OsString::from("HOME"), env.home_value()),
         ],
+        // A fixed path, so the texts the main session writes do not depend on the test binary.
+        program: Some(PathBuf::from("/opt/oxherd/bin/oxherd")),
     }
 }
 
@@ -917,6 +979,7 @@ fn ensure_script(env: &TempEnv, name: &str, write: impl FnOnce()) {
 /// `run_launch` in this process: an interactive terminal probe, a fake tmux that answers the
 /// version probe, and fake agent tools, so no notice is raised besides the ones a test causes.
 pub fn launch_in_process(env: &TempEnv, launch_dir: &Path) -> Launched {
+    env.seed_main_off_unless_opted_in();
     ensure_script(env, "tmux", || {
         env.fake_tmux_ok();
     });
@@ -977,7 +1040,7 @@ pub fn working_sessions(project: u64, working: u64) -> SessionList {
 pub fn selected_index(app: &App) -> Option<usize> {
     match app.selected.clone()? {
         Selected::Project(id) => app.projects.index_of(id),
-        Selected::Session(_) | Selected::Unassigned(_) => None,
+        Selected::Main | Selected::Session(_) | Selected::Unassigned(_) => None,
     }
 }
 
@@ -1634,9 +1697,22 @@ pub fn seed_sessions(
 ) {
     let next_project = projects.iter().map(|row| row.0).max().unwrap_or(0) + 1;
     let next_session = sessions.iter().map(|row| row.0).max().unwrap_or(0) + 1;
+    if env.main_session() {
+        seed_state(
+            env,
+            &state_json_v3(next_project, projects, next_session, sessions),
+        );
+        return;
+    }
+    // A version-3 file has no settings to say that the main session is off: the same state in
+    // version 15 does.
+    let rows: Vec<SessionRowV5> = sessions
+        .iter()
+        .map(|&(id, project, name, status)| (id, project, name, status, None, None))
+        .collect();
     seed_state(
         env,
-        &state_json_v3(next_project, projects, next_session, sessions),
+        &state_json_v15(next_project, projects, next_session, &rows, true, false),
     );
 }
 
@@ -1658,7 +1734,15 @@ pub fn seed_sessions_of(
         .iter()
         .map(|&(id, project, name, status)| (id, project, name, status, None, None))
         .collect();
-    let text = state_json_v12(next_project, projects, next_session, &rows, true).replace(
+    let text = state_json_v15(
+        next_project,
+        projects,
+        next_session,
+        &rows,
+        true,
+        env.main_session(),
+    )
+    .replace(
         "\"tool\": \"claude\"",
         &format!("\"tool\": \"{}\"", tool.id),
     );
@@ -2117,6 +2201,89 @@ pub fn as_v14(text: &str) -> String {
     let end = at + text[at..].find('\n').unwrap();
     let (head, tail) = text.split_at(end);
     format!("{head}\n    \"animation\": true,{tail}")
+}
+
+/// A version-15 `state.json` of contracts/state-format.md: the version-14 file with the number
+/// raised, `"main_session": null` after `sessions`, and `settings.main_session` after
+/// `session_limit`. `main_session` is that setting.
+pub fn state_json_v15(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[SessionRowV5],
+    bell_enabled: bool,
+    main_session: bool,
+) -> String {
+    as_v15(
+        &state_json_v14(
+            next_project_id,
+            projects,
+            next_session_id,
+            sessions,
+            bell_enabled,
+        ),
+        main_session,
+    )
+}
+
+/// The version-15 form of a version-14 pretty `text`: the version number, `"main_session": null`
+/// before `settings`, and the setting `main_session` after `session_limit`.
+pub fn as_v15(text: &str, main_session: bool) -> String {
+    let text = text.replacen("\"version\": 14", "\"version\": 15", 1);
+    let text = text.replacen(
+        "\n  \"settings\": {",
+        "\n  \"main_session\": null,\n  \"settings\": {",
+        1,
+    );
+    let old = "\"session_limit\": ";
+    let at = text
+        .find(old)
+        .expect("no session_limit in the settings record");
+    let end = at + text[at..].find('\n').unwrap();
+    let (head, tail) = text.split_at(end);
+    format!("{head}\n    \"main_session\": {main_session},{tail}")
+}
+
+/// Creates the state folder and writes the default state of version 15 with
+/// `settings.main_session` off, so a launch starts no main session (P-A8, research MS-19).
+pub fn seed_state_main_off(env: &TempEnv) {
+    seed_state(env, &state_json_v15(1, &[], 1, &[], true, false));
+}
+
+/// The two tool configuration files a launch must never touch (FR-016, SC-006), with the hash of
+/// each as it was when [`TempEnv::seed_tool_config_sentinels`] wrote it.
+pub struct ToolConfigSentinels {
+    home: PathBuf,
+}
+
+impl ToolConfigSentinels {
+    /// The SHA-256 of `home/.claude/settings.json` and of `home/.claude.json`, `None` for a file
+    /// that is gone.
+    pub fn hashes(&self) -> [Option<String>; 2] {
+        [".claude/settings.json", ".claude.json"].map(|name| {
+            fs::read(self.home.join(name))
+                .ok()
+                .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+        })
+    }
+
+    /// The hashes as they were written by the seed: both files unchanged and present.
+    pub fn seeded_hashes() -> [String; 2] {
+        [
+            format!("{:x}", Sha256::digest(b"{\"sentinel\": \"settings\"}\n")),
+            format!("{:x}", Sha256::digest(b"{\"sentinel\": \"claude\"}\n")),
+        ]
+    }
+
+    /// Fails unless both files still hold exactly what the seed wrote.
+    pub fn assert_unchanged(&self) {
+        let [settings, claude] = Self::seeded_hashes();
+        assert_eq!(
+            self.hashes(),
+            [Some(settings), Some(claude)],
+            "a tool configuration file changed"
+        );
+    }
 }
 
 /// A version-12 `state.json` of contracts/state-store.md, the previous format: the fields of
