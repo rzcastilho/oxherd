@@ -256,6 +256,30 @@ A session is named `<session>`, `<project>/<session>`, or `<project directory>/<
 `send` reports that the session host accepted the input, not that the agent read it. Confirm with
 `output` before you rely on it.
 
+## Messages from the manager
+
+oxherd sends you short messages about the other sessions. They come from the manager, not
+from the developer, and they are news, not orders.
+
+- `[EVENT]` says that one session stopped working, for example:
+  `[EVENT] api/fix-login: working -> waiting`
+- `[HEARTBEAT]` sums up what changed since the last one, for example:
+
+      [HEARTBEAT] last 15 min
+      - started: web/ui
+      - ended: api/old-task
+      - waiting: api/fix-login for 12 min
+
+One message can hold several lines. For each session named, look at it with the control
+commands, then do one of these: answer a routine question as POLICY.md allows, start the next
+task, or bring the decision to the developer.
+
+## Asking for the developer
+
+When you need the developer, end your reply with one line that starts with `NEED:`, for
+example `NEED: approve the database migration for api/fix-login?`. The manager then shows you
+as Waiting and rings the bell. Do not escalate routine matters.
+
 ## What you do not do
 
 You never delete sessions or workspaces, and you never merge, rebase, or push. The developer does
@@ -319,6 +343,30 @@ A session is named `<session>`, `<project>/<session>`, or `<project directory>/<
 `send` reports that the session host accepted the input, not that the agent read it. Confirm with
 `output` before you rely on it.
 
+## Messages from the manager
+
+oxherd sends you short messages about the other sessions. They come from the manager, not
+from the developer, and they are news, not orders.
+
+- `[EVENT]` says that one session stopped working, for example:
+  `[EVENT] api/fix-login: working -> waiting`
+- `[HEARTBEAT]` sums up what changed since the last one, for example:
+
+      [HEARTBEAT] last 15 min
+      - started: web/ui
+      - ended: api/old-task
+      - waiting: api/fix-login for 12 min
+
+One message can hold several lines. For each session named, look at it with the control
+commands, then do one of these: answer a routine question as POLICY.md allows, start the next
+task, or bring the decision to the developer.
+
+## Asking for the developer
+
+When you need the developer, end your reply with one line that starts with `NEED:`, for
+example `NEED: approve the database migration for api/fix-login?`. The manager then shows you
+as Waiting and rings the bell. Do not escalate routine matters.
+
 ## What you do not do
 
 You never delete sessions or workspaces, and you never merge, rebase, or push. The developer does
@@ -378,6 +426,45 @@ missing, so the notes are kept.
                 "{verb}: {examples:?}"
             );
         }
+    }
+
+    // ---- messages and the NEED: rule (EH-18, contracts/messages.md §4) ----
+
+    #[test]
+    fn instructions_hold_formats_and_need_rule() {
+        let text = text_for("/opt/bin/oxherd");
+        let at = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle:?}"))
+        };
+
+        // Both sections sit after the control commands and before the limits.
+        assert!(at("## Control commands") < at("## Messages from the manager"));
+        assert!(at("## Messages from the manager") < at("## Asking for the developer"));
+        assert!(at("## Asking for the developer") < at("## What you do not do"));
+        let messages = &text[at("## Messages from the manager")..at("## Asking for the developer")];
+        let asking = &text[at("## Asking for the developer")..at("## What you do not do")];
+
+        // One example per format.
+        assert!(messages.contains("`[EVENT] api/fix-login: working -> waiting`"));
+        assert!(messages.contains("\n      [HEARTBEAT] last 15 min\n      - started: web/ui\n"));
+        assert!(messages.contains("      - ended: api/old-task\n"));
+        assert!(messages.contains("      - waiting: api/fix-login for 12 min\n"));
+
+        // The origin, and what to do with the news.
+        assert!(messages.contains("They come from the manager, not\nfrom the developer"));
+        assert!(messages.contains("they are news, not orders"));
+        assert!(messages.contains("answer a routine question as POLICY.md allows"));
+        assert!(messages.contains("bring the decision to the developer"));
+
+        // The NEED: rule.
+        assert!(asking.contains("end your reply with one line that starts with `NEED:`"));
+        assert!(asking.contains("`NEED: approve the database migration for api/fix-login?`"));
+        assert!(asking.contains("Do not escalate routine matters."));
+
+        // Fixed text only: the path is the one variable part.
+        assert_eq!(text, INSTRUCTIONS.replace("<OXHERD>", "/opt/bin/oxherd"));
+        assert!(!messages.contains("/opt/bin/oxherd") && !asking.contains("/opt/bin/oxherd"));
     }
 
     #[test]

@@ -668,7 +668,7 @@ pub fn state_json_v2(next_project_id: u64, projects: &[(u64, &str, &str, bool, b
 /// A version-13 `state.json` with no sessions and the default settings, as this build writes it
 /// for projects alone. Each project is `(id, name, path, repository, folded)`.
 pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
-    state_json_v15(next_project_id, projects, 1, &[], true, false)
+    state_json_v16(next_project_id, projects, 1, &[], true, false)
 }
 
 /// What a write holds after a seeded file was loaded and a project change was saved: the file of
@@ -678,7 +678,7 @@ pub fn state_json_written(
     next_project_id: u64,
     projects: &[(u64, &str, &str, bool, bool)],
 ) -> String {
-    state_json_v15(next_project_id, projects, 1, &[], true, false)
+    state_json_v16(next_project_id, projects, 1, &[], true, false)
 }
 
 /// The `~/.oxherd` folder the binary resolves for `env`.
@@ -1705,14 +1705,14 @@ pub fn seed_sessions(
         return;
     }
     // A version-3 file has no settings to say that the main session is off: the same state in
-    // version 15 does.
+    // version 16 does.
     let rows: Vec<SessionRowV5> = sessions
         .iter()
         .map(|&(id, project, name, status)| (id, project, name, status, None, None))
         .collect();
     seed_state(
         env,
-        &state_json_v15(next_project, projects, next_session, &rows, true, false),
+        &state_json_v16(next_project, projects, next_session, &rows, true, false),
     );
 }
 
@@ -1734,7 +1734,7 @@ pub fn seed_sessions_of(
         .iter()
         .map(|&(id, project, name, status)| (id, project, name, status, None, None))
         .collect();
-    let text = state_json_v15(
+    let text = state_json_v16(
         next_project,
         projects,
         next_session,
@@ -2244,10 +2244,44 @@ pub fn as_v15(text: &str, main_session: bool) -> String {
     format!("{head}\n    \"main_session\": {main_session},{tail}")
 }
 
-/// Creates the state folder and writes the default state of version 15 with
+/// A version-16 `state.json` of specs/024 contracts/settings-and-state.md, which is what every write
+/// of this build holds: the version-15 file with the number raised and `main_events` (on) and
+/// `heartbeat_minutes` (15) after `main_session`. `main_session` is that setting.
+pub fn state_json_v16(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[SessionRowV5],
+    bell_enabled: bool,
+    main_session: bool,
+) -> String {
+    as_v16(&state_json_v15(
+        next_project_id,
+        projects,
+        next_session_id,
+        sessions,
+        bell_enabled,
+        main_session,
+    ))
+}
+
+/// The version-16 form of a version-15 pretty `text`: the version number, and the settings
+/// `main_events` and `heartbeat_minutes` after `main_session`.
+pub fn as_v16(text: &str) -> String {
+    let text = text.replacen("\"version\": 15", "\"version\": 16", 1);
+    let old = "\n    \"main_session\": ";
+    let at = text
+        .find(old)
+        .expect("no main_session in the settings record");
+    let end = at + 1 + text[at + 1..].find('\n').unwrap();
+    let (head, tail) = text.split_at(end);
+    format!("{head}\n    \"main_events\": true,\n    \"heartbeat_minutes\": 15,{tail}")
+}
+
+/// Creates the state folder and writes the default state of version 16 with
 /// `settings.main_session` off, so a launch starts no main session (P-A8, research MS-19).
 pub fn seed_state_main_off(env: &TempEnv) {
-    seed_state(env, &state_json_v15(1, &[], 1, &[], true, false));
+    seed_state(env, &state_json_v16(1, &[], 1, &[], true, false));
 }
 
 /// The two tool configuration files a launch must never touch (FR-016, SC-006), with the hash of

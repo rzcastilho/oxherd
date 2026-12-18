@@ -104,7 +104,7 @@ fn no_secret_or_output_in_state() {
         assert!(!text.contains("agent-output"), "{path} holds agent output");
     }
     assert_eq!(rig.state()["sessions"][0]["tool"], "antigravity");
-    assert_eq!(rig.state()["version"], 15);
+    assert_eq!(rig.state()["version"], 16);
 }
 
 /// D10, FR-013 to FR-015, SC-003 (quickstart §3 A, steps 3 to 5): a prompt held at creation
@@ -153,7 +153,7 @@ fn held_prompt_is_delivered_once_after_ready() {
         state["sessions"][0]["pending_prompt"],
         serde_json::Value::Null
     );
-    assert_eq!(state["version"], 15);
+    assert_eq!(state["version"], 16);
 
     // A restart finds nothing held and sends nothing.
     let mut rig = rig.restart();

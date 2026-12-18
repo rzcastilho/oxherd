@@ -40,6 +40,12 @@ pub trait AgentTool: Debug {
     /// may run alone and which it asks about, for the program at `oxherd` (feature 023, research
     /// MS-10). Pure: no I/O. `None`: this tool has no such file.
     fn folder_permissions(&self, oxherd: &str) -> Option<FolderFile>;
+    /// The last non-empty line of the agent's last reply on `screen`, without reply markers, or
+    /// `None` when the tool cannot tell (feature 024, `contracts/escalation-cue.md` §1). Pure: no
+    /// I/O, no clock, no state.
+    fn last_reply_line<'a>(&self, _screen: &'a ScreenText) -> Option<&'a str> {
+        None
+    }
 }
 
 /// One file an adapter wants in the main session's folder: its path from the folder, and its text.
@@ -300,6 +306,7 @@ pub struct FakeDetection {
     selections: &'static [&'static str],
     ready: &'static [&'static str],
     capabilities: Capabilities,
+    reply: Option<&'static str>,
 }
 
 impl FakeDetection {
@@ -314,6 +321,7 @@ impl FakeDetection {
                 readiness: false,
                 idle: true,
             },
+            reply: None,
         }
     }
 
@@ -328,6 +336,7 @@ impl FakeDetection {
                 readiness: true,
                 idle: false,
             },
+            reply: None,
         }
     }
 
@@ -344,6 +353,14 @@ impl FakeDetection {
         Self { selections, ..self }
     }
 
+    /// The same tool with `row` as the last reply line of every screen.
+    pub const fn with_reply(self, row: &'static str) -> Self {
+        Self {
+            reply: Some(row),
+            ..self
+        }
+    }
+
     /// A tool without detection: answers `None` for every screen.
     pub const WITHOUT_DETECTION: Self = Self {
         answers: &[],
@@ -354,6 +371,7 @@ impl FakeDetection {
             readiness: false,
             idle: false,
         },
+        reply: None,
     };
 }
 
@@ -396,6 +414,10 @@ impl AgentTool for FakeDetection {
                 .is_some_and(|row| self.ready.contains(&row.as_str()))
     }
 
+    fn last_reply_line<'a>(&self, _screen: &'a ScreenText) -> Option<&'a str> {
+        self.reply
+    }
+
     /// `.fake/permissions.json` with the four rules as plain lines, so a test can tell a written
     /// permission file from none without naming a real tool.
     fn folder_permissions(&self, oxherd: &str) -> Option<FolderFile> {
@@ -432,6 +454,31 @@ mod tests {
         display_name: "Antigravity",
         command: "agy",
     };
+
+    #[test]
+    fn last_reply_line_defaults_to_none() {
+        let screen = ScreenText::from_rows(["● NEED: x", "────────────", ">"]);
+        assert_eq!(CLAUDE.last_reply_line(&screen), None);
+        assert_eq!(ANTIGRAVITY.last_reply_line(&screen), None);
+        assert_eq!(
+            ScriptedTool::WITHOUT_DETECTION.last_reply_line(&screen),
+            None
+        );
+    }
+
+    #[test]
+    fn the_fake_detection_returns_the_row_set_with_reply_for_any_screen() {
+        static TOOL: FakeDetection = FakeDetection::new(&[]).with_reply("NEED: approve?");
+        for rows in [&["a"][..], &[][..], &["NEED: other", "b"][..]] {
+            assert_eq!(
+                TOOL.last_reply_line(&ScreenText::from_rows(rows)),
+                Some("NEED: approve?"),
+                "{rows:?}"
+            );
+        }
+        // The other answers of the tool are untouched.
+        assert_eq!(TOOL.capabilities(), FakeDetection::new(&[]).capabilities());
+    }
 
     #[test]
     fn the_fake_adapter_returns_the_four_rules_as_plain_lines() {

@@ -1,0 +1,14 @@
+claude-code-version: 2.0 (authored reproduction)
+expect: idle
+confidence: confident
+last-reply: NEED: approve the migration?
+---
+> Run the schema migration on the sample database
+
+● I wrote migrations/0002_add_index.sql and checked it against the sample schema.
+  NEED: approve the migration?
+
+╭────────────────────────────────────────────────────╮
+│ >                                                  │
+╰────────────────────────────────────────────────────╯
+  ? for shortcuts

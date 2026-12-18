@@ -9,7 +9,7 @@ use super::bindings_screen::BindingsView;
 use super::input::TextInput;
 use crate::adapters::SESSION_TOOLS;
 use crate::sessions::ToolId;
-use crate::settings::{LimitError, SessionLimit, Settings};
+use crate::settings::{HeartbeatError, HeartbeatMinutes, LimitError, SessionLimit, Settings};
 
 /// The items of Settings, in the order they are drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,11 +23,13 @@ pub enum SettingsItem {
     SessionLimit,
     KeyBindings,
     MainSession,
+    MainEvents,
+    Heartbeat,
 }
 
 impl SettingsItem {
     /// Every item, top to bottom.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Theme,
         Self::Mouse,
         Self::Bell,
@@ -37,6 +39,8 @@ impl SettingsItem {
         Self::SessionLimit,
         Self::KeyBindings,
         Self::MainSession,
+        Self::MainEvents,
+        Self::Heartbeat,
     ];
 
     /// The text drawn before the value.
@@ -51,6 +55,8 @@ impl SettingsItem {
             Self::SessionLimit => "Session limit",
             Self::KeyBindings => "Key bindings",
             Self::MainSession => "Main session",
+            Self::MainEvents => "Main events",
+            Self::Heartbeat => "Heartbeat",
         }
     }
 
@@ -66,6 +72,8 @@ impl SettingsItem {
             Self::SessionLimit => "session limit",
             Self::KeyBindings => "key bindings",
             Self::MainSession => "main_session",
+            Self::MainEvents => "main_events",
+            Self::Heartbeat => "heartbeat_minutes",
         }
     }
 
@@ -95,7 +103,7 @@ pub enum SettingsKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsView {
     pub selected: SettingsItem,
-    /// The session-limit entry while it is open.
+    /// The number entry (session limit or heartbeat) while it is open.
     pub entry: Option<TextInput>,
     /// The message of a rejected entry, until the next key.
     pub error: Option<String>,
@@ -119,7 +127,7 @@ impl SettingsView {
 
     /// One key press. Movement stops at the first and last item; Enter and Space change the
     /// selected item; Esc leaves. Every other key, `Ctrl+C` included, does nothing. While the
-    /// session-limit entry is open the keys edit it instead; while the Key bindings section is
+    /// number entry is open the keys edit it instead; while the Key bindings section is
     /// open it takes every key, at time `now`.
     pub fn key(&mut self, key: &KeyEvent, now: Duration, settings: &Settings) -> SettingsKey {
         if let Some(section) = &mut self.bindings {
@@ -164,7 +172,8 @@ impl SettingsView {
         }
     }
 
-    /// The settings after Enter or Space on the selected item. Session limit opens the entry.
+    /// The settings after Enter or Space on the selected item. Session limit and Heartbeat open
+    /// the entry.
     fn change(&mut self, settings: &Settings) -> SettingsKey {
         let mut next = *settings;
         match self.selected {
@@ -173,6 +182,7 @@ impl SettingsView {
             SettingsItem::Bell => next.bell_enabled = !settings.bell_enabled,
             SettingsItem::Animation => next.animation = !settings.animation,
             SettingsItem::MainSession => next.main_session = !settings.main_session,
+            SettingsItem::MainEvents => next.main_events = !settings.main_events,
             SettingsItem::DefaultIsolation => next.default_isolation = !settings.default_isolation,
             SettingsItem::DefaultTool => match self.next_tool(settings.default_tool) {
                 Some(tool) => next.default_tool = Some(tool),
@@ -181,6 +191,12 @@ impl SettingsView {
             SettingsItem::SessionLimit => {
                 self.entry = Some(TextInput::with_text(
                     settings.session_limit.get().to_string(),
+                ));
+                return SettingsKey::Nothing;
+            }
+            SettingsItem::Heartbeat => {
+                self.entry = Some(TextInput::with_text(
+                    settings.heartbeat_minutes.get().to_string(),
                 ));
                 return SettingsKey::Nothing;
             }
@@ -211,8 +227,8 @@ impl SettingsView {
         self.installed = installed;
     }
 
-    /// One key with the session-limit entry open. Any printable character is typed and checked on
-    /// Enter (A-ST5); a rejected entry stays open under the message.
+    /// One key with the session-limit or heartbeat entry open. Any printable character is typed
+    /// and checked on Enter (A-ST5); a rejected entry stays open under the message.
     fn entry_key(&mut self, key: &KeyEvent, settings: &Settings) -> SettingsKey {
         let Some(entry) = self.entry.as_mut() else {
             return SettingsKey::Nothing;
@@ -223,16 +239,29 @@ impl SettingsView {
             KeyCode::Backspace if key.modifiers.is_empty() => entry.backspace(),
             KeyCode::Esc if key.modifiers.is_empty() => self.entry = None,
             KeyCode::Enter if key.modifiers.is_empty() => {
-                return match SessionLimit::parse(&entry.text) {
-                    Ok(limit) => {
-                        self.entry = None;
-                        SettingsKey::Change(Settings {
+                let saved = match self.selected {
+                    SettingsItem::Heartbeat => match HeartbeatMinutes::parse(&entry.text) {
+                        Ok(minutes) => Ok(Settings {
+                            heartbeat_minutes: minutes,
+                            ..*settings
+                        }),
+                        Err(HeartbeatError) => Err(heartbeat_message(settings.heartbeat_minutes)),
+                    },
+                    _ => match SessionLimit::parse(&entry.text) {
+                        Ok(limit) => Ok(Settings {
                             session_limit: limit,
                             ..*settings
-                        })
+                        }),
+                        Err(LimitError) => Err(limit_message(settings.session_limit)),
+                    },
+                };
+                return match saved {
+                    Ok(next) => {
+                        self.entry = None;
+                        SettingsKey::Change(next)
                     }
-                    Err(LimitError) => {
-                        self.error = Some(limit_message(settings.session_limit));
+                    Err(message) => {
+                        self.error = Some(message);
                         SettingsKey::Nothing
                     }
                 };
@@ -256,6 +285,9 @@ impl SettingsView {
             SettingsItem::MainSession => {
                 format!("{} (applies at next launch)", on_off(settings.main_session))
             }
+            SettingsItem::MainEvents => on_off(settings.main_events).to_string(),
+            SettingsItem::Heartbeat if settings.heartbeat_minutes.is_off() => "0 (off)".to_string(),
+            SettingsItem::Heartbeat => format!("{} min", settings.heartbeat_minutes.get()),
         }
     }
 
@@ -284,6 +316,15 @@ fn limit_message(old: SessionLimit) -> String {
     format!(
         "Session limit must be a whole number from 1 to 9999. The limit stays {}. \
          Type a number from 1 to 9999 and press Enter, or press Esc to cancel.",
+        old.get()
+    )
+}
+
+/// M-SET-HEARTBEAT: the entry is not a number of minutes, and what the heartbeat stays.
+fn heartbeat_message(old: HeartbeatMinutes) -> String {
+    format!(
+        "Heartbeat must be a whole number of minutes from 0 to 1440. It stays {}. \
+         Type a number from 0 to 1440 and press Enter, or press Esc to cancel.",
         old.get()
     )
 }
@@ -338,17 +379,17 @@ mod tests {
         }
         for key in down {
             view.key(&press(key), Duration::ZERO, &settings);
-            assert_eq!(view.selected, SettingsItem::MainSession);
+            assert_eq!(view.selected, SettingsItem::Heartbeat);
         }
         view.key(&press(KeyCode::Up), Duration::ZERO, &settings);
-        assert_eq!(view.selected, SettingsItem::KeyBindings);
+        assert_eq!(view.selected, SettingsItem::MainEvents);
         view.key(&press(KeyCode::Char('k')), Duration::ZERO, &settings);
-        assert_eq!(view.selected, SettingsItem::SessionLimit);
+        assert_eq!(view.selected, SettingsItem::MainSession);
     }
 
     #[test]
-    fn all_has_nine_items_with_animation_after_bell_and_main_session_last() {
-        assert_eq!(SettingsItem::ALL.len(), 9);
+    fn all_has_eleven_items_with_animation_after_bell_and_the_event_items_last() {
+        assert_eq!(SettingsItem::ALL.len(), 11);
         assert_eq!(
             SettingsItem::Animation.index(),
             SettingsItem::Bell.index() + 1
@@ -379,9 +420,13 @@ mod tests {
                 SettingsItem::SessionLimit,
                 SettingsItem::KeyBindings,
                 SettingsItem::MainSession,
+                SettingsItem::MainEvents,
+                SettingsItem::Heartbeat,
             ]
         );
         assert_eq!(SettingsItem::MainSession.index(), 8);
+        assert_eq!(SettingsItem::MainEvents.index(), 9);
+        assert_eq!(SettingsItem::Heartbeat.index(), 10);
         assert_eq!(SettingsItem::KeyBindings.index(), 7);
         assert_eq!(SettingsItem::KeyBindings.label(), "Key bindings");
         assert_eq!(SettingsItem::KeyBindings.saved_name(), "key bindings");
@@ -883,7 +928,9 @@ mod tests {
                 "off",
                 "42",
                 "",
-                "on (applies at next launch)"
+                "on (applies at next launch)",
+                "on",
+                "15 min"
             ]
         );
         let defaults: Vec<_> = SettingsItem::ALL
@@ -901,7 +948,9 @@ mod tests {
                 "on",
                 "10",
                 "",
-                "on (applies at next launch)"
+                "on (applies at next launch)",
+                "on",
+                "15 min"
             ]
         );
     }
@@ -949,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn labels_are_the_nine_items_in_order() {
+    fn labels_are_the_eleven_items_in_order() {
         let labels: Vec<_> = SettingsItem::ALL.iter().map(|item| item.label()).collect();
         assert_eq!(
             labels,
@@ -962,7 +1011,9 @@ mod tests {
                 "Default isolation",
                 "Session limit",
                 "Key bindings",
-                "Main session"
+                "Main session",
+                "Main events",
+                "Heartbeat"
             ]
         );
     }
@@ -1010,6 +1061,185 @@ mod tests {
             assert!(view.entry.is_none());
             assert!(view.bindings.is_none());
         }
+    }
+
+    fn heartbeat_settings(minutes: &str) -> Settings {
+        Settings {
+            heartbeat_minutes: HeartbeatMinutes::parse(minutes).unwrap(),
+            ..Settings::default()
+        }
+    }
+
+    fn open_heartbeat_entry(settings: &Settings) -> SettingsView {
+        let mut view = both_installed();
+        select(&mut view, SettingsItem::Heartbeat);
+        assert_eq!(
+            view.key(&press(KeyCode::Enter), Duration::ZERO, settings),
+            SettingsKey::Nothing
+        );
+        view
+    }
+
+    fn heartbeat_refusal(old: u16) -> String {
+        format!(
+            "Heartbeat must be a whole number of minutes from 0 to 1440. It stays {old}. \
+             Type a number from 0 to 1440 and press Enter, or press Esc to cancel."
+        )
+    }
+
+    #[test]
+    fn main_events_is_item_ten_with_its_saved_name_and_value_text() {
+        assert_eq!(SettingsItem::ALL[9], SettingsItem::MainEvents);
+        assert_eq!(SettingsItem::MainEvents.label(), "Main events");
+        assert_eq!(SettingsItem::MainEvents.saved_name(), "main_events");
+        let view = both_installed();
+        let on = Settings::default();
+        let off = Settings {
+            main_events: false,
+            ..on
+        };
+        assert_eq!(view.value_text(SettingsItem::MainEvents, &on), "on");
+        assert_eq!(view.value_text(SettingsItem::MainEvents, &off), "off");
+    }
+
+    #[test]
+    fn enter_and_space_toggle_main_events_and_change_nothing_else() {
+        for key in [KeyCode::Enter, KeyCode::Char(' ')] {
+            let mut view = both_installed();
+            let settings = Settings::default();
+            select(&mut view, SettingsItem::MainEvents);
+            let off = Settings {
+                main_events: false,
+                ..settings
+            };
+            assert_eq!(
+                view.key(&press(key), Duration::ZERO, &settings),
+                SettingsKey::Change(off)
+            );
+            assert_eq!(
+                view.key(&press(key), Duration::ZERO, &off),
+                SettingsKey::Change(settings)
+            );
+            assert_eq!(view.selected, SettingsItem::MainEvents);
+            assert!(view.entry.is_none());
+        }
+    }
+
+    #[test]
+    fn heartbeat_is_item_eleven_with_its_saved_name_and_value_text() {
+        assert_eq!(SettingsItem::ALL[10], SettingsItem::Heartbeat);
+        assert_eq!(SettingsItem::Heartbeat.label(), "Heartbeat");
+        assert_eq!(SettingsItem::Heartbeat.saved_name(), "heartbeat_minutes");
+        let view = both_installed();
+        for (minutes, text) in [
+            ("15", "15 min"),
+            ("1", "1 min"),
+            ("1440", "1440 min"),
+            ("0", "0 (off)"),
+        ] {
+            assert_eq!(
+                view.value_text(SettingsItem::Heartbeat, &heartbeat_settings(minutes)),
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn neither_event_item_says_it_applies_at_next_launch() {
+        let view = both_installed();
+        for item in [SettingsItem::MainEvents, SettingsItem::Heartbeat] {
+            for settings in [Settings::default(), heartbeat_settings("0")] {
+                assert!(!view.value_text(item, &settings).contains("next launch"));
+            }
+        }
+    }
+
+    #[test]
+    fn enter_and_space_open_the_heartbeat_entry_with_the_current_number() {
+        let settings = heartbeat_settings("5");
+        for key in [KeyCode::Enter, KeyCode::Char(' ')] {
+            let mut view = both_installed();
+            select(&mut view, SettingsItem::Heartbeat);
+            assert_eq!(
+                view.key(&press(key), Duration::ZERO, &settings),
+                SettingsKey::Nothing
+            );
+            assert_eq!(view.entry, Some(TextInput::with_text("5".to_string())));
+            assert_eq!(view.error, None);
+            assert_eq!(view.selected, SettingsItem::Heartbeat);
+        }
+    }
+
+    #[test]
+    fn a_valid_heartbeat_entry_is_saved_and_closes() {
+        for (text, value) in [("5", "5"), ("0", "0"), ("1440", "1440"), ("007", "7")] {
+            let settings = heartbeat_settings("15");
+            let mut view = open_heartbeat_entry(&settings);
+            for _ in 0..2 {
+                view.key(&press(KeyCode::Backspace), Duration::ZERO, &settings);
+            }
+            type_text(&mut view, &settings, text);
+            assert_eq!(
+                view.key(&press(KeyCode::Enter), Duration::ZERO, &settings),
+                SettingsKey::Change(heartbeat_settings(value)),
+                "{text}"
+            );
+            assert_eq!(view.entry, None);
+            assert_eq!(view.error, None);
+        }
+    }
+
+    #[test]
+    fn invalid_heartbeat_entry_keeps_value() {
+        let settings = heartbeat_settings("15");
+        for text in ["", "1441", "-1", "1.5", "abc", "+5", "99999999999999999999"] {
+            let mut view = open_heartbeat_entry(&settings);
+            for _ in 0..2 {
+                view.key(&press(KeyCode::Backspace), Duration::ZERO, &settings);
+            }
+            type_text(&mut view, &settings, text);
+            assert_eq!(
+                view.key(&press(KeyCode::Enter), Duration::ZERO, &settings),
+                SettingsKey::Nothing,
+                "{text:?}"
+            );
+            assert_eq!(view.error, Some(heartbeat_refusal(15)), "{text:?}");
+            // The entry stays open with its text; the value is the caller's and unchanged.
+            assert_eq!(view.entry.as_ref().unwrap().text, text);
+            assert_eq!(
+                view.value_text(SettingsItem::Heartbeat, &settings),
+                "15 min"
+            );
+            // Any next key clears the message before it acts.
+            view.key(&press(KeyCode::Tab), Duration::ZERO, &settings);
+            assert_eq!(view.error, None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_heartbeat_refusal_names_the_old_number() {
+        let settings = heartbeat_settings("0");
+        let mut view = open_heartbeat_entry(&settings);
+        type_text(&mut view, &settings, "x");
+        view.key(&press(KeyCode::Enter), Duration::ZERO, &settings);
+        assert_eq!(view.error, Some(heartbeat_refusal(0)));
+    }
+
+    #[test]
+    fn esc_cancels_the_heartbeat_entry_and_keeps_settings_open() {
+        let settings = heartbeat_settings("15");
+        let mut view = open_heartbeat_entry(&settings);
+        type_text(&mut view, &settings, "5");
+        assert_eq!(
+            view.key(&press(KeyCode::Esc), Duration::ZERO, &settings),
+            SettingsKey::Nothing
+        );
+        assert_eq!(view.entry, None);
+        assert_eq!(view.selected, SettingsItem::Heartbeat);
+        assert_eq!(
+            view.key(&press(KeyCode::Esc), Duration::ZERO, &settings),
+            SettingsKey::Close
+        );
     }
 
     fn open_bindings() -> SettingsView {

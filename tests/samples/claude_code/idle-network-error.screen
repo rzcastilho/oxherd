@@ -1,6 +1,7 @@
 claude-code-version: 2.0 (authored reproduction)
 expect: idle
 confidence: confident
+last-reply: ⎿  API Error: Unable to connect to API (ConnectionRefused)
 ---
 > Add a retry to the sample fetch helper
 

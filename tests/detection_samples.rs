@@ -51,6 +51,9 @@ struct Sample {
     expect: Option<String>,
     confidence: Option<String>,
     question: Option<String>,
+    /// The `last-reply:` value: the expected `last_reply_line`, `none` for `None`. Outer `None`:
+    /// the sample has no such key.
+    last_reply: Option<Option<String>>,
     body: String,
 }
 
@@ -126,6 +129,7 @@ fn read_sample(path: &Path) -> Sample {
         expect: None,
         confidence: None,
         question: None,
+        last_reply: None,
         body: String::new(),
     };
     let mut lines = text.split_inclusive('\n');
@@ -143,6 +147,9 @@ fn read_sample(path: &Path) -> Sample {
             "expect" => sample.expect = Some(value),
             "confidence" => sample.confidence = Some(value),
             "question" => sample.question = Some(value),
+            "last-reply" => {
+                sample.last_reply = Some((value != "none").then_some(value));
+            }
             _ => {}
         }
     }
@@ -376,4 +383,47 @@ fn selection_dialog_matches_waiting_samples() {
             .unwrap_or_else(|| panic!("{name} is missing"));
         assert!(ClaudeCode.is_selection_dialog(&sample.screen()), "{name}");
     }
+}
+
+#[test]
+fn last_reply_line_matches_recorded_samples() {
+    let all = samples();
+    let mut checked = 0;
+    for sample in &all {
+        let Some(expected) = &sample.last_reply else {
+            continue;
+        };
+        let screen = sample.screen();
+        assert_eq!(
+            ClaudeCode.last_reply_line(&screen),
+            expected.as_deref(),
+            "{}: last_reply_line",
+            sample.name()
+        );
+        checked += 1;
+    }
+    // Every idle sample carries the key (contracts/escalation-cue.md §4), so a dropped header
+    // cannot make the loop above vacuous.
+    for sample in all
+        .iter()
+        .filter(|sample| sample.expect.as_deref() == Some("idle"))
+    {
+        assert!(
+            sample.last_reply.is_some(),
+            "{}: idle sample without `last-reply:`",
+            sample.name()
+        );
+    }
+    for name in [
+        "idle-need-cue.screen",
+        "idle-need-not-last.screen",
+        "idle-need-indented.screen",
+        "idle-need-with-summary.screen",
+    ] {
+        assert!(
+            all.iter().any(|sample| sample.name() == name),
+            "{name} is missing"
+        );
+    }
+    assert!(checked >= 11, "only {checked} samples have `last-reply:`");
 }

@@ -1,6 +1,7 @@
 claude-code-version: 2.0 (authored reproduction)
 expect: idle
 confidence: confident
+last-reply: Done. All sample checks passed.
 ---
  Do you want to proceed?
  ❯ 1. Yes

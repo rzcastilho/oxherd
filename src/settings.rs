@@ -8,6 +8,9 @@ use crate::ui::keys::KeyBindings;
 /// The most sessions the limit can be set to.
 const LIMIT_MAX: u16 = 9999;
 
+/// The most minutes the heartbeat can be set to (one day).
+const HEARTBEAT_MAX: u16 = 1440;
+
 /// What the user can configure. Read at launch and carried unchanged by every write of saved state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
@@ -29,6 +32,12 @@ pub struct Settings {
     /// Whether the manager keeps the main session, the always-on agent that manages the others
     /// (data-model.md `Settings.main_session`). Read once at launch.
     pub main_session: bool,
+    /// Whether the main session is told when a project session stops working
+    /// (specs/024 data-model.md `Settings.main_events`).
+    pub main_events: bool,
+    /// The minutes between heartbeats to the main session; 0 is off
+    /// (specs/024 data-model.md `Settings.heartbeat_minutes`).
+    pub heartbeat_minutes: HeartbeatMinutes,
     /// The keys of the fifteen actions (data-model.md `Settings.key_bindings`).
     pub key_bindings: KeyBindings,
 }
@@ -44,6 +53,8 @@ impl Default for Settings {
             default_isolation: true,
             session_limit: SessionLimit::default(),
             main_session: true,
+            main_events: true,
+            heartbeat_minutes: HeartbeatMinutes::default(),
             key_bindings: KeyBindings::default(),
         }
     }
@@ -121,6 +132,50 @@ impl SessionLimit {
 impl Default for SessionLimit {
     fn default() -> Self {
         Self(10)
+    }
+}
+
+/// The minutes between heartbeats: a whole number from 0 to 1440, where 0 is off
+/// (specs/024 data-model.md `Settings.heartbeat_minutes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeartbeatMinutes(u16);
+
+/// A text that is not a number of heartbeat minutes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeartbeatError;
+
+impl fmt::Display for HeartbeatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "is not a whole number from 0 to {HEARTBEAT_MAX}")
+    }
+}
+
+impl HeartbeatMinutes {
+    /// The minutes for `text`: ASCII digits only, value 0 to 1440, leading zeros allowed.
+    pub fn parse(text: &str) -> Result<Self, HeartbeatError> {
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(HeartbeatError);
+        }
+        match text.parse::<u16>() {
+            Ok(value) if value <= HEARTBEAT_MAX => Ok(Self(value)),
+            _ => Err(HeartbeatError),
+        }
+    }
+
+    /// The number of minutes.
+    pub fn get(self) -> u16 {
+        self.0
+    }
+
+    /// Whether heartbeats are off.
+    pub fn is_off(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl Default for HeartbeatMinutes {
+    fn default() -> Self {
+        Self(15)
     }
 }
 
@@ -246,5 +301,94 @@ mod tests {
         let limit = SessionLimit::parse("42").unwrap();
         let value: usize = limit.get();
         assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn main_events_defaults_to_on_and_heartbeat_to_15_minutes() {
+        let settings = Settings::default();
+        assert!(settings.main_events);
+        assert_eq!(settings.heartbeat_minutes, HeartbeatMinutes::default());
+        assert_eq!(settings.heartbeat_minutes.get(), 15);
+        assert!(!settings.heartbeat_minutes.is_off());
+    }
+
+    #[test]
+    fn heartbeat_minutes_parse_accepts_0_to_1440_with_leading_zeros() {
+        for (text, value) in [("0", 0), ("15", 15), ("1440", 1440), ("007", 7), ("000", 0)] {
+            let minutes = HeartbeatMinutes::parse(text).unwrap();
+            assert_eq!(minutes.get(), value, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn heartbeat_minutes_parse_rejects_out_of_range_and_non_digits() {
+        for text in [
+            "",
+            "1441",
+            "99999999999999999999",
+            "-1",
+            "+5",
+            "1.5",
+            " 5",
+            "5 ",
+            "abc",
+            "1_0",
+            "٣",
+            "５",
+        ] {
+            assert_eq!(
+                HeartbeatMinutes::parse(text),
+                Err(HeartbeatError),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn heartbeat_minutes_zero_is_off() {
+        assert!(HeartbeatMinutes::parse("0").unwrap().is_off());
+        assert!(!HeartbeatMinutes::parse("1").unwrap().is_off());
+    }
+
+    #[test]
+    fn heartbeat_error_says_what_is_wrong() {
+        assert_eq!(
+            HeartbeatError.to_string(),
+            "is not a whole number from 0 to 1440"
+        );
+    }
+
+    #[test]
+    fn heartbeat_minutes_get_is_a_u16() {
+        let minutes = HeartbeatMinutes::parse("42").unwrap();
+        let value: u16 = minutes.get();
+        assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn the_event_settings_are_independent_of_the_other_settings() {
+        let base = Settings::default();
+        let changed = Settings {
+            main_events: false,
+            heartbeat_minutes: HeartbeatMinutes::parse("0").unwrap(),
+            ..base
+        };
+        assert!(!changed.main_events);
+        assert!(changed.heartbeat_minutes.is_off());
+        assert_eq!(changed.theme, base.theme);
+        assert_eq!(changed.mouse_enabled, base.mouse_enabled);
+        assert_eq!(changed.bell_enabled, base.bell_enabled);
+        assert_eq!(changed.animation, base.animation);
+        assert_eq!(changed.default_tool, base.default_tool);
+        assert_eq!(changed.default_isolation, base.default_isolation);
+        assert_eq!(changed.session_limit, base.session_limit);
+        assert_eq!(changed.main_session, base.main_session);
+        assert_eq!(changed.key_bindings, base.key_bindings);
+        let dark = Settings {
+            theme: ThemeChoice::Dark,
+            ..base
+        };
+        assert!(dark.main_events);
+        assert_eq!(dark.heartbeat_minutes.get(), 15);
     }
 }

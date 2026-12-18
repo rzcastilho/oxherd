@@ -50,7 +50,7 @@ fn screen(launched: &mut Launched) -> Vec<String> {
 /// The `settings` record of `state.json`.
 fn saved_settings(env: &TempEnv) -> serde_json::Value {
     let state: serde_json::Value = serde_json::from_slice(&read_state(env)).unwrap();
-    assert_eq!(state["version"], 15);
+    assert_eq!(state["version"], 16);
     state["settings"].clone()
 }
 
@@ -90,8 +90,13 @@ fn main_session_toggle_is_saved_and_applies_only_at_the_next_launch() {
     keys(&mut launched, &[KeyCode::Down; 8]);
     let rows = screen(&mut launched);
     assert_eq!(rows[10], "> Main session      off (applies at next launch)");
-    // Nothing after the ninth item: a further Down stays on it.
+    // Items 10 and 11 follow it: Down steps off the row and Up back on.
     keys(&mut launched, &[KeyCode::Down]);
+    assert_eq!(
+        screen(&mut launched)[10],
+        "  Main session      off (applies at next launch)"
+    );
+    keys(&mut launched, &[KeyCode::Up]);
     assert_eq!(screen(&mut launched)[10], rows[10]);
 
     keys(&mut launched, &[KeyCode::Enter]);
@@ -120,6 +125,97 @@ fn main_session_toggle_is_saved_and_applies_only_at_the_next_launch() {
         screen(&mut again)[10],
         "  Main session      off (applies at next launch)"
     );
+}
+
+/// 024 US6: Settings has eleven items; items 10 and 11 apply at once, are saved, and survive a
+/// restart.
+#[test]
+fn eleven_items_with_event_settings() {
+    let env = TempEnv::new();
+    let mut launched = launch_in_process(&env, &env.home());
+    assert!(launched.app.settings.main_events);
+    assert_eq!(launched.app.settings.heartbeat_minutes.get(), 15);
+
+    character(&mut launched, 's');
+    keys(&mut launched, &[KeyCode::Down; 9]);
+    let rows = screen(&mut launched);
+    assert_eq!(rows[11], "> Main events       on");
+    assert_eq!(rows[12], "  Heartbeat         15 min");
+
+    keys(&mut launched, &[KeyCode::Enter]);
+    assert!(!launched.app.settings.main_events);
+    assert_eq!(saved_settings(&env)["main_events"], false);
+    assert_eq!(screen(&mut launched)[11], "> Main events       off");
+    assert!(launched.app.notices.is_empty());
+
+    keys(&mut launched, &[KeyCode::Down, KeyCode::Enter]);
+    assert_eq!(screen(&mut launched)[12], "> Heartbeat         15");
+    keys(&mut launched, &[KeyCode::Backspace; 2]);
+    character(&mut launched, '5');
+    keys(&mut launched, &[KeyCode::Enter]);
+    assert_eq!(launched.app.settings.heartbeat_minutes.get(), 5);
+    assert_eq!(saved_settings(&env)["heartbeat_minutes"], 5);
+    assert_eq!(screen(&mut launched)[12], "> Heartbeat         5 min");
+    // Nothing after the eleventh item: a further Down stays on it.
+    keys(&mut launched, &[KeyCode::Down]);
+    assert_eq!(screen(&mut launched)[12], "> Heartbeat         5 min");
+
+    keys(&mut launched, &[KeyCode::Enter, KeyCode::Backspace]);
+    character(&mut launched, '0');
+    keys(&mut launched, &[KeyCode::Enter]);
+    assert_eq!(screen(&mut launched)[12], "> Heartbeat         0 (off)");
+    assert_eq!(saved_settings(&env)["heartbeat_minutes"], 0);
+
+    keys(&mut launched, &[KeyCode::Esc]);
+    character(&mut launched, 'q');
+    assert!(launched.app.should_quit);
+
+    let mut again = restart(&env, launched);
+    assert!(!again.app.settings.main_events);
+    assert_eq!(again.app.settings.heartbeat_minutes.get(), 0);
+    character(&mut again, 's');
+    keys(&mut again, &[KeyCode::Down; 9]);
+    let rows = screen(&mut again);
+    assert_eq!(rows[11], "> Main events       off");
+    assert_eq!(rows[12], "  Heartbeat         0 (off)");
+}
+
+/// 024 US6: a heartbeat entry that is not a whole number from 0 to 1440 is refused with the
+/// exact text, the old value stays, and any next key clears the message.
+#[test]
+fn heartbeat_entry_refusal_through_the_settings_screen() {
+    let env = TempEnv::new();
+    let mut launched = launch_in_process(&env, &env.home());
+    character(&mut launched, 's');
+    keys(&mut launched, &[KeyCode::Down; 10]);
+    keys(
+        &mut launched,
+        &[KeyCode::Enter, KeyCode::Backspace, KeyCode::Backspace],
+    );
+    for c in "1441".chars() {
+        character(&mut launched, c);
+    }
+    keys(&mut launched, &[KeyCode::Enter]);
+
+    assert_eq!(launched.app.settings.heartbeat_minutes.get(), 15);
+    assert!(matches!(launched.app.mode, Mode::Settings(_)));
+    let shown = screen(&mut launched)[14..].join(" ");
+    assert!(
+        shown.contains(
+            "Heartbeat must be a whole number of minutes from 0 to 1440. It stays 15. \
+             Type a number from 0 to 1440 and press Enter, or press Esc to cancel."
+        ),
+        "{shown}"
+    );
+    assert_eq!(screen(&mut launched)[12], "> Heartbeat         1441");
+
+    keys(&mut launched, &[KeyCode::Tab]);
+    let shown = screen(&mut launched)[14..].join(" ");
+    assert!(!shown.contains("Heartbeat must be"), "{shown}");
+
+    keys(&mut launched, &[KeyCode::Esc]);
+    assert_eq!(screen(&mut launched)[12], "> Heartbeat         15 min");
+    assert_eq!(launched.app.settings.heartbeat_minutes.get(), 15);
 }
 
 /// Scenario A of quickstart.md §3: change the bell, the session limit, and the default isolation,

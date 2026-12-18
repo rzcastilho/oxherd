@@ -143,7 +143,7 @@ fn isolated_session_runs_in_its_worktree(tool: ToolCase) {
     // Saved state holds the workspace.
     let state = rig.state();
     let session = &state["sessions"][0];
-    assert_eq!(state["version"], 15);
+    assert_eq!(state["version"], 16);
     assert_eq!(session["isolated"], true);
     assert_eq!(
         session["workspace"]["path"],
@@ -1956,7 +1956,7 @@ fn legacy_and_new_sessions_coexist_in_one_project() {
             (new_folder.display().to_string(), new_branch.clone()),
         ]
     );
-    assert_eq!(state["version"], 15);
+    assert_eq!(state["version"], 16);
     let mut branches = oxherd_branches(&rig.project);
     branches.sort();
     let mut both = vec!["oxherd/fix-login".to_string(), new_branch.clone()];

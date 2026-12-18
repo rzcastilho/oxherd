@@ -2090,10 +2090,10 @@ fn render_help_body(frame: &mut Frame, inner: Rect, view: &mut HelpView, binding
 /// The columns the label of a Settings item is padded to.
 const SETTINGS_LABEL_WIDTH: usize = 18;
 
-/// The Settings screen in place of the list: the title, a blank line, and the five items, each
+/// The Settings screen in place of the list: the title, a blank line, and the items, each
 /// clipped to the width and never wrapped (contracts/settings-screen.md §2). When the area has
 /// fewer rows than the items need, the items scroll so that the selected one stays visible.
-/// With the session-limit entry open its text replaces the value and the terminal cursor sits in
+/// With a number entry open (session limit or heartbeat) its text replaces the value and the terminal cursor sits in
 /// it; a rejection is drawn wrapped under the items. Returns the row of the selected item,
 /// absolute in the frame.
 fn render_settings(
@@ -2115,7 +2115,8 @@ fn render_settings(
     }
     for item in SettingsItem::ALL.iter().skip(first).take(room) {
         match &view.entry {
-            Some(entry) if *item == SettingsItem::SessionLimit => {
+            // The entry belongs to the selected item: session limit or heartbeat.
+            Some(entry) if *item == view.selected => {
                 let (text, column) =
                     entry.window(usize::from(area.width).saturating_sub(value_column));
                 lines.push(format!("{}{text}", settings_label(view, *item)));
@@ -4499,7 +4500,7 @@ mod tests {
     const SETTINGS_SUMMARY: &str = "↑↓ Select  Enter/Space Change  Esc Back";
 
     #[test]
-    fn settings_lists_exactly_nine_items_snapshot() {
+    fn settings_lists_exactly_eleven_items_snapshot() {
         let terminal = draw(&settings_app(SettingsItem::Theme), 80, 24);
 
         let mut lines = vec![
@@ -4514,6 +4515,8 @@ mod tests {
             "  Session limit     10",
             "  Key bindings",
             "  Main session      on (applies at next launch)",
+            "  Main events       on",
+            "  Heartbeat         15 min",
         ];
         lines.resize(23, "");
         lines.push(SETTINGS_SUMMARY);
@@ -4548,7 +4551,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_lists_nine_items_with_mouse_second_and_main_session_last() {
+    fn settings_lists_eleven_items_with_mouse_second_and_heartbeat_last() {
         let mut app = app_with_projects(&[("/a/api", true, false)], 0);
         app.mode = Mode::Settings(SettingsView::new(session_tool_ids()));
         let terminal = draw(&app, 80, 24);
@@ -4559,7 +4562,7 @@ mod tests {
             .filter(|line| line.starts_with("> ") || line.starts_with("  "))
             .filter(|line| !line.trim().is_empty())
             .collect();
-        assert_eq!(items.len(), 9, "{text}");
+        assert_eq!(items.len(), 11, "{text}");
         assert!(items[1].trim_start_matches(['>', ' ']).starts_with("Mouse"));
         assert!(
             items[7]
@@ -4570,6 +4573,11 @@ mod tests {
             items[8]
                 .trim_start_matches(['>', ' '])
                 .starts_with("Main session")
+        );
+        assert!(
+            items[10]
+                .trim_start_matches(['>', ' '])
+                .starts_with("Heartbeat")
         );
     }
 
@@ -4675,12 +4683,12 @@ mod tests {
             .iter()
             .map(|line| line.trim_end().to_string())
             .collect();
-        assert_eq!(all.len(), 35);
+        assert_eq!(all.len(), 36);
         let mut seen: Vec<String> = Vec::new();
-        for step in 0..=14 {
+        for step in 0..=15 {
             let text = draw_text(&mut app, 80, 24);
             let view = help_view(&app);
-            assert_eq!((view.page, view.last, view.top), (21, 14, step));
+            assert_eq!((view.page, view.last, view.top), (21, 15, step));
             let rows = inner_rows(&text, 1, 22);
             // Each position shows the next window of the content.
             assert_eq!(rows, all[step..step + 21], "top {step}");
@@ -4689,7 +4697,7 @@ mod tests {
         }
         // One more press at the end changes nothing.
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 14);
+        assert_eq!(help_view(&app).top, 15);
         for line in &all {
             assert!(seen.contains(line), "never shown: {line:?}");
         }
@@ -4699,7 +4707,7 @@ mod tests {
         assert_eq!(help_view(&app).top, 0);
         press_in(&mut app, KeyCode::PageDown);
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 14);
+        assert_eq!(help_view(&app).top, 15);
     }
 
     #[test]
@@ -4712,7 +4720,7 @@ mod tests {
         assert_eq!(rows.len(), 24);
         assert_eq!(rows[0], format!("┌Help{}┐", "─".repeat(74)));
         let lines = help_lines(&KeyBindings::default(), 78);
-        for (row, line) in rows[1..22].iter().zip(&lines[14..]) {
+        for (row, line) in rows[1..22].iter().zip(&lines[15..]) {
             assert_eq!(*row, format!("│{line:<78}│"));
         }
         assert_eq!(
@@ -4817,15 +4825,15 @@ mod tests {
         draw_text(&mut app, 80, 24);
         press_in(&mut app, KeyCode::End);
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 14);
+        assert_eq!(help_view(&app).top, 15);
         // Two more rows: the end moves up by two, and the top with it.
         draw_text(&mut app, 80, 26);
-        assert_eq!((help_view(&app).top, help_view(&app).last), (12, 12));
+        assert_eq!((help_view(&app).top, help_view(&app).last), (13, 13));
         // Everything fits: the top returns to 0 and is not restored by shrinking again.
         draw_text(&mut app, 80, 50);
         assert_eq!((help_view(&app).top, help_view(&app).last), (0, 0));
         draw_text(&mut app, 80, 24);
-        assert_eq!((help_view(&app).top, help_view(&app).last), (0, 14));
+        assert_eq!((help_view(&app).top, help_view(&app).last), (0, 15));
         // A narrower terminal wraps more lines; the top stays inside the new range.
         press_in(&mut app, KeyCode::End);
         draw_text(&mut app, 80, 24);
@@ -4974,6 +4982,24 @@ mod tests {
     }
 
     #[test]
+    fn settings_entry_on_heartbeat_replaces_only_the_heartbeat_value() {
+        let mut app = settings_app(SettingsItem::Heartbeat);
+        if let Mode::Settings(view) = &mut app.mode {
+            view.entry = Some(TextInput::with_text("5".to_string()));
+        }
+        let mut terminal = draw(&app, 80, 24);
+
+        let text = buffer_text(&terminal);
+        let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+        assert_eq!(rows[8], "  Session limit     10");
+        assert_eq!(rows[12], "> Heartbeat         5");
+        assert_eq!(rows[23], SETTINGS_ENTRY_SUMMARY);
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(21, 12));
+    }
+
+    #[test]
     fn settings_entry_replaces_the_limit_value_and_the_cursor_sits_in_it() {
         let mut terminal = draw(&entry_app("42", 2, None), 80, 24);
 
@@ -4983,7 +5009,9 @@ mod tests {
         assert_eq!(rows[8], "> Session limit     42");
         assert_eq!(rows[9], "  Key bindings");
         assert_eq!(rows[10], "  Main session      on (applies at next launch)");
-        assert_eq!(rows[11], "");
+        assert_eq!(rows[11], "  Main events       on");
+        assert_eq!(rows[12], "  Heartbeat         15 min");
+        assert_eq!(rows[13], "");
         assert_eq!(rows[23], SETTINGS_ENTRY_SUMMARY);
         // `> ` and the label take 20 columns; the cursor is after the two characters.
         terminal
@@ -5032,11 +5060,13 @@ mod tests {
             assert_eq!(rows[8], "> Session limit     abc");
             assert_eq!(rows[9], "  Key bindings");
             assert!(rows[10].starts_with("  Main session"), "{}", rows[10]);
-            assert_eq!(rows[11], "", "a blank line under the items");
+            assert!(rows[11].starts_with("  Main events"), "{}", rows[11]);
+            assert!(rows[12].starts_with("  Heartbeat"), "{}", rows[12]);
+            assert_eq!(rows[13], "", "a blank line under the items");
             let expected = wrap(message, usize::from(width));
             assert!(expected.len() > 1, "the message wraps at {width}");
-            assert_eq!(rows[12..12 + expected.len()], expected[..], "width {width}");
-            assert_eq!(rows[12 + expected.len()], "");
+            assert_eq!(rows[14..14 + expected.len()], expected[..], "width {width}");
+            assert_eq!(rows[14 + expected.len()], "");
             assert_eq!(rows[23], SETTINGS_ENTRY_SUMMARY);
         }
     }

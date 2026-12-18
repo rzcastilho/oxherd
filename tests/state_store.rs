@@ -98,19 +98,19 @@ impl Fixture {
     }
 }
 
-/// The version-15 default of contracts/state-format.md, byte for byte.
-const DEFAULT_TEXT: &str = "{\n  \"version\": 15,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"main_session\": null,\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"animation\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"main_session\": true,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n";
+/// The version-16 default of specs/024 contracts/settings-and-state.md, byte for byte.
+const DEFAULT_TEXT: &str = "{\n  \"version\": 16,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"main_session\": null,\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"animation\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"main_session\": true,\n    \"main_events\": true,\n    \"heartbeat_minutes\": 15,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n";
 
-/// A version-15 file with the main session setting on: what a write holds, whatever version of
+/// A version-16 file with the main session setting on: what a write holds, whatever version of
 /// file was loaded, because the setting of an older file loads on.
-fn state_json_v15(
+fn state_json_v16(
     next_project_id: u64,
     projects: &[(u64, &str, &str, bool, bool)],
     next_session_id: u64,
     sessions: &[common::SessionRowV5],
     bell_enabled: bool,
 ) -> String {
-    common::state_json_v15(
+    common::state_json_v16(
         next_project_id,
         projects,
         next_session_id,
@@ -122,7 +122,7 @@ fn state_json_v15(
 
 fn default_state() -> serde_json::Value {
     serde_json::json!({
-        "version": 15,
+        "version": 16,
         "next_project_id": 1,
         "projects": [],
         "next_session_id": 1,
@@ -137,6 +137,8 @@ fn default_state() -> serde_json::Value {
             "default_isolation": true,
             "session_limit": 10,
             "main_session": true,
+            "main_events": true,
+            "heartbeat_minutes": 15,
             "key_bindings": common::default_key_bindings_value()
         }
     })
@@ -374,7 +376,7 @@ fn a_read_only_state_dir_with_damage_exits_unchanged() {
 
 #[test]
 fn a_state_from_a_newer_version_stops_launch_and_is_left_alone() {
-    for bytes in [&b"{\"version\":16}"[..], &b"{\"version\":99,\"x\":1}"[..]] {
+    for bytes in [&b"{\"version\":17}"[..], &b"{\"version\":99,\"x\":1}"[..]] {
         let fixture = Fixture::new();
         fixture.create_dir();
         fs::write(fixture.state_file(), bytes).unwrap();
@@ -385,15 +387,15 @@ fn a_state_from_a_newer_version_stops_launch_and_is_left_alone() {
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found, supported: 15 }
-                    if *path == fixture.state_file() && [16, 99].contains(found)
+                LaunchError::StateFromNewerVersion { path, found, supported: 16 }
+                    if *path == fixture.state_file() && [17, 99].contains(found)
             ),
             "{err:?}"
         );
         assert!(
             err.user_message()
                 .render()
-                .contains("this build supports 15)"),
+                .contains("this build supports 16)"),
             "{err:?}"
         );
         // Bytes and names unchanged: no damaged copy, no temp file. Step 3 may add the lock
@@ -853,7 +855,7 @@ fn a_session_write_leaves_a_private_file_with_the_sessions_in_the_exact_format()
     // Folding is a write of both lists: the sessions are carried unchanged.
     send(&mut launched, common::key('f'));
 
-    let expected = state_json_v15(
+    let expected = state_json_v16(
         2,
         &[(1, "api", "/tmp/x/api", true, true)],
         3,
@@ -1082,7 +1084,7 @@ fn v3_file_loads_with_zero_isolated_sessions_and_is_not_rewritten() {
     send(&mut launched, common::key('f'));
     assert_eq!(
         fs::read_to_string(fixture.state_file()).unwrap(),
-        state_json_v15(
+        state_json_v16(
             2,
             &[(1, "api", "/home/dev/code/api", true, true)],
             3,
@@ -1125,7 +1127,7 @@ fn a_valid_version_4_file_round_trips_an_isolated_session() {
     let written = fs::read_to_string(fixture.state_file()).unwrap();
     assert_eq!(
         written,
-        state_json_v15(
+        state_json_v16(
             2,
             &[(1, "api", "/home/dev/code/api", true, true)],
             3,
@@ -1263,7 +1265,7 @@ fn v5_text_folded(sessions: &[(u64, &str, &str, Option<u64>)]) -> String {
         .iter()
         .map(|(id, name, status, since)| (*id, 1, *name, *status, *since, None))
         .collect();
-    state_json_v15(
+    state_json_v16(
         2,
         &[(1, "api", "/home/dev/code/api", true, true)],
         next,
@@ -1595,7 +1597,7 @@ fn v6_unknown_settings_fields_are_ignored_and_not_written_back() {
 
     assert_state_on_disk(
         &env,
-        &state_json_v15(2, &[(1, "api", &api_path, false, false)], 1, &[], false),
+        &state_json_v16(2, &[(1, "api", &api_path, false, false)], 1, &[], false),
         "add",
     );
 }
@@ -1613,7 +1615,7 @@ fn writes_keep_the_loaded_bell_setting() {
     let mut launched = common::launch_in_process(&env, &env.home());
     assert!(!launched.app.settings.bell_enabled);
     let both = |notes_name: &str, notes_folded: bool| {
-        state_json_v15(
+        state_json_v16(
             3,
             &[
                 (1, "api", &api_path, false, false),
@@ -1652,18 +1654,18 @@ fn writes_keep_the_loaded_bell_setting() {
     send(&mut launched, common::key('y'));
     assert_state_on_disk(
         &env,
-        &state_json_v15(3, &[(1, "api", &api_path, false, false)], 1, &[], false),
+        &state_json_v16(3, &[(1, "api", &api_path, false, false)], 1, &[], false),
         "remove",
     );
 }
 
 #[test]
-fn version_16_is_newer() {
+fn version_17_is_newer() {
     let fixture = Fixture::new();
     fixture.create_dir();
     let bytes = common::state_json_v7(1, &[], 1, &[], true).replacen(
         "\"version\": 7",
-        "\"version\": 16",
+        "\"version\": 17",
         1,
     );
     fs::write(fixture.state_file(), &bytes).unwrap();
@@ -1674,8 +1676,8 @@ fn version_16_is_newer() {
         matches!(
             &err,
             LaunchError::StateFromNewerVersion {
-                found: 16,
-                supported: 15,
+                found: 17,
+                supported: 16,
                 ..
             }
         ),
@@ -1684,7 +1686,7 @@ fn version_16_is_newer() {
     assert!(
         err.user_message()
             .render()
-            .contains("this build supports 15)")
+            .contains("this build supports 16)")
     );
     assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), bytes);
     assert!(!fixture.damaged_path("").exists());
@@ -1695,7 +1697,7 @@ fn version_16_is_newer() {
 const V15_NOTES: (u64, &str, &str, bool, bool) = (2, "notes", "/home/dev/code/notes", false, true);
 
 /// US6-1, SC-007: a version-14 file opens with all of its projects, sessions and settings; the
-/// load writes nothing, and the first change writes version 15 with both new keys.
+/// load writes nothing, and the first change writes the current version with both new keys.
 #[test]
 fn a_version_14_state_opens_with_every_project_session_and_setting() {
     let fixture = Fixture::new();
@@ -1745,12 +1747,14 @@ fn a_version_14_state_opens_with_every_project_session_and_setting() {
     assert!(!fixture.damaged_path("").exists());
     assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), text);
 
-    // The first change writes version 15 with `"main_session": null` and the setting on.
+    // The first change writes version 16 with `"main_session": null` and the setting on.
     send(&mut launched, common::key('f'));
     let written = parsed(&fixture.state_file());
-    assert_eq!(written["version"], 15);
+    assert_eq!(written["version"], 16);
     assert!(written["main_session"].is_null());
     assert_eq!(written["settings"]["main_session"], true);
+    assert_eq!(written["settings"]["main_events"], true);
+    assert_eq!(written["settings"]["heartbeat_minutes"], 15);
     assert_eq!(written["settings"]["bell_enabled"], false);
     assert_eq!(written["settings"]["session_limit"], 7);
     assert_eq!(written["projects"].as_array().unwrap().len(), 2);
@@ -1763,7 +1767,7 @@ fn a_version_14_state_opens_with_every_project_session_and_setting() {
 /// notice.
 #[test]
 fn a_version_15_file_missing_either_key_is_kept_aside_with_one_notice() {
-    let full = state_json_v15(2, &[V4_API], 1, &[], true);
+    let full = state_json_v16(2, &[V4_API], 1, &[], true);
     let cases = [
         (
             "top level",
@@ -1797,7 +1801,7 @@ fn a_version_15_file_missing_either_key_is_kept_aside_with_one_notice() {
 /// the file loads.
 #[test]
 fn a_main_session_record_with_an_unknown_tool_is_dropped_with_no_notice() {
-    let full = state_json_v15(2, &[V4_API], 1, &[], true);
+    let full = state_json_v16(2, &[V4_API], 1, &[], true);
     for (label, tool, status) in [("tool", "gemini", "idle"), ("status", "claude", "dancing")] {
         let record = format!(
             "  \"main_session\": {{\n    \"tool\": \"{tool}\",\n    \"status\": \"{status}\",\n    \"status_since\": 1797239287,\n    \"created_at\": 1797239200\n  }},\n"
@@ -1817,8 +1821,142 @@ fn a_main_session_record_with_an_unknown_tool_is_dropped_with_no_notice() {
     }
 }
 
+// ---- version 16 (024): `main_events` and `heartbeat_minutes`, `contracts/settings-and-state.md` ----
+
+/// US6, SC-011: a version-15 file opens with all of its projects, sessions and settings and both
+/// event settings at their defaults; the load writes nothing, and the first change writes version
+/// 16 with both keys.
 #[test]
-fn written_state_has_exactly_the_nine_settings() {
+fn v15_file_migrates_with_event_defaults() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    fixture.live(&[1, 2]);
+    let sessions = [
+        (1, 1, "alpha", "working", Some(1_797_239_300), None),
+        (2, 2, "beta", "idle", Some(1_797_239_310), None),
+    ];
+    let text = common::state_json_v15(3, &[V4_API, V15_NOTES], 3, &sessions, false, false)
+        .replacen("\"session_limit\": 10", "\"session_limit\": 7", 1);
+    assert!(!text.contains("main_events"));
+    assert!(!text.contains("heartbeat_minutes"));
+    fs::write(fixture.state_file(), &text).unwrap();
+
+    let mut launched = fixture.launch_ok();
+
+    assert_loaded(&launched);
+    let settings = &launched.app.settings;
+    assert!(settings.main_events);
+    assert_eq!(settings.heartbeat_minutes.get(), 15);
+    assert!(!settings.main_session, "the older settings are kept");
+    assert!(!settings.bell_enabled);
+    assert_eq!(settings.session_limit.get(), 7);
+    assert_eq!(launched.app.projects.projects.len(), 2);
+    assert_eq!(launched.app.sessions.sessions.len(), 2);
+    assert!(!fixture.damaged_path("").exists());
+    assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), text);
+
+    send(&mut launched, common::key('f'));
+    let written = parsed(&fixture.state_file());
+    assert_eq!(written["version"], 16);
+    assert_eq!(written["settings"]["main_events"], true);
+    assert_eq!(written["settings"]["heartbeat_minutes"], 15);
+    assert_eq!(written["settings"]["main_session"], false);
+    assert_eq!(written["settings"]["session_limit"], 7);
+    assert_eq!(written["projects"].as_array().unwrap().len(), 2);
+    assert_eq!(written["sessions"].as_array().unwrap().len(), 2);
+}
+
+/// A `heartbeat_minutes` that is not a whole number from 0 to 1440 loads as 15 in any version,
+/// keeps the rest of the file, gives no notice, and writes nothing.
+#[test]
+fn an_invalid_heartbeat_loads_fifteen_with_no_notice() {
+    for raw in ["2000", "-1", "\"15\"", "1.5"] {
+        let text = state_json_v16(2, &[V4_API], 1, &[], false).replacen(
+            "\"heartbeat_minutes\": 15",
+            &format!("\"heartbeat_minutes\": {raw}"),
+            1,
+        );
+        assert!(
+            text.contains(&format!("\"heartbeat_minutes\": {raw}")),
+            "{raw}"
+        );
+        let fixture = Fixture::new();
+        fixture.create_dir();
+        fs::write(fixture.state_file(), &text).unwrap();
+
+        let launched = fixture.launch_ok();
+
+        assert!(launched.app.notices.is_empty(), "{raw}");
+        assert!(!fixture.damaged_path("").exists(), "{raw}");
+        assert_eq!(launched.app.settings.heartbeat_minutes.get(), 15, "{raw}");
+        assert!(!launched.app.settings.bell_enabled, "{raw}");
+        assert_eq!(launched.app.projects.projects.len(), 1, "{raw}");
+        assert_eq!(
+            fs::read_to_string(fixture.state_file()).unwrap(),
+            text,
+            "{raw}"
+        );
+    }
+}
+
+/// A valid `heartbeat_minutes` of 0 and of 1440 loads as it is.
+#[test]
+fn a_valid_heartbeat_loads_as_it_is() {
+    for (raw, minutes) in [("0", 0), ("1440", 1440), ("5", 5)] {
+        let text = state_json_v16(2, &[V4_API], 1, &[], true).replacen(
+            "\"heartbeat_minutes\": 15",
+            &format!("\"heartbeat_minutes\": {raw}"),
+            1,
+        );
+        let fixture = Fixture::new();
+        fixture.create_dir();
+        fs::write(fixture.state_file(), &text).unwrap();
+
+        let launched = fixture.launch_ok();
+
+        assert!(launched.app.notices.is_empty(), "{raw}");
+        assert_eq!(launched.app.settings.heartbeat_minutes.get(), minutes);
+        assert_eq!(
+            fs::read_to_string(fixture.state_file()).unwrap(),
+            text,
+            "{raw}"
+        );
+    }
+}
+
+/// A version-17 file that holds both new keys is from a newer build: launch stops and the file is
+/// left byte for byte.
+#[test]
+fn a_version_17_file_with_the_event_settings_is_newer() {
+    let fixture = Fixture::new();
+    fixture.create_dir();
+    let bytes = state_json_v16(2, &[V4_API], 1, &[], true).replacen(
+        "\"version\": 16",
+        "\"version\": 17",
+        1,
+    );
+    assert!(bytes.contains("\"heartbeat_minutes\": 15"));
+    fs::write(fixture.state_file(), &bytes).unwrap();
+
+    let err = fixture.launch().unwrap_err();
+
+    assert!(
+        matches!(
+            &err,
+            LaunchError::StateFromNewerVersion {
+                found: 17,
+                supported: 16,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), bytes);
+    assert!(!fixture.damaged_path("").exists());
+}
+
+#[test]
+fn written_state_has_exactly_the_eleven_settings() {
     let fixture = Fixture::new();
 
     let mut launched = fixture.launch_ok();
@@ -1839,7 +1977,9 @@ fn written_state_has_exactly_the_nine_settings() {
                 "bell_enabled",
                 "default_isolation",
                 "default_tool",
+                "heartbeat_minutes",
                 "key_bindings",
+                "main_events",
                 "main_session",
                 "mouse_enabled",
                 "session_limit",
@@ -1882,12 +2022,12 @@ fn v7_text(sessions: &[(u64, &str, &str, Option<&str>)]) -> String {
 
 /// The version-13 text a fold of `V4_API` writes over the sessions of a version-7 file.
 fn v7_text_folded(sessions: &[(u64, &str, &str, Option<&str>)]) -> String {
-    common::as_v15(
+    common::as_v16(&common::as_v15(
         &common::as_v14(&common::as_v12(&common::as_v10(&common::as_v9(
             &v7_text(sessions).replacen("\"folded\": false", "\"folded\": true", 1),
         )))),
         true,
-    )
+    ))
 }
 
 #[test]
@@ -1925,7 +2065,7 @@ fn v3_to_v6_load_without_pending_prompts_not_rewritten() {
         // The first change writes version 13, with `"pending_prompt": null` on the session.
         send(&mut launched, common::key('f'));
         let written: serde_json::Value = parsed(&fixture.state_file());
-        assert_eq!(written["version"], 15, "{label}");
+        assert_eq!(written["version"], 16, "{label}");
         assert!(
             written["sessions"][0]["pending_prompt"].is_null(),
             "{label}"
@@ -2122,7 +2262,7 @@ fn v8_antigravity_round_trips() {
     assert_eq!(fs::read_to_string(fixture.state_file()).unwrap(), text);
     send(&mut launched, common::key('f'));
     let written = parsed(&fixture.state_file());
-    assert_eq!(written["version"], 15);
+    assert_eq!(written["version"], 16);
     assert_eq!(written["sessions"][0]["tool"], "antigravity");
     assert!(!fixture.damaged_path("").exists());
 }
@@ -2329,7 +2469,7 @@ fn v6_to_v8_files_load_with_four_defaults_and_are_not_rewritten() {
 
         send(&mut launched, common::key('f'));
         let written = parsed(&fixture.state_file());
-        assert_eq!(written["version"], 15, "v{version}");
+        assert_eq!(written["version"], 16, "v{version}");
         assert_eq!(
             written["settings"],
             serde_json::json!({
@@ -2341,6 +2481,8 @@ fn v6_to_v8_files_load_with_four_defaults_and_are_not_rewritten() {
                 "default_isolation": true,
                 "session_limit": 10,
                 "main_session": true,
+                "main_events": true,
+                "heartbeat_minutes": 15,
                 "key_bindings": common::default_key_bindings_value()
             }),
             "v{version}"
@@ -2536,7 +2678,7 @@ fn v12_round_trips_a_non_default_set_byte_for_byte() {
     // The first change writes the same set again, with all sixteen entries.
     send(&mut launched, common::key('f'));
     let written = parsed(&fixture.state_file());
-    assert_eq!(written["version"], 15);
+    assert_eq!(written["version"], 16);
     let bindings = written["settings"]["key_bindings"].as_object().unwrap();
     assert_eq!(bindings.len(), 16);
     assert_eq!(bindings["stop"], serde_json::json!(["Z"]));
