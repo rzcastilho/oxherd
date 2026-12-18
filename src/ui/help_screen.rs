@@ -76,6 +76,12 @@ pub fn description(action: Action) -> &'static str {
     }
 }
 
+/// The note about the main session, after the action groups: Main is a row, not an action, so it
+/// has no key of its own (`contracts/main-screen.md` §5).
+pub const MAIN_NOTE: &str = "Main is the main session, pinned above all projects. Enter or a \
+                             double-click attaches to it, and starts it again when it has \
+                             exited. Stop and Delete do nothing on it.";
+
 /// The note that ends the help content, the same on every platform.
 pub const MACOS_NOTE: &str = "On macOS, some modifier keys (for example Option as Alt) need \
                               terminal configuration before they reach oxherd.";
@@ -97,7 +103,7 @@ fn pad(text: &str, width: usize) -> String {
 }
 
 /// The whole scrollable content for an inner width of `width` cells: each group with its heading
-/// and entries, then the macOS note. The keys are the ones in `bindings`, so a remap shows at the
+/// and entries, then the Main note and the macOS note. The keys are the ones in `bindings`, so a remap shows at the
 /// next draw. No line is wider than `width` and no word is dropped.
 pub fn help_lines(bindings: &KeyBindings, width: usize) -> Vec<String> {
     if width == 0 {
@@ -158,6 +164,8 @@ pub fn help_lines(bindings: &KeyBindings, width: usize) -> Vec<String> {
             }
         }
     }
+    lines.push(String::new());
+    lines.extend(wrap(MAIN_NOTE, width));
     lines.push(String::new());
     lines.extend(wrap(MACOS_NOTE, width));
     lines
@@ -240,7 +248,7 @@ mod tests {
     use crate::ui::keys::{Key, KeyBindings};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    const CONTRACT_LINES: [&str; 31] = [
+    const CONTRACT_LINES: [&str; 35] = [
         "List",
         "Up / k    Move up               Select the row above",
         "Down / j  Move down             Select the row below",
@@ -270,6 +278,10 @@ mod tests {
         "Ctrl+]    Detach                Leave the attached session and return to the",
         "                                list",
         "",
+        "Main is the main session, pinned above all projects. Enter or a double-click",
+        "attaches to it, and starts it again when it has exited. Stop and Delete do",
+        "nothing on it.",
+        "",
         "On macOS, some modifier keys (for example Option as Alt) need terminal",
         "configuration before they reach oxherd.",
     ];
@@ -297,6 +309,23 @@ mod tests {
         let note = crate::ui::render::wrap(MACOS_NOTE, 78);
         assert_eq!(&lines[lines.len() - note.len()..], note.as_slice());
         assert_eq!(lines[lines.len() - note.len() - 1], "");
+    }
+
+    #[test]
+    fn the_main_note_follows_the_groups_and_comes_before_the_macos_note() {
+        for width in [20, 40, 78, 120] {
+            let lines = help_lines(&KeyBindings::default(), width);
+            let main = crate::ui::render::wrap(MAIN_NOTE, width);
+            let macos = crate::ui::render::wrap(MACOS_NOTE, width);
+            let end = lines.len() - macos.len() - 1;
+            assert_eq!(lines[end], "", "width {width}");
+            assert_eq!(
+                &lines[end - main.len()..end],
+                main.as_slice(),
+                "width {width}"
+            );
+            assert_eq!(lines[end - main.len() - 1], "", "width {width}");
+        }
     }
 
     #[test]
@@ -354,7 +383,12 @@ mod tests {
         // The keys that were not remapped stay as they were.
         assert_eq!(keys_shown_for(&lines, "Move down"), "Down / j");
         assert_eq!(keys_shown_for(&lines, "Quit"), "q");
-        let text = lines.join("\n");
+        // The fixed Main note names Enter whatever the bindings are; the action groups end before it.
+        let notes = lines
+            .iter()
+            .position(|line| line.starts_with("Main is the main session"))
+            .unwrap();
+        let text = lines[..notes].join("\n");
         for old in ["Enter", "?", "Ctrl+]", "Up / k"] {
             assert!(!text.contains(old), "{old} is still shown:\n{text}");
         }
@@ -587,6 +621,7 @@ mod tests {
                 text.push_str(description(*action));
             }
         }
+        text.push_str(MAIN_NOTE);
         text.push_str(MACOS_NOTE);
         text.split_whitespace().collect()
     }

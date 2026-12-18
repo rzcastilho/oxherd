@@ -78,6 +78,7 @@ mod tests {
             xdg_state_home: xdg.map(Into::into),
             launch_dir: None,
             agent_env: Vec::new(),
+            program: Some(PathBuf::from("/opt/oxherd/bin/oxherd")),
         }
     }
 

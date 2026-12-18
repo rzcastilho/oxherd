@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::clock::Clock;
 use crate::error::UserMessage;
+use crate::session_host::MAIN_HANDLE;
 use crate::sessions::name::SessionNameError;
 use prompt::PromptRefusal;
 use resolve::Candidate;
@@ -538,6 +539,31 @@ impl ErrorMessage {
             format!("the prompt could not be sent to {session}"),
             "run the command again; if it keeps failing, restart oxherd",
             Some(detail.to_string()),
+        )
+    }
+}
+
+/// The refusals of the main session's handle (feature 023, contracts/cli.md §2).
+impl ErrorMessage {
+    /// `send` named the main session.
+    pub fn main_session_send() -> Self {
+        Self::unsent(
+            format!(
+                "{MAIN_HANDLE} is the main session; it cannot be sent to through the control interface"
+            ),
+            "attach to Main in oxherd to talk to the main session",
+            None,
+        )
+    }
+
+    /// `stop` named the main session.
+    pub fn main_session_stop() -> Self {
+        Self::unstopped(
+            format!(
+                "{MAIN_HANDLE} is the main session; it cannot be stopped through the control interface"
+            ),
+            "attach to Main in oxherd and exit its agent, or turn main_session off in Settings",
+            None,
         )
     }
 }
@@ -1537,5 +1563,27 @@ mod tests {
             "error: f\nunchanged: u\nnext: n\ndetail:\nd\n"
         );
         assert_eq!(ErrorMessage::from(&user), message);
+    }
+
+    #[test]
+    fn the_main_session_refusal_of_send_has_the_contract_text() {
+        let user = ErrorMessage::main_session_send().to_user_message();
+        assert_eq!(
+            user.render(),
+            "error: oxherd-main is the main session; it cannot be sent to through the control interface\n\
+             unchanged: nothing was sent\n\
+             next: attach to Main in oxherd to talk to the main session\n"
+        );
+    }
+
+    #[test]
+    fn the_main_session_refusal_of_stop_has_the_contract_text() {
+        let user = ErrorMessage::main_session_stop().to_user_message();
+        assert_eq!(
+            user.render(),
+            "error: oxherd-main is the main session; it cannot be stopped through the control interface\n\
+             unchanged: the session is unchanged\n\
+             next: attach to Main in oxherd and exit its agent, or turn main_session off in Settings\n"
+        );
     }
 }

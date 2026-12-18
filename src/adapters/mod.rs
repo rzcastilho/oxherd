@@ -36,6 +36,28 @@ pub trait AgentTool: Debug {
     /// sends input, never reads files, the environment, or the clock. `false` whenever
     /// `capabilities().readiness` is `false`.
     fn is_ready(&self, screen: &ScreenText) -> bool;
+    /// The file in the main session's folder that tells this tool which `oxherd ctl` commands it
+    /// may run alone and which it asks about, for the program at `oxherd` (feature 023, research
+    /// MS-10). Pure: no I/O. `None`: this tool has no such file.
+    fn folder_permissions(&self, oxherd: &str) -> Option<FolderFile>;
+}
+
+/// One file an adapter wants in the main session's folder: its path from the folder, and its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderFile {
+    pub path: &'static str,
+    pub text: String,
+}
+
+/// The `ctl` rules of the main session for the program at `oxherd`, as `(allow, ask)`: reading
+/// commands are allowed, `spawn` and `stop` are asked about, and `send` is on neither list, so the
+/// tool's own default applies (contracts/main-folder.md §5).
+fn control_rules(oxherd: &str) -> (Vec<String>, Vec<String>) {
+    let rule = |verb: &str| format!("Bash({oxherd} ctl {verb}:*)");
+    (
+        vec![rule("list"), rule("output")],
+        vec![rule("spawn"), rule("stop")],
+    )
 }
 
 /// What an adapter can recognize. The status and prompt code read only this, never the tool.
@@ -261,6 +283,10 @@ impl AgentTool for FakeTool {
     fn is_ready(&self, _screen: &ScreenText) -> bool {
         false
     }
+
+    fn folder_permissions(&self, _oxherd: &str) -> Option<FolderFile> {
+        None
+    }
 }
 
 /// A tool whose answers are scripted by the first row of the screen, for tests: the answer of the
@@ -369,6 +395,21 @@ impl AgentTool for FakeDetection {
                 .first()
                 .is_some_and(|row| self.ready.contains(&row.as_str()))
     }
+
+    /// `.fake/permissions.json` with the four rules as plain lines, so a test can tell a written
+    /// permission file from none without naming a real tool.
+    fn folder_permissions(&self, oxherd: &str) -> Option<FolderFile> {
+        let (allow, ask) = control_rules(oxherd);
+        let text: String = allow
+            .iter()
+            .chain(&ask)
+            .map(|rule| format!("{rule}\n"))
+            .collect();
+        Some(FolderFile {
+            path: ".fake/permissions.json",
+            text,
+        })
+    }
 }
 
 /// The scripted tool of the unit tests.
@@ -391,6 +432,40 @@ mod tests {
         display_name: "Antigravity",
         command: "agy",
     };
+
+    #[test]
+    fn the_fake_adapter_returns_the_four_rules_as_plain_lines() {
+        let file = ScriptedTool::WITHOUT_DETECTION
+            .folder_permissions("/opt/bin/oxherd")
+            .unwrap();
+
+        assert_eq!(file.path, ".fake/permissions.json");
+        assert_eq!(
+            file.text,
+            "Bash(/opt/bin/oxherd ctl list:*)\nBash(/opt/bin/oxherd ctl output:*)\nBash(/opt/bin/oxherd ctl spawn:*)\nBash(/opt/bin/oxherd ctl stop:*)\n"
+        );
+    }
+
+    #[test]
+    fn the_rules_of_every_adapter_that_has_a_file_are_the_same_four() {
+        let claude = ClaudeCode.folder_permissions("/p/oxherd").unwrap();
+        let fake = ScriptedTool::WITHOUT_DETECTION
+            .folder_permissions("/p/oxherd")
+            .unwrap();
+        for line in fake.text.lines() {
+            assert!(claude.text.contains(line), "{line}");
+        }
+        assert_eq!(fake.text.lines().count(), 4);
+    }
+
+    #[test]
+    fn a_tool_with_no_permission_file_answers_none() {
+        assert_eq!(CLAUDE.folder_permissions("/p/oxherd"), None);
+        assert_eq!(
+            Antigravity::new(StatusMode::Full).folder_permissions("/p/oxherd"),
+            None
+        );
+    }
 
     fn install(dir: &Path, name: &str, mode: u32) {
         let path = dir.join(name);

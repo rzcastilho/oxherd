@@ -26,6 +26,9 @@ pub struct Settings {
     pub default_isolation: bool,
     /// The most sessions that may be live at once.
     pub session_limit: SessionLimit,
+    /// Whether the manager keeps the main session, the always-on agent that manages the others
+    /// (data-model.md `Settings.main_session`). Read once at launch.
+    pub main_session: bool,
     /// The keys of the fifteen actions (data-model.md `Settings.key_bindings`).
     pub key_bindings: KeyBindings,
 }
@@ -40,6 +43,7 @@ impl Default for Settings {
             default_tool: None,
             default_isolation: true,
             session_limit: SessionLimit::default(),
+            main_session: true,
             key_bindings: KeyBindings::default(),
         }
     }
@@ -148,6 +152,40 @@ mod tests {
         assert_eq!(settings.default_tool, None);
         assert!(settings.default_isolation);
         assert_eq!(settings.session_limit.get(), 10);
+    }
+
+    #[test]
+    fn main_session_defaults_to_on() {
+        assert!(Settings::default().main_session);
+    }
+
+    #[test]
+    fn settings_stay_copy() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<Settings>();
+    }
+
+    #[test]
+    fn main_session_is_independent_of_the_other_settings() {
+        let base = Settings::default();
+        let off = Settings {
+            main_session: false,
+            ..base
+        };
+        assert!(!off.main_session);
+        assert_eq!(off.theme, base.theme);
+        assert_eq!(off.mouse_enabled, base.mouse_enabled);
+        assert_eq!(off.bell_enabled, base.bell_enabled);
+        assert_eq!(off.animation, base.animation);
+        assert_eq!(off.default_tool, base.default_tool);
+        assert_eq!(off.default_isolation, base.default_isolation);
+        assert_eq!(off.session_limit, base.session_limit);
+        assert_eq!(off.key_bindings, base.key_bindings);
+        let dark = Settings {
+            theme: ThemeChoice::Dark,
+            ..base
+        };
+        assert!(dark.main_session);
     }
 
     #[test]

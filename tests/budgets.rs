@@ -109,6 +109,7 @@ fn q_sets_quit_within_100_milliseconds() {
             PROBE_TIMEOUT,
         )),
         terminal_facts: shipped_terminal_facts,
+        program: Some(std::path::PathBuf::from("/opt/bin/oxherd")),
     };
     let mut events = VecDeque::from([Event::Key(KeyEvent::new_with_kind(
         KeyCode::Char('q'),
@@ -418,7 +419,12 @@ impl SessionRig {
     /// `count` `sleep` sessions in `api`, plus a second saved project `gone` whose directory is
     /// never created (feature 010).
     fn sleeping_with_missing_project(count: u64) -> Self {
-        Self::assemble(count, count, false, true)
+        Self::assemble(count, count, false, true, false)
+    }
+
+    /// `count` `sleep` sessions in `api`, with the main session on: the launch plans its create.
+    fn sleeping_with_main(count: u64) -> Self {
+        Self::assemble(count, count, false, false, true)
     }
 
     fn build(count: u64, screens: bool) -> Self {
@@ -426,11 +432,21 @@ impl SessionRig {
     }
 
     fn build_with(count: u64, hosted: u64, screens: bool) -> Self {
-        Self::assemble(count, hosted, screens, false)
+        Self::assemble(count, hosted, screens, false, false)
     }
 
-    fn assemble(count: u64, hosted: u64, screens: bool, missing_project: bool) -> Self {
-        let env = TempEnv::new();
+    fn assemble(
+        count: u64,
+        hosted: u64,
+        screens: bool,
+        missing_project: bool,
+        main_session: bool,
+    ) -> Self {
+        let env = if main_session {
+            TempEnv::new().with_main_session()
+        } else {
+            TempEnv::new()
+        };
         let agents = FakeAgentDir::new();
         agents.fake_agent_sleep();
         let screens = screens.then(|| fake_agent_with_screens(&env, "claude"));
@@ -562,6 +578,60 @@ fn ten_sessions_launch_is_interactive_within_one_second() {
         elapsed,
         "the first draw with ten sessions",
     );
+}
+
+/// SC-011, MS-20: with ten sessions and the main session, the launch up to and including the first
+/// draw takes under 1 s (the create of Main waits for the first tick), Main then shows as the first
+/// row, and each key is handled and drawn in under 100 ms.
+#[test]
+fn ten_sessions_plus_main_are_interactive_within_one_second_and_answer_keys_in_time() {
+    let rig = SessionRig::sleeping_with_main(TEN);
+
+    let (mut launched, started) = rig.launch();
+    let rows = render_lines(&mut launched.app, &launched.services, 110, 16);
+    let elapsed = started.elapsed();
+
+    assert!(
+        rows.iter().any(|row| row.contains("session-10")),
+        "{rows:?}"
+    );
+    // The first frame does not wait for the create.
+    assert!(launched.app.main.is_none());
+    assert!(launched.app.main_start.is_some());
+    assert_budget(
+        elapsed <= Duration::from_secs(1),
+        elapsed,
+        "the first draw with ten sessions and the main session",
+    );
+
+    launched
+        .app
+        .tick(launched.services.timer.now(), &mut launched.services);
+    assert!(launched.app.main.is_some(), "{:?}", launched.app.notices);
+    let rows = render_lines(&mut launched.app, &launched.services, 110, 16);
+    assert!(
+        rows.iter().any(|row| row.contains("Main  Claude Code")),
+        "{rows:?}"
+    );
+    assert_eq!(launched.app.display_rows()[0], ListRow::Main);
+
+    let events: Vec<Event> = std::iter::repeat_n(press(KeyCode::Down, KeyModifiers::NONE), 6)
+        .chain(std::iter::repeat_n(
+            press(KeyCode::Up, KeyModifiers::NONE),
+            6,
+        ))
+        .collect();
+    let mut slowest = Duration::ZERO;
+    for event in &events {
+        launched
+            .app
+            .tick(launched.services.timer.now(), &mut launched.services);
+        let started = Instant::now();
+        launched.app.handle_event(event, &mut launched.services);
+        render_lines(&mut launched.app, &launched.services, 110, 16);
+        slowest = slowest.max(started.elapsed());
+    }
+    assert_key_budget(slowest, "the slowest event with the main session");
 }
 
 /// SC-007: with ten sessions on the host, half of them with no record, the launch up to and

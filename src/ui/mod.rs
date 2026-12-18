@@ -42,6 +42,7 @@ use crate::control::{
 use crate::diagnostics::{
     self, DiagnosticsReport, MouseReporting, TerminalFacts, ThemeSignal as DiagnosticsThemeSignal,
 };
+use crate::main_session::MainSession;
 use crate::process::{GroupSignals, PollTimer, SignalOutcome};
 use crate::projects::availability::{DirState, dir_state};
 use crate::projects::name::{NameError, validate_name};
@@ -63,6 +64,7 @@ use crate::sessions::unassigned::{UnassignedList, UnassignedSession, display_hos
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::settings::Settings;
 use crate::status::bell::{BellState, Candidate, qualifies};
+use crate::status::screen::ScreenText;
 use crate::status::wake::WakeSpan;
 use crate::status::{Displayed, HOLD, Observation, Preview};
 use crate::store::control::ControlInbox;
@@ -97,6 +99,8 @@ pub enum NoticeKind {
     Session,
     /// A duplicate add or a refused removal.
     Project,
+    /// The main session could not be started, or runs while its setting is off (feature 023).
+    MainSession,
 }
 
 /// How serious a notice is, from its kind; picks the icon and the color of its toast (data-model.md §9).
@@ -111,9 +115,11 @@ impl NoticeKind {
     /// The level of a notice of this kind.
     pub fn level(self) -> NoticeLevel {
         match self {
-            Self::DamagedState | Self::HostLost | Self::StateWrite | Self::HostQuery => {
-                NoticeLevel::Error
-            }
+            Self::DamagedState
+            | Self::HostLost
+            | Self::StateWrite
+            | Self::HostQuery
+            | Self::MainSession => NoticeLevel::Error,
             Self::MissingTools => NoticeLevel::Warning,
             Self::Session | Self::Project => NoticeLevel::Info,
         }
@@ -172,6 +178,89 @@ impl Notice {
             lines: vec![line],
             dismiss: Dismiss::Never,
         })
+    }
+
+    /// [`Notice::missing_tools`] for a launch whose main session is wanted but cannot start: with
+    /// no tool found, the same one notice also says that no main session is started (plan.md
+    /// P-A5). A launch where a tool was found has nothing to add.
+    pub fn missing_tools_without_main(tools: &[ToolPresence]) -> Option<Self> {
+        let mut notice = Self::missing_tools(tools)?;
+        if tools.iter().all(|tool| tool.found.is_none())
+            && let Some(line) = notice.lines.first_mut()
+        {
+            *line = line.replacen(
+                "no sessions can be created;",
+                "no sessions can be created and no main session is started;",
+                1,
+            );
+        }
+        Some(notice)
+    }
+
+    /// The main session could not be started at launch: what failed, that nothing was left
+    /// running, and what to do next (`contracts/main-screen.md` §4, M-MAIN-START-FAILED).
+    pub fn main_start_failed(what: &str) -> Self {
+        Self {
+            kind: NoticeKind::MainSession,
+            lines: vec![format!(
+                "The main session could not be started: {what}. Nothing was left running. Fix the cause and open oxherd again."
+            )],
+            dismiss: Dismiss::Never,
+        }
+    }
+
+    /// The main session could not be started again from Exited: what failed, and that the row
+    /// stays Exited (`contracts/main-screen.md` §4, M-MAIN-RESTART-FAILED).
+    pub fn main_restart_failed(what: &str, bindings: &KeyBindings) -> Self {
+        let attach = bindings.key_for(Action::Attach).unwrap_or_default();
+        Self {
+            kind: NoticeKind::MainSession,
+            lines: vec![format!(
+                "The main session could not be started again: {what}. Main stays Exited; press {attach} to try again."
+            )],
+            dismiss: Dismiss::Never,
+        }
+    }
+
+    /// M-MAIN-KEPT: Stop or Delete on Main changes nothing. The key is the one bound to Settings.
+    pub fn main_session_kept(bindings: &KeyBindings) -> Self {
+        let settings = bindings.key_for(Action::Settings).unwrap_or_default();
+        Self::session(vec![format!(
+            "Main is the main session: it ends when its agent exits, or when main_session is turned off in Settings ({settings}) and the agent exits."
+        )])
+    }
+
+    /// M-MAIN-STARTING: the Quick prompt on Main while its agent starts. Nothing is held.
+    pub fn main_session_starting() -> Self {
+        Self::session(vec![
+            "Main is starting; send the prompt again when it is ready.".to_string(),
+        ])
+    }
+
+    /// M-MAIN-EXITED: the Quick prompt on Main after its agent ended. The key is the one bound to
+    /// Attach.
+    pub fn main_session_exited(bindings: &KeyBindings) -> Self {
+        let attach = bindings.key_for(Action::Attach).unwrap_or_default();
+        Self::session(vec![format!(
+            "Main has exited; press {attach} to start it again."
+        )])
+    }
+
+    /// The agent of Main ended while the user was attached to it. Enter starts it again.
+    pub fn main_session_ended(bindings: &KeyBindings) -> Self {
+        let attach = bindings.key_for(Action::Attach).unwrap_or_default();
+        Self::session(vec![format!(
+            "The agent in Main ended. Main is now Exited; press {attach} to start it again."
+        )])
+    }
+
+    /// A main session runs although its setting is off (M-MAIN-LIVE-OFF).
+    pub fn main_live_while_off() -> Self {
+        Self {
+            kind: NoticeKind::MainSession,
+            lines: vec!["A main session is still running although main_session is off. To end it, turn main_session on in Settings (s), open oxherd again, attach to Main, and exit its agent.".to_string()],
+            dismiss: Dismiss::Never,
+        }
     }
 
     /// The notice for a saved state that could not be read: what happened, that the damaged file
@@ -1062,7 +1151,7 @@ impl Prompt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuickPrompt {
     /// The session that was selected when the input opened. It never changes.
-    pub target: SessionId,
+    pub target: QuickTarget,
     /// The session's name when the input opened, for the title and the messages.
     pub name: String,
     pub editor: PromptEditor,
@@ -1070,8 +1159,19 @@ pub struct QuickPrompt {
     pub errors: Vec<String>,
 }
 
+/// What a Quick prompt is for: a session of a project, or the main session (feature 023).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickTarget {
+    Session(SessionId),
+    Main,
+}
+
 impl QuickPrompt {
     fn new(target: SessionId, name: String) -> Self {
+        Self::for_target(QuickTarget::Session(target), name)
+    }
+
+    fn for_target(target: QuickTarget, name: String) -> Self {
         Self {
             target,
             name,
@@ -1331,6 +1431,8 @@ pub enum Effect {
     Attach(SessionId),
     /// The same for the running host session of this name, which has no record.
     AttachUnassigned(Handle),
+    /// The same for the main session, `oxherd-main`.
+    AttachMain,
 }
 
 /// A selectable row of the list: a project header, one of its sessions, or an Unassigned session.
@@ -1338,6 +1440,8 @@ pub enum Effect {
 /// removals (research S-16).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selected {
+    /// The main session's row, pinned above every project (feature 023).
+    Main,
     Project(ProjectId),
     Session(SessionId),
     Unassigned(Handle),
@@ -1347,6 +1451,8 @@ pub enum Selected {
 /// is never selected (research R-14).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListRow {
+    /// The main session's row, first in the list.
+    Main,
     Project(ProjectId),
     Session(SessionId),
     UnassignedHeader,
@@ -1357,6 +1463,7 @@ impl ListRow {
     /// The selection this row stands for; `None` for the Unassigned header.
     pub(crate) fn selection(&self) -> Option<Selected> {
         match self {
+            Self::Main => Some(Selected::Main),
             Self::Project(id) => Some(Selected::Project(*id)),
             Self::Session(id) => Some(Selected::Session(*id)),
             Self::UnassignedHeader => None,
@@ -1469,6 +1576,32 @@ pub struct App {
     /// minimum size, in Browse); written by `render`, never saved (data-model.md `App.too_small`).
     /// While it is set only Quit and `Ctrl+C` act and the mouse does nothing.
     pub too_small: bool,
+    /// The main session (feature 023); `None` shows no Main row. Its record is saved with every
+    /// write of state, so another change never drops it.
+    pub main: Option<MainSession>,
+    /// The create of the main session waiting for the next tick, so the first frame is not
+    /// blocked (MS-07). Taken once; never saved.
+    pub main_start: Option<MainStart>,
+    /// What the tracker keeps of the main session's screen; never saved.
+    pub main_observation: Observation,
+}
+
+/// Why the main session is started, which picks the text of a failure (`contracts/main-screen.md`
+/// §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainOrigin {
+    /// The create of a launch that found no live main session.
+    Launch,
+    /// Enter or a double-click on Main while it is Exited.
+    Restart,
+}
+
+/// A create of the main session that is due: why, and whether a dead `oxherd-main` pane is
+/// removed first (C-24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MainStart {
+    pub origin: MainOrigin,
+    pub replace: bool,
 }
 
 /// The collaborators the main screen acts through, injected so tests can fake each of them
@@ -1514,6 +1647,9 @@ pub struct Services {
     /// What the manager knows about the terminal, given the mouse setting and the terminal's
     /// theme signal (spec 015 FR-007).
     pub terminal_facts: fn(MouseReporting, DiagnosticsThemeSignal) -> TerminalFacts,
+    /// The path of the running oxherd program, which the instructions of the main session name
+    /// (`LaunchEnv.program`, feature 023 research MS-12); `None` when it could not be read.
+    pub program: Option<PathBuf>,
 }
 
 /// Why the target of a prompt is not written to (data-model.md §5, step 4).
@@ -1636,10 +1772,10 @@ impl App {
     /// failure before the rename leaves the list as it was; one after it applies the list, since
     /// the file on disk already holds it.
     pub fn commit(&mut self, services: &mut Services, next: ProjectList) -> CommitOutcome {
-        match services
-            .sink
-            .save(&SavedState::from((&next, &self.sessions, &self.settings)))
-        {
+        match services.sink.save(
+            &SavedState::from((&next, &self.sessions, &self.settings))
+                .with_main(self.main.as_ref()),
+        ) {
             Ok(()) => {
                 self.projects = next;
                 CommitOutcome::Applied
@@ -1658,10 +1794,10 @@ impl App {
     /// [`App::commit`] for the session list: writes `next` and shows it only if the write
     /// committed (Q-10). A failure before the rename leaves the sessions as they were.
     fn commit_sessions(&mut self, services: &mut Services, next: SessionList) -> CommitOutcome {
-        match services
-            .sink
-            .save(&SavedState::from((&self.projects, &next, &self.settings)))
-        {
+        match services.sink.save(
+            &SavedState::from((&self.projects, &next, &self.settings))
+                .with_main(self.main.as_ref()),
+        ) {
             Ok(()) => {
                 self.sessions = next;
                 CommitOutcome::Applied
@@ -1680,10 +1816,10 @@ impl App {
     /// [`App::commit`] for the settings: writes `next` and uses it only if the write committed
     /// (FR-004, ST-06). A failure before the rename leaves the settings as they were.
     fn commit_settings(&mut self, services: &mut Services, next: Settings) -> CommitOutcome {
-        match services
-            .sink
-            .save(&SavedState::from((&self.projects, &self.sessions, &next)))
-        {
+        match services.sink.save(
+            &SavedState::from((&self.projects, &self.sessions, &next))
+                .with_main(self.main.as_ref()),
+        ) {
             Ok(()) => {
                 self.apply_settings(services, next);
                 CommitOutcome::Applied
@@ -1743,6 +1879,7 @@ impl App {
             || !self.unassigned_stops.is_empty()
             || self.recheck
             || self.unassigned.any_live()
+            || self.main.is_some_and(|main| main.status.is_live())
             || self
                 .sessions
                 .sessions
@@ -2060,6 +2197,11 @@ impl App {
     /// due, and is dropped when there is none. A due poll asks the host once which agents run
     /// (research S-09, S-12).
     pub fn tick(&mut self, now: Duration, services: &mut Services) {
+        // The create of the main session runs here, after the first frame (MS-07). Before the
+        // control inbox: a script that lists right after launch finds it in the list.
+        if let Some(start) = self.main_start.take() {
+            self.start_main(start, services);
+        }
         // First, whatever else is live or open: a script waits for the answer (FR-014).
         self.serve_control(now, services);
         // A capture that waited too long ends with its message, whatever else is live (KB-07).
@@ -2118,11 +2260,10 @@ impl App {
         }
         // Whatever the write does, the new flags are used: the next pass then finds no
         // difference, so a failed write is told once and not retried (C-5).
-        match services.sink.save(&SavedState::from((
-            &check.projects,
-            &self.sessions,
-            &self.settings,
-        ))) {
+        match services.sink.save(
+            &SavedState::from((&check.projects, &self.sessions, &self.settings))
+                .with_main(self.main.as_ref()),
+        ) {
             Ok(()) => {}
             Err(error) if error.committed => self
                 .notices
@@ -2210,6 +2351,7 @@ impl App {
         match liveness {
             Liveness::Listing(_) => {
                 self.host_watch.live_at_last_check = self.unassigned.any_live()
+                    || self.main.is_some_and(|main| main.status.is_live())
                     || self
                         .sessions
                         .sessions
@@ -2298,16 +2440,25 @@ impl App {
             .filter(|session| matches!(liveness.state_of(&session.handle), AgentState::Alive(_)))
             .map(|session| (session.id, session.tool, session.handle.clone()))
             .collect();
+        // The main session joins the one capture call below, and an ended one is Exited here.
+        self.end_main_when_gone(liveness, wall, services);
+        let main_alive = self.main.is_some_and(|main| {
+            main.status.is_live()
+                && matches!(liveness.state_of(&Handle::main()), AgentState::Alive(_))
+        });
         // A selection is claimed only for a screen seen in this tick.
         for (id, observation) in &mut self.observations {
             if !alive.iter().any(|(alive_id, ..)| alive_id == id) {
                 observation.selection = false;
             }
         }
-        if alive.is_empty() {
+        if alive.is_empty() && !main_alive {
             return TickChanges::default();
         }
-        let handles: Vec<Handle> = alive.iter().map(|(_, _, handle)| handle.clone()).collect();
+        let mut handles: Vec<Handle> = alive.iter().map(|(_, _, handle)| handle.clone()).collect();
+        if main_alive {
+            handles.push(Handle::main());
+        }
         let mut screens = match services.host.screens(&handles) {
             Screens::Captured(screens) => screens,
             Screens::Failed(failure) => {
@@ -2324,6 +2475,9 @@ impl App {
             }
         };
         let mut seen = TickChanges::default();
+        if main_alive {
+            self.observe_main(screens.remove(&Handle::main()), wall, services);
+        }
         for (id, tool, handle) in alive {
             let Some(screen) = screens.remove(&handle) else {
                 if let Some(observation) = self.observations.get_mut(&id) {
@@ -2409,6 +2563,190 @@ impl App {
             }
         }
         seen
+    }
+
+    /// The main session's agent ended: its row is Exited from this check's time, and the record is
+    /// saved. A failed query changes nothing (C-24, MS-13).
+    fn end_main_when_gone(&mut self, liveness: &Liveness, wall: u64, services: &mut Services) {
+        let Some(main) = self.main else { return };
+        if main.status.is_live() && liveness.state_of(&Handle::main()) == AgentState::Ended {
+            self.main_observation = Observation::default();
+            self.set_main_status(SessionStatus::Exited, wall, services);
+        }
+    }
+
+    /// Classifies the screen of the main session with the adapter of its tool and applies the
+    /// status step of a session. A change is saved; it writes no activity entry and rings no
+    /// bell (C-20, C-30, P-A10). An unknown screen resolves to Working like any session (C-27).
+    fn observe_main(&mut self, screen: Option<ScreenText>, wall: u64, services: &mut Services) {
+        let Some(main) = self.main else { return };
+        let Some(screen) = screen else {
+            self.main_observation.forget_pending();
+            self.main_observation.selection = false;
+            return;
+        };
+        let adapter = (services.adapter)(main.tool);
+        let observation = &mut self.main_observation;
+        observation.first_observed.get_or_insert(wall);
+        if observation.hash != Some(screen.hash) {
+            observation.hash = Some(screen.hash);
+            observation.last = adapter.classify(&screen);
+            observation.selection = adapter.is_selection_dialog(&screen);
+            observation.ready = adapter.is_ready(&screen);
+            observation.preview =
+                Preview::from_screen(&screen, observation.last.and_then(|last| last.question));
+        }
+        let observed = crate::status::observe(
+            main.status,
+            adapter.capabilities(),
+            observation.last,
+            observation.ready,
+        );
+        let displayed = Displayed {
+            status: main.status,
+            low_confidence: observation.low_confidence,
+        };
+        let next = crate::status::step(displayed, observation.pending, observed, wall);
+        observation.advance(next);
+        let Some(change) = next.change else { return };
+        observation.low_confidence = change.shown.low_confidence;
+        if let Some(since) = change.since {
+            self.set_main_status(change.shown.status, since, services);
+        }
+    }
+
+    /// The status of the main session is `status` since `since`: kept for this run whatever the
+    /// write does, and saved with the other state; a write that fails raises the one
+    /// save-status notice, as for a session.
+    fn set_main_status(&mut self, status: SessionStatus, since: u64, services: &mut Services) {
+        let Some(main) = self.main.as_mut() else {
+            return;
+        };
+        if main.status == status {
+            return;
+        }
+        main.status = status;
+        main.status_since = Some(since);
+        let state = SavedState::from((&self.projects, &self.sessions, &self.settings))
+            .with_main(self.main.as_ref());
+        if let Err(error) = services.sink.save(&state) {
+            self.raise_save_status_failed(services, &error.source);
+        }
+    }
+
+    /// Creates the main session in the order of MS-08: the tool, the folder and its files, the
+    /// removal of a dead pane, the agent, the record. Any failure leaves no host session, no
+    /// record and no row, and raises one notice that names what failed (FR-005, C-24). A new agent
+    /// that ends at once is Exited and is not started again by itself.
+    fn start_main(&mut self, start: MainStart, services: &mut Services) {
+        match self.try_start_main(start, services) {
+            Ok(main) => {
+                // The host just answered with a running session: a loss before the next poll is
+                // still reported (FR-018).
+                self.host_watch.live_at_last_check = true;
+                self.main_observation = Observation::default();
+                self.main = Some(main);
+            }
+            Err(what) => {
+                self.notices
+                    .retain(|notice| notice.kind != NoticeKind::MainSession);
+                self.notices.push(match start.origin {
+                    MainOrigin::Launch => Notice::main_start_failed(&what),
+                    MainOrigin::Restart => {
+                        Notice::main_restart_failed(&what, &self.settings.key_bindings)
+                    }
+                });
+            }
+        }
+    }
+
+    /// The steps of [`App::start_main`]; `Err` is the `<what failed>` text of
+    /// `contracts/main-screen.md` §4. Nothing here holds prompt text or agent output.
+    fn try_start_main(
+        &mut self,
+        start: MainStart,
+        services: &mut Services,
+    ) -> Result<MainSession, String> {
+        let installed = services.tools.installed();
+        let tools: Vec<ToolId> = installed
+            .iter()
+            .filter_map(|presence| ToolId::parse(presence.id))
+            .collect();
+        let tool = crate::main_session::choose_tool(self.settings.default_tool, &tools)
+            .ok_or_else(|| "no supported agent tool is installed".to_string())?;
+        let tool_program = installed
+            .iter()
+            .find(|presence| ToolId::parse(presence.id) == Some(tool))
+            .and_then(|presence| presence.found.clone())
+            .ok_or_else(|| "no supported agent tool is installed".to_string())?;
+        let program_unreadable = || "the path of the oxherd program could not be read".to_string();
+        let program = services.program.as_deref().ok_or_else(program_unreadable)?;
+        let oxherd =
+            crate::main_session::program_text(program).map_err(|_| program_unreadable())?;
+        let managed =
+            crate::main_session::instructions(program).map_err(|_| program_unreadable())?;
+        let permission = (services.adapter)(tool).folder_permissions(oxherd);
+        let folder = services.location.main.clone();
+        let files = crate::store::main_folder::MainFiles {
+            managed: &managed,
+            permission: permission
+                .as_ref()
+                .map(|file| (file.path, file.text.as_str())),
+            kept: &[
+                ("POLICY.md", crate::main_session::policy_default()),
+                ("LEARNINGS.md", crate::main_session::learnings_header()),
+            ],
+        };
+        crate::store::main_folder::write_for_create(&folder, &files).map_err(|error| {
+            let kind = if error.path == folder {
+                "folder"
+            } else {
+                "file"
+            };
+            format!(
+                "the {kind} {} could not be written ({})",
+                error.path.display(),
+                error.source
+            )
+        })?;
+        let handle = Handle::main();
+        let host_refused =
+            |failure: &HostFailure| format!("the session host refused it ({})", failure.detail);
+        if start.replace {
+            services
+                .host
+                .remove(&handle)
+                .map_err(|failure| host_refused(&failure))?;
+        }
+        let detach = self.settings.key_bindings.detach();
+        let request = CreateRequest {
+            handle: handle.clone(),
+            program: tool_program,
+            dir: folder,
+            size: (services.terminal_size)(),
+            hint: hint_text("Main", "oxherd", detach),
+            detach,
+            theme: self.theme,
+            env_names: services.agent_env_names.clone(),
+        };
+        let created = services
+            .host
+            .create(&request)
+            .map_err(|failure| host_refused(&failure))?;
+        let main = MainSession::starting(tool, wall_seconds(services));
+        let state = SavedState::from((&self.projects, &self.sessions, &self.settings))
+            .with_main(Some(&main));
+        if let Err(error) = services.sink.save(&state) {
+            // The record never existed, so the agent that was just started must not outlive it:
+            // end it, then drop its host entry; one that cannot be dropped is found by the next
+            // check (as `start_agent` does).
+            if services.signals.kill(created.pid).is_err() || services.host.remove(&handle).is_err()
+            {
+                self.schedule_recheck(services);
+            }
+            return Err(format!("the state could not be saved ({})", error.source));
+        }
+        Ok(main)
     }
 
     /// Settles `unobserved` against one listing: a session shown alive, a session that is being
@@ -2769,14 +3107,19 @@ impl App {
         if window.contains(&holder) {
             return;
         }
-        let in_view = entries[window].iter();
-        let pick = if holder < next {
-            in_view.flatten().next()
-        } else {
-            in_view.rev().flatten().next()
+        let selectable = |entry: &render::Sidebar| match entry {
+            render::Sidebar::Main => Some(Selected::Main),
+            render::Sidebar::Project(id) => Some(Selected::Project(*id)),
+            render::Sidebar::Unassigned => None,
         };
-        if let Some(id) = pick {
-            self.selected = Some(Selected::Project(*id));
+        let mut in_view = entries[window].iter().filter_map(selectable);
+        let pick = if holder < next {
+            in_view.next()
+        } else {
+            in_view.next_back()
+        };
+        if let Some(pick) = pick {
+            self.selected = Some(pick);
         }
     }
 
@@ -2819,6 +3162,7 @@ impl App {
     fn left_press(&mut self, column: u16, row: u16, services: &mut Services) {
         let target = match &self.drawn_panes {
             Some(panes) => match mouse::hit(&panes.sidebar, column, row) {
+                Some(DrawnLine::Row(ListRow::Main)) => Some(Selected::Main),
                 Some(DrawnLine::Row(ListRow::Project(id))) => Some(Selected::Project(*id)),
                 Some(_) => None,
                 None => panes.cards.hit(column, row).map(|card| card.target.clone()),
@@ -3121,6 +3465,10 @@ impl App {
     /// is unfolded, its sessions in creation order; after all projects, the Unassigned sessions.
     pub fn visible_rows(&self) -> Vec<Selected> {
         let mut rows = Vec::new();
+        // The main session is pinned above every project, and folding never hides it (MS-15).
+        if self.main.is_some() {
+            rows.push(Selected::Main);
+        }
         for project in &self.projects.projects {
             rows.push(Selected::Project(project.id));
             if !project.folded {
@@ -3158,6 +3506,7 @@ impl App {
                 rows.push(ListRow::UnassignedHeader);
             }
             rows.push(match row {
+                Selected::Main => ListRow::Main,
                 Selected::Project(id) => ListRow::Project(id),
                 Selected::Session(id) => ListRow::Session(id),
                 Selected::Unassigned(handle) => ListRow::Unassigned(handle),
@@ -3172,7 +3521,7 @@ impl App {
         let id = match self.selected.clone()? {
             Selected::Project(id) => id,
             Selected::Session(id) => self.sessions.get(id)?.project,
-            Selected::Unassigned(_) => return None,
+            Selected::Main | Selected::Unassigned(_) => return None,
         };
         self.projects
             .index_of(id)
@@ -3186,7 +3535,7 @@ impl App {
                 .projects
                 .index_of(id)
                 .map(|index| &self.projects.projects[index]),
-            Selected::Session(_) | Selected::Unassigned(_) => None,
+            Selected::Main | Selected::Session(_) | Selected::Unassigned(_) => None,
         }
     }
 
@@ -3234,6 +3583,8 @@ impl App {
             None => 0,
             // The Unassigned rows come after every session: the search starts again at the top.
             Some(Selected::Unassigned(_)) => order.len(),
+            // Main is above every project: the search starts at the first session.
+            Some(Selected::Main) => 0,
             Some(Selected::Session(id)) => order
                 .iter()
                 .position(|candidate| *candidate == id)
@@ -3584,6 +3935,10 @@ impl App {
     /// session row that is not Exited: opens the Quick prompt input for it, empty. With no
     /// projects, nothing happens.
     fn open_quick_prompt(&mut self, services: &Services) {
+        if self.selected == Some(Selected::Main) {
+            self.open_main_quick_prompt();
+            return;
+        }
         let Some(Selected::Session(id)) = self.selected else {
             if matches!(self.selected, Some(Selected::Project(_))) {
                 self.open_session_form(services, FormFocus::Prompt, true);
@@ -3606,6 +3961,24 @@ impl App {
         }
         let quick = QuickPrompt::new(id, session.name.clone());
         self.mode = Mode::QuickPrompt(quick);
+    }
+
+    /// `p` on Main (P-A2): a Working, Waiting or Idle agent opens the input; a Starting one and
+    /// an Exited one say why not. Nothing is held.
+    fn open_main_quick_prompt(&mut self) {
+        let Some(main) = self.main else { return };
+        match main.status {
+            SessionStatus::Starting => self.notices.push(Notice::main_session_starting()),
+            SessionStatus::Exited => self
+                .notices
+                .push(Notice::main_session_exited(&self.settings.key_bindings)),
+            _ => {
+                self.mode = Mode::QuickPrompt(QuickPrompt::for_target(
+                    QuickTarget::Main,
+                    "Main".to_string(),
+                ));
+            }
+        }
     }
 
     /// Whether session `id` has a Stop or a Delete in progress.
@@ -3640,7 +4013,11 @@ impl App {
             self.mode = Mode::Browse;
             return;
         };
-        let (target, name) = (quick.target, quick.name.clone());
+        let name = quick.name.clone();
+        let QuickTarget::Session(target) = quick.target else {
+            self.confirm_main_quick_prompt(&prompt, services);
+            return;
+        };
         if let Err(refusal) = self.check_prompt_target(target, services) {
             self.record_prompt_failed(services, target, &name, refusal.failure());
             self.quick_prompt_errors(vec![refusal.line(&name)]);
@@ -3668,6 +4045,53 @@ impl App {
             Ok(()) => self.close_quick_prompt(target, Notice::prompt_sent(&name)),
             Err(failure) => {
                 self.quick_prompt_errors(vec![prompt_send_failed_line(&name, &failure.detail)]);
+            }
+        }
+    }
+
+    /// Enter in the Quick prompt input of Main. The text is sent at once; Main has no pending
+    /// prompt, no activity entry and no saved state (P-A2, C-30). A Starting or Exited Main
+    /// closes the input with the notice of that state.
+    fn confirm_main_quick_prompt(&mut self, prompt: &PromptText, services: &mut Services) {
+        let name = "Main";
+        let Some(main) = self.main else {
+            self.mode = Mode::Browse;
+            return;
+        };
+        match main.status {
+            SessionStatus::Starting => {
+                self.mode = Mode::Browse;
+                self.notices.push(Notice::main_session_starting());
+                return;
+            }
+            SessionStatus::Exited => {
+                self.mode = Mode::Browse;
+                self.notices
+                    .push(Notice::main_session_exited(&self.settings.key_bindings));
+                return;
+            }
+            _ => {}
+        }
+        let handle = Handle::main();
+        let refusal = match services.host.liveness() {
+            Liveness::Unknown(failure, _) => Some(TargetRefusal::HostUnreachable(failure.detail)),
+            liveness => match liveness.state_of(&handle) {
+                AgentState::Alive(_) => None,
+                AgentState::Ended | AgentState::Unknown => Some(TargetRefusal::Gone),
+            },
+        };
+        if let Some(refusal) = refusal {
+            self.quick_prompt_errors(vec![refusal.line(name)]);
+            return;
+        }
+        match services.host.send_text(&handle, prompt) {
+            Ok(()) => {
+                self.mode = Mode::Browse;
+                self.selected = Some(Selected::Main);
+                self.notices.push(Notice::prompt_sent(name));
+            }
+            Err(failure) => {
+                self.quick_prompt_errors(vec![prompt_send_failed_line(name, &failure.detail)]);
             }
         }
     }
@@ -4132,10 +4556,9 @@ impl App {
         } else {
             self.projects.clone()
         };
-        match services
-            .sink
-            .save(&SavedState::from((&projects, &sessions, &self.settings)))
-        {
+        match services.sink.save(
+            &SavedState::from((&projects, &sessions, &self.settings)).with_main(self.main.as_ref()),
+        ) {
             Ok(()) => {}
             Err(error) if error.committed => {
                 if origin == Origin::Screen {
@@ -4202,10 +4625,25 @@ impl App {
     }
 
     /// `Enter` on a session row: a Working session is attached by the run loop; an Exited one
-    /// opens its final output. A header does nothing.
-    fn request_attach(&mut self, services: &Services) {
+    /// opens its final output. On Main a live agent is attached and an Exited one is started
+    /// again, with no final output (C-31). A header does nothing.
+    fn request_attach(&mut self, services: &mut Services) {
         if let Some(Selected::Unassigned(handle)) = self.selected.clone() {
             self.request_attach_unassigned(&handle, services);
+            return;
+        }
+        if self.selected == Some(Selected::Main) {
+            match self.main {
+                Some(main) if main.status.is_live() => self.effect = Some(Effect::AttachMain),
+                Some(_) => self.start_main(
+                    MainStart {
+                        origin: MainOrigin::Restart,
+                        replace: true,
+                    },
+                    services,
+                ),
+                None => {}
+            }
             return;
         }
         let Some(Selected::Session(id)) = self.selected else {
@@ -4285,6 +4723,11 @@ impl App {
     /// `S` on a session row: a Working session asks for confirmation; an Exited one says that only
     /// Delete is left; one that is being stopped says so. A header does nothing.
     fn request_stop(&mut self) {
+        if self.selected == Some(Selected::Main) {
+            self.notices
+                .push(Notice::main_session_kept(&self.settings.key_bindings));
+            return;
+        }
         if let Some(Selected::Unassigned(handle)) = self.selected.clone() {
             self.request_unassigned(&handle, |app, handle| {
                 app.mode = Mode::ConfirmStopUnassigned(handle);
@@ -4314,6 +4757,9 @@ impl App {
         match self.selected.clone() {
             Some(Selected::Session(id)) => self.request_delete(id, services),
             Some(Selected::Unassigned(handle)) => self.request_delete_unassigned(&handle),
+            Some(Selected::Main) => self
+                .notices
+                .push(Notice::main_session_kept(&self.settings.key_bindings)),
             _ => self.request_remove(),
         }
     }
@@ -4604,7 +5050,8 @@ impl App {
         }
         let rows = self.visible_rows();
         let next = self.sessions.without(id);
-        let state = SavedState::from((&self.projects, &next, &self.settings));
+        let state =
+            SavedState::from((&self.projects, &next, &self.settings)).with_main(self.main.as_ref());
         if let Err(error) = services.sink.save(&state) {
             let changes = [(id, SessionStatus::Exited, wall_seconds(services))];
             let shown = self.sessions.with_displayed(&changes);
@@ -4855,6 +5302,9 @@ impl App {
     /// Whether the session or Unassigned row behind `handle` still counts as live. A handle with
     /// no record and no row counts as live: nothing is known to have ended.
     fn target_is_live(&self, handle: &Handle) -> bool {
+        if *handle == Handle::main() {
+            return self.main.is_none_or(|main| main.status.is_live());
+        }
         match self
             .sessions
             .sessions
@@ -4915,6 +5365,45 @@ impl App {
                     &display_host_name(handle.as_str()),
                     &self.settings.key_bindings,
                 ));
+            }
+        }
+    }
+
+    /// What the host says after the user came back from attaching to the main session. An agent
+    /// that ended makes the row Exited (saved, no activity entry), with a notice; one that still
+    /// runs changes nothing; a failed query raises the host-query notice. Main stays selected.
+    /// `live_before` is as for [`App::after_attach`].
+    pub fn after_attach_main(
+        &mut self,
+        liveness: &Liveness,
+        live_before: bool,
+        services: &mut Services,
+    ) {
+        self.click = None;
+        // What the agent did while the user was in it shows at the next tick, which runs at once.
+        self.next_poll = Some(services.timer.now());
+        let Some(main) = self.main else {
+            return;
+        };
+        if !main.status.is_live() {
+            if live_before {
+                self.notices
+                    .push(Notice::main_session_ended(&self.settings.key_bindings));
+            }
+            return;
+        }
+        match liveness.state_of(&Handle::main()) {
+            AgentState::Alive(_) => {}
+            AgentState::Unknown => {
+                if let Liveness::Unknown(failure, _) = liveness {
+                    self.raise_host_query(failure);
+                }
+            }
+            AgentState::Ended => {
+                self.main_observation = Observation::default();
+                self.set_main_status(SessionStatus::Exited, wall_seconds(services), services);
+                self.notices
+                    .push(Notice::main_session_ended(&self.settings.key_bindings));
             }
         }
     }
@@ -4985,7 +5474,8 @@ impl App {
         let cleared = due
             .iter()
             .fold(shown, |list, due| list.with_pending(due.id, None));
-        let state = SavedState::from((&self.projects, &cleared, &self.settings));
+        let state = SavedState::from((&self.projects, &cleared, &self.settings))
+            .with_main(self.main.as_ref());
         if let Err(error) = services.sink.save(&state) {
             self.raise_save_status_failed(services, &error.source);
             return;
@@ -5024,7 +5514,8 @@ impl App {
             }
         }
         if failed {
-            let state = SavedState::from((&self.projects, &self.sessions, &self.settings));
+            let state = SavedState::from((&self.projects, &self.sessions, &self.settings))
+                .with_main(self.main.as_ref());
             if let Err(error) = services.sink.save(&state) {
                 self.raise_save_status_failed(services, &error.source);
             }
@@ -5120,7 +5611,8 @@ impl App {
             return;
         }
         self.sessions = self.sessions.with_pending(id, None);
-        let state = SavedState::from((&self.projects, &self.sessions, &self.settings));
+        let state = SavedState::from((&self.projects, &self.sessions, &self.settings))
+            .with_main(self.main.as_ref());
         if let Err(error) = services.sink.save(&state) {
             self.raise_save_status_failed(services, &error.source);
         }
@@ -5491,6 +5983,7 @@ where
         Effect::AttachUnassigned(handle) => {
             return perform_unassigned(&handle, app, services, terminal, screen);
         }
+        Effect::AttachMain => return perform_main(app, services, terminal, screen),
     };
     let Some(session) = app.sessions.get(id) else {
         return Ok(());
@@ -5565,6 +6058,37 @@ where
     Ok(())
 }
 
+/// An attach to the main session: the same steps as [`perform`], with the hint `Main` and group
+/// `oxherd`, and no bell bookkeeping, since a status change of Main never rings (P-A10).
+fn perform_main<B>(
+    app: &mut App,
+    services: &mut Services,
+    terminal: &mut Terminal<B>,
+    screen: &dyn Screen,
+) -> io::Result<()>
+where
+    B: Backend,
+    B::Error: Send + Sync + 'static,
+{
+    let handle = Handle::main();
+    let hint = hint_text("Main", "oxherd", app.settings.key_bindings.detach());
+    let live_before = app.main.is_some_and(|main| main.status.is_live());
+    screen.suspend()?;
+    if let Ok(mut client) = services.host.attach(
+        &handle,
+        &hint,
+        app.settings.key_bindings.detach(),
+        app.theme,
+    ) {
+        wait_for_client(client.as_mut(), app, services, &handle);
+    }
+    screen.resume()?;
+    terminal.clear().map_err(io::Error::other)?;
+    let liveness = services.host.liveness();
+    app.after_attach_main(&liveness, live_before, services);
+    Ok(())
+}
+
 /// Runs the main screen on the real terminal. The terminal is restored before this returns,
 /// also when the loop fails, so the caller can print the error on a normal screen.
 pub fn run_main_screen(app: &mut App, services: &mut Services) -> io::Result<()> {
@@ -5575,6 +6099,9 @@ pub fn run_main_screen(app: &mut App, services: &mut Services) -> io::Result<()>
     drop(session);
     result
 }
+
+#[cfg(test)]
+mod main_session_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5633,6 +6160,19 @@ mod tests {
     #[test]
     fn no_tools_to_check_means_no_notice() {
         assert_eq!(Notice::missing_tools(&[]), None);
+    }
+
+    #[test]
+    fn the_main_live_while_off_notice_is_the_text_of_m_main_live_off_and_stays() {
+        let notice = Notice::main_live_while_off();
+        assert_eq!(notice.kind, NoticeKind::MainSession);
+        assert_eq!(notice.dismiss, Dismiss::Never);
+        assert_eq!(
+            notice.lines,
+            [
+                "A main session is still running although main_session is off. To end it, turn main_session on in Settings (s), open oxherd again, attach to Main, and exit its agent."
+            ]
+        );
     }
 
     #[test]
@@ -13673,7 +14213,11 @@ mod tests {
                 let mut rig = Rig::over(status);
                 rig.press(KeyCode::Char('p'));
                 let quick = rig.quick();
-                assert_eq!(quick.target, SessionId(1), "{status:?}");
+                assert_eq!(
+                    quick.target,
+                    QuickTarget::Session(SessionId(1)),
+                    "{status:?}"
+                );
                 assert_eq!(quick.name, "one", "{status:?}");
                 assert!(quick.editor.is_empty(), "{status:?}");
                 assert!(quick.errors.is_empty(), "{status:?}");
@@ -17953,7 +18497,7 @@ mod tests {
                 // The message is drawn under the items.
                 let rows = drawn(&app, &services, 80, 24);
                 assert!(
-                    rows[11].starts_with("Session limit must be a whole number"),
+                    rows[12].starts_with("Session limit must be a whole number"),
                     "{rows:?}"
                 );
                 press(&mut app, &mut services, &[KeyCode::Esc, KeyCode::Esc]);
@@ -18007,6 +18551,69 @@ mod tests {
             assert!(workspaces.calls().is_empty());
             assert_eq!(app.sessions.sessions.len(), 1);
             assert_eq!(app.projects.projects.len(), 2);
+        }
+
+        /// Down from Theme to Main session, the ninth item.
+        const TO_MAIN_SESSION: [KeyCode; 8] = [DOWN; 8];
+
+        #[test]
+        fn the_main_session_toggle_is_saved_and_starts_and_stops_nothing() {
+            let host = ScriptedHost::new();
+            let sink = MemorySink::default();
+            let mut services = services_full(
+                sink.clone(),
+                ScriptedProbe::ok("/work/api"),
+                host.clone(),
+                RecordingSignals::new(),
+                FakeTimer::default(),
+            );
+            let mut app = browsing_app();
+            let host_before = host.calls();
+
+            press(&mut app, &mut services, &[KeyCode::Char('s')]);
+            press(&mut app, &mut services, &TO_MAIN_SESSION);
+            assert_eq!(selected_item(&app), SettingsItem::MainSession);
+            press(&mut app, &mut services, &[ENTER]);
+
+            assert!(!app.settings.main_session);
+            let saved = sink.saved();
+            assert_eq!(saved.len(), 1);
+            assert!(!saved[0].settings.main_session);
+            assert!(app.notices.is_empty());
+            assert_eq!(app.main_start, None);
+            assert_eq!(host.calls(), host_before);
+            let rows = drawn(&app, &services, 80, 24);
+            assert_eq!(rows[10], "> Main session      off (applies at next launch)");
+
+            press(&mut app, &mut services, &[KeyCode::Char(' ')]);
+            assert!(app.settings.main_session);
+            assert!(sink.saved()[1].settings.main_session);
+            assert_eq!(app.main_start, None);
+            assert_eq!(host.calls(), host_before);
+        }
+
+        #[test]
+        fn a_failed_main_session_save_keeps_the_value_and_says_so() {
+            let sink = MemorySink::failing(false, "No space left on device (os error 28)");
+            let mut app = browsing_app();
+            let mut services = services_with(sink.clone());
+            press(&mut app, &mut services, &[KeyCode::Char('s')]);
+            press(&mut app, &mut services, &TO_MAIN_SESSION);
+            press(&mut app, &mut services, &[ENTER]);
+
+            assert!(app.settings.main_session);
+            assert!(sink.saved().is_empty());
+            assert!(matches!(app.mode, Mode::Settings(_)));
+            assert_eq!(app.notices.len(), 1);
+            assert_eq!(app.notices[0].kind, NoticeKind::StateWrite);
+            assert_eq!(
+                app.notices[0].lines,
+                [
+                    "Could not save the main_session setting to /s/.oxherd/state/state.json. Nothing was changed: main_session stays on (applies at next launch). Free disk space or fix permissions on /s/.oxherd/state, then try again.",
+                    "No space left on device (os error 28)",
+                ]
+            );
+            assert_eq!(app.main_start, None);
         }
 
         #[test]
@@ -25157,6 +25764,166 @@ mod tests {
     }
 
     /// Mouse presses on the list, matched to what the last draw put on screen.
+    /// The mouse on the Main row (feature 023, MS-15, MS-16): the Projects pane entry in the two
+    /// panes, and the first row of the one pane.
+    mod main_mouse {
+        use super::*;
+
+        use crate::main_session::MainSession;
+        use crate::ui::testing::sessions;
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        struct Screen {
+            app: App,
+            services: Services,
+            terminal: Terminal<TestBackend>,
+        }
+
+        impl Screen {
+            fn new(width: u16, height: u16, status: SessionStatus) -> Self {
+                let mut app = app_over(&["/work/api", "/work/web"]);
+                app.sessions = sessions(&[(1, 1, "one", SessionStatus::Working)]);
+                app.main = Some(MainSession {
+                    tool: ToolId::ClaudeCode,
+                    status,
+                    status_since: Some(0),
+                    created_at: 0,
+                });
+                app.selected = Some(Selected::Project(ProjectId(1)));
+                Self {
+                    app,
+                    services: services(),
+                    terminal: Terminal::new(TestBackend::new(width, height)).unwrap(),
+                }
+            }
+
+            fn draw(&mut self) {
+                let (app, services) = (&mut self.app, &self.services);
+                self.terminal
+                    .draw(|frame| {
+                        let _ = render::render(frame, app, services);
+                    })
+                    .unwrap();
+            }
+
+            fn mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
+                self.draw();
+                self.app.handle_event(
+                    &Event::Mouse(MouseEvent {
+                        kind,
+                        column,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    &mut self.services,
+                );
+            }
+
+            fn press(&mut self, column: u16, row: u16) {
+                self.mouse(MouseEventKind::Down(MouseButton::Left), column, row);
+            }
+
+            /// The column and row of the Main entry of the Projects pane.
+            fn sidebar_main(&mut self) -> (u16, u16) {
+                self.draw();
+                let panes = self.app.drawn_panes.as_ref().expect("two panes");
+                assert_eq!(panes.sidebar.lines[0], DrawnLine::Row(ListRow::Main));
+                (panes.sidebar.left + 2, panes.sidebar.top)
+            }
+        }
+
+        #[test]
+        fn left_press_selects_main_sidebar_entry() {
+            let mut screen = Screen::new(120, 30, SessionStatus::Working);
+            let (column, row) = screen.sidebar_main();
+
+            screen.press(column, row);
+
+            assert_eq!(screen.app.selected, Some(Selected::Main));
+            assert_eq!(screen.app.effect, None);
+            assert!(screen.app.click.is_some());
+            // The Sessions pane now shows the one card of Main, and a press on it keeps Main.
+            screen.draw();
+            let panes = screen.app.drawn_panes.clone().unwrap();
+            assert_eq!(panes.cards.rows[0].target, Selected::Main);
+            screen.press(panes.cards.left + 2, panes.cards.top);
+            assert_eq!(screen.app.selected, Some(Selected::Main));
+        }
+
+        #[test]
+        fn a_double_click_on_the_main_entry_attaches_when_live() {
+            for status in [
+                SessionStatus::Starting,
+                SessionStatus::Working,
+                SessionStatus::Waiting,
+                SessionStatus::Idle,
+            ] {
+                let mut screen = Screen::new(120, 30, status);
+                let (column, row) = screen.sidebar_main();
+                screen.press(column, row);
+                assert_eq!(screen.app.effect, None, "{status:?}");
+                screen.press(column, row);
+                assert_eq!(screen.app.effect, Some(Effect::AttachMain), "{status:?}");
+                assert_eq!(screen.app.selected, Some(Selected::Main));
+            }
+        }
+
+        #[test]
+        fn a_double_click_on_an_exited_main_starts_it_again_and_shows_no_output() {
+            let mut screen = Screen::new(120, 30, SessionStatus::Exited);
+            let (column, row) = screen.sidebar_main();
+            screen.press(column, row);
+            screen.press(column, row);
+
+            assert_eq!(screen.app.effect, None);
+            assert_eq!(screen.app.mode, Mode::Browse);
+            // The restart ran: it either started the agent or raised its one failure notice.
+            let main = screen.app.main.unwrap();
+            let failed = screen
+                .app
+                .notices
+                .iter()
+                .filter(|notice| notice.kind == NoticeKind::MainSession)
+                .count();
+            assert!(
+                (main.status == SessionStatus::Starting && failed == 0)
+                    || (main.status == SessionStatus::Exited && failed == 1),
+                "{main:?} {failed}"
+            );
+        }
+
+        #[test]
+        fn right_and_middle_clicks_on_main_do_nothing() {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Right),
+                MouseEventKind::Down(MouseButton::Middle),
+            ] {
+                let mut screen = Screen::new(120, 30, SessionStatus::Working);
+                let (column, row) = screen.sidebar_main();
+                let before = screen.app.selected.clone();
+                screen.mouse(kind, column, row);
+                assert_eq!(screen.app.selected, before, "{kind:?}");
+                assert_eq!(screen.app.effect, None);
+                assert!(screen.app.click.is_none());
+                assert!(screen.app.notices.is_empty());
+                assert_eq!(screen.app.mode, Mode::Browse);
+            }
+        }
+
+        #[test]
+        fn a_double_click_on_the_main_row_of_the_one_pane_attaches() {
+            let mut screen = Screen::new(80, 24, SessionStatus::Working);
+            screen.draw();
+            assert_eq!(screen.app.drawn.lines[0], DrawnLine::Row(ListRow::Main));
+            let (top, left) = (screen.app.drawn.top, screen.app.drawn.left);
+            screen.press(left + 3, top);
+            assert_eq!(screen.app.selected, Some(Selected::Main));
+            assert_eq!(screen.app.effect, None);
+            screen.press(left + 3, top);
+            assert_eq!(screen.app.effect, Some(Effect::AttachMain));
+        }
+    }
+
     mod click {
         use super::*;
 

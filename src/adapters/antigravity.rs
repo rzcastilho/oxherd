@@ -2,7 +2,9 @@
 //! cue about how Antigravity looks lives in this file. The cues are authored, not recorded from the
 //! real tool (assumption A-1).
 
-use super::{AgentTool, Capabilities, Classification, Confidence, DetectedStatus, Verdict};
+use super::{
+    AgentTool, Capabilities, Classification, Confidence, DetectedStatus, FolderFile, Verdict,
+};
 use crate::status::screen::{ScreenText, is_blank_row};
 
 /// How many of the last non-blank rows the ready cue looks at.
@@ -100,6 +102,11 @@ impl AgentTool for Antigravity {
             .filter(|row| !is_blank_row(row))
             .take(READY_ROWS)
             .any(|row| is_input_row(row))
+    }
+
+    /// Antigravity has no permission file for the main folder (C-14).
+    fn folder_permissions(&self, _oxherd: &str) -> Option<FolderFile> {
+        None
     }
 }
 
@@ -205,6 +212,13 @@ mod tests {
 
     const FULL: Antigravity = Antigravity::new(StatusMode::Full);
     const REDUCED: Antigravity = Antigravity::new(StatusMode::Reduced);
+
+    #[test]
+    fn antigravity_has_no_permission_file_in_either_mode() {
+        for tool in [FULL, REDUCED] {
+            assert_eq!(tool.folder_permissions("/opt/bin/oxherd"), None);
+        }
+    }
 
     const WORKING: Verdict = Verdict::Detected(DetectedStatus::Working);
     const WAITING: Verdict = Verdict::Detected(DetectedStatus::Waiting);

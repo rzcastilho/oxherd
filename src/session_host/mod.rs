@@ -43,7 +43,16 @@ pub const PROGRAM: &str = "tmux";
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Handle(String);
 
+/// The name of the main session inside the private host (feature 023, research MS-02). The only
+/// place this text appears in production code.
+pub const MAIN_HANDLE: &str = "oxherd-main";
+
 impl Handle {
+    /// The handle of the main session: fixed, and never equal to [`Handle::of`] for any id.
+    pub fn main() -> Self {
+        Self(MAIN_HANDLE.to_string())
+    }
+
     /// The constructor for a session the manager creates.
     pub fn of(id: SessionId) -> Self {
         Self(format!("oxherd-{}", id.0))
@@ -662,6 +671,20 @@ mod tests {
     use std::fs;
     use std::io;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_main_handle_is_oxherd_main() {
+        assert_eq!(Handle::main().as_str(), "oxherd-main");
+        assert_eq!(MAIN_HANDLE, "oxherd-main");
+    }
+
+    #[test]
+    fn the_main_handle_differs_from_the_handle_of_every_session_id() {
+        let main = Handle::main();
+        for id in [0, 1, 2, 9, 10, 1000, u64::MAX] {
+            assert_ne!(main, Handle::of(SessionId(id)), "{id}");
+        }
+    }
 
     /// A directory holding an executable `tmux`, and its `PATH` value.
     fn with_tmux() -> (tempfile::TempDir, OsString) {

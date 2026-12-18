@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +14,7 @@ use crate::clock::{Clock, FixedClock};
 use crate::control::{CONTROL_EXPIRY, RequestId};
 use crate::diagnostics::shipped_terminal_facts;
 use crate::process::{PollTimer, RecordingSignals};
-use crate::settings::SessionLimit;
+use crate::settings::{SessionLimit, Settings};
 use crate::workspace::fake::ScriptedWorkspaces;
 use crate::workspace::{
     Availability, CreateError, CreatePlan, CreateStep, Ledger, ObjectId, RollbackReport, Workspace,
@@ -99,6 +100,11 @@ impl MemorySink {
     /// Every state saved so far, oldest first (a committed failure counts as saved).
     pub(crate) fn saved(&self) -> Vec<SavedState> {
         self.inner.borrow().saved.clone()
+    }
+
+    /// From now on every save fails with `message`, as for [`MemorySink::failing`].
+    pub(crate) fn fail(&self, committed: bool, message: &str) {
+        self.inner.borrow_mut().failure = Some((committed, message.to_string()));
     }
 
     /// From now on every save works again (a disk that was full has room).
@@ -426,7 +432,7 @@ pub(crate) fn sessions(rows: &[(u64, u64, &str, SessionStatus)]) -> SessionList 
 pub(crate) fn selected_index(app: &App) -> Option<usize> {
     match app.selected.clone()? {
         Selected::Project(id) => app.projects.index_of(id),
-        Selected::Session(_) | Selected::Unassigned(_) => None,
+        Selected::Main | Selected::Session(_) | Selected::Unassigned(_) => None,
     }
 }
 
@@ -490,6 +496,7 @@ pub(crate) fn services_full(
         control: Box::<MemoryInbox>::default(),
         host_probe: Box::new(FixedProbe::available("/usr/bin/tmux")),
         terminal_facts: shipped_terminal_facts,
+        program: Some(main_program()),
     }
 }
 
@@ -911,6 +918,68 @@ pub(crate) fn script_workspaces(
     workspaces
 }
 
+// ---- the main session (feature 023) ----
+
+/// The program path the texts of the main session name in tests, whatever the test binary is
+/// (`LaunchEnv.program`, research MS-12).
+pub(crate) fn main_program() -> PathBuf {
+    PathBuf::from("/opt/bin/oxherd")
+}
+
+/// The settings a test starts from: the defaults with the main session off, so a screen keeps the
+/// rows the test expects (P-A8). A test of the main session opts in with [`with_main_session`].
+pub(crate) fn test_settings() -> Settings {
+    Settings {
+        main_session: false,
+        ..Settings::default()
+    }
+}
+
+/// A main screen over [`test_settings`]: no projects, no notices, the main session off.
+pub(crate) fn app() -> App {
+    App {
+        settings: test_settings(),
+        ..App::default()
+    }
+}
+
+/// Opts `app` in to the main session and gives `services` a main folder that does not exist yet,
+/// inside a folder of its own that the test keeps alive. The path is `StateLocation.main`.
+pub(crate) fn with_main_session(app: &mut App, services: &mut Services) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("a folder for the main session");
+    services.location.main = root.path().join("main");
+    app.settings.main_session = true;
+    root
+}
+
+/// The next liveness answer: `oxherd-main` is a running pane.
+pub(crate) fn script_main_alive(host: &ScriptedHost) {
+    host.script_liveness([listing_named(&[(
+        Handle::main().as_str(),
+        MAIN_PANE_PID,
+        false,
+        None,
+    )])]);
+}
+
+/// The next liveness answer: the pane of `oxherd-main` is dead, still shown by the host.
+pub(crate) fn script_main_ended(host: &ScriptedHost) {
+    host.script_liveness([listing_named(&[(
+        Handle::main().as_str(),
+        MAIN_PANE_PID,
+        true,
+        None,
+    )])]);
+}
+
+/// The next liveness answer: the host runs, and `oxherd-main` is not among its panes.
+pub(crate) fn script_main_absent(host: &ScriptedHost) {
+    host.script_liveness([listing_named(&[])]);
+}
+
+/// The process id of the scripted pane of the main session.
+pub(crate) const MAIN_PANE_PID: u32 = 4242;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,6 +997,51 @@ mod tests {
         };
         services.activity.record(UNIX_EPOCH, &entry);
         assert_eq!(log.entries(), vec![(UNIX_EPOCH, entry)]);
+    }
+
+    #[test]
+    fn the_test_settings_hold_the_defaults_with_the_main_session_off() {
+        let settings = test_settings();
+        assert!(!settings.main_session);
+        assert_eq!(
+            settings,
+            Settings {
+                main_session: false,
+                ..Settings::default()
+            }
+        );
+        assert_eq!(app().settings, settings);
+    }
+
+    #[test]
+    fn with_main_session_turns_the_setting_on_and_names_a_main_folder_in_a_folder_the_test_keeps() {
+        let mut app = app();
+        let mut services = services();
+
+        let root = with_main_session(&mut app, &mut services);
+
+        assert!(app.settings.main_session);
+        assert_eq!(services.location.main, root.path().join("main"));
+        assert!(root.path().is_dir());
+        assert!(!services.location.main.exists());
+        assert_eq!(main_program(), PathBuf::from("/opt/bin/oxherd"));
+    }
+
+    #[test]
+    fn the_scripted_host_answers_main_alive_ended_or_absent() {
+        let host = ScriptedHost::new();
+        let main = Handle::main();
+        let pane = |host: &ScriptedHost| match host.liveness() {
+            crate::session_host::Liveness::Listing(panes) => panes.get(main.as_str()).copied(),
+            other => panic!("{other:?}"),
+        };
+
+        script_main_alive(&host);
+        assert_eq!(pane(&host).map(|pane| pane.dead), Some(false));
+        script_main_ended(&host);
+        assert_eq!(pane(&host).map(|pane| pane.dead), Some(true));
+        script_main_absent(&host);
+        assert_eq!(pane(&host), None);
     }
 
     fn secs(n: u64) -> SystemTime {

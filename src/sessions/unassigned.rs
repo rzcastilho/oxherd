@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 
 use super::{SessionList, SessionStatus};
-use crate::session_host::{Handle, Liveness, PaneInfo};
+use crate::session_host::{Handle, Liveness, MAIN_HANDLE, PaneInfo};
 
 /// One running (or since ended) host session without a record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,12 +150,14 @@ fn found(handle: Handle, pane: &PaneInfo, now: u64) -> UnassignedSession {
     }
 }
 
-/// Whether a saved record, of any status, has this host name as its handle (C-3).
+/// Whether a saved record, of any status, has this host name as its handle (C-3). The main
+/// session's handle is always claimed: it has its own row and is never Unassigned (MS-05).
 fn claimed(records: &SessionList, name: &str) -> bool {
-    records
-        .sessions
-        .iter()
-        .any(|session| session.handle.as_str() == name)
+    name == MAIN_HANDLE
+        || records
+            .sessions
+            .iter()
+            .any(|session| session.handle.as_str() == name)
 }
 
 /// Orders names with each run of ASCII digits by its number: `oxherd-2` before `oxherd-10`. Equal
@@ -272,6 +274,38 @@ mod tests {
 
     fn found(panes: &[(&str, u32, bool, Option<u64>)], now: u64) -> UnassignedList {
         UnassignedList::default().observed(&listing_named(panes), &SessionList::default(), now)
+    }
+
+    /// The listing never depends on the main session's setting or record, so every combination
+    /// (setting on or off, a main record or none, state loaded or damaged and so with no
+    /// records at all) gives the same rows: `oxherd-main` is never listed (SC-012, MS-05).
+    #[test]
+    fn unassigned_never_lists_main() {
+        let panes = [
+            (crate::session_host::MAIN_HANDLE, 11, false, Some(5)),
+            ("oxherd-1", 12, false, Some(5)),
+            ("stray", 13, false, Some(5)),
+        ];
+        let live = listing_named(&panes);
+        let dead = listing_named(&[(crate::session_host::MAIN_HANDLE, 11, true, None)]);
+        let with_record = records(&[record(1, SessionStatus::Working)]);
+        for known in [&with_record, &SessionList::default()] {
+            let list = UnassignedList::default().observed(&live, known, 100);
+            assert!(!list.holds(crate::session_host::MAIN_HANDLE));
+            assert!(list.get(&Handle::main()).is_none());
+            assert!(names(&list).iter().all(|name| *name != "oxherd-main"));
+            // A later check, with the pane live and then dead, still lists nothing of Main.
+            let again = list.observed(&live, known, 101);
+            assert!(!again.holds(crate::session_host::MAIN_HANDLE));
+            let ended = again.observed(&dead, known, 102);
+            assert!(!ended.holds(crate::session_host::MAIN_HANDLE));
+        }
+        // The other host session without a record is still found.
+        let damaged = UnassignedList::default().observed(&live, &SessionList::default(), 100);
+        assert_eq!(names(&damaged), ["oxherd-1", "stray"]);
+        // A dead Main pane alone gives an empty list.
+        let only_dead = UnassignedList::default().observed(&dead, &SessionList::default(), 100);
+        assert!(only_dead.rows().is_empty());
     }
 
     #[test]
