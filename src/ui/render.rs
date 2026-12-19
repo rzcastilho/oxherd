@@ -1735,7 +1735,7 @@ fn card_parts(
 }
 
 /// The symbol, label and status of a status row.
-fn status_symbol(status: SessionStatus) -> (char, &'static str, SessionStatus) {
+pub(super) fn status_symbol(status: SessionStatus) -> (char, &'static str, SessionStatus) {
     match status {
         SessionStatus::Starting => ('◌', "Starting", status),
         SessionStatus::Working => ('●', "Working", status),
@@ -2148,7 +2148,7 @@ fn render_settings(
 /// The columns the name of a key-bindings row is padded to (the longest name is 20).
 const BINDINGS_NAME_WIDTH: usize = 22;
 
-/// The Key bindings section in place of the list: the header, a blank line, the sixteen rows,
+/// The Key bindings section in place of the list: the header, a blank line, the nineteen rows,
 /// and the message under them when there is one (a blank line, then the message wrapped). Each
 /// row is clipped to the width and never wrapped (contracts/key-bindings-screen.md §2). The
 /// message keeps its place and the rows scroll with the rule of [`render_settings`] in what is
@@ -4683,12 +4683,12 @@ mod tests {
             .iter()
             .map(|line| line.trim_end().to_string())
             .collect();
-        assert_eq!(all.len(), 36);
+        assert_eq!(all.len(), 38);
         let mut seen: Vec<String> = Vec::new();
-        for step in 0..=15 {
+        for step in 0..=17 {
             let text = draw_text(&mut app, 80, 24);
             let view = help_view(&app);
-            assert_eq!((view.page, view.last, view.top), (21, 15, step));
+            assert_eq!((view.page, view.last, view.top), (21, 17, step));
             let rows = inner_rows(&text, 1, 22);
             // Each position shows the next window of the content.
             assert_eq!(rows, all[step..step + 21], "top {step}");
@@ -4697,7 +4697,7 @@ mod tests {
         }
         // One more press at the end changes nothing.
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 15);
+        assert_eq!(help_view(&app).top, 17);
         for line in &all {
             assert!(seen.contains(line), "never shown: {line:?}");
         }
@@ -4707,7 +4707,7 @@ mod tests {
         assert_eq!(help_view(&app).top, 0);
         press_in(&mut app, KeyCode::PageDown);
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 15);
+        assert_eq!(help_view(&app).top, 17);
     }
 
     #[test]
@@ -4720,7 +4720,7 @@ mod tests {
         assert_eq!(rows.len(), 24);
         assert_eq!(rows[0], format!("┌Help{}┐", "─".repeat(74)));
         let lines = help_lines(&KeyBindings::default(), 78);
-        for (row, line) in rows[1..22].iter().zip(&lines[15..]) {
+        for (row, line) in rows[1..22].iter().zip(&lines[17..]) {
             assert_eq!(*row, format!("│{line:<78}│"));
         }
         assert_eq!(
@@ -4825,15 +4825,15 @@ mod tests {
         draw_text(&mut app, 80, 24);
         press_in(&mut app, KeyCode::End);
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 15);
+        assert_eq!(help_view(&app).top, 17);
         // Two more rows: the end moves up by two, and the top with it.
         draw_text(&mut app, 80, 26);
-        assert_eq!((help_view(&app).top, help_view(&app).last), (13, 13));
+        assert_eq!((help_view(&app).top, help_view(&app).last), (15, 15));
         // Everything fits: the top returns to 0 and is not restored by shrinking again.
         draw_text(&mut app, 80, 50);
         assert_eq!((help_view(&app).top, help_view(&app).last), (0, 0));
         draw_text(&mut app, 80, 24);
-        assert_eq!((help_view(&app).top, help_view(&app).last), (0, 15));
+        assert_eq!((help_view(&app).top, help_view(&app).last), (0, 17));
         // A narrower terminal wraps more lines; the top stays inside the new range.
         press_in(&mut app, KeyCode::End);
         draw_text(&mut app, 80, 24);
@@ -5188,6 +5188,8 @@ mod tests {
             "  Help                  ?",
             "  Quit                  q",
             "  Detach                Ctrl+]",
+            "  Next session          Alt+.",
+            "  Previous session      Alt+,",
             "  Reset to defaults",
         ];
         lines.resize(23, "");
@@ -5205,7 +5207,7 @@ mod tests {
         let text = buffer_text(&draw(&app, 80, 24));
         let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
         assert_eq!(rows[11], "  Stop                  x");
-        assert_eq!(rows[18], "> Reset to defaults");
+        assert_eq!(rows[20], "> Reset to defaults");
     }
 
     #[test]
@@ -5230,7 +5232,8 @@ mod tests {
             (BindingsRow::Action(Action::Attach), 1),
             (BindingsRow::Action(Action::Stop), 3),
             (BindingsRow::Action(Action::Detach), 9),
-            (BindingsRow::Reset, 10),
+            (BindingsRow::Action(Action::PreviousSession), 11),
+            (BindingsRow::Reset, 12),
         ] {
             let app = bindings_app(selected, false);
             let text = buffer_text(&draw(&app, 80, 10));
@@ -5258,10 +5261,10 @@ mod tests {
         let text = buffer_text(&draw(&app, 80, 24));
         let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
         assert_eq!(rows[2], "  Move up               Up / k");
-        assert_eq!(rows[18], "> Reset to defaults");
+        assert_eq!(rows[20], "> Reset to defaults");
     }
 
-    /// The seventeen rows as drawn with the default keys and nothing selected.
+    /// The nineteen rows as drawn with the default keys and nothing selected.
     fn bindings_rows_at_80() -> Vec<String> {
         [
             "  Move up               Up / k",
@@ -5280,6 +5283,8 @@ mod tests {
             "  Help                  ?",
             "  Quit                  q",
             "  Detach                Ctrl+]",
+            "  Next session          Alt+.",
+            "  Previous session      Alt+,",
             "  Reset to defaults",
         ]
         .iter()
@@ -5351,15 +5356,15 @@ mod tests {
         let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
         assert_eq!(rows[0], "Key bindings");
         assert_eq!(rows[11], "> Stop                  S");
-        assert_eq!(rows[18], "  Reset to defaults");
+        // The message takes three rows, so the nineteen rows scroll: Reset is below the fold.
+        assert_eq!(rows[19], "  Previous session      Alt+,");
         // A blank line, then the message wrapped to the width.
-        assert_eq!(rows[19], "");
+        assert_eq!(rows[20], "");
         assert_eq!(
-            rows[20],
+            rows[21],
             "X is used by Delete. Stop keeps S. Choose another key, or give Delete a"
         );
-        assert_eq!(rows[21], "different key first.");
-        assert_eq!(rows[22], "");
+        assert_eq!(rows[22], "different key first.");
         assert_eq!(rows[23], BINDINGS_SUMMARY);
 
         // Narrower: more lines, all under the rows.

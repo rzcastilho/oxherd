@@ -683,7 +683,7 @@ pub fn state_json_v2(next_project_id: u64, projects: &[(u64, &str, &str, bool, b
 /// A version-13 `state.json` with no sessions and the default settings, as this build writes it
 /// for projects alone. Each project is `(id, name, path, repository, folded)`.
 pub fn state_json(next_project_id: u64, projects: &[(u64, &str, &str, bool, bool)]) -> String {
-    state_json_v16(next_project_id, projects, 1, &[], true, false)
+    state_json_v17(next_project_id, projects, 1, &[], true, false)
 }
 
 /// What a write holds after a seeded file was loaded and a project change was saved: the file of
@@ -693,7 +693,7 @@ pub fn state_json_written(
     next_project_id: u64,
     projects: &[(u64, &str, &str, bool, bool)],
 ) -> String {
-    state_json_v16(next_project_id, projects, 1, &[], true, false)
+    state_json_v17(next_project_id, projects, 1, &[], true, false)
 }
 
 /// The `~/.oxherd` folder the binary resolves for `env`.
@@ -1728,7 +1728,7 @@ pub fn seed_sessions(
         .collect();
     seed_state(
         env,
-        &state_json_v16(next_project, projects, next_session, &rows, true, false),
+        &state_json_v17(next_project, projects, next_session, &rows, true, false),
     );
 }
 
@@ -1750,7 +1750,7 @@ pub fn seed_sessions_of(
         .iter()
         .map(|&(id, project, name, status)| (id, project, name, status, None, None))
         .collect();
-    let text = state_json_v16(
+    let text = state_json_v17(
         next_project,
         projects,
         next_session,
@@ -2294,10 +2294,45 @@ pub fn as_v16(text: &str) -> String {
     format!("{head}\n    \"main_events\": true,\n    \"heartbeat_minutes\": 15,{tail}")
 }
 
-/// Creates the state folder and writes the default state of version 16 with
+/// Same arguments as [`state_json_v16`], in the current form: version 17.
+pub fn state_json_v17(
+    next_project_id: u64,
+    projects: &[(u64, &str, &str, bool, bool)],
+    next_session_id: u64,
+    sessions: &[SessionRowV5],
+    bell_enabled: bool,
+    main_session: bool,
+) -> String {
+    as_v17(&state_json_v16(
+        next_project_id,
+        projects,
+        next_session_id,
+        sessions,
+        bell_enabled,
+        main_session,
+    ))
+}
+
+/// The version-17 form of a version-16 pretty `text`: the version number, and the key bindings
+/// `next_session` and `previous_session` in their sorted places.
+pub fn as_v17(text: &str) -> String {
+    text.replacen("\"version\": 16", "\"version\": 17", 1)
+        .replacen(
+            "      \"next_waiting\": [",
+            "      \"next_session\": [\n        \"Alt+.\"\n      ],\n      \"next_waiting\": [",
+            1,
+        )
+        .replacen(
+            "      \"quick_prompt\": [",
+            "      \"previous_session\": [\n        \"Alt+,\"\n      ],\n      \"quick_prompt\": [",
+            1,
+        )
+}
+
+/// Creates the state folder and writes the default state of version 17 with
 /// `settings.main_session` off, so a launch starts no main session (P-A8, research MS-19).
 pub fn seed_state_main_off(env: &TempEnv) {
-    seed_state(env, &state_json_v16(1, &[], 1, &[], true, false));
+    seed_state(env, &state_json_v17(1, &[], 1, &[], true, false));
 }
 
 /// The two tool configuration files a launch must never touch (FR-016, SC-006), with the hash of
@@ -2356,10 +2391,15 @@ pub fn state_json_v12(
 
 /// The default `key_bindings` of a version-12 file as a JSON value.
 pub fn default_key_bindings_value() -> serde_json::Value {
-    serde_json::from_str(DEFAULT_KEY_BINDINGS).unwrap()
+    let mut bindings: serde_json::Value = serde_json::from_str(DEFAULT_KEY_BINDINGS).unwrap();
+    // The two switch keys of version 17.
+    bindings["next_session"] = serde_json::json!(["Alt+."]);
+    bindings["previous_session"] = serde_json::json!(["Alt+,"]);
+    bindings
 }
 
-/// The default `key_bindings` object of a version-12 pretty `settings` record.
+/// The default `key_bindings` object of a version-12 pretty `settings` record (sixteen actions;
+/// [`default_key_bindings_value`] adds the two switch keys of version 17).
 pub const DEFAULT_KEY_BINDINGS: &str = "{\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }";
 
 /// The version-12 form of a version-10 pretty `text`: the version number, and the default

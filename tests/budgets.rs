@@ -1172,6 +1172,214 @@ fn ten_sessions_idle_cpu_under_two_percent() {
     eprintln!("skipped: process CPU time is read from /proc, which exists on Linux only");
 }
 
+// ---- 026: the live bar while attached (SC-009) ----
+
+/// The client of an attach that stays for `until` and has no terminal: the loop that waits for it
+/// is the real one.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct StayingClient {
+    until: Instant,
+}
+
+#[cfg(target_os = "linux")]
+impl oxherd::session_host::AttachClient for StayingClient {
+    fn try_wait(&mut self) -> std::io::Result<bool> {
+        Ok(Instant::now() >= self.until)
+    }
+
+    fn wait(&mut self) -> std::io::Result<()> {
+        thread::sleep(self.until.saturating_duration_since(Instant::now()));
+        Ok(())
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(std::process::id())
+    }
+}
+
+/// The real gateway, except that an attach starts no tmux client (there is no terminal to give
+/// it): everything the attached loop asks of the host, `list-clients` and the bar writes
+/// included, is the real call. `bar_writes` and `client_asks` count those two.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct StayingHost {
+    inner: Box<dyn oxherd::session_host::SessionGateway>,
+    stay: Duration,
+    bar_writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    client_asks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(target_os = "linux")]
+impl oxherd::session_host::SessionGateway for StayingHost {
+    fn liveness(&self) -> oxherd::session_host::Liveness {
+        self.inner.liveness()
+    }
+
+    fn create(
+        &self,
+        request: &oxherd::session_host::CreateRequest,
+    ) -> Result<oxherd::session_host::Created, oxherd::session_host::HostFailure> {
+        self.inner.create(request)
+    }
+
+    fn remove(
+        &self,
+        handle: &oxherd::session_host::Handle,
+    ) -> Result<(), oxherd::session_host::HostFailure> {
+        self.inner.remove(handle)
+    }
+
+    fn attach(
+        &self,
+        _handle: &oxherd::session_host::Handle,
+        _bars: &[oxherd::session_host::bar::SessionBar],
+        _keys: oxherd::ui::keys::HostKeys,
+        _theme: oxherd::ui::theme::Theme,
+    ) -> Result<Box<dyn oxherd::session_host::AttachClient>, oxherd::session_host::HostFailure>
+    {
+        Ok(Box::new(StayingClient {
+            until: Instant::now() + self.stay,
+        }))
+    }
+
+    fn set_bars(
+        &self,
+        bars: &[oxherd::session_host::bar::SessionBar],
+        theme: oxherd::ui::theme::Theme,
+    ) -> Result<(), oxherd::session_host::HostFailure> {
+        self.bar_writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.set_bars(bars, theme)
+    }
+
+    fn attached_client(&self, pid: u32) -> Option<oxherd::session_host::ClientView> {
+        self.client_asks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.attached_client(pid)
+    }
+
+    fn set_status_style(
+        &self,
+        theme: oxherd::ui::theme::Theme,
+    ) -> Result<(), oxherd::session_host::HostFailure> {
+        self.inner.set_status_style(theme)
+    }
+
+    fn screens(&self, handles: &[oxherd::session_host::Handle]) -> oxherd::session_host::Screens {
+        self.inner.screens(handles)
+    }
+
+    fn send_text(
+        &self,
+        handle: &oxherd::session_host::Handle,
+        text: &oxherd::sessions::prompt::PromptText,
+    ) -> Result<(), oxherd::session_host::HostFailure> {
+        self.inner.send_text(handle, text)
+    }
+
+    fn final_output(
+        &self,
+        handle: &oxherd::session_host::Handle,
+    ) -> oxherd::session_host::FinalOutput {
+        self.inner.final_output(handle)
+    }
+
+    fn detach(
+        &self,
+        handle: &oxherd::session_host::Handle,
+    ) -> Result<(), oxherd::session_host::HostFailure> {
+        self.inner.detach(handle)
+    }
+}
+
+/// Enter once, which attaches the selected session, then `q` for every later read.
+#[cfg(target_os = "linux")]
+struct EnterThenQuit {
+    entered: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl oxherd::ui::EventSource for EnterThenQuit {
+    fn next(&mut self, _timeout: Option<Duration>) -> std::io::Result<Option<Event>> {
+        if self.entered {
+            return Ok(Some(key('q')));
+        }
+        self.entered = true;
+        Ok(Some(press(KeyCode::Enter, KeyModifiers::NONE)))
+    }
+}
+
+/// SC-009: attached to one of ten idle sessions for 5 s, the loop that follows the host (a poll
+/// every 500 ms, one `list-clients` per poll, the bars rebuilt, nothing written when nothing
+/// changed) uses under 2% of one core.
+#[cfg(target_os = "linux")]
+#[test]
+fn ten_sessions_attached_idle_cpu_under_two_percent_with_the_live_bar() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rig = SessionRig::with_screens(TEN);
+    let (mut launched, _) = rig.launch();
+    set_screen(rig.screens(), "idle-empty");
+    tick_until_rows("ten Idle sessions", &mut launched, 14, |rows| {
+        rows[0].contains("Idle 10")
+    });
+    let bar_writes = Arc::new(AtomicUsize::new(0));
+    let client_asks = Arc::new(AtomicUsize::new(0));
+    let stay = Duration::from_secs(5);
+    let placeholder: Box<dyn oxherd::session_host::SessionGateway> = Box::new(TmuxGateway::new(
+        Box::new(StdProcessRunner::new()),
+        Box::new(StdForegroundRunner),
+        PathBuf::from("tmux"),
+        "oxherd-t-budget-unused".to_string(),
+        Vec::new(),
+        Duration::from_secs(2),
+    ));
+    let inner = std::mem::replace(&mut launched.services.host, placeholder);
+    launched.services.host = Box::new(StayingHost {
+        inner,
+        stay,
+        bar_writes: bar_writes.clone(),
+        client_asks: client_asks.clone(),
+    });
+    launched.app.selected = Some(Selected::Session(SessionId(1)));
+    let mut terminal = Terminal::new(TestBackend::new(110, 14)).unwrap();
+    let mut events = EnterThenQuit { entered: false };
+
+    let cpu_before = thread_cpu_ticks();
+    let started = Instant::now();
+    run(
+        &mut launched.app,
+        &mut launched.services,
+        &mut events,
+        &mut terminal,
+    )
+    .unwrap();
+    let elapsed_ticks = started.elapsed().as_secs_f64() * clock_ticks_per_second();
+    let cpu_used = (thread_cpu_ticks() - cpu_before) as f64;
+
+    assert!(launched.app.should_quit);
+    // The loop followed the host the whole time, and nothing changed, so it wrote no bar.
+    assert!(
+        client_asks.load(Ordering::SeqCst) >= 8,
+        "{} polls asked for the client",
+        client_asks.load(Ordering::SeqCst)
+    );
+    assert_eq!(bar_writes.load(Ordering::SeqCst), 0);
+    assert!(
+        cpu_used < elapsed_ticks * 0.02,
+        "used {cpu_used} ticks of {elapsed_ticks:.0}"
+    );
+}
+
+/// The idle CPU reading needs `/proc`.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn ten_sessions_attached_idle_cpu_under_two_percent_with_the_live_bar() {
+    eprintln!("skipped: process CPU time is read from /proc, which exists on Linux only");
+}
+
 // ---- 020: the two-pane draw (SC-008) ----
 
 /// SC-008: with ten Idle sessions, the two-pane draw at 200×60 (the full `render`, chrome and

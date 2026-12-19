@@ -17,7 +17,7 @@ use oxherd::session_host::{
     self, CreateRequest, Handle, Liveness, PathProbe, SessionGateway, TmuxGateway,
 };
 use oxherd::sessions::SessionId;
-use oxherd::ui::keys::Key;
+use oxherd::ui::keys::KeyBindings;
 use oxherd::ui::theme::Theme;
 
 use common::{HostGuard, TempEnv, launch_env, real_tmux, serialized, wait_until};
@@ -185,9 +185,13 @@ fn view_shows_no_env_values_or_agent_output() {
             program: tool,
             dir: env.home(),
             size: (80, 24),
-            hint: "hint".to_string(),
+            bar: oxherd::ui::session_bar::first_bar(
+                Handle::of(SessionId(1)),
+                "agent",
+                KeyBindings::default().host_keys(),
+            ),
             env_names: services.agent_env_names.clone(),
-            detach: Key::default_detach(),
+            keys: KeyBindings::default().host_keys(),
             theme: Theme::Dark,
         })
         .unwrap();

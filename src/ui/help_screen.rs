@@ -46,7 +46,7 @@ pub const HELP_GROUPS: [HelpGroup; 4] = [
     },
     HelpGroup {
         heading: "Attached session",
-        actions: &[Action::Detach],
+        actions: &[Action::Detach, Action::NextSession, Action::PreviousSession],
     },
 ];
 
@@ -73,6 +73,8 @@ pub fn description(action: Action) -> &'static str {
         Action::Stop => "Stop the selected session (asks first)",
         Action::Remove => "Delete the selected session, or remove an empty project (asks first)",
         Action::Detach => "Leave the attached session and return to the list",
+        Action::NextSession => "Go to the next session without detaching",
+        Action::PreviousSession => "Go to the previous session without detaching",
     }
 }
 
@@ -249,7 +251,7 @@ mod tests {
     use crate::ui::keys::{Key, KeyBindings};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    const CONTRACT_LINES: [&str; 36] = [
+    const CONTRACT_LINES: [&str; 38] = [
         "List",
         "Up / k    Move up               Select the row above",
         "Down / j  Move down             Select the row below",
@@ -278,6 +280,8 @@ mod tests {
         "Attached session",
         "Ctrl+]    Detach                Leave the attached session and return to the",
         "                                list",
+        "Alt+.     Next session          Go to the next session without detaching",
+        "Alt+,     Previous session      Go to the previous session without detaching",
         "",
         "Main is the main session, pinned above all projects. Enter or a double-click",
         "attaches to it, and starts it again when it has exited. Stop and Delete do",
@@ -411,6 +415,21 @@ mod tests {
     }
 
     #[test]
+    fn remapped_switch_keys_show_and_the_old_ones_do_not() {
+        let bindings = KeyBindings::default()
+            .with(Action::NextSession, Key::parse("F12").unwrap())
+            .with(Action::PreviousSession, Key::parse("F11").unwrap());
+        let lines = help_lines(&bindings, 78);
+        assert_eq!(keys_shown_for(&lines, "Next session"), "F12");
+        assert_eq!(keys_shown_for(&lines, "Previous session"), "F11");
+        assert_eq!(keys_shown_for(&lines, "Detach"), "Ctrl+]");
+        let text = lines.join("\n");
+        for old in ["Alt+.", "Alt+,"] {
+            assert!(!text.contains(old), "{old} is still shown:\n{text}");
+        }
+    }
+
+    #[test]
     fn shared_detach_key_shows_on_both_entries() {
         let shared = Key::parse("F5").unwrap();
         let bindings = KeyBindings::default()
@@ -479,6 +498,8 @@ mod tests {
                 Action::Stop,
                 Action::Remove,
                 Action::Detach,
+                Action::NextSession,
+                Action::PreviousSession,
             ]
         );
         for action in Action::ALL {
@@ -523,6 +544,14 @@ mod tests {
             (
                 Action::Detach,
                 "Leave the attached session and return to the list",
+            ),
+            (
+                Action::NextSession,
+                "Go to the next session without detaching",
+            ),
+            (
+                Action::PreviousSession,
+                "Go to the previous session without detaching",
             ),
         ];
         assert_eq!(expected.len(), Action::ALL.len());

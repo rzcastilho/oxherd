@@ -320,9 +320,9 @@ fn f4_no_main_session_means_no_send_and_no_notice() {
 /// Waiting and nothing reaches Main; after the detach one message holds the three lines in row
 /// order.
 ///
-/// The attach itself is the flag `App.main_attached` that `perform_main` raises around its client:
+/// The attach itself is the flag `App.main_attached` that `perform` raises around the client of Main:
 /// a client of the private host needs a terminal that a test does not have. The flag is
-/// proved to follow `perform_main` by `ui::main_feed_tests::attached_holds_then_one_message`.
+/// proved to follow `perform` by `ui::main_feed_tests::attached_holds_then_one_message`.
 #[test]
 fn f3_attached_holds_every_line_then_one_message_after_the_detach() {
     let mut rig = Rig::new("api", true);

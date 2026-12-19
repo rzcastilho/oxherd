@@ -24,9 +24,9 @@ use oxherd::ui::{Effect, Mode, Notice, NoticeKind, Selected};
 use ratatui::crossterm::event::KeyCode;
 
 use common::{
-    FakeAgentDir, HostGuard, TempEnv, ToolCase, canonical, choose_tool, key, launch_env, press,
-    read_state, real_tmux, render_lines, seed_sessions_of, serialized, snapshot_dir, state_dir,
-    type_text, wait_for_groups_gone, wait_until, without_time,
+    FakeAgentDir, HostGuard, TempEnv, TmuxTestServer, ToolCase, canonical, choose_tool, key,
+    launch_env, press, read_state, real_tmux, render_lines, seed_sessions_of, serialized,
+    snapshot_dir, state_dir, type_text, wait_for_groups_gone, wait_until, without_time,
 };
 
 /// The locale of the user's terminal. tmux 3.3a prints control characters (the tabs of the listing
@@ -359,7 +359,7 @@ fn confirm_starts_the_agent_in_the_project_dir_and_selects_the_row(tool: ToolCas
     assert_eq!(read_text(&out).trim_end(), rig.project.to_str().unwrap());
 
     let state = rig.state();
-    assert_eq!(state["version"], 16);
+    assert_eq!(state["version"], 17);
     assert_eq!(state["next_session_id"], 2);
     let session = &state["sessions"][0];
     assert_eq!(session["handle"], "oxherd-1");
@@ -604,7 +604,7 @@ fn a_present_handle_is_skipped_and_left_running(tool: ToolCase) {
     );
 }
 
-fn private_host_has_only_the_detach_binding(tool: ToolCase) {
+fn private_host_has_only_the_three_host_bindings(tool: ToolCase) {
     let mut rig = Rig::with_home_file(
         tool,
         Some((
@@ -622,7 +622,18 @@ fn private_host_has_only_the_detach_binding(tool: ToolCase) {
         .lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect();
-    assert_eq!(bindings, ["bind-key -T root C-] detach-client"], "{keys}");
+    // Detach leaves; Next session and Previous session do nothing until a per-session table takes
+    // over, and none of the three reaches the agent.
+    // `list-keys` sorts by key name, not by the order of binding.
+    assert_eq!(
+        bindings,
+        [
+            "bind-key -T root C-] detach-client",
+            "bind-key -T root M-, refresh-client -S",
+            "bind-key -T root M-. refresh-client -S",
+        ],
+        "{keys}"
+    );
     assert_eq!(
         rig.guard.tmux(&["show-options", "-gv", "prefix"]).trim(),
         "None"
@@ -1138,7 +1149,7 @@ for_both_tools!(
     stale_global_is_not_inherited,
     session_1_and_session_10_are_independent,
     a_present_handle_is_skipped_and_left_running,
-    private_host_has_only_the_detach_binding,
+    private_host_has_only_the_three_host_bindings,
     an_agent_that_exits_at_once_ends_in_the_host_listing,
     an_agent_that_exits_at_once_becomes_exited,
     ended_agent_shows_exited_within_two_seconds,
@@ -1220,7 +1231,7 @@ fn form_offers_installed_tools_for_each_combination() {
 #[test]
 fn every_detach_key_binds_on_a_private_host() {
     use oxherd::session_host::config::{escape_arg, host_config, tmux_key_name};
-    use oxherd::ui::keys::Key;
+    use oxherd::ui::keys::{HostKeys, Key};
     use oxherd::ui::theme::Theme;
     use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
@@ -1244,7 +1255,7 @@ fn every_detach_key_binds_on_a_private_host() {
                 }
             }
             let key = Key { code, modifiers };
-            if key.is_detach_capable() {
+            if key.is_host_capable() {
                 keys.push(key);
             }
         }
@@ -1258,7 +1269,22 @@ fn every_detach_key_binds_on_a_private_host() {
         let text = key.describe();
         println!("{text}");
         let name = tmux_key_name(key).unwrap_or_else(|| panic!("{text} has no tmux name"));
-        let chain = host_config(key, Theme::Dark, ColorDepth::Mono);
+        // The three host keys differ (the validation of the bindings): the switch keys step aside
+        // for the key under test.
+        let free = |candidates: [&str; 3], taken: &[Key]| {
+            candidates
+                .into_iter()
+                .map(|text| Key::parse(text).unwrap())
+                .find(|candidate| !taken.contains(candidate))
+                .unwrap()
+        };
+        let next = free(["Alt+.", "Alt+>", "F12"], &[key]);
+        let keys = HostKeys {
+            detach: key,
+            next,
+            previous: free(["Alt+,", "Alt+<", "F11"], &[key, next]),
+        };
+        let chain = host_config(keys, Theme::Dark, ColorDepth::Mono);
         let mut args = vec!["-f", "/dev/null"];
         args.extend(chain.iter().map(String::as_str));
         if first {
@@ -1267,16 +1293,20 @@ fn every_detach_key_binds_on_a_private_host() {
         }
         guard.tmux(&args);
 
+        // Three bindings, and exactly one of them leaves: the one on the key under test.
         let bindings = guard.tmux(&["list-keys", "-T", "root"]);
-        assert_eq!(bindings.lines().count(), 1, "{text}: {bindings}");
-        assert!(
-            bindings.trim_end().ends_with(" detach-client"),
-            "{text}: {bindings}"
-        );
-        // Asked for by name, tmux answers with the same single binding: it is on this key (and
-        // fails when that key has none).
+        assert_eq!(bindings.lines().count(), 3, "{text}: {bindings}");
+        let detaching: Vec<&str> = bindings
+            .lines()
+            .filter(|line| line.trim_end().ends_with(" detach-client"))
+            .collect();
+        assert_eq!(detaching.len(), 1, "{text}: {bindings}");
+        // Asked for by name, tmux answers with that single binding: it is on this key (and fails
+        // when that key has none).
         let asked = guard.tmux(&["list-keys", "-T", "root", &escape_arg(&name)]);
-        assert_eq!(asked, bindings, "{text}");
+        // Whitespace is normalized: tmux pads the columns of `list-keys`.
+        let squeeze = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(squeeze(&asked), squeeze(detaching[0]), "{text}");
     }
 }
 
@@ -1286,7 +1316,7 @@ fn every_detach_key_binds_on_a_private_host() {
 fn the_status_style_push_restyles_a_running_host() {
     use oxherd::session_host::SessionGateway;
     use oxherd::session_host::config::{host_config, status_style};
-    use oxherd::ui::keys::Key;
+    use oxherd::ui::keys::KeyBindings;
     use oxherd::ui::theme::Theme;
 
     let guard = HostGuard::new();
@@ -1301,7 +1331,11 @@ fn the_status_style_push_restyles_a_running_host() {
     // No server yet: nothing to restyle.
     gateway.set_status_style(Theme::Light).unwrap();
 
-    let chain = host_config(Key::default_detach(), Theme::Dark, ColorDepth::Mono);
+    let chain = host_config(
+        KeyBindings::default().host_keys(),
+        Theme::Dark,
+        ColorDepth::Mono,
+    );
     let mut args = vec!["-f", "/dev/null"];
     args.extend(chain.iter().map(String::as_str));
     args.extend([";", "new-session", "-d", "-s", "probe", "sleep 300"]);
@@ -1316,4 +1350,312 @@ fn the_status_style_push_restyles_a_running_host() {
 
     gateway.set_status_style(Theme::Light).unwrap();
     assert_eq!(style(&guard), status_style(Theme::Light, ColorDepth::Mono));
+}
+
+/// `set_bars` writes `@oxherd_bar` of each session it names, and the host draws it through
+/// `status-left`: the hints, then one entry per session with the attached one bracketed at Mono
+/// (feature 026, contracts/host-chain.md §5).
+#[test]
+fn set_bars_writes_the_bar_option_that_status_left_draws() {
+    use oxherd::session_host::SessionGateway;
+    use oxherd::session_host::bar::{BarEntry, SessionBar, render};
+    use oxherd::session_host::config::host_config;
+    use oxherd::ui::keys::KeyBindings;
+    use oxherd::ui::theme::Theme;
+
+    let guard = HostGuard::new();
+    let gateway = TmuxGateway::new(
+        Box::new(StdProcessRunner::new()),
+        Box::new(StdForegroundRunner),
+        real_tmux(),
+        guard.socket().to_string(),
+        Vec::new(),
+        Duration::from_secs(2),
+    );
+    // No server yet: nothing to write, and no error.
+    let keys = KeyBindings::default().host_keys();
+    let entry = |text: &str, status, attached| BarEntry {
+        text: text.to_string(),
+        status,
+        attached,
+    };
+    let bar_for = |name: &str, attached_second: bool| SessionBar {
+        handle: Handle::listed(name),
+        keys,
+        left: None,
+        entries: vec![
+            entry("● alpha Working", SessionStatus::Working, !attached_second),
+            entry("◆ beta Waiting", SessionStatus::Waiting, attached_second),
+        ],
+        right: None,
+        next: None,
+        previous: None,
+    };
+    gateway
+        .set_bars(&[bar_for("one", false)], Theme::Dark)
+        .unwrap();
+
+    let chain = host_config(keys, Theme::Dark, ColorDepth::Mono);
+    let mut args = vec!["-f", "/dev/null"];
+    args.extend(chain.iter().map(String::as_str));
+    args.extend([";", "new-session", "-d", "-s", "one", "sleep 300"]);
+    args.extend([";", "new-session", "-d", "-s", "two", "sleep 300"]);
+    guard.tmux(&args);
+
+    gateway
+        .set_bars(&[bar_for("one", false), bar_for("two", true)], Theme::Dark)
+        .unwrap();
+
+    let option = |session: &str| {
+        guard
+            .tmux(&[
+                "show-options",
+                "-t",
+                &format!("={session}:"),
+                "-v",
+                "@oxherd_bar",
+            ])
+            .trim_end()
+            .to_string()
+    };
+    assert_eq!(
+        option("one"),
+        render(&bar_for("one", false), Theme::Dark, ColorDepth::Mono)
+    );
+    assert_eq!(
+        option("two"),
+        render(&bar_for("two", true), Theme::Dark, ColorDepth::Mono)
+    );
+    let drawn = |session: &str| {
+        guard
+            .tmux(&[
+                "display-message",
+                "-p",
+                "-t",
+                &format!("={session}:"),
+                "#{E:status-left}",
+            ])
+            .trim_end()
+            .to_string()
+    };
+    assert_eq!(
+        drawn("one"),
+        "Ctrl+] Detach  Alt+, Prev  Alt+. Next  [● alpha Working]  ◆ beta Waiting"
+    );
+    assert_eq!(
+        drawn("two"),
+        "Ctrl+] Detach  Alt+, Prev  Alt+. Next  ● alpha Working  [◆ beta Waiting]"
+    );
+
+    // A session the host does not hold is a failure of the call, not of the manager.
+    assert!(
+        gateway
+            .set_bars(&[bar_for("missing", false)], Theme::Dark)
+            .is_err()
+    );
+}
+
+/// A name that looks like a tmux format or style is drawn in the status row as typed: `#{x}`,
+/// `#[bold]`, a lone `#`, and a trailing `;` that tmux would take for the end of a command
+/// (feature 026, FR-009, SC-006). A real client attached to the host draws the row; a second
+/// tmux server holds that client in a pane, so the row can be captured.
+#[test]
+fn names_that_look_like_code_are_drawn_in_the_status_row_as_typed() {
+    use oxherd::session_host::SessionGateway;
+    use oxherd::session_host::bar::{BarEntry, SessionBar};
+    use oxherd::session_host::config::host_config;
+    use oxherd::ui::keys::KeyBindings;
+    use oxherd::ui::theme::Theme;
+
+    let env = TempEnv::new();
+    let guard = HostGuard::new();
+    let gateway = TmuxGateway::new(
+        Box::new(StdProcessRunner::new()),
+        Box::new(StdForegroundRunner),
+        real_tmux(),
+        guard.socket().to_string(),
+        Vec::new(),
+        Duration::from_secs(2),
+    );
+    let keys = KeyBindings::default().host_keys();
+    let chain = host_config(keys, Theme::Dark, ColorDepth::Mono);
+    let mut args = vec!["-f", "/dev/null"];
+    args.extend(chain.iter().map(String::as_str));
+    args.extend([";", "new-session", "-d", "-s", "one", "sleep 300"]);
+    guard.tmux(&args);
+
+    // The texts hold no glyph: the capture would print a glyph as `_` without a UTF-8 locale.
+    let entry = |text: &str, status, attached| BarEntry {
+        text: text.to_string(),
+        status,
+        attached,
+    };
+    let bar = SessionBar {
+        handle: Handle::listed("one"),
+        keys,
+        left: None,
+        entries: vec![
+            entry("a #{x} #[bold] b Working", SessionStatus::Working, true),
+            entry("# Idle", SessionStatus::Idle, false),
+            entry("#{session_name} Idle", SessionStatus::Idle, false),
+            // The last entry ends in `;`: the project of a name that is shared.
+            entry("z Exited - proj;", SessionStatus::Exited, false),
+        ],
+        right: None,
+        next: None,
+        previous: None,
+    };
+    gateway.set_bars(&[bar], Theme::Dark).unwrap();
+
+    let outer = TmuxTestServer::new(&env);
+    let attach = format!(
+        "env -u TMUX {} -S {} attach -t =one",
+        real_tmux().display(),
+        guard.socket_path().display()
+    );
+    outer.new_session("outer", 160, 10, Some(&attach));
+    let row = || {
+        outer
+            .capture_pane("=outer:")
+            .lines()
+            .find(|line| line.contains("Detach"))
+            .map(|line| line.trim_end().to_string())
+    };
+    wait_until("the status row of the attached client", || row().is_some());
+    assert_eq!(
+        row().unwrap(),
+        "Ctrl+] Detach  Alt+, Prev  Alt+. Next  [a #{x} #[bold] b Working]  # Idle  \
+         #{session_name} Idle  z Exited - proj;"
+    );
+}
+
+/// `set_bars` also gives each session its own key table, in which Detach, Next session and
+/// Previous session are bound; the switch keys go to the neighbour of the session, or do nothing
+/// when it has none, and a key change clears the old binding (feature 026, contracts/host-chain.md
+/// §2, FR-014, FR-017).
+#[test]
+fn each_session_table_switches_to_its_neighbours() {
+    use oxherd::session_host::SessionGateway;
+    use oxherd::session_host::bar::{BarEntry, SessionBar};
+    use oxherd::session_host::config::host_config;
+    use oxherd::ui::keys::{HostKeys, Key, KeyBindings};
+    use oxherd::ui::theme::Theme;
+
+    let guard = HostGuard::new();
+    let gateway = TmuxGateway::new(
+        Box::new(StdProcessRunner::new()),
+        Box::new(StdForegroundRunner),
+        real_tmux(),
+        guard.socket().to_string(),
+        Vec::new(),
+        Duration::from_secs(2),
+    );
+    let keys = KeyBindings::default().host_keys();
+    let bar = |name: &str, keys: HostKeys, next: Option<&str>, previous: Option<&str>| SessionBar {
+        handle: Handle::listed(name),
+        keys,
+        left: None,
+        entries: vec![BarEntry {
+            text: format!("● {name} Working"),
+            status: SessionStatus::Working,
+            attached: true,
+        }],
+        right: None,
+        next: next.map(Handle::listed),
+        previous: previous.map(Handle::listed),
+    };
+
+    let chain = host_config(keys, Theme::Dark, ColorDepth::Mono);
+    let mut args = vec!["-f", "/dev/null"];
+    args.extend(chain.iter().map(String::as_str));
+    for name in ["one", "two", "three", "solo"] {
+        args.extend([";", "new-session", "-d", "-s", name, "sleep 300"]);
+    }
+    guard.tmux(&args);
+
+    gateway
+        .set_bars(
+            &[
+                bar("one", keys, Some("two"), Some("three")),
+                bar("two", keys, Some("three"), Some("one")),
+                bar("three", keys, Some("one"), Some("two")),
+                bar("solo", keys, None, None),
+            ],
+            Theme::Dark,
+        )
+        .unwrap();
+
+    let table = |session: &str| -> Vec<String> {
+        let name = format!("oxherd-{session}");
+        let mut lines: Vec<String> = guard
+            .tmux(&["list-keys", "-T", &name])
+            .lines()
+            // Whitespace is normalized: tmux pads the columns of `list-keys` in some versions.
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        lines.sort();
+        lines
+    };
+    let key_table = |session: &str| {
+        guard
+            .tmux(&[
+                "show-options",
+                "-t",
+                &format!("={session}:"),
+                "-v",
+                "key-table",
+            ])
+            .trim()
+            .to_string()
+    };
+    assert_eq!(key_table("one"), "oxherd-one");
+    assert_eq!(
+        table("one"),
+        [
+            "bind-key -T oxherd-one C-] detach-client",
+            "bind-key -T oxherd-one M-, switch-client -t =three",
+            "bind-key -T oxherd-one M-. switch-client -t =two",
+        ]
+    );
+    assert_eq!(
+        table("three"),
+        [
+            "bind-key -T oxherd-three C-] detach-client",
+            "bind-key -T oxherd-three M-, switch-client -t =two",
+            "bind-key -T oxherd-three M-. switch-client -t =one",
+        ]
+    );
+    // No other session: both keys are the no-op, and still not sent to the agent.
+    assert_eq!(
+        table("solo"),
+        [
+            "bind-key -T oxherd-solo C-] detach-client",
+            "bind-key -T oxherd-solo M-, refresh-client -S",
+            "bind-key -T oxherd-solo M-. refresh-client -S",
+        ]
+    );
+
+    // Other keys: the host keeps no binding for them, so they reach the pane (FR-017).
+    assert_eq!(table("two").len(), 3);
+
+    // A key change clears the old keys of the table (FR-014).
+    let moved = HostKeys {
+        detach: Key::parse("F10").unwrap(),
+        next: Key::parse("F12").unwrap(),
+        previous: Key::parse("F11").unwrap(),
+    };
+    gateway
+        .set_bars(
+            &[bar("one", moved, Some("two"), Some("three"))],
+            Theme::Dark,
+        )
+        .unwrap();
+    assert_eq!(
+        table("one"),
+        [
+            "bind-key -T oxherd-one F10 detach-client",
+            "bind-key -T oxherd-one F11 switch-client -t =three",
+            "bind-key -T oxherd-one F12 switch-client -t =two",
+        ]
+    );
 }
