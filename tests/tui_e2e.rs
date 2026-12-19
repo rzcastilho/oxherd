@@ -747,6 +747,22 @@ fn click_bytes(column: u16, row: u16) -> String {
     format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m")
 }
 
+/// Breaks a pending click pair, so the next press is a single click: opens the help overlay and
+/// closes it, waiting for the screen after each key. A bare Escape would break the pair too, but
+/// it shows nothing to wait for, and an Escape that the manager reads together with the bytes of
+/// the next click is taken as the start of one sequence: the click is lost. Each wait here ends
+/// only after the manager has read the key, so the Escape is read alone.
+fn break_click_pair(run: &AttachRun) {
+    run.server.send_keys(SESSION, &["?"]);
+    run.wait_for_text("the help overlay", "?/Esc Close");
+    run.server.send_keys(SESSION, &["Escape"]);
+    wait_until_observed(
+        "the list after the help overlay",
+        || run.screen(),
+        |screen| !screen.contains("?/Esc Close"),
+    );
+}
+
 /// The line of `screen` that starts with the `>` selection marker (compact) or holds the `▌`
 /// selection edge just inside the pane border (framed and two-pane), if any.
 fn selected_line(screen: &str) -> Option<&str> {
@@ -784,11 +800,10 @@ fn the_framed_screen_shows_its_chrome_and_a_click_selects_a_row() {
         || run.screen(),
         |screen| selected_line(screen).is_some_and(|line| line.contains("session-1")),
     );
-    run.server.send_keys(SESSION, &["Escape"]);
+    break_click_pair(&run);
     run.server.send_keys(SESSION, &["-l", &click_bytes(10, 2)]);
-    run.server.send_keys(SESSION, &["Escape"]);
-    run.server.send_keys(SESSION, &["j"]);
-    run.wait_for_text("the list still answers", "▾ ");
+    // A click that changes nothing leaves no trace; wait for a later effect, then look.
+    break_click_pair(&run);
     assert!(
         selected_line(&run.screen()).is_some_and(|line| line.contains("session-1")),
         "a border click changes nothing"
@@ -797,8 +812,8 @@ fn the_framed_screen_shows_its_chrome_and_a_click_selects_a_row() {
 
 /// Scenario A of quickstart.md §3 (US1, FR-001 to FR-003, SC-001, SC-008): a click selects a row, a
 /// click on a header folds and unfolds its project, and a double-click on a session attaches
-/// exactly as Enter does and returns with that row selected. Escape breaks the pending pair, so no
-/// step depends on real time; the 500 ms edges are unit-tested with a fake timer.
+/// exactly as Enter does and returns with that row selected. The pending pair is broken between the
+/// steps, so no step depends on real time; the 500 ms edges are unit-tested with a fake timer.
 #[test]
 fn double_click_attaches_and_detach_returns_selected() {
     let run = AttachRun::new(&[("api", "api")]);
@@ -839,8 +854,8 @@ fn double_click_attaches_and_detach_returns_selected() {
                     .is_some_and(|line| line.contains("▸ api") && line.contains("◌2"))
         },
     );
-    // Escape does nothing in the list except break the pending pair; the next click is single.
-    run.server.send_keys(SESSION, &["Escape"]);
+    // The pending pair is broken, so the next click is single.
+    break_click_pair(&run);
     run.server.send_keys(SESSION, &["-l", &click_bytes(10, 3)]);
     wait_until_observed(
         "the unfolded header",
@@ -902,7 +917,7 @@ fn double_click_on_the_main_row_attaches() {
                 && selected_line(screen).is_some_and(|line| line.contains("Main"))
         },
     );
-    run.server.send_keys(SESSION, &["Escape"]);
+    break_click_pair(&run);
 
     // Two presses on the row attach, within the budget of Enter.
     let started = Instant::now();
