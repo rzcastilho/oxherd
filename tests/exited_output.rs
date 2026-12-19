@@ -128,7 +128,7 @@ impl Rig {
         let started = Instant::now();
         loop {
             let now = self.launched.services.timer.now();
-            self.launched.app.tick(now, &mut self.launched.services);
+            serialized(|| self.launched.app.tick(now, &mut self.launched.services));
             if self
                 .launched
                 .app
@@ -152,7 +152,7 @@ impl Rig {
         let started = Instant::now();
         loop {
             let now = self.launched.services.timer.now();
-            self.launched.app.tick(now, &mut self.launched.services);
+            serialized(|| self.launched.app.tick(now, &mut self.launched.services));
             if done(&self.launched.app) {
                 return;
             }

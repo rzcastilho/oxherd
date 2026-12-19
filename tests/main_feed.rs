@@ -98,7 +98,7 @@ impl Rig {
 
     fn tick(&mut self) {
         let now = self.origin + self.started.elapsed();
-        self.launched.app.tick(now, &mut self.launched.services);
+        serialized(|| self.launched.app.tick(now, &mut self.launched.services));
     }
 
     /// Ticks for about `seconds` seconds of the real clock.

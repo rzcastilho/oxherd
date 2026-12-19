@@ -462,7 +462,7 @@ impl HostRig {
         let started = std::time::Instant::now();
         loop {
             let now = self.launched.services.timer.now();
-            self.launched.app.tick(now, &mut self.launched.services);
+            serialized(|| self.launched.app.tick(now, &mut self.launched.services));
             if self.launched.app.sessions.get(SessionId(id)).is_none()
                 && self.launched.app.stopping.is_empty()
             {
