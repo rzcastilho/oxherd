@@ -3,7 +3,7 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use oxherd::clock::SystemClock;
-use oxherd::control::args::{CtlVerb, Invocation, USAGE, parse};
+use oxherd::control::args::{CtlVerb, Invocation, USAGE, VERSION_LINE, parse};
 use oxherd::control::client;
 use oxherd::error::{UserMessage, terminal_failure};
 use oxherd::launch::{LaunchDeps, LaunchEnv, run_launch};
@@ -18,8 +18,18 @@ fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match parse(&args) {
         Invocation::Manager => run_manager(),
+        Invocation::Version => version(),
         Invocation::Ctl(verb) => run_ctl(&verb),
         Invocation::Usage => usage(),
+    }
+}
+
+/// Prints the version line, without any disk or environment access (025 contracts/cli-version.md).
+fn version() -> ExitCode {
+    match std::io::stdout().write_all(VERSION_LINE.as_bytes()) {
+        Ok(()) => ExitCode::SUCCESS,
+        // A failed write (a closed pipe) leaves nothing else to print.
+        Err(_) => ExitCode::FAILURE,
     }
 }
 

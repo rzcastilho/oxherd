@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: echo "version=$(sh scripts/release/version.sh)" >> "$GITHUB_OUTPUT"
+      - name: Check the tag against the package version
+        if: github.event_name == 'push'
+        run: sh scripts/release/version-guard.sh "$GITHUB_REF_NAME"
+
+  gates:
+    needs: guard
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: guard
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.guard.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - name: Add the Rust target
+        run: rustup target add --toolchain "$(rustc --version | cut -d' ' -f2)" "$TARGET"
+      # The x86_64 macOS binary is built and run on an Apple silicon runner.
+      - name: Install Rosetta
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Check the binary
+        run: sh scripts/release/check-binary.sh "target/$TARGET/release/oxherd" "$VERSION"
+      - name: Package
+        run: sh scripts/release/package.sh "target/$TARGET/release/oxherd" "$VERSION" "$TARGET" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oxherd-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [guard, gates, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.guard.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: oxherd-*
+          merge-multiple: true
+          path: dist
+      - name: Verify the files
+        run: |
+          test "$(ls dist | wc -l)" -eq 8
+          cd dist && sha256sum --check *.sha256
+      # A re-run finds the draft or the release and keeps its notes and title.
+      - name: Create the release when missing
+        run: |
+          prerelease=""
+          case "$VERSION" in *-*) prerelease="--prerelease" ;; esac
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --verify-tag --generate-notes --title "$TAG" $prerelease
+      - name: Upload the files
+        run: gh release upload "$TAG" dist/* --clobber
+      - name: Publish the release
+        run: gh release edit "$TAG" --draft=false

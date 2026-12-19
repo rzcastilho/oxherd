@@ -10,11 +10,15 @@ The external interface of the `oxherd` executable after this feature. Types are 
 | (none) | Opens the manager exactly as before (FR-001); every launch failure keeps the texts of feature 001 `contracts/cli.md`. | as before |
 | `ctl list` | Prints the list document (FR-002). | 0 / 1 |
 | `ctl output <session>` | Prints the output document of one session (FR-005). | 0 / 1 |
+| `--version` (the only argument) | Prints `oxherd <version>` on standard output (added by 025, C-17). | 0 |
 | anything else | Prints the usage text to stderr; does not open the manager; touches no file. | 1 |
 
 "Anything else" includes: `ctl`, `ctl output` (no session), `ctl output ""`, `ctl list x`,
-`ctl output a b`, `ctl stop x`, `--help`, `-h`, `--version`, `list`, and any argument that is not
+`ctl output a b`, `ctl stop x`, `--help`, `-h`, `-V`, `--version x`, `list`, and any argument that is not
 valid UTF-8 (C-15, FR-009).
+
+> **Superseded in part by 025 C-17**: `oxherd --version` (the only argument) is no longer usage; it
+> prints the version and exits 0. See `specs/025-ci-build-and-attach-per/contracts/cli-version.md`.
 
 ## 2. Streams
 
@@ -31,6 +35,7 @@ valid UTF-8 (C-15, FR-009).
 
 ```text
 usage: oxherd                        open the manager
+       oxherd --version              print the version
        oxherd ctl list               print every project and session as JSON
        oxherd ctl output <session>   print the screen or final output of a session as JSON
 <session> is a session name, <project>/<session>, or <project directory>/<session>.

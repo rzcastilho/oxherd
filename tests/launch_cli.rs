@@ -7,7 +7,7 @@ mod common;
 use std::fs::{self, File};
 use std::path::PathBuf;
 
-use common::{BinaryRun, TempEnv, launch_in_process, snapshot_dir};
+use common::{BinaryRun, TempEnv, launch_in_process, run_command, snapshot_dir};
 
 #[test]
 fn without_an_interactive_terminal_launch_stops_with_the_three_part_message() {
@@ -64,6 +64,25 @@ fn an_unknown_argument_prints_usage_and_does_not_launch() {
     assert_eq!(run.code(), Some(1), "stderr: {}", run.stderr);
     assert_eq!(run.stdout, "");
     assert_eq!(run.stderr, oxherd::control::args::USAGE);
+    assert_eq!(snapshot_dir(&env.home()), before, "the disk was touched");
+}
+
+/// 025 C-17: `--version` prints the package version, needs no `HOME`, and touches nothing.
+#[test]
+fn version_prints_the_package_version_and_touches_nothing() {
+    let env = TempEnv::new();
+    let before = snapshot_dir(&env.home());
+    let mut command = env.binary_command();
+    command.env_remove("HOME").arg("--version");
+
+    let run = run_command(command);
+
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr);
+    assert_eq!(
+        run.stdout,
+        format!("oxherd {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(run.stderr, "");
     assert_eq!(snapshot_dir(&env.home()), before, "the disk was touched");
 }
 

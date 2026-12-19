@@ -11,13 +11,55 @@ oxherd runs on Linux and macOS. You need:
 |---|---|---|
 | tmux | `tmux -V` | `sudo apt install tmux` or `brew install tmux` |
 | git | `git --version` | `sudo apt install git` or `brew install git` |
-| Rust 1.100 or newer | `cargo --version` | [rustup.rs](https://rustup.rs), or `mise install` inside the repository |
+| Rust 1.100 or newer (source install only) | `cargo --version` | [rustup.rs](https://rustup.rs), or `mise install` inside the repository |
 | An agent tool | `claude --version` or `agy --version` | Install Claude Code or Antigravity and sign in |
 
 oxherd starts the agent tools exactly as you would. Make sure the one you want works by itself in
 a terminal before you continue.
 
-## 2. Build and install
+## 2. Install
+
+Pick one way. tmux and git (step 1) are required at run time for both.
+
+### Download a release (no Rust needed)
+
+Get the archive for your platform from the
+[releases page](https://github.com/rzcastilho/oxherd/releases). It is named
+`oxherd-<version>-<triple>.tar.gz`:
+
+| Platform | `<triple>` |
+|---|---|
+| Linux x86_64 | `x86_64-unknown-linux-gnu` |
+| Linux arm64 | `aarch64-unknown-linux-gnu` |
+| macOS Apple Silicon | `aarch64-apple-darwin` |
+| macOS Intel | `x86_64-apple-darwin` |
+
+Download the archive and its `.sha256` file, then verify it. On Linux:
+
+```bash
+sha256sum --check oxherd-<version>-<triple>.tar.gz.sha256
+```
+
+On macOS:
+
+```bash
+shasum -a 256 --check oxherd-<version>-<triple>.tar.gz.sha256
+```
+
+Unpack it and put `oxherd` on your `PATH`:
+
+```bash
+tar -xzf oxherd-<version>-<triple>.tar.gz
+```
+
+```bash
+install -m 0755 oxherd ~/.local/bin/
+```
+
+The Linux archives are glibc builds made on the Ubuntu runners of GitHub Actions. On an older
+distribution, build from source instead. Windows is not supported.
+
+### Build from source
 
 ```bash
 git clone https://github.com/rzcastilho/oxherd
