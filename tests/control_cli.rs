@@ -283,6 +283,23 @@ impl ManagerRun {
             .filter(|entry| entry["kind"] == "control_request")
             .collect()
     }
+
+    /// The `control_request` entries once `count` of them are of `verb` (`None` counts every
+    /// verb). The manager writes the answer before the entry, so the entry of a call may not be
+    /// in the log yet when `oxherd ctl` returns: waiting here keeps a read after the last call
+    /// from depending on that order.
+    fn control_entries_after(&self, count: usize, verb: Option<&str>) -> Vec<serde_json::Value> {
+        let mut entries = Vec::new();
+        wait_until(&format!("{count} control_request entries"), || {
+            entries = self.control_entries();
+            let counted = entries
+                .iter()
+                .filter(|entry| verb.is_none_or(|verb| entry["verb"] == verb))
+                .count();
+            counted >= count
+        });
+        entries
+    }
 }
 
 /// Quickstart §3 End to end, FR-024, FR-020: the manager runs in a private tmux with fake agents;
@@ -348,7 +365,7 @@ fn ctl_list_and_output_answer_from_a_running_manager() {
     assert!(lines.contains(&"control-e2e-marker"), "{lines:?}");
 
     assert_eq!(response_files(&run.env), Vec::<String>::new());
-    let entries = run.control_entries();
+    let entries = run.control_entries_after(2, None);
     assert_eq!(entries.len(), 2, "{entries:?}");
     assert_eq!(entries[0]["verb"], "list");
     assert_eq!(entries[0]["outcome"], "ok");
@@ -378,7 +395,7 @@ fn ctl_output_of_an_unknown_name_fails_with_the_message() {
         output.stderr
     );
     assert_eq!(response_files(&run.env), Vec::<String>::new());
-    let entries = run.control_entries();
+    let entries = run.control_entries_after(1, None);
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_eq!(entries[0]["verb"], "output");
     assert_eq!(entries[0]["session"], "nope");
@@ -510,7 +527,7 @@ fn ctl_send_types_the_prompt_into_the_agent_unchanged() {
     // Nothing more reached the agent.
     assert_eq!(fs::read(&record).unwrap(), expected.as_bytes());
 
-    let entries = run.control_entries();
+    let entries = run.control_entries_after(3, None);
     let shown: Vec<(&str, &str, Option<&str>)> = entries
         .iter()
         .map(|entry| {
@@ -597,7 +614,7 @@ fn ctl_spawn_starts_a_session_on_its_own_branch_and_delivers_the_prompt() {
         |received| received.len() >= expected.len(),
     );
     assert_eq!(fs::read(&record).unwrap(), expected.as_bytes());
-    let entries = run.control_entries();
+    let entries = run.control_entries_after(2, None);
     assert_eq!(entries.len(), 2, "{entries:?}");
     assert_eq!(entries[0]["verb"], "spawn");
     assert_eq!(entries[0]["outcome"], "ok");
@@ -765,7 +782,7 @@ fn ctl_stop_ends_the_session_and_a_repeat_or_a_late_stop_says_so() {
     assert_eq!(response_files(&run.env), Vec::<String>::new());
 
     let shown: Vec<(String, String, Option<String>)> = run
-        .control_entries()
+        .control_entries_after(3, Some("stop"))
         .iter()
         .filter(|entry| entry["verb"] == "stop")
         .map(|entry| {
@@ -819,7 +836,7 @@ fn ctl_send_and_stop_refuse_the_main_session() {
          next: attach to Main in oxherd and exit its agent, or turn main_session off in Settings\n"
     );
     let shown: Vec<(String, String, Option<String>)> = run
-        .control_entries()
+        .control_entries_after(2, None)
         .iter()
         .map(|entry| {
             (
