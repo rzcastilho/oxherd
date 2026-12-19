@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="t">
+  <title id="t">oxherd</title>
+  <rect width="128" height="128" rx="28" fill="#14161F"/>
+  <rect x="1" y="1" width="126" height="126" rx="27" fill="none" stroke="#262A3D" stroke-width="2"/>
+  <!-- horns -->
+  <path d="M17 24c-5 24 8 41 31 42V52C34 51 24 41 17 24Z" fill="#E4E7F2"/>
+  <path d="M111 24c5 24-8 41-31 42V52c14-1 24-11 31-28Z" fill="#E4E7F2"/>
+  <!-- head -->
+  <path d="M42 50q0-6 6-6h32q6 0 6 6l-5 42q-2 14-17 14t-17-14Z" fill="#B79CFF"/>
+  <!-- eyes: a working session and a waiting one -->
+  <circle cx="53" cy="64" r="5" fill="#14161F"/>
+  <path d="M75 58l6 6-6 6-6-6Z" fill="#14161F"/>
+  <!-- muzzle with a prompt -->
+  <path d="M50 84h28l-1.200 8q-1.800 10-12.800 10t-12.800-10Z" fill="#14161F"/>
+  <path d="M57 89l4 3.500-4 3.500" fill="none" stroke="#F2C46B" stroke-width="2.600" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M64.500 96h6.500" stroke="#F2C46B" stroke-width="2.600" stroke-linecap="round"/>
+</svg>
