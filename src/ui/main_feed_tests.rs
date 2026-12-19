@@ -542,8 +542,14 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 8)).expect("a terminal");
 
-        perform_main(&mut rig.app, &mut rig.services, &mut terminal, &screen)
-            .expect("the attach to Main");
+        perform(
+            Effect::AttachMain,
+            &mut rig.app,
+            &mut rig.services,
+            &mut terminal,
+            &screen,
+        )
+        .expect("the attach to Main");
 
         // The attached loop saw the three changes and typed nothing; the flag is down again.
         assert!(!rig.app.main_attached);
@@ -1315,8 +1321,14 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 8)).expect("a terminal");
 
-        perform_main(&mut rig.app, &mut rig.services, &mut terminal, &screen)
-            .expect("the attach to Main");
+        perform(
+            Effect::AttachMain,
+            &mut rig.app,
+            &mut rig.services,
+            &mut terminal,
+            &screen,
+        )
+        .expect("the attach to Main");
 
         // The attached loop saw the cue: the row is Waiting and the bell stayed quiet, then and
         // inside the quiet time after the detach.

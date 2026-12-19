@@ -1,5 +1,6 @@
 //! tmux session host probe and socket namespace.
 
+pub mod bar;
 pub mod config;
 #[cfg(test)]
 pub mod fake;
@@ -16,6 +17,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use self::bar::SessionBar;
 use crate::error::{HostUnavailableReason, probe_detail};
 use crate::process::{
     ChildEnv, ForegroundChild, ForegroundRunner, ProcessOutput, ProcessRunner, RunError,
@@ -23,7 +25,7 @@ use crate::process::{
 use crate::search_path::find_executable;
 use crate::sessions::SessionId;
 use crate::sessions::prompt::PromptText;
-use crate::ui::keys::Key;
+use crate::ui::keys::HostKeys;
 use crate::ui::theme::{ColorDepth, Theme};
 
 pub use self::output::{FINAL_OUTPUT_ROWS, FinalOutput};
@@ -140,6 +142,15 @@ impl Liveness {
     }
 }
 
+/// The tmux client of an attach as `list-clients` reports it (data-model.md `ClientView`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientView {
+    /// The session the client is on now.
+    pub session: Handle,
+    /// The width of the client in columns.
+    pub width: u16,
+}
+
 /// Everything the host needs to start an agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateRequest {
@@ -150,10 +161,11 @@ pub struct CreateRequest {
     pub dir: PathBuf,
     /// Columns and rows of the manager's terminal.
     pub size: (u16, u16),
-    /// The text of the status line: `<Detach key> Detach  <session> · <project>`.
-    pub hint: String,
-    /// The key that leaves the session, in force at this create (the chain binds it).
-    pub detach: Key,
+    /// The first bar of the new session: the hints and its own entry. The full bar comes at the
+    /// next attach or poll (plan P-A8).
+    pub bar: SessionBar,
+    /// The three host keys in force at this create (the chain binds them).
+    pub keys: HostKeys,
     /// The theme in force at this create: the status line takes its key summary colors.
     pub theme: Theme,
     /// Names of the environment variables the agent receives from the host's client.
@@ -255,6 +267,10 @@ pub trait AttachClient: Debug {
     fn try_wait(&mut self) -> io::Result<bool>;
     /// Blocks until the client exits.
     fn wait(&mut self) -> io::Result<()>;
+    /// The process id of the client, which names it in `list-clients`; `None` when it has none.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 impl AttachClient for Box<dyn ForegroundChild> {
@@ -265,6 +281,10 @@ impl AttachClient for Box<dyn ForegroundChild> {
     fn wait(&mut self) -> io::Result<()> {
         self.as_mut().wait()
     }
+
+    fn pid(&self) -> Option<u32> {
+        self.as_ref().pid()
+    }
 }
 
 pub trait SessionGateway: Debug {
@@ -274,16 +294,22 @@ pub trait SessionGateway: Debug {
     fn create(&self, request: &CreateRequest) -> Result<Created, HostFailure>;
     /// `kill-session` of exactly this handle. A handle that is already gone counts as `Ok`.
     fn remove(&self, handle: &Handle) -> Result<(), HostFailure>;
-    /// The configuration chain (with `detach` as the key that leaves and the status line in the
-    /// colors of `theme`), the hint, and `attach-session`, started with inherited stdio. Returns
-    /// as soon as the client runs; the caller waits for it through the handle.
+    /// The configuration chain (with `keys` as the host keys and the status line in the colors of
+    /// `theme`), the `bars` of the sessions, and `attach-session`, started with inherited stdio.
+    /// Returns as soon as the client runs; the caller waits for it through the handle.
     fn attach(
         &self,
         handle: &Handle,
-        hint: &str,
-        detach: Key,
+        bars: &[SessionBar],
+        keys: HostKeys,
         theme: Theme,
     ) -> Result<Box<dyn AttachClient>, HostFailure>;
+    /// One host call that sets the bar of every session of `bars` (contracts/host-chain.md §5).
+    /// `Ok` also when no server runs, and with no bars nothing runs.
+    fn set_bars(&self, bars: &[SessionBar], theme: Theme) -> Result<(), HostFailure>;
+    /// The client whose process id is `pid`: the session it is on and its width
+    /// (contracts/host-chain.md §6). `None` when the host does not list it. Never fails.
+    fn attached_client(&self, pid: u32) -> Option<ClientView>;
     /// `set-option -g status-style` in the colors of `theme`: one global option restyles the bar
     /// of every running session at once. `Ok` also when no server runs.
     fn set_status_style(&self, theme: Theme) -> Result<(), HostFailure>;
@@ -307,6 +333,7 @@ const CREATE_WHAT: &str = "start the agent in the session host";
 const REMOVE_WHAT: &str = "remove the session from the session host";
 const ATTACH_WHAT: &str = "attach to the session";
 const STYLE_WHAT: &str = "restyle the status line of the running sessions";
+const BARS_WHAT: &str = "update the session bar";
 
 /// Variables the host sets for its own terminals; they never travel to the agent by name.
 const HOST_OWNED_VARS: [&str; 3] = ["TERM", "TMUX", "TMUX_PANE"];
@@ -403,7 +430,7 @@ impl TmuxGateway {
             ]));
         }
         args.extend(
-            config::host_config(request.detach, request.theme, self.depth)
+            config::host_config(request.keys, request.theme, self.depth)
                 .iter()
                 .map(OsString::from),
         );
@@ -440,7 +467,7 @@ impl TmuxGateway {
         ]));
         args.push(escape_os(request.program.as_os_str()));
         args.push(OsString::from(config::SEPARATOR));
-        args.extend(hint_command(&request.handle, &request.hint));
+        args.extend(bar::option_command(&request.bar, request.theme, self.depth));
         args
     }
 }
@@ -522,28 +549,52 @@ impl SessionGateway for TmuxGateway {
         args.push(OsString::from(config::status_style(theme, self.depth)));
         args.push(OsString::from(config::SEPARATOR));
         args.extend(words(&["set-option", "-g", "status-left"]));
-        args.push(OsString::from(config::status_left(theme, self.depth)));
+        args.push(OsString::from(config::STATUS_LEFT));
         match self.run(&self.argv(&args)) {
             Ok(output) if output.status.success() || no_server(&output.stderr) => Ok(()),
             other => Err(failure_from(STYLE_WHAT, other, self.timeout)),
         }
     }
 
+    fn set_bars(&self, bars: &[SessionBar], theme: Theme) -> Result<(), HostFailure> {
+        let args = bar::session_commands(bars, theme, self.depth);
+        if args.is_empty() {
+            return Ok(());
+        }
+        match self.run(&self.argv(&args)) {
+            Ok(output) if output.status.success() || no_server(&output.stderr) => Ok(()),
+            other => Err(failure_from(BARS_WHAT, other, self.timeout)),
+        }
+    }
+
+    fn attached_client(&self, pid: u32) -> Option<ClientView> {
+        let mut args = words(&["list-clients", "-F"]);
+        args.push(OsString::from(listing::CLIENT_FORMAT));
+        let output = self.run(&self.argv(&args)).ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        listing::parse_clients(&output.stdout, pid)
+    }
+
     fn attach(
         &self,
         handle: &Handle,
-        hint: &str,
-        detach: Key,
+        bars: &[SessionBar],
+        keys: HostKeys,
         theme: Theme,
     ) -> Result<Box<dyn AttachClient>, HostFailure> {
         let mut args = words(&["-f", "/dev/null"]);
         args.extend(
-            config::host_config(detach, theme, self.depth)
+            config::host_config(keys, theme, self.depth)
                 .iter()
                 .map(OsString::from),
         );
-        args.push(OsString::from(config::SEPARATOR));
-        args.extend(hint_command(handle, hint));
+        let commands = bar::session_commands(bars, theme, self.depth);
+        if !commands.is_empty() {
+            args.push(OsString::from(config::SEPARATOR));
+            args.extend(commands);
+        }
         args.extend(words(&[
             config::SEPARATOR,
             "attach-session",
@@ -564,18 +615,6 @@ impl SessionGateway for TmuxGateway {
 
 fn words(words: &[&str]) -> Vec<OsString> {
     words.iter().map(OsString::from).collect()
-}
-
-/// `set-option -t =<handle>: @oxherd_hint <hint>`: the hint is the status-line text of one
-/// session; `=<handle>:` is the exact-match form for option commands (S-07).
-fn hint_command(handle: &Handle, hint: &str) -> Vec<OsString> {
-    vec![
-        OsString::from("set-option"),
-        OsString::from("-t"),
-        OsString::from(format!("={}:", handle.as_str())),
-        OsString::from("@oxherd_hint"),
-        OsString::from(config::escape_hint(hint)),
-    ]
 }
 
 /// The value of `update-environment`: the names the agent receives, sorted, space-joined. The
@@ -842,7 +881,7 @@ mod tests {
     // ---- gateway ----
 
     use crate::process::ScriptedForeground;
-    use crate::ui::keys::Key;
+    use crate::ui::keys::{Key, KeyBindings};
     use std::rc::Rc;
 
     const SOCKET: &str = "oxherd-t-1";
@@ -909,8 +948,16 @@ mod tests {
     }
 
     /// The Detach key every test that does not care about it passes.
-    fn detach() -> Key {
-        Key::default_detach()
+    /// The default host keys with `detach` as the key that leaves.
+    fn keys_with(detach: Key) -> HostKeys {
+        HostKeys {
+            detach,
+            ..KeyBindings::default().host_keys()
+        }
+    }
+
+    fn keys() -> HostKeys {
+        KeyBindings::default().host_keys()
     }
 
     fn request(id: u64) -> CreateRequest {
@@ -919,8 +966,8 @@ mod tests {
             program: PathBuf::from("/opt/bin/claude"),
             dir: PathBuf::from("/home/dev/code/api"),
             size: (120, 40),
-            hint: "Ctrl+] Detach  fix-login · api".to_string(),
-            detach: detach(),
+            bar: bar::sample(&Handle::of(SessionId(id))),
+            keys: keys(),
             theme: Theme::Dark,
             env_names: ["TMUX_PANE", "SENTINEL", "TERM", "PATH", "TMUX", "HOME"]
                 .iter()
@@ -937,7 +984,7 @@ mod tests {
     fn chain_with(prefix: &[&str], suffix: &[&str]) -> Vec<OsString> {
         let mut args = os(prefix);
         args.extend(
-            config::host_config(detach(), Theme::Dark, ColorDepth::Mono)
+            config::host_config(keys(), Theme::Dark, ColorDepth::Mono)
                 .iter()
                 .map(OsString::from),
         );
@@ -1051,8 +1098,8 @@ mod tests {
                 "set-option",
                 "-t",
                 "=oxherd-7:",
-                "@oxherd_hint",
-                "Ctrl+] Detach  fix-login · api",
+                "@oxherd_bar",
+                &rendered(7),
             ],
         ));
         assert_eq!(call(&rig, 1), (PathBuf::from("/usr/bin/tmux"), expected));
@@ -1077,7 +1124,7 @@ mod tests {
         rig.gateway.remove(&Handle::of(SessionId(1))).unwrap();
         rig.gateway.liveness();
         rig.gateway
-            .attach(&Handle::of(SessionId(1)), "hint", detach(), Theme::Dark)
+            .attach(&Handle::of(SessionId(1)), &[], keys(), Theme::Dark)
             .unwrap();
         let everything: Vec<OsString> = rig
             .runner
@@ -1102,20 +1149,19 @@ mod tests {
     }
 
     #[test]
-    fn a_trailing_semicolon_in_the_directory_the_tool_or_the_hint_is_escaped() {
+    fn a_trailing_semicolon_in_the_directory_the_tool_or_the_bar_is_escaped() {
         let rig = rig_with(&[(0, "", ""), (0, "4242\n", "")]);
         let mut request = request(1);
         request.dir = PathBuf::from("/home/dev/odd;");
         request.program = PathBuf::from("/opt/bin/claude;");
-        request.hint = "Ctrl+] Detach  s · pro#j;".to_string();
+        request.bar.entries[0].text = "● pro#j; Working;".to_string();
+        request.bar.entries[0].attached = false;
         rig.gateway.create(&request).unwrap();
         let args = call(&rig, 1).1;
         assert!(args.contains(&OsString::from("/home/dev/odd\\;")));
         assert!(args.contains(&OsString::from("/opt/bin/claude\\;")));
-        assert_eq!(
-            args.last(),
-            Some(&OsString::from("Ctrl+] Detach  s · pro##j\\;"))
-        );
+        let value = args.last().and_then(|word| word.to_str()).unwrap();
+        assert!(value.ends_with("● pro##j; Working\\;"), "{value}");
     }
 
     #[test]
@@ -1124,7 +1170,7 @@ mod tests {
         rig.gateway.create(&request(1)).unwrap();
         rig.gateway.remove(&Handle::of(SessionId(1))).unwrap();
         rig.gateway
-            .attach(&Handle::of(SessionId(1)), "h", detach(), Theme::Dark)
+            .attach(&Handle::of(SessionId(1)), &[bar_of(1)], keys(), Theme::Dark)
             .unwrap();
 
         let create = call(&rig, 1).1;
@@ -1266,8 +1312,8 @@ mod tests {
             .gateway
             .attach(
                 &Handle::of(SessionId(7)),
-                "Ctrl+] Detach  fix-login · api",
-                detach(),
+                &[bar::sample(&Handle::of(SessionId(7)))],
+                keys(),
                 Theme::Dark,
             )
             .unwrap();
@@ -1275,21 +1321,10 @@ mod tests {
         assert!(client.try_wait().unwrap());
         client.wait().unwrap();
 
-        let expected = chain_with(
-            &["-L", SOCKET, "-f", "/dev/null"],
-            &[
-                ";",
-                "set-option",
-                "-t",
-                "=oxherd-7:",
-                "@oxherd_hint",
-                "Ctrl+] Detach  fix-login · api",
-                ";",
-                "attach-session",
-                "-t",
-                "=oxherd-7",
-            ],
-        );
+        let mut suffix = vec![";".to_string()];
+        suffix.extend(bar_words(7));
+        suffix.extend([";", "attach-session", "-t", "=oxherd-7"].map(String::from));
+        let expected = chain_with(&["-L", SOCKET, "-f", "/dev/null"], &strs(&suffix));
         assert_eq!(
             rig.foreground.calls(),
             [(PathBuf::from("/usr/bin/tmux"), expected, child_env())]
@@ -1307,7 +1342,7 @@ mod tests {
             );
             assert!(
                 rig.gateway
-                    .attach(&Handle::of(SessionId(1)), "h", detach(), Theme::Dark)
+                    .attach(&Handle::of(SessionId(1)), &[], keys(), Theme::Dark)
                     .is_ok()
             );
         }
@@ -1321,7 +1356,7 @@ mod tests {
         );
         let failure = rig
             .gateway
-            .attach(&Handle::of(SessionId(1)), "h", detach(), Theme::Dark)
+            .attach(&Handle::of(SessionId(1)), &[], keys(), Theme::Dark)
             .unwrap_err();
         assert_eq!(failure.what, "attach to the session");
         assert_eq!(failure.detail, io::Error::from_raw_os_error(2).to_string());
@@ -1359,12 +1394,12 @@ mod tests {
         for text in ["Ctrl+\\", "Alt+d", "F5", "Alt+;"] {
             let rig = rig_with(&[(0, "", ""), (0, "4242\n", "")]);
             let mut request = request(1);
-            request.detach = key(text);
+            request.keys = keys_with(key(text));
 
             rig.gateway.create(&request).unwrap();
 
             let expected: Vec<OsString> =
-                config::host_config(key(text), Theme::Dark, ColorDepth::Mono)
+                config::host_config(keys_with(key(text)), Theme::Dark, ColorDepth::Mono)
                     .iter()
                     .map(OsString::from)
                     .collect();
@@ -1373,7 +1408,7 @@ mod tests {
         // And not the default one.
         let rig = rig_with(&[(0, "", ""), (0, "4242\n", "")]);
         let mut request = request(1);
-        request.detach = key("Ctrl+\\");
+        request.keys = keys_with(key("Ctrl+\\"));
         rig.gateway.create(&request).unwrap();
         assert!(!call(&rig, 1).1.contains(&OsString::from("C-]")));
     }
@@ -1384,12 +1419,17 @@ mod tests {
             let rig = rig_with(&[(0, "", "")]);
 
             rig.gateway
-                .attach(&Handle::of(SessionId(7)), "hint", key(text), Theme::Dark)
+                .attach(
+                    &Handle::of(SessionId(7)),
+                    &[],
+                    keys_with(key(text)),
+                    Theme::Dark,
+                )
                 .unwrap();
 
             let args = rig.foreground.calls()[0].1.clone();
             let expected: Vec<OsString> =
-                config::host_config(key(text), Theme::Dark, ColorDepth::Mono)
+                config::host_config(keys_with(key(text)), Theme::Dark, ColorDepth::Mono)
                     .iter()
                     .map(OsString::from)
                     .collect();
@@ -1400,11 +1440,135 @@ mod tests {
         rig.gateway
             .attach(
                 &Handle::of(SessionId(7)),
-                "hint",
-                key("Ctrl+\\"),
+                &[],
+                keys_with(key("Ctrl+\\")),
                 Theme::Dark,
             )
             .unwrap();
         assert!(!rig.foreground.calls()[0].1.contains(&OsString::from("C-]")));
+    }
+
+    fn bar_of(id: u64) -> SessionBar {
+        bar::sample(&Handle::of(SessionId(id)))
+    }
+
+    fn rendered(id: u64) -> String {
+        bar::render(&bar_of(id), Theme::Dark, ColorDepth::Mono)
+    }
+
+    /// What `session_commands` writes for `bar_of(id)`: the option, then its key table with the
+    /// no-op switch keys.
+    fn bar_words(id: u64) -> Vec<String> {
+        let handle = Handle::of(SessionId(id));
+        let mut words: Vec<String> = ["set-option", "-t", &format!("={}:", handle.as_str())]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        words.extend(["@oxherd_bar".to_string(), rendered(id), ";".to_string()]);
+        words.extend(config::session_key_table(&handle, keys(), None, None));
+        words
+    }
+
+    fn strs(words: &[String]) -> Vec<&str> {
+        words.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn create_ends_with_the_first_bar_of_the_new_session() {
+        let rig = rig_with(&[(0, "", ""), (0, "4242\n", "")]);
+        rig.gateway.create(&request(3)).unwrap();
+        let args = call(&rig, 1).1;
+        let tail = &args[args.len() - 6..];
+        assert_eq!(
+            tail,
+            os(&[
+                ";",
+                "set-option",
+                "-t",
+                "=oxherd-3:",
+                "@oxherd_bar",
+                &rendered(3)
+            ])
+        );
+    }
+
+    #[test]
+    fn attach_carries_the_bar_of_every_session_before_attach_session() {
+        let rig = rig_with(&[(0, "", "")]);
+        rig.gateway
+            .attach(
+                &Handle::of(SessionId(2)),
+                &[bar_of(1), bar_of(2)],
+                keys(),
+                Theme::Dark,
+            )
+            .unwrap();
+        let mut suffix = vec![";".to_string()];
+        suffix.extend(bar_words(1));
+        suffix.push(";".to_string());
+        suffix.extend(bar_words(2));
+        suffix.extend([";", "attach-session", "-t", "=oxherd-2"].map(String::from));
+        let expected = chain_with(&["-L", SOCKET, "-f", "/dev/null"], &strs(&suffix));
+        assert_eq!(rig.foreground.calls()[0].1, expected);
+    }
+
+    #[test]
+    fn set_bars_is_one_tmux_call_for_every_bar() {
+        let rig = rig_with(&[(0, "", "")]);
+        rig.gateway
+            .set_bars(&[bar_of(1), bar_of(2)], Theme::Dark)
+            .unwrap();
+        assert_eq!(rig.runner.calls().len(), 1);
+        let mut words = vec!["-L".to_string(), SOCKET.to_string()];
+        words.extend(bar_words(1));
+        words.push(";".to_string());
+        words.extend(bar_words(2));
+        assert_eq!(call(&rig, 0).1, os(&strs(&words)));
+    }
+
+    #[test]
+    fn set_bars_with_no_bar_runs_nothing() {
+        let rig = rig_with(&[]);
+        rig.gateway.set_bars(&[], Theme::Dark).unwrap();
+        assert!(rig.runner.calls().is_empty());
+    }
+
+    #[test]
+    fn set_bars_is_ok_without_a_server_and_fails_on_other_errors() {
+        let rig = rig_with(&[(1, "", "no server running on /tmp/tmux-1000/oxherd")]);
+        assert_eq!(rig.gateway.set_bars(&[bar_of(1)], Theme::Dark), Ok(()));
+        let rig = rig_with(&[(1, "", "can't find session: oxherd-1")]);
+        let failure = rig.gateway.set_bars(&[bar_of(1)], Theme::Dark).unwrap_err();
+        assert_eq!(failure.what, "update the session bar");
+    }
+
+    #[test]
+    fn attached_client_asks_list_clients_and_picks_the_pid() {
+        let rig = rig_with(&[(0, "10 oxherd-1 100\n11 oxherd-main 90\n", "")]);
+        assert_eq!(
+            rig.gateway.attached_client(11),
+            Some(ClientView {
+                session: Handle::main(),
+                width: 90
+            })
+        );
+        assert_eq!(
+            call(&rig, 0).1,
+            os(&[
+                "-L",
+                SOCKET,
+                "list-clients",
+                "-F",
+                "#{client_pid} #{client_session} #{client_width}"
+            ])
+        );
+    }
+
+    #[test]
+    fn attached_client_is_none_without_a_server_or_a_match() {
+        let rig = rig_with(&[(1, "", "no server running on /tmp/x")]);
+        assert_eq!(rig.gateway.attached_client(11), None);
+        let rig = rig_with(&[(0, "10 oxherd-1 100\n", "")]);
+        assert_eq!(rig.gateway.attached_client(11), None);
     }
 }

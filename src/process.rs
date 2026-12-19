@@ -73,6 +73,10 @@ pub trait ForegroundChild: Debug {
     fn try_wait(&mut self) -> io::Result<bool>;
     /// Blocks until the child exits.
     fn wait(&mut self) -> io::Result<()>;
+    /// The process id of the child, when it has one.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Starts one program with the terminal of this process and returns at once.
@@ -118,6 +122,10 @@ impl ForegroundChild for StdForegroundChild {
 
     fn wait(&mut self) -> io::Result<()> {
         self.0.wait().map(|_| ())
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.0.id())
     }
 }
 

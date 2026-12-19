@@ -852,7 +852,7 @@ fn e13_setting_off_with_a_live_main_shows_one_notice_and_leaves_the_pane_alone()
 /// settings, shows no loss notice and starts Main; the next save is the current version with the record
 /// and the setting, written atomically and private.
 #[test]
-fn e14_a_version_14_state_starts_main_and_the_next_save_is_version_16() {
+fn e14_a_version_14_state_starts_main_and_the_next_save_is_version_17() {
     let rig = Rig::new();
     let api = rig.env.home().join("api");
     fs::create_dir_all(&api).unwrap();
@@ -876,7 +876,7 @@ fn e14_a_version_14_state_starts_main_and_the_next_save_is_version_16() {
     assert_eq!(launched.app.projects.projects.len(), 1);
     assert_eq!(rig.main_panes().len(), 1);
     let saved: serde_json::Value = serde_json::from_slice(&read_state(&rig.env)).unwrap();
-    assert_eq!(saved["version"], 16);
+    assert_eq!(saved["version"], 17);
     assert_eq!(saved["main_session"]["tool"], "claude");
     assert_eq!(saved["settings"]["main_session"], true);
     assert_eq!(saved["settings"]["bell_enabled"], false);

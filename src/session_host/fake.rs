@@ -6,30 +6,33 @@ use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use super::bar::SessionBar;
 use super::{
-    AttachClient, CreateRequest, Created, FailureCause, FinalOutput, Handle, HostFailure,
-    HostProbe, Liveness, PaneInfo, Screens, SessionGateway, SessionHostStatus,
+    AttachClient, ClientView, CreateRequest, Created, FailureCause, FinalOutput, Handle,
+    HostFailure, HostProbe, Liveness, PaneInfo, Screens, SessionGateway, SessionHostStatus,
 };
 use crate::error::HostUnavailableReason;
 use crate::sessions::SessionId;
 use crate::sessions::prompt::PromptText;
 use crate::status::screen::ScreenText;
-use crate::ui::keys::Key;
+use crate::ui::keys::HostKeys;
 use crate::ui::theme::Theme;
 
 /// One call the code under test made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCall {
     Liveness,
-    Create(CreateRequest),
+    Create(Box<CreateRequest>),
     Remove(Handle),
     Attach {
         handle: Handle,
-        hint: String,
-        detach: Key,
+        bars: Vec<SessionBar>,
+        keys: HostKeys,
         theme: Theme,
     },
     StatusStyle(Theme),
+    SetBars(Vec<SessionBar>),
+    AttachedClient,
     Screens(Vec<Handle>),
     SendText {
         handle: Handle,
@@ -46,6 +49,8 @@ pub enum HostCall {
 pub struct ScriptedClient {
     polls: usize,
     fails: bool,
+    /// The host moves the client to this session once `attached_client` was asked this many times.
+    switch: Option<(usize, Handle)>,
 }
 
 impl ScriptedClient {
@@ -54,16 +59,35 @@ impl ScriptedClient {
         Self {
             polls,
             fails: false,
+            switch: None,
         }
     }
 
     /// Answers `try_wait` with an error instead of exiting, after `polls` calls.
     pub fn failing_after(polls: usize) -> Self {
-        Self { polls, fails: true }
+        Self {
+            polls,
+            fails: true,
+            switch: None,
+        }
+    }
+
+    /// Simulates a switch done by the host: after `polls` calls of `attached_client`, the client
+    /// is on `handle` (every later answer reports it). It does not change when the client exits.
+    pub fn switching_to(mut self, polls: usize, handle: Handle) -> Self {
+        self.switch = Some((polls, handle));
+        self
     }
 }
 
+/// The pid every [`ScriptedClient`] reports.
+pub const CLIENT_PID: u32 = 5151;
+
 impl AttachClient for ScriptedClient {
+    fn pid(&self) -> Option<u32> {
+        Some(CLIENT_PID)
+    }
+
     fn try_wait(&mut self) -> io::Result<bool> {
         if self.polls > 0 {
             self.polls -= 1;
@@ -79,6 +103,9 @@ impl AttachClient for ScriptedClient {
         Ok(())
     }
 }
+
+/// The width an unscripted `attached_client` answers with.
+pub const CLIENT_WIDTH: u16 = 80;
 
 /// The pid an unscripted `create` answers with.
 pub const DEFAULT_PID: u32 = 4242;
@@ -102,6 +129,15 @@ struct Script {
     detach: VecDeque<Result<(), HostFailure>>,
     /// Answers of `set_status_style`, in order; empty: `Ok(())`.
     status_style: VecDeque<Result<(), HostFailure>>,
+    /// Answers of `set_bars`, in order; empty: `Ok(())`.
+    set_bars: VecDeque<Result<(), HostFailure>>,
+    /// Answers of `attached_client`, in order; empty: the target of the last attach at width
+    /// [`CLIENT_WIDTH`].
+    client: VecDeque<Option<ClientView>>,
+    /// The handle of the last attach, or of the session the client was switched to.
+    attached: Option<Handle>,
+    /// The switch of the last attached client: asks left before it happens, and the target.
+    switch: Option<(usize, Handle)>,
     calls: Vec<HostCall>,
 }
 
@@ -127,6 +163,10 @@ impl Default for ScriptedHost {
                 final_output: VecDeque::new(),
                 detach: VecDeque::new(),
                 status_style: VecDeque::new(),
+                set_bars: VecDeque::new(),
+                client: VecDeque::new(),
+                attached: None,
+                switch: None,
                 calls: Vec::new(),
             })),
         }
@@ -268,6 +308,28 @@ impl ScriptedHost {
         self.script.borrow_mut().status_style.push_back(answer);
     }
 
+    /// Queues the answer of the next unanswered `set_bars`; an unscripted one is `Ok(())`.
+    pub fn push_set_bars(&self, answer: Result<(), HostFailure>) {
+        self.script.borrow_mut().set_bars.push_back(answer);
+    }
+
+    /// Queues the answer of the next unanswered `attached_client`; an unscripted one is the
+    /// target of the last attach at width [`CLIENT_WIDTH`].
+    pub fn push_client(&self, answer: Option<ClientView>) {
+        self.script.borrow_mut().client.push_back(answer);
+    }
+
+    /// The bars of every `set_bars` so far, in order.
+    pub fn set_bars_calls(&self) -> Vec<Vec<SessionBar>> {
+        self.calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                HostCall::SetBars(bars) => Some(bars),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The theme of every `set_status_style`, in order.
     pub fn status_styles(&self) -> Vec<Theme> {
         self.calls()
@@ -289,23 +351,24 @@ impl ScriptedHost {
         self.script.borrow().calls.clone()
     }
 
-    /// The Detach key of every `attach` so far, in order.
-    pub fn attach_keys(&self) -> Vec<Key> {
-        self.calls()
-            .into_iter()
-            .filter_map(|call| match call {
-                HostCall::Attach { detach, .. } => Some(detach),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// The requests of every `create` so far.
     pub fn create_requests(&self) -> Vec<CreateRequest> {
         self.calls()
             .into_iter()
             .filter_map(|call| match call {
-                HostCall::Create(request) => Some(request),
+                HostCall::Create(request) => Some(*request),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The host keys of every `create` and every `attach` so far, in call order (FR-019).
+    pub fn host_keys(&self) -> Vec<HostKeys> {
+        self.calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                HostCall::Create(request) => Some(request.keys),
+                HostCall::Attach { keys, .. } => Some(keys),
                 _ => None,
             })
             .collect()
@@ -326,7 +389,9 @@ impl SessionGateway for ScriptedHost {
 
     fn create(&self, request: &CreateRequest) -> Result<Created, HostFailure> {
         let mut script = self.script.borrow_mut();
-        script.calls.push(HostCall::Create(request.clone()));
+        script
+            .calls
+            .push(HostCall::Create(Box::new(request.clone())));
         script
             .create
             .pop_front()
@@ -388,25 +453,55 @@ impl SessionGateway for ScriptedHost {
         script.status_style.pop_front().unwrap_or(Ok(()))
     }
 
+    fn set_bars(&self, bars: &[SessionBar], _theme: Theme) -> Result<(), HostFailure> {
+        let mut script = self.script.borrow_mut();
+        script.calls.push(HostCall::SetBars(bars.to_vec()));
+        script.set_bars.pop_front().unwrap_or(Ok(()))
+    }
+
+    fn attached_client(&self, _pid: u32) -> Option<ClientView> {
+        let mut script = self.script.borrow_mut();
+        script.calls.push(HostCall::AttachedClient);
+        if let Some((left, target)) = script.switch.take() {
+            if left == 0 {
+                script.attached = Some(target);
+            } else {
+                script.switch = Some((left - 1, target));
+            }
+        }
+        match script.client.pop_front() {
+            Some(answer) => answer,
+            None => script.attached.clone().map(|session| ClientView {
+                session,
+                width: CLIENT_WIDTH,
+            }),
+        }
+    }
+
     fn attach(
         &self,
         handle: &Handle,
-        hint: &str,
-        detach: Key,
+        bars: &[SessionBar],
+        keys: HostKeys,
         theme: Theme,
     ) -> Result<Box<dyn AttachClient>, HostFailure> {
         let mut script = self.script.borrow_mut();
+        script.attached = Some(handle.clone());
         script.calls.push(HostCall::Attach {
             handle: handle.clone(),
-            hint: hint.to_string(),
-            detach,
+            bars: bars.to_vec(),
+            keys,
             theme,
         });
-        script
+        let client = script
             .attach
             .pop_front()
-            .unwrap_or_else(|| Ok(ScriptedClient::after(0)))
-            .map(|client| Box::new(client) as Box<dyn AttachClient>)
+            .unwrap_or_else(|| Ok(ScriptedClient::after(0)));
+        script.switch = client
+            .as_ref()
+            .ok()
+            .and_then(|client| client.switch.clone());
+        client.map(|client| Box::new(client) as Box<dyn AttachClient>)
     }
 }
 
@@ -458,14 +553,24 @@ impl HostProbe for FixedProbe {
 mod tests {
     use super::*;
     use crate::session_host::AgentState;
+    use crate::session_host::bar::sample;
+    use crate::ui::keys::{Key, KeyBindings};
     use std::path::PathBuf;
 
     fn key(text: &str) -> Key {
         Key::parse(text).unwrap()
     }
 
-    fn detach() -> Key {
-        Key::default_detach()
+    /// The default host keys with `detach` as the key that leaves.
+    fn keys_with(detach: Key) -> HostKeys {
+        HostKeys {
+            detach,
+            ..KeyBindings::default().host_keys()
+        }
+    }
+
+    fn keys() -> HostKeys {
+        KeyBindings::default().host_keys()
     }
 
     fn request() -> CreateRequest {
@@ -474,8 +579,8 @@ mod tests {
             program: PathBuf::from("/bin/claude"),
             dir: PathBuf::from("/tmp"),
             size: (80, 24),
-            hint: "h".to_string(),
-            detach: detach(),
+            bar: sample(&Handle::of(SessionId(1))),
+            keys: keys(),
             theme: Theme::Dark,
             env_names: Vec::new(),
         }
@@ -612,12 +717,12 @@ mod tests {
         assert_eq!(host.remove(&handle(1)), Err(failure.clone()));
         assert_eq!(host.remove(&handle(1)), Ok(()));
         assert_eq!(
-            host.attach(&handle(1), "h", detach(), Theme::Dark)
+            host.attach(&handle(1), &[], keys(), Theme::Dark)
                 .unwrap_err(),
             failure
         );
         assert!(
-            host.attach(&handle(1), "h", detach(), Theme::Dark)
+            host.attach(&handle(1), &[], keys(), Theme::Dark)
                 .unwrap()
                 .try_wait()
                 .unwrap()
@@ -646,7 +751,7 @@ mod tests {
         host.liveness();
         host.create(&request()).unwrap();
         host.remove(&handle(2)).unwrap();
-        host.attach(&handle(3), "hint", detach(), Theme::Light)
+        host.attach(&handle(3), &[sample(&handle(3))], keys(), Theme::Light)
             .unwrap();
         host.set_status_style(Theme::Light).unwrap();
 
@@ -654,12 +759,12 @@ mod tests {
             shared.calls(),
             [
                 HostCall::Liveness,
-                HostCall::Create(request()),
+                HostCall::Create(Box::new(request())),
                 HostCall::Remove(handle(2)),
                 HostCall::Attach {
                     handle: handle(3),
-                    hint: "hint".to_string(),
-                    detach: detach(),
+                    bars: vec![sample(&handle(3))],
+                    keys: keys(),
                     theme: Theme::Light,
                 },
                 HostCall::StatusStyle(Theme::Light),
@@ -793,18 +898,28 @@ mod tests {
     }
 
     #[test]
-    fn the_detach_key_of_every_create_and_attach_is_recorded() {
+    fn the_host_keys_of_every_create_and_attach_are_recorded() {
         let host = ScriptedHost::new();
         let mut asked = request();
-        asked.detach = key("Ctrl+\\");
+        asked.keys = keys_with(key("Ctrl+\\"));
+        let moved = HostKeys {
+            detach: key("F5"),
+            next: key("F12"),
+            previous: key("F11"),
+        };
 
         host.create(&asked).unwrap();
-        host.attach(&handle(1), "h", key("F5"), Theme::Dark)
-            .unwrap();
-        host.attach(&handle(2), "h", key("Alt+d"), Theme::Dark)
+        host.attach(&handle(1), &[], moved, Theme::Dark).unwrap();
+        host.attach(&handle(2), &[], keys_with(key("Alt+d")), Theme::Dark)
             .unwrap();
 
-        assert_eq!(host.create_requests()[0].detach, key("Ctrl+\\"));
-        assert_eq!(host.attach_keys(), [key("F5"), key("Alt+d")]);
+        assert_eq!(host.create_requests()[0].keys, keys_with(key("Ctrl+\\")));
+        assert_eq!(
+            host.host_keys(),
+            [keys_with(key("Ctrl+\\")), moved, keys_with(key("Alt+d"))]
+        );
+        // All three keys are kept, not only Detach.
+        assert_eq!(host.host_keys()[1].next, key("F12"));
+        assert_eq!(host.host_keys()[1].previous, key("F11"));
     }
 }

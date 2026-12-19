@@ -645,7 +645,7 @@ fn relaunch_shows_current_screens() {
     );
     assert_eq!(rig.statuses(&names)[1].1, "10m");
     let saved = saved_state(&rig._env);
-    assert_eq!(saved["version"], 16);
+    assert_eq!(saved["version"], 17);
     assert_eq!(saved["sessions"][0]["status"], "waiting");
     assert_eq!(saved["sessions"][2]["status"], "exited");
 }
@@ -703,7 +703,7 @@ fn v4_state_loads_and_is_saved_as_v12_after_the_first_change() {
         ],
     );
     let saved = saved_state(&rig._env);
-    assert_eq!(saved["version"], 16);
+    assert_eq!(saved["version"], 17);
     assert!(saved["sessions"][0]["status_since"].is_u64());
     assert!(saved["sessions"][1]["status_since"].is_null());
 }

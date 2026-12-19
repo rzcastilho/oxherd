@@ -5,29 +5,38 @@ use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
 use ratatui::style::Color;
 
-use crate::ui::keys::Key;
+use super::Handle;
+use crate::ui::keys::{HostKeys, Key, KeyBindings};
 use crate::ui::theme::{ColorDepth, Pair, ResolvedPalette, Role, Theme};
 
 /// The word of [`CHAIN`] that stands for the tmux name of the Detach key.
 const DETACH_SLOT: &str = "<detach>";
+/// The word of [`CHAIN`] that stands for the tmux name of the Next session key.
+const NEXT_SLOT: &str = "<next>";
+/// The word of [`CHAIN`] that stands for the tmux name of the Previous session key.
+const PREVIOUS_SLOT: &str = "<previous>";
 
 /// The word of [`CHAIN`] that stands for the status-line style of the theme.
 const STYLE_SLOT: &str = "<style>";
-/// The word of [`CHAIN`] that stands for the `status-left` value of the theme and depth.
-const LEFT_SLOT: &str = "<left>";
+
+/// The `status-left` value at every depth: the text of the session's own `@oxherd_bar` option,
+/// which carries its own styles (contracts/host-chain.md §1).
+pub const STATUS_LEFT: &str = "#{@oxherd_bar}";
 
 /// The configuration applied on every create and attach, as argv entries: each element is its own
 /// argument and the commands are separated by the argument `;`. The chain has no trailing
-/// separator; the caller adds one before the next command. [`host_config`] fills the Detach slot.
+/// separator; the caller adds one before the next command. [`host_config`] fills the slots of the
+/// three host keys and of the status-line style.
 ///
 /// Each table is given a binding before it is cleared: a table that was emptied no longer exists,
 /// and `unbind-key -a -T <table>` on a missing table is an error (`-q` makes it stop the whole
 /// chain without an error), so the same chain would fail on a host that already had it (the second
 /// create, every attach).
 ///
-/// After it, the only key binding is the Detach key (no prefix, no other root key), the status line
-/// shows the per-session hint in the colors of the manager's key summary row, and `Esc` is not
-/// delayed.
+/// After it, the only key bindings are the three host keys in the root table (no prefix, no other
+/// root key): Detach leaves, and Next session and Previous session are the no-op `refresh-client
+/// -S`, so the key never reaches the agent until a per-session table takes over. The status line
+/// shows the session's `@oxherd_bar`, and `Esc` is not delayed.
 #[rustfmt::skip]
 const CHAIN: &[&str] = &[
     "set-option", "-g", "prefix", "None", ";",
@@ -44,6 +53,8 @@ const CHAIN: &[&str] = &[
     "bind-key", "-T", "move", DETACH_SLOT, "detach-client", ";",
     "unbind-key", "-a", "-T", "move", ";",
     "bind-key", "-T", "root", DETACH_SLOT, "detach-client", ";",
+    "bind-key", "-T", "root", NEXT_SLOT, "refresh-client", "-S", ";",
+    "bind-key", "-T", "root", PREVIOUS_SLOT, "refresh-client", "-S", ";",
     "set-option", "-g", "mouse", "off", ";",
     "set-option", "-g", "remain-on-exit", "on", ";",
     "set-option", "-s", "exit-empty", "off", ";",
@@ -51,33 +62,104 @@ const CHAIN: &[&str] = &[
     "set-option", "-g", "status-position", "bottom", ";",
     "set-option", "-g", "status-style", STYLE_SLOT, ";",
     "set-option", "-g", "status-left-length", "1000", ";",
-    "set-option", "-g", "status-left", LEFT_SLOT, ";",
+    "set-option", "-g", "status-left", STATUS_LEFT, ";",
     "set-option", "-g", "status-right", "", ";",
     "set-option", "-g", "window-status-format", "", ";",
     "set-option", "-g", "window-status-current-format", "", ";",
     "set-option", "-g", "escape-time", "10",
 ];
 
-/// The chain of every create and attach, with `detach` as the key that leaves a session and the
-/// status line in the colors of `theme`. A key outside the Detach set has no tmux name and never
-/// reaches here from a valid set of bindings; it gets the default key, so the host always has a
-/// way out.
-pub fn host_config(detach: Key, theme: Theme, depth: ColorDepth) -> Vec<String> {
-    let name = tmux_key_name(detach)
-        .or_else(|| tmux_key_name(Key::default_detach()))
-        .unwrap_or_default();
-    let name = escape_arg(&name);
+/// The chain of every create and attach, with `keys` as the host keys and the status line in the
+/// colors of `theme`. A key outside the host set has no tmux name and never reaches here from a
+/// valid set of bindings; it gets the default key of its action, so the host always has a way out.
+pub fn host_config(keys: HostKeys, theme: Theme, depth: ColorDepth) -> Vec<String> {
+    let (detach, next, previous) = key_names(keys);
     let style = status_style(theme, depth);
-    let left = status_left(theme, depth);
     CHAIN
         .iter()
         .map(|word| match *word {
-            DETACH_SLOT => name.clone(),
+            DETACH_SLOT => detach.clone(),
+            NEXT_SLOT => next.clone(),
+            PREVIOUS_SLOT => previous.clone(),
             STYLE_SLOT => style.clone(),
-            LEFT_SLOT => left.clone(),
             word => word.to_string(),
         })
         .collect()
+}
+
+/// The tmux names of the Detach, Next session and Previous session keys, ready as arguments. A key
+/// outside the host set gets the name of its action's default.
+fn key_names(keys: HostKeys) -> (String, String, String) {
+    let defaults = KeyBindings::default().host_keys();
+    let name_of = |key: Key, default: Key| {
+        escape_arg(
+            &tmux_key_name(key)
+                .or_else(|| tmux_key_name(default))
+                .unwrap_or_default(),
+        )
+    };
+    (
+        name_of(keys.detach, defaults.detach),
+        name_of(keys.next, defaults.next),
+        name_of(keys.previous, defaults.previous),
+    )
+}
+
+/// The per-session key table of `handle` (contracts/host-chain.md §2), one command after the other
+/// and with no trailing separator: the session's `key-table` option, then the table with the three
+/// host keys and nothing else. Next session and Previous session go to their target, or do nothing
+/// (`refresh-client -S`) when it is `None`; a key that the table does not hold reaches the agent.
+///
+/// The table is given Detach before it is cleared, because `unbind-key -a` on a table that does not
+/// exist is an error, and cleared before the three bindings, so a key that was bound before a key
+/// change does not stay.
+pub fn session_key_table(
+    handle: &Handle,
+    keys: HostKeys,
+    next: Option<&Handle>,
+    previous: Option<&Handle>,
+) -> Vec<String> {
+    let (detach, next_key, previous_key) = key_names(keys);
+    let table = escape_arg(&format!("oxherd-{}", handle.as_str()));
+    let switch = |target: Option<&Handle>| match target {
+        Some(target) => vec![
+            "switch-client".to_string(),
+            "-t".to_string(),
+            escape_arg(&format!("={}", target.as_str())),
+        ],
+        None => vec!["refresh-client".to_string(), "-S".to_string()],
+    };
+    let mut words: Vec<String> = Vec::new();
+    let mut command = |parts: Vec<String>| {
+        if !words.is_empty() {
+            words.push(SEPARATOR.to_string());
+        }
+        words.extend(parts);
+    };
+    let owned = |parts: &[&str]| {
+        parts
+            .iter()
+            .map(|part| part.to_string())
+            .collect::<Vec<_>>()
+    };
+    command(owned(&[
+        "set-option",
+        "-t",
+        &format!("={}:", handle.as_str()),
+        "key-table",
+        &table,
+    ]));
+    command(owned(&["bind-key", "-T", &table, &detach, "detach-client"]));
+    command(owned(&["unbind-key", "-a", "-T", &table]));
+    command(owned(&["bind-key", "-T", &table, &detach, "detach-client"]));
+    let mut bind = |key: &str, target: Option<&Handle>| {
+        let mut parts = owned(&["bind-key", "-T", &table, key]);
+        parts.extend(switch(target));
+        command(parts);
+    };
+    bind(&next_key, next);
+    bind(&previous_key, previous);
+    words
 }
 
 /// The `status-style` value of `theme` at `depth` (contracts/theme-roles.md §5): at `Mono`, the
@@ -97,24 +179,8 @@ pub fn status_style(theme: Theme, depth: ColorDepth) -> String {
     }
 }
 
-/// The `status-left` value at `depth`: at `Mono` the plain hint (the status line carries no color);
-/// otherwise the Detach key as a pill (`Background` on `Accent`, bold, as the manager's mode pill)
-/// followed by the rest of the hint. The hint is `<key> Detach  <session> · <project>`; a key has
-/// no space, so the first space ends it.
-pub fn status_left(theme: Theme, depth: ColorDepth) -> String {
-    if depth == ColorDepth::Mono {
-        return "#{@oxherd_hint}".to_string();
-    }
-    let palette = ResolvedPalette::new(theme, depth);
-    format!(
-        "#[fg={},bg={},bold] #{{s/ .*//:@oxherd_hint}} #[default] #{{s/^[^ ]+ //:@oxherd_hint}}",
-        tmux_color(palette.color(Role::Background)),
-        tmux_color(palette.color(Role::Accent)),
-    )
-}
-
 /// The tmux name of a palette color: `colour<n>` for an index, `#RRGGBB` for a true color.
-fn tmux_color(color: Color) -> String {
+pub(super) fn tmux_color(color: Color) -> String {
     match color {
         Color::Indexed(index) => format!("colour{index}"),
         Color::Rgb(r, g, b) => format!("#{r:02X}{g:02X}{b:02X}"),
@@ -125,7 +191,7 @@ fn tmux_color(color: Color) -> String {
 /// The name tmux gives `key` in `bind-key` (contracts/session-host-detach.md §2), or `None` when
 /// the key is not in the Detach set. The only place that writes a tmux key name.
 pub fn tmux_key_name(key: Key) -> Option<String> {
-    if !key.is_detach_capable() {
+    if !key.is_host_capable() {
         return None;
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -164,17 +230,6 @@ pub fn escape_arg(value: &str) -> String {
     }
 }
 
-/// The hint as a status-line value: `#` is written `##` so a name cannot start a tmux format or
-/// style sequence (S-14), then the trailing `;` is escaped (S-08).
-pub fn escape_hint(hint: &str) -> String {
-    escape_arg(&hint.replace('#', "##"))
-}
-
-/// What the status line says while attached: how to leave, and where the user is.
-pub fn hint_text(session: &str, project: &str, detach: Key) -> String {
-    format!("{} Detach  {session} · {project}", detach.describe())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,8 +238,8 @@ mod tests {
         Key::parse(text).unwrap()
     }
 
-    /// The chain as it was before the Detach key could change (one fixed key, `Ctrl+]`), with the
-    /// status line in the Dark theme's summary colors.
+    /// The chain for the default host keys (`Ctrl+]`, `Alt+.`, `Alt+,`), with the status line in the
+    /// Dark theme's summary colors.
     #[rustfmt::skip]
     const FORMER_CHAIN: &[&str] = &[
         "set-option", "-g", "prefix", "None", ";",
@@ -200,6 +255,8 @@ mod tests {
         "bind-key", "-T", "move", "C-]", "detach-client", ";",
         "unbind-key", "-a", "-T", "move", ";",
         "bind-key", "-T", "root", "C-]", "detach-client", ";",
+        "bind-key", "-T", "root", "M-.", "refresh-client", "-S", ";",
+        "bind-key", "-T", "root", "M-,", "refresh-client", "-S", ";",
         "set-option", "-g", "mouse", "off", ";",
         "set-option", "-g", "remain-on-exit", "on", ";",
         "set-option", "-s", "exit-empty", "off", ";",
@@ -207,16 +264,24 @@ mod tests {
         "set-option", "-g", "status-position", "bottom", ";",
         "set-option", "-g", "status-style", "fg=colour234,bg=colour250", ";",
         "set-option", "-g", "status-left-length", "1000", ";",
-        "set-option", "-g", "status-left", "#{@oxherd_hint}", ";",
+        "set-option", "-g", "status-left", "#{@oxherd_bar}", ";",
         "set-option", "-g", "status-right", "", ";",
         "set-option", "-g", "window-status-format", "", ";",
         "set-option", "-g", "window-status-current-format", "", ";",
         "set-option", "-g", "escape-time", "10",
     ];
 
+    /// The default host keys with `detach` as the key that leaves.
+    fn keys_with(detach: Key) -> HostKeys {
+        HostKeys {
+            detach,
+            ..KeyBindings::default().host_keys()
+        }
+    }
+
     /// The commands of the chain for `detach`, each as its words.
     fn commands_for(detach: Key) -> Vec<Vec<String>> {
-        host_config(detach, Theme::Dark, ColorDepth::Mono)
+        host_config(keys_with(detach), Theme::Dark, ColorDepth::Mono)
             .split(|word| word == SEPARATOR)
             .map(<[String]>::to_vec)
             .collect()
@@ -233,21 +298,33 @@ mod tests {
     }
 
     #[test]
-    fn the_chain_ends_with_the_detach_key_as_its_only_binding() {
+    fn the_chain_ends_with_the_three_host_keys_as_its_only_bindings() {
         let commands = commands();
         let binds: Vec<usize> = (0..commands.len())
             .filter(|&at| commands[at][0] == "bind-key")
             .collect();
-        let last = *binds.last().unwrap();
+        // The last three bindings are the host keys, in the root table: Detach leaves, and Next
+        // session and Previous session do nothing until a per-session table takes over.
+        let [.., detach, next, previous] = binds[..] else {
+            panic!("fewer than three bindings: {binds:?}");
+        };
         assert_eq!(
-            commands[last],
+            commands[detach],
             ["bind-key", "-T", "root", "C-]", "detach-client"]
         );
+        assert_eq!(
+            commands[next],
+            ["bind-key", "-T", "root", "M-.", "refresh-client", "-S"]
+        );
+        assert_eq!(
+            commands[previous],
+            ["bind-key", "-T", "root", "M-,", "refresh-client", "-S"]
+        );
         // Every other binding only makes the table exist, and the next command clears it.
-        for &at in &binds[..binds.len() - 1] {
+        for &at in &binds[..binds.len() - 3] {
             let table = commands[at][2].as_str();
             assert_eq!(commands[at + 1], ["unbind-key", "-a", "-T", table], "{at}");
-            assert!(at + 1 < last);
+            assert!(at + 1 < detach);
         }
     }
 
@@ -309,13 +386,13 @@ mod tests {
     }
 
     #[test]
-    fn the_status_line_shows_the_per_session_hint_and_nothing_else() {
+    fn the_status_line_shows_the_per_session_bar_and_nothing_else() {
         let commands = commands();
         assert!(commands.contains(&words(&[
             "set-option",
             "-g",
             "status-left",
-            "#{@oxherd_hint}"
+            "#{@oxherd_bar}"
         ])));
         assert!(commands.contains(&words(&["set-option", "-g", "status-right", ""])));
         assert!(commands.contains(&words(&["set-option", "-g", "window-status-format", ""])));
@@ -335,7 +412,7 @@ mod tests {
         ] {
             assert_eq!(status_style(theme, ColorDepth::Mono), style);
             let commands: Vec<Vec<String>> =
-                host_config(Key::default_detach(), theme, ColorDepth::Mono)
+                host_config(KeyBindings::default().host_keys(), theme, ColorDepth::Mono)
                     .split(|word| word == SEPARATOR)
                     .map(<[String]>::to_vec)
                     .collect();
@@ -343,8 +420,16 @@ mod tests {
             assert!(!commands.contains(&words(&["set-option", "-g", "status-style", "default"])));
         }
         // Only the style differs between the themes.
-        let dark = host_config(Key::default_detach(), Theme::Dark, ColorDepth::Mono);
-        let light = host_config(Key::default_detach(), Theme::Light, ColorDepth::Mono);
+        let dark = host_config(
+            KeyBindings::default().host_keys(),
+            Theme::Dark,
+            ColorDepth::Mono,
+        );
+        let light = host_config(
+            KeyBindings::default().host_keys(),
+            Theme::Light,
+            ColorDepth::Mono,
+        );
         let differ: Vec<usize> = (0..dark.len())
             .filter(|&at| dark[at] != light[at])
             .collect();
@@ -373,7 +458,7 @@ mod tests {
             (Theme::Light, ColorDepth::Rgb, "fg=#1E2130,bg=#E6E8F2"),
         ] {
             assert_eq!(status_style(theme, depth), style, "{theme:?} {depth:?}");
-            let chain = host_config(Key::default_detach(), theme, depth);
+            let chain = host_config(KeyBindings::default().host_keys(), theme, depth);
             let at = chain
                 .iter()
                 .position(|word| word == "status-style")
@@ -396,38 +481,45 @@ mod tests {
                 status_style(Theme::Dark, depth)
             );
         }
-        let mono = host_config(Key::default_detach(), Theme::Dark, ColorDepth::Mono);
-        let rgb = host_config(Key::default_detach(), Theme::Dark, ColorDepth::Rgb);
+        let mono = host_config(
+            KeyBindings::default().host_keys(),
+            Theme::Dark,
+            ColorDepth::Mono,
+        );
+        let rgb = host_config(
+            KeyBindings::default().host_keys(),
+            Theme::Dark,
+            ColorDepth::Rgb,
+        );
         let differ = (0..mono.len()).filter(|&at| mono[at] != rgb[at]).count();
-        // The style and the status-left value.
-        assert_eq!(differ, 2);
+        // Only the style: `status-left` reads the session's bar at every depth.
+        assert_eq!(differ, 1);
     }
 
     #[test]
-    fn the_attached_status_line_shows_the_detach_key_as_a_pill_unless_mono() {
-        assert_eq!(
-            status_left(Theme::Dark, ColorDepth::Mono),
-            "#{@oxherd_hint}"
-        );
-        let rgb = status_left(Theme::Dark, ColorDepth::Rgb);
-        assert!(rgb.starts_with("#[fg=#"), "{rgb}");
-        assert!(rgb.contains(",bg=#") && rgb.contains(",bold]"), "{rgb}");
-        assert!(rgb.contains("#{s/ .*//:@oxherd_hint}"), "{rgb}");
-        assert!(
-            rgb.contains("#[default] #{s/^[^ ]+ //:@oxherd_hint}"),
-            "{rgb}"
-        );
-        let indexed = status_left(Theme::Light, ColorDepth::Indexed256);
-        assert!(indexed.starts_with("#[fg=colour"), "{indexed}");
-        assert_ne!(rgb, status_left(Theme::Light, ColorDepth::Rgb));
+    fn status_left_is_the_session_bar_at_every_depth() {
+        assert_eq!(STATUS_LEFT, "#{@oxherd_bar}");
+        for theme in [Theme::Dark, Theme::Light] {
+            for depth in [ColorDepth::Mono, ColorDepth::Indexed256, ColorDepth::Rgb] {
+                let chain = host_config(KeyBindings::default().host_keys(), theme, depth);
+                let at = chain.iter().position(|word| word == "status-left").unwrap();
+                assert_eq!(chain[at + 1], STATUS_LEFT, "{theme:?} {depth:?}");
+                // No format of the old hint and its pill split is left.
+                assert!(!chain.iter().any(|word| word.contains("@oxherd_hint")));
+            }
+        }
     }
 
     #[test]
     fn the_chain_has_no_trailing_or_doubled_separator() {
         assert_ne!(
-            host_config(Key::default_detach(), Theme::Dark, ColorDepth::Mono)
-                .last()
-                .map(String::as_str),
+            host_config(
+                KeyBindings::default().host_keys(),
+                Theme::Dark,
+                ColorDepth::Mono
+            )
+            .last()
+            .map(String::as_str),
             Some(SEPARATOR)
         );
         assert!(commands().iter().all(|command| !command.is_empty()));
@@ -444,37 +536,10 @@ mod tests {
     }
 
     #[test]
-    fn the_hint_escapes_hash_signs_and_a_trailing_semicolon() {
-        assert_eq!(escape_hint("a #{x} #[bold] b"), "a ##{x} ##[bold] b");
-        assert_eq!(escape_hint("Detach  s · proj;"), "Detach  s · proj\\;");
-        assert_eq!(escape_hint("plain"), "plain");
-        assert_eq!(escape_hint("end#;"), "end##\\;");
-    }
-
-    #[test]
     fn remain_on_exit_is_on() {
         let commands = commands();
         assert!(commands.contains(&words(&["set-option", "-g", "remain-on-exit", "on"])));
         assert!(!commands.contains(&words(&["set-option", "-g", "remain-on-exit", "off"])));
-    }
-
-    #[test]
-    fn hint_text_names_the_detach_key() {
-        // The default output is the former text.
-        assert_eq!(
-            hint_text("fix-login", "api", key("Ctrl+]")),
-            "Ctrl+] Detach  fix-login · api"
-        );
-        // A remapped key is named as the screen names it.
-        assert_eq!(
-            hint_text("fix-login", "api", key("Ctrl+\\")),
-            "Ctrl+\\ Detach  fix-login · api"
-        );
-        assert_eq!(hint_text("s", "p", key("F5")), "F5 Detach  s · p");
-        // `#` in a key text reaches tmux as `##`, like one in a name.
-        let hint = hint_text("s", "p", key("Alt+#"));
-        assert_eq!(hint, "Alt+# Detach  s · p");
-        assert_eq!(escape_hint(&hint), "Alt+## Detach  s · p");
     }
 
     // ---- the Detach key in the chain (016, contracts/session-host-detach.md §1, §2) ----
@@ -498,7 +563,11 @@ mod tests {
     #[test]
     fn host_config_default_equals_the_former_chain() {
         assert_eq!(
-            host_config(Key::default_detach(), Theme::Dark, ColorDepth::Mono),
+            host_config(
+                KeyBindings::default().host_keys(),
+                Theme::Dark,
+                ColorDepth::Mono
+            ),
             FORMER_CHAIN
         );
         assert_eq!(Key::default_detach(), key("Ctrl+]"));
@@ -508,7 +577,7 @@ mod tests {
     fn host_config_binds_only_the_given_key() {
         for (text, name) in SAMPLE {
             let commands = commands_for(key(text));
-            // Every table is still bound before it is cleared, and the last bind is the mapped key.
+            // Every table is still bound before it is cleared, and the root table ends with the mapped key.
             for (at, command) in commands.iter().enumerate() {
                 if command[0] == "unbind-key" {
                     let table = command[3].as_str();
@@ -523,15 +592,23 @@ mod tests {
                 .iter()
                 .rposition(|command| command[0] == "bind-key")
                 .unwrap();
+            // The root table ends with Detach, then the two no-op switch keys.
             assert_eq!(
-                commands[last],
+                commands[last - 2],
                 ["bind-key", "-T", "root", name, "detach-client"],
                 "{text}"
             );
             // The former key is nowhere in the chain, unless it is the new one.
-            let former = host_config(key(text), Theme::Dark, ColorDepth::Mono)
-                .iter()
-                .any(|word| word == "C-]");
+            let former = host_config(
+                HostKeys {
+                    detach: key(text),
+                    ..KeyBindings::default().host_keys()
+                },
+                Theme::Dark,
+                ColorDepth::Mono,
+            )
+            .iter()
+            .any(|word| word == "C-]");
             assert_eq!(former, name == "C-]", "{text}");
             // Everything else is the former chain.
             let rest = |chain: &[String]| -> Vec<String> {
@@ -542,9 +619,16 @@ mod tests {
                     .collect()
             };
             assert_eq!(
-                rest(&host_config(key(text), Theme::Dark, ColorDepth::Mono)),
                 rest(&host_config(
-                    Key::default_detach(),
+                    HostKeys {
+                        detach: key(text),
+                        ..KeyBindings::default().host_keys()
+                    },
+                    Theme::Dark,
+                    ColorDepth::Mono,
+                )),
+                rest(&host_config(
+                    KeyBindings::default().host_keys(),
                     Theme::Dark,
                     ColorDepth::Mono
                 )),
@@ -628,7 +712,7 @@ mod tests {
                 let named = tmux_key_name(candidate);
                 assert_eq!(
                     named.is_some(),
-                    candidate.is_detach_capable(),
+                    candidate.is_host_capable(),
                     "{candidate:?}"
                 );
                 in_set += usize::from(named.is_some());
@@ -675,7 +759,7 @@ mod tests {
     fn tmux_key_name_escapes_a_trailing_semicolon() {
         // The name itself is `M-;`; the argument that reaches tmux is `M-\;`.
         assert_eq!(tmux_key_name(key("Alt+;")).as_deref(), Some("M-;"));
-        let chain = host_config(key("Alt+;"), Theme::Dark, ColorDepth::Mono);
+        let chain = host_config(keys_with(key("Alt+;")), Theme::Dark, ColorDepth::Mono);
         assert!(chain.iter().any(|word| word == "M-\\;"));
         assert!(!chain.iter().any(|word| word == "M-;"));
         // No word of the chain but the separators is a bare `;`.
@@ -686,10 +770,176 @@ mod tests {
     }
 
     #[test]
-    fn a_key_outside_the_set_falls_back_to_the_default_binding() {
+    fn host_config_binds_the_given_switch_keys_as_no_ops() {
+        let keys = HostKeys {
+            detach: key("Ctrl+\\"),
+            next: key("F12"),
+            previous: key("Alt+<"),
+        };
+        let commands: Vec<Vec<String>> = host_config(keys, Theme::Dark, ColorDepth::Mono)
+            .split(|word| word == SEPARATOR)
+            .map(<[String]>::to_vec)
+            .collect();
+        for key in ["F12", "M-<"] {
+            assert!(commands.contains(&words(&[
+                "bind-key",
+                "-T",
+                "root",
+                key,
+                "refresh-client",
+                "-S"
+            ])));
+        }
+        // The default switch keys are not bound any more.
+        assert!(
+            !commands
+                .iter()
+                .any(|c| c.iter().any(|w| w == "M-." || w == "M-,"))
+        );
+    }
+
+    #[test]
+    fn a_switch_key_outside_the_set_falls_back_to_its_default() {
+        let keys = HostKeys {
+            next: key("x"),
+            previous: key("Enter"),
+            ..KeyBindings::default().host_keys()
+        };
         assert_eq!(
-            host_config(key("x"), Theme::Dark, ColorDepth::Mono),
+            host_config(keys, Theme::Dark, ColorDepth::Mono),
             FORMER_CHAIN
         );
+    }
+
+    #[test]
+    fn a_key_outside_the_set_falls_back_to_the_default_binding() {
+        assert_eq!(
+            host_config(keys_with(key("x")), Theme::Dark, ColorDepth::Mono),
+            FORMER_CHAIN
+        );
+    }
+    fn argv(words: &[String]) -> Vec<&str> {
+        words.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn a_session_table_binds_the_three_host_keys_after_clearing_the_table() {
+        let handle = Handle::of(crate::sessions::SessionId(2));
+        let next = Handle::of(crate::sessions::SessionId(3));
+        let previous = Handle::main();
+        let words = session_key_table(
+            &handle,
+            KeyBindings::default().host_keys(),
+            Some(&next),
+            Some(&previous),
+        );
+        assert_eq!(
+            argv(&words),
+            [
+                "set-option",
+                "-t",
+                "=oxherd-2:",
+                "key-table",
+                "oxherd-oxherd-2",
+                ";",
+                "bind-key",
+                "-T",
+                "oxherd-oxherd-2",
+                "C-]",
+                "detach-client",
+                ";",
+                "unbind-key",
+                "-a",
+                "-T",
+                "oxherd-oxherd-2",
+                ";",
+                "bind-key",
+                "-T",
+                "oxherd-oxherd-2",
+                "C-]",
+                "detach-client",
+                ";",
+                "bind-key",
+                "-T",
+                "oxherd-oxherd-2",
+                "M-.",
+                "switch-client",
+                "-t",
+                "=oxherd-3",
+                ";",
+                "bind-key",
+                "-T",
+                "oxherd-oxherd-2",
+                "M-,",
+                "switch-client",
+                "-t",
+                "=oxherd-main",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_target_is_the_no_op() {
+        let handle = Handle::of(crate::sessions::SessionId(2));
+        let words = session_key_table(&handle, KeyBindings::default().host_keys(), None, None);
+        let words = argv(&words);
+        assert!(words.ends_with(&[
+            "bind-key",
+            "-T",
+            "oxherd-oxherd-2",
+            "M-.",
+            "refresh-client",
+            "-S",
+            ";",
+            "bind-key",
+            "-T",
+            "oxherd-oxherd-2",
+            "M-,",
+            "refresh-client",
+            "-S",
+        ]));
+        assert!(!words.contains(&"switch-client"));
+    }
+
+    #[test]
+    fn a_session_table_follows_the_saved_keys() {
+        let keys = HostKeys {
+            detach: key("F10"),
+            next: key("F12"),
+            previous: key("F11"),
+        };
+        let handle = Handle::listed("work");
+        let words = session_key_table(&handle, keys, Some(&handle), None);
+        let words = argv(&words);
+        assert!(
+            words
+                .windows(4)
+                .any(|w| w == ["-T", "oxherd-work", "F12", "switch-client"])
+        );
+        assert!(
+            words
+                .windows(4)
+                .any(|w| w == ["-T", "oxherd-work", "F11", "refresh-client"])
+        );
+        assert!(
+            words
+                .windows(4)
+                .any(|w| w == ["-T", "oxherd-work", "F10", "detach-client"])
+        );
+        assert!(!words.contains(&"C-]"));
+    }
+
+    #[test]
+    fn a_target_ending_in_a_semicolon_is_escaped() {
+        let handle = Handle::listed("a;");
+        let words = session_key_table(
+            &handle,
+            KeyBindings::default().host_keys(),
+            Some(&handle),
+            None,
+        );
+        let words = argv(&words);
+        assert!(words.contains(&"oxherd-a\\;"));
+        assert!(words.contains(&"=a\\;"));
     }
 }

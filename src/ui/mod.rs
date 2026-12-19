@@ -9,6 +9,7 @@ pub mod input;
 pub mod keys;
 pub mod mouse;
 pub mod render;
+pub mod session_bar;
 pub mod settings_screen;
 pub mod terminal;
 #[cfg(test)]
@@ -54,10 +55,10 @@ pub use crate::projects::path::PathContext;
 use crate::projects::path::interpret_path;
 use crate::projects::probe::DirProbe;
 use crate::projects::{Duplicate, Project, ProjectId, ProjectList};
-use crate::session_host::config::hint_text;
+use crate::session_host::bar::SessionBar;
 use crate::session_host::{
-    AgentState, AttachClient, CreateRequest, FinalOutput, Handle, HostFailure, HostProbe, Liveness,
-    Screens, SessionGateway,
+    AgentState, AttachClient, ClientView, CreateRequest, FinalOutput, Handle, HostFailure,
+    HostProbe, Liveness, Screens, SessionGateway,
 };
 use crate::sessions::name::{propose_name, validate_session_name};
 use crate::sessions::prompt::PromptText;
@@ -67,7 +68,7 @@ use crate::sessions::stop::{
 use crate::sessions::unassigned::{UnassignedList, UnassignedSession, display_host_name};
 use crate::sessions::{Session, SessionId, SessionList, SessionStatus, ToolId};
 use crate::settings::Settings;
-use crate::status::bell::{BellState, Candidate, Ringer, qualifies};
+use crate::status::bell::{Attached, BellState, Candidate, Ringer, qualifies};
 use crate::status::screen::ScreenText;
 use crate::status::wake::WakeSpan;
 use crate::status::{Displayed, HOLD, Observation, Observed, Preview};
@@ -1439,6 +1440,25 @@ pub enum Effect {
     AttachMain,
 }
 
+/// The session the developer is attached to in the host (data-model.md `Attachment`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Attachment {
+    Session(SessionId),
+    Main,
+    Unassigned(Handle),
+}
+
+impl Attachment {
+    /// The host handle of the attached session.
+    pub fn handle(&self) -> Handle {
+        match self {
+            Attachment::Session(id) => Handle::of(*id),
+            Attachment::Main => Handle::main(),
+            Attachment::Unassigned(handle) => handle.clone(),
+        }
+    }
+}
+
 /// A selectable row of the list: a project header, one of its sessions, or an Unassigned session.
 /// Selection is by id (an Unassigned session by its host name), so it survives insertions and
 /// removals (research S-16).
@@ -1592,8 +1612,11 @@ pub struct App {
     /// delivery gate (feature 024); never saved.
     pub feed: MainFeed,
     /// Whether the developer is attached to the main session through the manager; true only while
-    /// `perform_main` waits for its attach client. Never saved.
+    /// the attach client waits and the client is on Main. Never saved.
     pub main_attached: bool,
+    /// The session the developer is attached to: `Some` from the start of an attach until the
+    /// client exits, and it follows a switch made in the host. Never saved.
+    pub attached: Option<Attachment>,
 }
 
 /// Why the main session is started, which picks the text of a failure (`contracts/main-screen.md`
@@ -2808,14 +2831,14 @@ impl App {
                 .remove(&handle)
                 .map_err(|failure| host_refused(&failure))?;
         }
-        let detach = self.settings.key_bindings.detach();
+        let keys = self.settings.key_bindings.host_keys();
         let request = CreateRequest {
             handle: handle.clone(),
             program: tool_program,
             dir: folder,
             size: (services.terminal_size)(),
-            hint: hint_text("Main", "oxherd", detach),
-            detach,
+            bar: session_bar::first_bar(handle.clone(), "Main", keys),
+            keys,
             theme: self.theme,
             env_names: services.agent_env_names.clone(),
         };
@@ -4608,13 +4631,14 @@ impl App {
                 .first_free_id(|id| panes.contains_key(Handle::of(id).as_str()) || shown(id)),
         };
         let handle = Handle::of(id);
+        let keys = self.settings.key_bindings.host_keys();
         let request = CreateRequest {
             handle: handle.clone(),
             program,
             dir: workspace.map_or_else(|| PathBuf::from(&project.path), |w| w.path.clone()),
             size: (services.terminal_size)(),
-            hint: hint_text(name, &project.name, self.settings.key_bindings.detach()),
-            detach: self.settings.key_bindings.detach(),
+            bar: session_bar::first_bar(handle.clone(), name, keys),
+            keys,
             theme: self.theme,
             env_names: services.agent_env_names.clone(),
         };
@@ -5399,6 +5423,94 @@ impl App {
 
     /// Whether the session or Unassigned row behind `handle` still counts as live. A handle with
     /// no record and no row counts as live: nothing is known to have ended.
+    /// The attachment of the host session `handle`, as the manager knows it: Main, a session with
+    /// a record, or an Unassigned one. `None` for a handle that no list holds yet (a new host
+    /// session that the next poll has not listed).
+    fn attachment_of(&self, handle: &Handle) -> Option<Attachment> {
+        if *handle == Handle::main() {
+            return self.main.map(|_| Attachment::Main);
+        }
+        match self.sessions.sessions.iter().find(|s| s.handle == *handle) {
+            Some(session) => Some(Attachment::Session(session.id)),
+            None => self
+                .unassigned
+                .get(handle)
+                .map(|_| Attachment::Unassigned(handle.clone())),
+        }
+    }
+
+    /// The host moved the client to `handle`: that session is now the attached one for the bell,
+    /// the Main flag and the bars (FR-012, data-model.md `Attachment`). Returns whether the
+    /// switch was taken; a handle that the manager does not know leaves everything as it was.
+    fn follow_switch(&mut self, handle: &Handle, _now: Duration) -> bool {
+        let Some(next) = self.attachment_of(handle) else {
+            return false;
+        };
+        if self.attached.as_ref() == Some(&next) {
+            return false;
+        }
+        // The previous session stops counting as attached at once; an Unassigned one never rings.
+        self.bell.attached = Attached::None;
+        self.begin_attachment(&next);
+        true
+    }
+
+    /// Moves the selection to `attachment`, the last session the developer was on: its project's
+    /// header when the project is folded, so the fold is not changed (plan P-A4).
+    fn select_attachment(&mut self, attachment: &Attachment) {
+        self.selected = Some(match attachment {
+            Attachment::Main => Selected::Main,
+            Attachment::Unassigned(handle) => Selected::Unassigned(handle.clone()),
+            Attachment::Session(id) => {
+                let folded_project = self.sessions.get(*id).and_then(|session| {
+                    self.projects
+                        .projects
+                        .iter()
+                        .find(|project| project.id == session.project)
+                        .filter(|project| project.folded)
+                        .map(|project| project.id)
+                });
+                match folded_project {
+                    Some(project) => Selected::Project(project),
+                    None => Selected::Session(*id),
+                }
+            }
+        });
+    }
+
+    /// Whether `attachment` was live when the attach started, as `after_attach*` needs it.
+    fn attachment_was_live(&self, attachment: &Attachment) -> bool {
+        match attachment {
+            Attachment::Session(id) => self
+                .sessions
+                .get(*id)
+                .is_some_and(|session| session.status.is_live()),
+            Attachment::Unassigned(handle) => self
+                .unassigned
+                .get(handle)
+                .is_some_and(|row| row.status == SessionStatus::Working),
+            Attachment::Main => self.main.is_some_and(|main| main.status.is_live()),
+        }
+    }
+
+    /// Records that the developer is on `attachment`: the bell counts it as attached, and nothing
+    /// is typed into Main while it is (contracts/delivery.md §4). Unassigned sessions never ring.
+    fn begin_attachment(&mut self, attachment: &Attachment) {
+        self.attached = Some(attachment.clone());
+        self.main_attached = *attachment == Attachment::Main;
+        match attachment {
+            Attachment::Session(id) => self.bell.attach_started(Ringer::Session(*id)),
+            Attachment::Main => self.bell.attach_started(Ringer::Main),
+            Attachment::Unassigned(_) => {}
+        }
+    }
+
+    /// The developer left `attachment`. The Main flag drops at once, with no quiet time.
+    fn end_attachment(&mut self, _attachment: &Attachment) {
+        self.attached = None;
+        self.main_attached = false;
+    }
+
     fn target_is_live(&self, handle: &Handle) -> bool {
         if *handle == Handle::main() {
             return self.main.is_none_or(|main| main.status.is_live());
@@ -6196,21 +6308,86 @@ where
     }
 }
 
+/// What the host last got as the bars (data-model.md `BarFingerprint`): `set_bars` is called only
+/// when the bars for the current model differ from it (FR-008).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BarFingerprint {
+    bars: Vec<SessionBar>,
+    width: u16,
+    theme: Theme,
+    depth: ColorDepth,
+}
+
+/// Attaches to `handle` with the bars of the current model, then waits for the client
+/// ([`wait_for_client`], which holds the memo of what the host got). A client that could not even
+/// start leaves the user on the list; the question to the host after it says whether the agent
+/// still runs.
+fn attach_and_wait(app: &mut App, services: &mut Services, handle: &Handle) {
+    let bars = session_bar::bars(app, handle, (services.terminal_size)().0);
+    if let Ok(mut client) = services.host.attach(
+        handle,
+        &bars,
+        app.settings.key_bindings.host_keys(),
+        app.theme,
+    ) {
+        wait_for_client(client.as_mut(), app, services, handle);
+    }
+}
+
+/// Writes the bars of the current model when they changed since `memo` (FR-007, FR-008). The
+/// width is the client's own, from `view`; without an answer, the last one stays. A failed write
+/// leaves `memo` as it was, so the next poll writes again.
+fn refresh_bars(
+    view: Option<&ClientView>,
+    app: &App,
+    services: &Services,
+    target: &Handle,
+    memo: &mut BarFingerprint,
+) {
+    let width = view.map_or(memo.width, |view| view.width);
+    let current = BarFingerprint {
+        bars: session_bar::bars(app, target, width),
+        width,
+        theme: app.theme,
+        depth: app.depth,
+    };
+    if current != *memo && services.host.set_bars(&current.bars, current.theme).is_ok() {
+        *memo = current;
+    }
+}
+
 /// Waits for the tmux client of an attach in small steps and keeps observing meanwhile, so the
 /// other sessions still ring (`contracts/session-host.md`). No event is read and nothing is
 /// drawn. A failed check does not take the terminal back early: it falls back to a blocking
 /// wait.
 ///
 /// The host holds an ended pane, so the client no longer returns by itself when the agent ends
-/// (FR-019): after the first tick in which `target` is no longer live, its clients are detached,
-/// once. A failed detach changes nothing; the client stays until the user leaves it (A-E5).
+/// (FR-019): after the first tick in which the session the client is on is no longer live, its
+/// clients are detached, once. A failed detach changes nothing; the client stays until the user
+/// leaves it (A-E5). Nothing switches the client on its own then (FR-023).
+///
+/// At each host poll the client is asked for its session and its width. A switch made in the host
+/// (Next session, Previous session) moves `App.attached` to the new session, and the bars are
+/// rebuilt from the model and written when they changed since the ones the attach itself wrote.
+/// The memo starts here, at the attach, in the width of the manager's own terminal, which the
+/// client inherits (plan P-A6).
 fn wait_for_client(
     client: &mut dyn AttachClient,
     app: &mut App,
     services: &mut Services,
     target: &Handle,
 ) {
+    let width = (services.terminal_size)().0;
+    let mut memo = BarFingerprint {
+        bars: session_bar::bars(app, target, width),
+        width,
+        theme: app.theme,
+        depth: app.depth,
+    };
+    // The session the client is on: the target, until the host switches it.
+    let mut on = target.clone();
     let mut detached = false;
+    let mut next_bars = services.timer.now() + services.timing.poll;
     loop {
         match client.try_wait() {
             Ok(true) => return,
@@ -6221,9 +6398,24 @@ fn wait_for_client(
             Ok(false) => {
                 let now = services.timer.now();
                 app.tick(now, services);
-                if !detached && !app.target_is_live(target) {
+                if !detached && !app.target_is_live(&on) {
                     detached = true;
-                    let _ = services.host.detach(target);
+                    let _ = services.host.detach(&on);
+                }
+                if now >= next_bars {
+                    next_bars = now + services.timing.poll;
+                    let view = client
+                        .pid()
+                        .and_then(|pid| services.host.attached_client(pid));
+                    if let Some(view) = &view
+                        && view.session != on
+                        && app.follow_switch(&view.session, now)
+                    {
+                        on = view.session.clone();
+                        // A session that the client moved to is live: a new detach may be needed.
+                        detached = false;
+                    }
+                    refresh_bars(view.as_ref(), app, services, &on, &mut memo);
                 }
                 let check = services.timing.attach_check;
                 services.timer.sleep(
@@ -6239,6 +6431,9 @@ fn wait_for_client(
 /// wait for the client while observing, resume, clear, then one question to the host. No event is
 /// read in between, so the manager consumes no input while the agent has the terminal (research
 /// S-13).
+///
+/// One loop serves a session, an Unassigned session and Main (research R8). It ends with the
+/// session the client was last on, which is the first one unless the developer switched.
 fn perform<B>(
     effect: Effect,
     app: &mut App,
@@ -6250,126 +6445,50 @@ where
     B: Backend,
     B::Error: Send + Sync + 'static,
 {
-    let id = match effect {
-        Effect::Attach(id) => id,
-        Effect::AttachUnassigned(handle) => {
-            return perform_unassigned(&handle, app, services, terminal, screen);
+    let first = match effect {
+        Effect::Attach(id) => {
+            if app.sessions.get(id).is_none() {
+                return Ok(());
+            }
+            Attachment::Session(id)
         }
-        Effect::AttachMain => return perform_main(app, services, terminal, screen),
+        Effect::AttachUnassigned(handle) => Attachment::Unassigned(handle),
+        Effect::AttachMain => Attachment::Main,
     };
-    let Some(session) = app.sessions.get(id) else {
-        return Ok(());
-    };
-    let handle = session.handle.clone();
-    let live_before = session.status.is_live();
-    let project_name = app
-        .projects
-        .index_of(session.project)
-        .map_or("", |index| app.projects.projects[index].name.as_str());
-    let hint = hint_text(
-        &session.name,
-        project_name,
-        app.settings.key_bindings.detach(),
-    );
-    app.bell.attach_started(Ringer::Session(id));
+    let live_before = app.attachment_was_live(&first);
     screen.suspend()?;
-    // A client that could not even start leaves the user on the list; the question to the host
-    // below says whether the agent still runs.
-    if let Ok(mut client) = services.host.attach(
-        &handle,
-        &hint,
-        app.settings.key_bindings.detach(),
-        app.theme,
-    ) {
-        wait_for_client(client.as_mut(), app, services, &handle);
+    app.begin_attachment(&first);
+    attach_and_wait(app, services, &first.handle());
+    let last = app.attached.take().unwrap_or_else(|| first.clone());
+    app.end_attachment(&last);
+    if last != first {
+        app.select_attachment(&last);
     }
     screen.resume()?;
     terminal.clear().map_err(io::Error::other)?;
-    // Also after a client that did not start: the quiet window is the same.
-    app.bell.detached(
-        Ringer::Session(id),
-        services.timer.now() + services.timing.detach_quiet,
-    );
-    let liveness = services.host.liveness();
-    app.after_attach(id, liveness, live_before, services);
-    Ok(())
-}
-
-/// An attach to a host session with no record: the same steps as [`perform`], with the hint
-/// `Unassigned` as its group, and no bell bookkeeping, since Unassigned rows never ring.
-fn perform_unassigned<B>(
-    handle: &Handle,
-    app: &mut App,
-    services: &mut Services,
-    terminal: &mut Terminal<B>,
-    screen: &dyn Screen,
-) -> io::Result<()>
-where
-    B: Backend,
-    B::Error: Send + Sync + 'static,
-{
-    let hint = hint_text(
-        &display_host_name(handle.as_str()),
-        "Unassigned",
-        app.settings.key_bindings.detach(),
-    );
-    let live_before = app
-        .unassigned
-        .get(handle)
-        .is_some_and(|row| row.status == SessionStatus::Working);
-    screen.suspend()?;
-    if let Ok(mut client) =
-        services
-            .host
-            .attach(handle, &hint, app.settings.key_bindings.detach(), app.theme)
-    {
-        wait_for_client(client.as_mut(), app, services, handle);
+    // Also after a client that did not start: the quiet window is the same. Main and Unassigned
+    // sessions have no quiet time and no ring, as before.
+    match &last {
+        Attachment::Session(id) => app.bell.detached(
+            Ringer::Session(*id),
+            services.timer.now() + services.timing.detach_quiet,
+        ),
+        Attachment::Main => app.bell.detached(
+            Ringer::Main,
+            services.timer.now() + services.timing.detach_quiet,
+        ),
+        Attachment::Unassigned(_) => {}
     }
-    screen.resume()?;
-    terminal.clear().map_err(io::Error::other)?;
+    // A session that the developer switched to was live when the client moved to it.
+    let live_before = live_before || last != first;
     let liveness = services.host.liveness();
-    app.after_attach_unassigned(handle, &liveness, live_before, services);
-    Ok(())
-}
-
-/// An attach to the main session: the same steps as [`perform`], with the hint `Main` and group
-/// `oxherd`. Main is quiet for the bell while the developer is attached to it, like a session
-/// (EH-15).
-fn perform_main<B>(
-    app: &mut App,
-    services: &mut Services,
-    terminal: &mut Terminal<B>,
-    screen: &dyn Screen,
-) -> io::Result<()>
-where
-    B: Backend,
-    B::Error: Send + Sync + 'static,
-{
-    let handle = Handle::main();
-    let hint = hint_text("Main", "oxherd", app.settings.key_bindings.detach());
-    let live_before = app.main.is_some_and(|main| main.status.is_live());
-    screen.suspend()?;
-    // Nothing is typed into Main while the developer is attached; the flag drops as soon as the
-    // client is gone, with no quiet time (contracts/delivery.md §4).
-    app.main_attached = true;
-    app.bell.attach_started(Ringer::Main);
-    if let Ok(mut client) = services.host.attach(
-        &handle,
-        &hint,
-        app.settings.key_bindings.detach(),
-        app.theme,
-    ) {
-        wait_for_client(client.as_mut(), app, services, &handle);
+    match &last {
+        Attachment::Session(id) => app.after_attach(*id, liveness, live_before, services),
+        Attachment::Unassigned(handle) => {
+            app.after_attach_unassigned(handle, &liveness, live_before, services)
+        }
+        Attachment::Main => app.after_attach_main(&liveness, live_before, services),
     }
-    app.main_attached = false;
-    screen.resume()?;
-    terminal.clear().map_err(io::Error::other)?;
-    app.bell.detached(
-        Ringer::Main,
-        services.timer.now() + services.timing.detach_quiet,
-    );
-    let liveness = services.host.liveness();
-    app.after_attach_main(&liveness, live_before, services);
     Ok(())
 }
 
@@ -9520,7 +9639,10 @@ mod tests {
             assert_eq!(requests[0].program, rig.claude());
             assert_eq!(requests[0].dir, std::path::PathBuf::from("/work/api"));
             assert_eq!(requests[0].size, (80, 24));
-            assert_eq!(requests[0].hint, "Ctrl+] Detach  session-1 · api");
+            assert_eq!(
+                crate::session_host::bar::render(&requests[0].bar, Theme::Dark, ColorDepth::Mono),
+                "Ctrl+] Detach  Alt+, Prev  Alt+. Next  [◌ session-1 Starting]"
+            );
             assert_eq!(
                 requests[0].env_names,
                 [OsString::from("PATH"), OsString::from("SENTINEL")]
@@ -9584,8 +9706,12 @@ mod tests {
             rig.press(KeyCode::Enter);
             assert_eq!(rig.app.sessions.sessions[0].name, "Fix-Login");
             assert_eq!(
-                rig.host.create_requests()[0].hint,
-                "Ctrl+] Detach  Fix-Login · api"
+                crate::session_host::bar::render(
+                    &rig.host.create_requests()[0].bar,
+                    Theme::Dark,
+                    ColorDepth::Mono
+                ),
+                "Ctrl+] Detach  Alt+, Prev  Alt+. Next  [◌ Fix-Login Starting]"
             );
         }
 
@@ -11971,6 +12097,7 @@ mod tests {
             let mut rig = Rig::new();
             rig.app.projects = rig.app.projects.with_renamed(ProjectId(1), "api");
             rig.host.script_liveness([listing(&[(1, 7, false)])]);
+            let bars = session_bar::bars(&rig.app, &Handle::of(SessionId(1)), 200);
             let screen = RecordingScreen::over(&rig.host);
             let mut events = ScriptedEvents::new(&FakeTimer::default(), enter_then_quit());
             let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
@@ -11994,8 +12121,8 @@ mod tests {
                 [
                     HostCall::Attach {
                         handle: Handle::of(SessionId(1)),
-                        hint: "Ctrl+] Detach  session-1 · api".to_string(),
-                        detach: Key::default_detach(),
+                        bars,
+                        keys: KeyBindings::default().host_keys(),
                         theme: Theme::Dark,
                     },
                     HostCall::Liveness,
@@ -13344,10 +13471,12 @@ mod tests {
 
         use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
         use crate::session_host::{
-            AttachClient, CreateRequest, Created, FinalOutput, HostFailure, Screens, SessionGateway,
+            AttachClient, ClientView, CreateRequest, Created, FinalOutput, HostFailure, Screens,
+            SessionGateway,
         };
         use crate::sessions::prompt::PromptText;
         use crate::sessions::stop::{StopThen, Stopping};
+        use crate::ui::keys::HostKeys;
         use crate::ui::testing::{
             FakeTimer, prompt, put_screen, send_failure, services_sending, sessions_holding,
         };
@@ -13383,11 +13512,19 @@ mod tests {
             fn attach(
                 &self,
                 handle: &Handle,
-                hint: &str,
-                detach: Key,
+                bars: &[SessionBar],
+                keys: HostKeys,
                 theme: Theme,
             ) -> Result<Box<dyn AttachClient>, HostFailure> {
-                self.inner.attach(handle, hint, detach, theme)
+                self.inner.attach(handle, bars, keys, theme)
+            }
+
+            fn set_bars(&self, bars: &[SessionBar], theme: Theme) -> Result<(), HostFailure> {
+                self.inner.set_bars(bars, theme)
+            }
+
+            fn attached_client(&self, pid: u32) -> Option<ClientView> {
+                self.inner.attached_client(pid)
             }
 
             fn set_status_style(&self, theme: Theme) -> Result<(), HostFailure> {
@@ -17841,6 +17978,7 @@ mod tests {
 
         use crate::process::RecordingSignals;
         use crate::projects::probe::fake::ScriptedProbe;
+        use crate::session_host::ClientView;
         use crate::session_host::Screens;
         use crate::session_host::fake::{HostCall, ScriptedClient, ScriptedHost, listing};
         use crate::status::bell::Attached;
@@ -18032,6 +18170,150 @@ mod tests {
             assert_eq!(rig.bell.rings(), 1);
         }
 
+        fn two() -> Handle {
+            Handle::of(SessionId(2))
+        }
+
+        #[test]
+        fn the_session_left_by_a_switch_rings_like_any_other() {
+            // `one` goes idle after its baseline is decided. Attached to it, it is silent; once the
+            // client is on `two` (the first poll, at 500 ms), it is heard.
+            let ring_count = |client: ScriptedClient| {
+                let mut rig = Rig::new();
+                rig.script(&[
+                    ("working", "working"),
+                    ("working", "working"),
+                    ("working", "working"),
+                    ("idle", "working"),
+                    ("idle", "working"),
+                    ("idle", "working"),
+                ]);
+                rig.host.push_attach(Ok(client));
+                rig.run(&[]);
+                rig.bell.rings()
+            };
+            assert_eq!(ring_count(ScriptedClient::after(80)), 0);
+            assert_eq!(
+                ring_count(ScriptedClient::after(80).switching_to(0, two())),
+                1
+            );
+        }
+
+        #[test]
+        fn after_a_switch_the_bell_window_and_the_selection_are_the_new_session() {
+            let mut rig = Rig::new();
+            rig.script(&[("working", "working")]);
+            rig.host
+                .push_attach(Ok(ScriptedClient::after(40).switching_to(0, two())));
+
+            rig.run(&[]);
+
+            // One attach window counts, and it is the new session's (SC-004).
+            assert_eq!(
+                rig.app.bell.attached,
+                Attached::Until(Ringer::Session(SessionId(2)), ms(2000) + ms(1000))
+            );
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+            assert_eq!(rig.app.attached, None);
+            assert!(!rig.app.main_attached);
+        }
+
+        #[test]
+        fn the_selection_goes_to_the_header_of_a_folded_project() {
+            let mut rig = Rig::new();
+            rig.app.projects.projects[0].folded = true;
+            // The list shows the header only, and Enter is on it: put the attach there by hand.
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            rig.script(&[("working", "working")]);
+            rig.host
+                .push_attach(Ok(ScriptedClient::after(40).switching_to(0, two())));
+            let screen = RecordingScreen::over(&rig.host);
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+
+            perform(
+                Effect::Attach(SessionId(1)),
+                &mut rig.app,
+                &mut rig.services,
+                &mut terminal,
+                &screen,
+            )
+            .unwrap();
+
+            let project = rig.app.projects.projects[0].id;
+            assert_eq!(rig.app.selected, Some(Selected::Project(project)));
+            // The fold is not changed.
+            assert!(rig.app.projects.projects[0].folded);
+        }
+
+        #[test]
+        fn a_handle_the_manager_does_not_know_changes_nothing() {
+            let mut rig = Rig::new();
+            rig.script(&[("working", "working")]);
+            rig.host.push_attach(Ok(
+                ScriptedClient::after(40).switching_to(0, Handle::listed("not-listed"))
+            ));
+
+            rig.run(&[]);
+
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(1))));
+            assert_eq!(
+                rig.app.bell.attached,
+                Attached::Until(Ringer::Session(SessionId(1)), ms(2000) + ms(1000))
+            );
+        }
+
+        #[test]
+        fn a_switch_alone_writes_no_bar() {
+            let mut rig = Rig::new();
+            rig.script(&[("working", "working")]);
+            rig.host
+                .push_attach(Ok(ScriptedClient::after(40).switching_to(0, two())));
+
+            rig.run(&[]);
+
+            // Each session's bar already marks its own entry, so moving the client changes none.
+            assert!(rig.host.set_bars_calls().is_empty());
+            let HostCall::Attach { bars, .. } = &rig.host.calls()[0] else {
+                panic!("the first call is the attach");
+            };
+            let own: Vec<_> = bars
+                .iter()
+                .map(|bar| {
+                    let at = bar.entries.iter().position(|entry| entry.attached).unwrap();
+                    (bar.handle.clone(), at)
+                })
+                .collect();
+            assert_eq!(own, [(Handle::of(SessionId(1)), 0), (two(), 1)]);
+        }
+
+        #[test]
+        fn following_the_host_moves_the_attached_state_to_main_and_back() {
+            let mut rig = Rig::new();
+            rig.app.main = Some(MainSession {
+                tool: ToolId::ClaudeCode,
+                status: SessionStatus::Idle,
+                status_since: None,
+                created_at: 0,
+            });
+            rig.app.begin_attachment(&Attachment::Session(SessionId(1)));
+
+            assert!(rig.app.follow_switch(&Handle::main(), ms(500)));
+            assert_eq!(rig.app.attached, Some(Attachment::Main));
+            assert!(rig.app.main_attached);
+            assert_eq!(rig.app.bell.attached, Attached::Now(Ringer::Main));
+
+            assert!(rig.app.follow_switch(&two(), ms(600)));
+            assert_eq!(rig.app.attached, Some(Attachment::Session(SessionId(2))));
+            assert!(!rig.app.main_attached);
+            assert_eq!(
+                rig.app.bell.attached,
+                Attached::Now(Ringer::Session(SessionId(2)))
+            );
+
+            // The same session again is no switch.
+            assert!(!rig.app.follow_switch(&two(), ms(700)));
+        }
+
         #[test]
         fn attached_loop_reads_no_event_and_draws_nothing() {
             let mut rig = Rig::new();
@@ -18129,22 +18411,272 @@ mod tests {
             // The terminal is not taken back before the call to `wait` returns.
             assert_eq!(
                 screen.calls_without_mouse(),
-                ["suspend after 0 host calls", "resume after 5 host calls"]
+                ["suspend after 0 host calls", "resume after 7 host calls"]
             );
-            // The host is asked during the attach, in order, after the attach itself.
+            // The host is asked during the attach, in order, after the attach itself. At each
+            // poll it is also asked for the client; nothing changed, so no bar is written.
             let calls = rig.host.calls();
             assert!(matches!(calls[0], HostCall::Attach { .. }), "{calls:?}");
             let screens =
                 HostCall::Screens(vec![Handle::of(SessionId(1)), Handle::of(SessionId(2))]);
             assert_eq!(
-                calls[1..5],
+                calls[1..7],
                 [
                     HostCall::Liveness,
                     screens.clone(),
+                    HostCall::AttachedClient,
                     HostCall::Liveness,
-                    screens
+                    screens,
+                    HostCall::AttachedClient,
                 ]
             );
+        }
+
+        // ---- the bar while attached (feature 026, US1) ----
+
+        /// The memo `wait_for_client` starts with, for the client on `target`.
+        fn memo_for(rig: &Rig, target: &Handle) -> BarFingerprint {
+            memo_at(rig, target, 80)
+        }
+
+        /// The same memo, for a client `width` cells wide.
+        fn memo_at(rig: &Rig, target: &Handle, width: u16) -> BarFingerprint {
+            BarFingerprint {
+                bars: session_bar::bars(&rig.app, target, width),
+                width,
+                theme: rig.app.theme,
+                depth: rig.app.depth,
+            }
+        }
+
+        /// One bar refresh, as the attached loop does at a poll.
+        fn refresh(rig: &Rig, memo: &mut BarFingerprint) {
+            let client = ScriptedClient::after(0);
+            let view = client
+                .pid()
+                .and_then(|pid| rig.services.host.attached_client(pid));
+            refresh_bars(
+                view.as_ref(),
+                &rig.app,
+                &rig.services,
+                &Handle::of(SessionId(1)),
+                memo,
+            );
+        }
+
+        #[test]
+        fn a_status_change_is_written_once_within_two_seconds() {
+            let mut rig = Rig::new();
+            rig.script(&[("idle", "working")]);
+            // 40 checks of 50 ms: the 2 s the bar has to follow a change.
+            rig.host.push_attach(Ok(ScriptedClient::after(40)));
+
+            rig.run(&[]);
+
+            assert_eq!(rig.status(1), SessionStatus::Idle);
+            let written = rig.host.set_bars_calls();
+            assert_eq!(written.len(), 1, "{written:?}");
+            // One bar for each member of the cycle, the attached session first.
+            assert_eq!(written[0].len(), 2);
+            assert_eq!(written[0][0].handle, Handle::of(SessionId(1)));
+            assert_eq!(written[0][1].handle, Handle::of(SessionId(2)));
+            let statuses: Vec<_> = written[0][0].entries.iter().map(|e| e.status).collect();
+            assert_eq!(statuses, [SessionStatus::Idle, SessionStatus::Working]);
+        }
+
+        #[test]
+        fn nothing_is_attached_before_and_after_an_attach() {
+            let mut rig = Rig::new();
+            rig.script(&[("working", "working")]);
+            rig.host.push_attach(Ok(ScriptedClient::after(5)));
+            assert_eq!(rig.app.attached, None);
+
+            rig.run(&[]);
+
+            assert_eq!(rig.app.attached, None);
+            assert!(!rig.app.main_attached);
+        }
+
+        #[test]
+        fn an_attachment_names_its_host_handle() {
+            assert_eq!(
+                Attachment::Session(SessionId(4)).handle(),
+                Handle::of(SessionId(4))
+            );
+            assert_eq!(Attachment::Main.handle(), Handle::main());
+            assert_eq!(
+                Attachment::Unassigned(Handle::listed("old")).handle(),
+                Handle::listed("old")
+            );
+        }
+
+        #[test]
+        fn ten_idle_polls_write_no_bar() {
+            let mut rig = Rig::new();
+            rig.script(&[("working", "working")]);
+            // 5 s: ten polls of 500 ms.
+            rig.host.push_attach(Ok(ScriptedClient::after(100)));
+
+            rig.run(&[]);
+
+            let calls = rig.host.calls();
+            let asked = calls
+                .iter()
+                .filter(|call| **call == HostCall::AttachedClient)
+                .count();
+            assert!(asked >= 9, "{asked} polls asked for the client");
+            assert!(rig.host.set_bars_calls().is_empty(), "{calls:?}");
+        }
+
+        #[test]
+        fn a_new_session_a_delete_and_a_rename_are_each_written_once() {
+            let mut rig = Rig::new();
+            let target = Handle::of(SessionId(1));
+            // Wide enough for every entry, so each change shows in the written bar.
+            let mut memo = memo_at(&rig, &target, 200);
+
+            refresh(&rig, &mut memo);
+            assert!(rig.host.set_bars_calls().is_empty());
+
+            // A new session appears in the list.
+            rig.app.sessions = rig.app.sessions.with_added(crate::ui::testing::session(
+                3,
+                1,
+                "three",
+                SessionStatus::Working,
+            ));
+            refresh(&rig, &mut memo);
+            refresh(&rig, &mut memo);
+            assert_eq!(rig.host.set_bars_calls().len(), 1);
+            assert_eq!(rig.host.set_bars_calls()[0][0].entries.len(), 3);
+
+            // A session is deleted.
+            rig.app.sessions = sessions(&[
+                (1, 1, "one", SessionStatus::Working),
+                (3, 1, "three", SessionStatus::Working),
+            ]);
+            refresh(&rig, &mut memo);
+            refresh(&rig, &mut memo);
+            assert_eq!(rig.host.set_bars_calls().len(), 2);
+            assert_eq!(rig.host.set_bars_calls()[1][0].entries.len(), 2);
+
+            // A session is renamed.
+            rig.app.sessions = sessions(&[
+                (1, 1, "uno", SessionStatus::Working),
+                (3, 1, "three", SessionStatus::Working),
+            ]);
+            refresh(&rig, &mut memo);
+            refresh(&rig, &mut memo);
+            let written = rig.host.set_bars_calls();
+            assert_eq!(written.len(), 3);
+            assert_eq!(written[2][0].entries[0].text, "● uno Working");
+        }
+
+        #[test]
+        fn a_change_of_width_is_written() {
+            let rig = Rig::new();
+            let mut memo = memo_for(&rig, &Handle::of(SessionId(1)));
+            rig.host.push_client(Some(ClientView {
+                session: Handle::of(SessionId(1)),
+                width: 132,
+            }));
+            refresh(&rig, &mut memo);
+            assert_eq!(rig.host.set_bars_calls().len(), 1);
+            assert_eq!(memo.width, 132);
+        }
+
+        #[test]
+        fn a_change_of_width_while_attached_rebuilds_the_window_and_writes_once() {
+            let mut rig = Rig::new();
+            let names: Vec<String> = (1..=8).map(|n| format!("s{n}")).collect();
+            let rows: Vec<_> = names
+                .iter()
+                .zip(1..)
+                .map(|(name, n)| (n, 1, name.as_str(), SessionStatus::Working))
+                .collect();
+            rig.app.sessions = sessions(&rows);
+            let first = Handle::of(SessionId(1));
+            let mut memo = memo_for(&rig, &first);
+            let client = |width| {
+                Some(ClientView {
+                    session: first.clone(),
+                    width,
+                })
+            };
+            let written_for_first = |rig: &Rig, at: usize| {
+                rig.host.set_bars_calls()[at]
+                    .iter()
+                    .find(|bar| bar.handle == first)
+                    .cloned()
+                    .unwrap()
+            };
+
+            // A narrower client: a smaller run, with the count of what it hides.
+            rig.host.push_client(client(60));
+            refresh(&rig, &mut memo);
+            assert_eq!(rig.host.set_bars_calls().len(), 1);
+            let narrow = written_for_first(&rig, 0);
+            assert!(narrow.entries.len() < 8);
+            assert_eq!(narrow.right, Some(8 - narrow.entries.len()));
+            assert!(narrow.entries[0].attached);
+
+            // The same width again: nothing is written.
+            rig.host.push_client(client(60));
+            refresh(&rig, &mut memo);
+            assert_eq!(rig.host.set_bars_calls().len(), 1);
+
+            // A wider client: every entry fits, and one write says so.
+            rig.host.push_client(client(200));
+            refresh(&rig, &mut memo);
+            assert_eq!(rig.host.set_bars_calls().len(), 2);
+            let wide = written_for_first(&rig, 1);
+            assert_eq!((wide.left, wide.entries.len(), wide.right), (None, 8, None));
+        }
+
+        #[test]
+        fn a_client_the_host_does_not_list_keeps_the_width() {
+            let rig = Rig::new();
+            let mut memo = memo_for(&rig, &Handle::of(SessionId(1)));
+            rig.host.push_client(None);
+            refresh(&rig, &mut memo);
+            assert!(rig.host.set_bars_calls().is_empty());
+            assert_eq!(memo.width, 80);
+        }
+
+        #[test]
+        fn a_failed_write_is_tried_again_at_the_next_poll() {
+            let mut rig = Rig::new();
+            let mut memo = memo_for(&rig, &Handle::of(SessionId(1)));
+            rig.app.sessions = sessions(&[(1, 1, "one", SessionStatus::Idle)]);
+            rig.host.push_set_bars(Err(HostFailure {
+                what: "update the session bar".to_string(),
+                detail: "boom".to_string(),
+            }));
+            refresh(&rig, &mut memo);
+            refresh(&rig, &mut memo);
+            refresh(&rig, &mut memo);
+            assert_eq!(rig.host.set_bars_calls().len(), 2);
+        }
+
+        #[test]
+        fn the_attach_carries_the_first_bars_and_the_loop_does_not_repeat_them() {
+            let mut rig = Rig::new();
+            rig.script(&[("working", "working")]);
+            rig.host.push_attach(Ok(ScriptedClient::after(30)));
+
+            rig.run(&[]);
+
+            let calls = rig.host.calls();
+            let HostCall::Attach { bars, .. } = &calls[0] else {
+                panic!("the first call is the attach: {calls:?}");
+            };
+            // The attached session and the other member of the cycle, each with its own table.
+            assert_eq!(bars.len(), 2);
+            let marked: Vec<_> = bars[0].entries.iter().map(|entry| entry.attached).collect();
+            assert_eq!(marked, [true, false]);
+            assert_eq!(bars[0].next, Some(Handle::of(SessionId(2))));
+            assert_eq!(bars[1].previous, Some(Handle::of(SessionId(1))));
+            assert!(rig.host.set_bars_calls().is_empty());
         }
 
         #[test]
@@ -19380,7 +19912,7 @@ mod tests {
             // The section stays open on the Reset row, with the defaults drawn.
             let rows = drawn(&rig.app, &rig.services, 100, 24);
             assert_eq!(rows[11], "  Stop                  S");
-            assert_eq!(rows[18], "> Reset to defaults");
+            assert_eq!(rows[20], "> Reset to defaults");
             // One write, holding the defaults.
             assert_eq!(rig.sink.saved().len(), 1);
             let saved = rig.sink.saved()[0].settings.key_bindings.clone();
@@ -19440,7 +19972,11 @@ mod tests {
             );
             // The rows still show the previous keys, and they stay in force.
             let rows = drawn(&rig.app, &rig.services, 100, 24);
-            assert_eq!(rows[11], "  Stop                  x");
+            assert!(
+                rows.iter()
+                    .any(|row| row.trim_end() == "  Stop                  x"),
+                "{rows:#?}"
+            );
             rig.press(KeyCode::Esc);
             rig.press(KeyCode::Esc);
             let hint = last_row(&rig, 120);
@@ -22615,6 +23151,44 @@ mod tests {
         }
 
         #[test]
+        fn the_switch_keys_do_nothing_in_the_final_output_view() {
+            for (code, modifiers) in [
+                (KeyCode::Char('.'), KeyModifiers::ALT),
+                (KeyCode::Char(','), KeyModifiers::ALT),
+            ] {
+                let mut rig = Rig::new();
+                rig.open_old(&["Error: not logged in"]);
+                let opened = rig.app.mode.clone();
+
+                rig.press_with(code, modifiers);
+
+                // The view stays, nothing is asked of the host, and no attach starts (FR-011).
+                assert_eq!(rig.app.mode, opened, "{code:?}");
+                assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(2))));
+                assert!(rig.app.effect.is_none());
+                assert!(!rig.app.should_quit);
+                rig.only_the_read_happened(Handle::of(SessionId(2)));
+            }
+        }
+
+        #[test]
+        fn the_switch_keys_and_detach_do_nothing_in_the_main_list() {
+            for (code, modifiers) in [
+                (KeyCode::Char('.'), KeyModifiers::ALT),
+                (KeyCode::Char(','), KeyModifiers::ALT),
+                (KeyCode::Char(']'), KeyModifiers::CONTROL),
+            ] {
+                let mut rig = Rig::new();
+                let before = rig.app.clone();
+
+                rig.press_with(code, modifiers);
+
+                assert_eq!(rig.app, before, "{code:?}");
+                assert!(rig.host.calls().is_empty(), "{:?}", rig.host.calls());
+            }
+        }
+
+        #[test]
         fn detach_key_returns_to_the_same_row() {
             for (code, modifiers) in [
                 (KeyCode::Char(']'), KeyModifiers::CONTROL),
@@ -23519,8 +24093,9 @@ mod tests {
         }
 
         #[test]
-        fn attach_unassigned_uses_listed_handle_and_hint() {
+        fn attach_unassigned_uses_listed_handle_and_bars() {
             let mut rig = Rig::new();
+            let bars = session_bar::bars(&rig.app, &scratch(), (rig.services.terminal_size)().0);
             let screen = RecordingScreen::over(&rig.host);
             let mut events = ScriptedEvents::new(
                 &FakeTimer::default(),
@@ -23549,8 +24124,8 @@ mod tests {
                 [
                     HostCall::Attach {
                         handle: scratch(),
-                        hint: "Ctrl+] Detach  scratch · Unassigned".to_string(),
-                        detach: Key::default_detach(),
+                        bars,
+                        keys: KeyBindings::default().host_keys(),
                         theme: Theme::Dark,
                     },
                     HostCall::Liveness,
@@ -27083,7 +27658,7 @@ mod tests {
                 Action::Quit => rig.app.should_quit,
                 Action::Help => matches!(rig.app.mode, Mode::Help(_)),
                 Action::Diagnostics => matches!(rig.app.mode, Mode::Diagnostics(_)),
-                Action::Detach => false,
+                Action::Detach | Action::NextSession | Action::PreviousSession => false,
             }
         }
 
@@ -27159,7 +27734,7 @@ mod tests {
                 .calls()
                 .into_iter()
                 .filter_map(|call| match call {
-                    HostCall::Attach { detach, .. } => Some(detach),
+                    HostCall::Attach { keys, .. } => Some(keys.detach),
                     _ => None,
                 })
                 .collect()
@@ -27174,17 +27749,25 @@ mod tests {
             // Defaults: the default Detach key.
             rig.open_form();
             rig.press(KeyCode::Enter);
-            assert_eq!(rig.host.create_requests()[0].detach, Key::default_detach());
+            assert_eq!(
+                rig.host.create_requests()[0].keys.detach,
+                Key::default_detach()
+            );
+            // The create carries all three host keys, not only Detach (FR-019).
+            assert_eq!(rig.host.host_keys(), [KeyBindings::default().host_keys()]);
 
             // A remapped Detach key is the one of the next create.
             rig.app.settings.key_bindings = KeyBindings::default().with(Action::Detach, first);
             rig.open_form();
             rig.press(KeyCode::Enter);
-            assert_eq!(rig.host.create_requests()[1].detach, first);
+            assert_eq!(rig.host.create_requests()[1].keys.detach, first);
             assert!(
-                rig.host.create_requests()[1]
-                    .hint
-                    .starts_with("Ctrl+\\ Detach")
+                crate::session_host::bar::render(
+                    &rig.host.create_requests()[1].bar,
+                    Theme::Dark,
+                    ColorDepth::Mono
+                )
+                .starts_with("Ctrl+\\ Detach")
             );
 
             // The host lists every agent as running, so an attach ends with no notice to dismiss.
@@ -27208,6 +27791,74 @@ mod tests {
             attach_selected(&mut rig);
 
             assert_eq!(attached_with(&rig), [first, second, second]);
+        }
+
+        /// The hint text a bar starts with, at Mono (no styling).
+        fn hints_of(bar: &SessionBar) -> String {
+            crate::session_host::bar::render(bar, Theme::Dark, ColorDepth::Mono)
+        }
+
+        #[test]
+        fn a_changed_switch_key_reaches_the_next_create_and_attach_with_no_restart() {
+            // FR-014: the keys of a change are those of the next create and attach of any
+            // session; nothing already running is touched.
+            let key = |text: &str| Key::parse(text).unwrap();
+            let mut rig = Rig::new();
+
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            let before = rig.host.create_requests()[0].clone();
+            assert_eq!(before.keys.next, key("Alt+."));
+            assert_eq!(before.keys.previous, key("Alt+,"));
+            assert!(hints_of(&before.bar).starts_with("Ctrl+] Detach  Alt+, Prev  Alt+. Next  "));
+
+            // Next session and Previous session moved in the bindings screen.
+            rig.app.settings.key_bindings = KeyBindings::default()
+                .with(Action::NextSession, key("F12"))
+                .with(Action::PreviousSession, key("F11"));
+            rig.open_form();
+            rig.press(KeyCode::Enter);
+            let created = rig.host.create_requests()[1].clone();
+            assert_eq!(created.keys.next, key("F12"));
+            assert_eq!(created.keys.previous, key("F11"));
+            assert_eq!(created.keys.detach, key("Ctrl+]"));
+            assert!(hints_of(&created.bar).starts_with("Ctrl+] Detach  F11 Prev  F12 Next  "));
+
+            rig.host.script_liveness([listing_named(&[
+                ("oxherd-1", 7, false, None),
+                ("oxherd-2", 8, false, None),
+            ])]);
+            // The first session, created with the old keys, is attached to with the new ones.
+            rig.app.selected = Some(Selected::Session(SessionId(1)));
+            attach_selected(&mut rig);
+            let attached = rig
+                .host
+                .calls()
+                .into_iter()
+                .find_map(|call| match call {
+                    HostCall::Attach { keys, bars, .. } => Some((keys, bars)),
+                    _ => None,
+                })
+                .expect("an attach was recorded");
+            assert_eq!(attached.0.next, key("F12"));
+            assert_eq!(attached.0.previous, key("F11"));
+            assert!(
+                attached
+                    .1
+                    .iter()
+                    .all(|bar| hints_of(bar).starts_with("Ctrl+] Detach  F11 Prev  F12 Next  "))
+            );
+            assert!(!attached.1.is_empty());
+
+            // Every recorded call still holds what it was given; only the later ones changed.
+            assert_eq!(rig.host.create_requests()[0], before);
+            // No session was stopped, removed or detached by the change.
+            assert!(
+                rig.host
+                    .calls()
+                    .iter()
+                    .all(|call| !matches!(call, HostCall::Remove(_) | HostCall::Detach(_)))
+            );
         }
 
         /// The overlay of `rig` drawn at 120 columns by 40 rows: every line of the content.
@@ -27251,7 +27902,9 @@ mod tests {
                 .with(Action::SelectUp, Key::parse("u").unwrap())
                 .with(Action::Quit, Key::parse("Q").unwrap())
                 .with(Action::Help, Key::parse("H").unwrap())
-                .with(Action::Detach, Key::parse("Ctrl+\\").unwrap());
+                .with(Action::Detach, Key::parse("Ctrl+\\").unwrap())
+                .with(Action::NextSession, Key::parse("F12").unwrap())
+                .with(Action::PreviousSession, Key::parse("F11").unwrap());
             for bindings in [defaults, remapped] {
                 for action in Action::ALL {
                     let mut rig = prepared(action, bindings);
@@ -27259,7 +27912,7 @@ mod tests {
                     assert!(matches!(rig.app.mode, Mode::Help(_)), "{action:?}");
                     let shown = keys_shown(&overlay_rows(&mut rig), action);
                     if !action.is_main_list() {
-                        assert_eq!(shown, bindings.detach().describe());
+                        assert_eq!(shown, bindings.keys_of(action).describe(), "{action:?}");
                         continue;
                     }
                     assert_eq!(shown, bindings.keys_of(action).describe(), "{action:?}");
@@ -27629,8 +28282,12 @@ mod tests {
                 texts.push(("notice".to_string(), notice.lines.join("\n")));
             }
             texts.push((
-                "host hint".to_string(),
-                crate::session_host::config::hint_text("fix", "api", bindings.detach()),
+                "host bar".to_string(),
+                crate::session_host::bar::render(
+                    &session_bar::first_bar(Handle::of(SessionId(1)), "fix", bindings.host_keys()),
+                    Theme::Dark,
+                    ColorDepth::Mono,
+                ),
             ));
 
             // The screens: a project with no sessions (its New session hint), and both

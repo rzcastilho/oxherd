@@ -120,6 +120,9 @@ Uncommitted changes in your checkout are not carried into the worktree.
 - **Attach:** press `Enter` on the session. You are now inside the agent, as if you had started
   it yourself.
 - **Detach:** press `Ctrl+]` to return to the list. The agent keeps running.
+- **Switch:** while attached, a status bar at the bottom lists every session with its status and
+  highlights the current one. Press `Alt+.` for the next session and `Alt+,` for the previous one,
+  without detaching. Both keys, and Detach, can be changed in Settings.
 - **Quick prompt:** press `p` on a session, type a prompt, and send it without attaching.
 
 ## 7. Run a second agent

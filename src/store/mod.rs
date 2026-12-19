@@ -36,7 +36,7 @@ pub use sink::{FileSink, SaveError, StateSink};
 /// plus the top-level `main_session` record and `settings.main_session`. Version 14 (020) is the version-13 schema
 /// plus `settings.animation`. Version 13 (019) has the version-12 schema; it only marks files that
 /// may hold workspaces of the new layout, which a version-12 build would reject as damaged.
-pub const CURRENT_VERSION: u32 = 16;
+pub const CURRENT_VERSION: u32 = 17;
 
 /// The contents of `state.json`. Fields this build does not know are ignored when loading.
 ///
@@ -770,6 +770,7 @@ pub fn load(state_file: &Path, worktrees: &Path) -> LoadOutcome {
                 .and_then(|v| v.as_object_mut())
             {
                 insert_diagnostics_key(bindings);
+                insert_switch_keys(bindings);
             }
             insert_main_session_defaults(&mut value);
             insert_event_defaults(&mut value);
@@ -779,9 +780,17 @@ pub fn load(state_file: &Path, worktrees: &Path) -> LoadOutcome {
         // Versions 12 and 13 have the schema of 14 without `animation`; a file of version 14
         // must hold it, so an absent or mistyped one is reported. A file of version 14 or older
         // lacks the two keys of version 15, which a version-15 file must hold; a file older than 16
-        // lacks the two settings of version 16, which a version-16 file must hold.
+        // lacks the two settings of version 16, which a version-16 file must hold; a file older
+        // than 17 lacks the two switch keys of version 17, which a version-17 file must hold.
         _ => {
             let mut value = value;
+            if found <= 16
+                && let Some(bindings) = value
+                    .pointer_mut("/settings/key_bindings")
+                    .and_then(|v| v.as_object_mut())
+            {
+                insert_switch_keys(bindings);
+            }
             if found <= 13 {
                 insert_animation_default(&mut value);
             }
@@ -891,6 +900,44 @@ fn insert_diagnostics_key(bindings: &mut serde_json::Map<String, serde_json::Val
         if Key::parse(&text).is_some_and(|key| !held.contains(&key)) {
             bindings.insert(id.to_string(), serde_json::json!([text]));
             return;
+        }
+    }
+}
+
+/// Gives a version 11 to 16 `key_bindings` object a key for Next session and for Previous session,
+/// which version 17 added. Next session takes the first of `Alt+.`, `Alt+>`, `F12` that is not the
+/// saved Detach key; Previous session takes the first of `Alt+,`, `Alt+<`, `F11` that is neither
+/// the saved Detach key nor the key just given to Next session. A key held by a main-list action
+/// does not count: a host key may share it. An id the object already holds is left as it is, and
+/// validation then reports what is wrong with it.
+fn insert_switch_keys(bindings: &mut serde_json::Map<String, serde_json::Value>) {
+    let saved = |bindings: &serde_json::Map<String, serde_json::Value>, id: &str| {
+        bindings
+            .get(id)
+            .and_then(|keys| keys.as_array())
+            .and_then(|keys| keys.first())
+            .and_then(|text| text.as_str())
+            .and_then(Key::parse)
+    };
+    let detach = saved(bindings, Action::Detach.stored_id());
+    for (action, candidates) in [
+        (Action::NextSession, ["Alt+.", "Alt+>", "F12"]),
+        (Action::PreviousSession, ["Alt+,", "Alt+<", "F11"]),
+    ] {
+        let id = action.stored_id();
+        if bindings.contains_key(id) {
+            continue;
+        }
+        let other = match action {
+            Action::NextSession => Action::PreviousSession,
+            _ => Action::NextSession,
+        };
+        let other = saved(bindings, other.stored_id());
+        let free = candidates.into_iter().find(|text| {
+            Key::parse(text).is_some_and(|key| Some(key) != detach && Some(key) != other)
+        });
+        if let Some(text) = free {
+            bindings.insert(id.to_string(), serde_json::json!([text]));
         }
     }
 }
@@ -1394,8 +1441,8 @@ mod tests {
     #[test]
     fn a_newer_version_is_newer_whatever_else_the_file_holds() {
         assert_eq!(
-            load_bytes(b"{\"version\":17}"),
-            LoadOutcome::Newer { found: 17 }
+            load_bytes(b"{\"version\":18}"),
+            LoadOutcome::Newer { found: 18 }
         );
         assert_eq!(
             load_bytes(b"{\"version\":99,\"x\":1}"),
@@ -1468,7 +1515,7 @@ mod tests {
     const FIXED_TIMESTAMP: &str = "20261214T090807Z";
 
     /// contracts/state-store.md "Default".
-    const DEFAULT_TEXT: &str = "{\n  \"version\": 16,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"main_session\": null,\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"animation\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"main_session\": true,\n    \"main_events\": true,\n    \"heartbeat_minutes\": 15,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n";
+    const DEFAULT_TEXT: &str = "{\n  \"version\": 17,\n  \"next_project_id\": 1,\n  \"projects\": [],\n  \"next_session_id\": 1,\n  \"sessions\": [],\n  \"main_session\": null,\n  \"settings\": {\n    \"theme\": \"system\",\n    \"mouse_enabled\": true,\n    \"bell_enabled\": true,\n    \"animation\": true,\n    \"default_tool\": null,\n    \"default_isolation\": true,\n    \"session_limit\": 10,\n    \"main_session\": true,\n    \"main_events\": true,\n    \"heartbeat_minutes\": 15,\n    \"key_bindings\": {\n      \"add_project\": [\n        \"a\"\n      ],\n      \"attach\": [\n        \"Enter\"\n      ],\n      \"delete\": [\n        \"X\"\n      ],\n      \"detach\": [\n        \"Ctrl+]\"\n      ],\n      \"diagnostics\": [\n        \"i\"\n      ],\n      \"fold\": [\n        \"f\"\n      ],\n      \"help\": [\n        \"?\"\n      ],\n      \"move_down\": [\n        \"Down\",\n        \"j\"\n      ],\n      \"move_up\": [\n        \"Up\",\n        \"k\"\n      ],\n      \"new_session\": [\n        \"n\"\n      ],\n      \"next_session\": [\n        \"Alt+.\"\n      ],\n      \"next_waiting\": [\n        \"w\"\n      ],\n      \"previous_session\": [\n        \"Alt+,\"\n      ],\n      \"quick_prompt\": [\n        \"p\"\n      ],\n      \"quit\": [\n        \"q\"\n      ],\n      \"rename\": [\n        \"r\"\n      ],\n      \"settings\": [\n        \"s\"\n      ],\n      \"stop\": [\n        \"S\"\n      ]\n    }\n  }\n}\n";
 
     fn clock() -> FixedClock {
         FixedClock(UNIX_EPOCH + Duration::from_secs(1_797_239_287))
@@ -1584,21 +1631,21 @@ mod tests {
     fn a_newer_file_fails_launch_and_stays_exactly_as_it_was() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
-        fs::write(&location.state_file, b"{\"version\":17,\"x\":1}").unwrap();
+        fs::write(&location.state_file, b"{\"version\":18,\"x\":1}").unwrap();
 
         let err = load_or_create(&location, &clock()).unwrap_err();
 
         assert!(
             matches!(
                 &err,
-                LaunchError::StateFromNewerVersion { path, found: 17, supported: 16 }
+                LaunchError::StateFromNewerVersion { path, found: 18, supported: 17 }
                     if *path == location.state_file
             ),
             "{err:?}"
         );
         assert_eq!(
             fs::read(&location.state_file).unwrap(),
-            b"{\"version\":17,\"x\":1}"
+            b"{\"version\":18,\"x\":1}"
         );
         let names: Vec<_> = fs::read_dir(&location.dir).unwrap().collect();
         assert_eq!(names.len(), 1, "{names:?}");
@@ -1904,7 +1951,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&list, &sessions, &Settings::default())),
             SavedState {
-                version: 16,
+                version: 17,
                 ..state
             }
         );
@@ -1933,7 +1980,7 @@ mod tests {
             &SessionList::from(&loaded),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 16);
+        assert_eq!(written.version, 17);
     }
 
     // ---- version 3 ----
@@ -2343,7 +2390,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&ProjectList::from(&state), &list, &Settings::default())),
             SavedState {
-                version: 16,
+                version: 17,
                 ..state
             }
         );
@@ -2408,7 +2455,7 @@ mod tests {
         assert_eq!(
             written,
             SavedState {
-                version: 16,
+                version: 17,
                 ..state_v5(3, state.sessions.clone())
             }
         );
@@ -2740,7 +2787,7 @@ mod tests {
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
         assert!(
             text.ends_with(
-                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"main_session\":true,\"main_events\":true,\"heartbeat_minutes\":15,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
+                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"main_session\":true,\"main_events\":true,\"heartbeat_minutes\":15,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_session\":[\"Alt+.\"],\"next_waiting\":[\"w\"],\"previous_session\":[\"Alt+,\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
             ),
             "{text}"
         );
@@ -2768,7 +2815,7 @@ mod tests {
     #[test]
     fn the_default_state_carries_the_bell_on() {
         let state = SavedState::default();
-        assert_eq!(state.version, 16);
+        assert_eq!(state.version, 17);
         assert!(state.settings.bell_enabled);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
     }
@@ -2782,7 +2829,7 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 16);
+            assert_eq!(state.version, 17);
             assert_eq!(state.settings.bell_enabled, bell_enabled);
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -2900,7 +2947,7 @@ mod tests {
         assert_eq!(
             SavedState::from((&ProjectList::from(&loaded), &list, &Settings::default())),
             SavedState {
-                version: 16,
+                version: 17,
                 ..loaded
             }
         );
@@ -2963,7 +3010,7 @@ mod tests {
             &SessionList::from(&loaded.state),
             &Settings::default(),
         ));
-        assert_eq!(written.version, 16);
+        assert_eq!(written.version, 17);
     }
 
     #[test]
@@ -2999,7 +3046,7 @@ mod tests {
             &sessions,
             &Settings::default(),
         ));
-        assert_eq!(state.version, 16);
+        assert_eq!(state.version, 17);
         assert_eq!(state.sessions[0].pending_prompt.as_deref(), Some("hello"));
         let text = serde_json::to_string(&state.sessions[0]).unwrap();
         let created = text.find("\"created_at\"").unwrap();
@@ -3202,7 +3249,7 @@ mod tests {
         let text = serde_json::to_string(&state_v9(StoredSettings::default())).unwrap();
         assert!(
             text.ends_with(
-                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"main_session\":true,\"main_events\":true,\"heartbeat_minutes\":15,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
+                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"main_session\":true,\"main_events\":true,\"heartbeat_minutes\":15,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_session\":[\"Alt+.\"],\"next_waiting\":[\"w\"],\"previous_session\":[\"Alt+,\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
             ),
             "{text}"
         );
@@ -3212,7 +3259,7 @@ mod tests {
     fn every_write_carries_all_five_settings() {
         let settings = Settings::from(&non_default_settings());
         let state = SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-        assert_eq!(state.version, 16);
+        assert_eq!(state.version, 17);
         assert_eq!(state.settings, non_default_settings());
         assert_eq!(Settings::from(&state.settings), settings);
     }
@@ -3220,7 +3267,7 @@ mod tests {
     #[test]
     fn the_default_state_carries_the_five_defaults() {
         let state = SavedState::default();
-        assert_eq!(state.version, 16);
+        assert_eq!(state.version, 17);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
         assert_eq!(state.settings.theme, "system");
         assert_eq!(state.settings.default_tool, None);
@@ -3564,7 +3611,7 @@ mod tests {
         let text = serde_json::to_string(&state_v10(StoredSettings::default())).unwrap();
         assert!(
             text.ends_with(
-                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"main_session\":true,\"main_events\":true,\"heartbeat_minutes\":15,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_waiting\":[\"w\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
+                "\"settings\":{\"theme\":\"system\",\"mouse_enabled\":true,\"bell_enabled\":true,\"animation\":true,\"default_tool\":null,\"default_isolation\":true,\"session_limit\":10,\"main_session\":true,\"main_events\":true,\"heartbeat_minutes\":15,\"key_bindings\":{\"add_project\":[\"a\"],\"attach\":[\"Enter\"],\"delete\":[\"X\"],\"detach\":[\"Ctrl+]\"],\"diagnostics\":[\"i\"],\"fold\":[\"f\"],\"help\":[\"?\"],\"move_down\":[\"Down\",\"j\"],\"move_up\":[\"Up\",\"k\"],\"new_session\":[\"n\"],\"next_session\":[\"Alt+.\"],\"next_waiting\":[\"w\"],\"previous_session\":[\"Alt+,\"],\"quick_prompt\":[\"p\"],\"quit\":[\"q\"],\"rename\":[\"r\"],\"settings\":[\"s\"],\"stop\":[\"S\"]}}}"
             ),
             "{text}"
         );
@@ -3573,7 +3620,7 @@ mod tests {
     #[test]
     fn the_default_state_is_version_15_with_mouse_on() {
         let state = SavedState::default();
-        assert_eq!(state.version, 16);
+        assert_eq!(state.version, 17);
         assert!(state.settings.mouse_enabled);
         assert_eq!(state.settings, StoredSettings::from(&Settings::default()));
     }
@@ -3587,7 +3634,7 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 16);
+            assert_eq!(state.version, 17);
             assert_eq!(state.settings.mouse_enabled, mouse_enabled);
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -3773,7 +3820,7 @@ mod tests {
     #[test]
     fn default_text_is_version_15() {
         let state = SavedState::default();
-        assert_eq!(state.version, 16);
+        assert_eq!(state.version, 17);
         assert_eq!(
             state.settings.key_bindings,
             KeyBindings::default().to_stored()
@@ -3787,7 +3834,7 @@ mod tests {
     #[test]
     fn v15_round_trips_a_remapped_stop_byte_stable() {
         let state = state_with(remapped_stop());
-        assert_eq!(state.version, 16);
+        assert_eq!(state.version, 17);
         assert_eq!(state.settings.key_bindings["stop"], ["Z"]);
         let text = serde_json::to_string_pretty(&state).unwrap();
 
@@ -3812,7 +3859,7 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 16);
+            assert_eq!(state.version, 17);
             assert_eq!(state.settings.key_bindings, key_bindings.to_stored());
             assert_eq!(Settings::from(&state.settings), settings);
         }
@@ -4034,28 +4081,28 @@ mod tests {
     }
 
     #[test]
-    fn version_17_is_newer() {
+    fn version_18_is_newer() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
-        fs::write(&location.state_file, b"{\"version\":17}").unwrap();
+        fs::write(&location.state_file, b"{\"version\":18}").unwrap();
 
         assert_eq!(
             load(&location.state_file, &location.worktrees),
-            LoadOutcome::Newer { found: 17 }
+            LoadOutcome::Newer { found: 18 }
         );
         let result = load_or_create(&location, &clock());
         assert!(
             matches!(
                 result,
                 Err(LaunchError::StateFromNewerVersion {
-                    found: 17,
-                    supported: 16,
+                    found: 18,
+                    supported: 17,
                     ..
                 })
             ),
             "{result:?}"
         );
-        assert_eq!(fs::read(&location.state_file).unwrap(), b"{\"version\":17}");
+        assert_eq!(fs::read(&location.state_file).unwrap(), b"{\"version\":18}");
     }
 
     /// A version-11 file: the current form without the Diagnostics binding.
@@ -4160,7 +4207,7 @@ mod tests {
         ));
         FileSink::new(location.clone()).save(&saved).unwrap();
 
-        assert_eq!(saved.version, 16);
+        assert_eq!(saved.version, 17);
         assert_eq!(
             fs::read_to_string(&location.state_file).unwrap(),
             DEFAULT_TEXT
@@ -4258,7 +4305,7 @@ mod tests {
             };
             let state =
                 SavedState::from((&ProjectList::default(), &SessionList::default(), &settings));
-            assert_eq!(state.version, 16);
+            assert_eq!(state.version, 17);
             let text = serde_json::to_string(&state).unwrap();
             assert!(text.contains(&format!("\"animation\":{value}")), "{text}");
         }
@@ -4281,7 +4328,7 @@ mod tests {
         FileSink::new(location.clone()).save(&saved).unwrap();
 
         let text = fs::read_to_string(&location.state_file).unwrap();
-        assert!(text.contains("\"version\": 16"), "{text}");
+        assert!(text.contains("\"version\": 17"), "{text}");
         assert!(text.contains("\"animation\": true"), "{text}");
     }
 
@@ -4318,9 +4365,25 @@ mod tests {
         value
     }
 
+    /// The default state of version 17 as a version-16 file: neither switch key, numbered 16.
+    fn v16_default_text() -> String {
+        DEFAULT_TEXT
+            .replacen("\"version\": 17", "\"version\": 16", 1)
+            .replacen(
+                "      \"next_session\": [\n        \"Alt+.\"\n      ],\n",
+                "",
+                1,
+            )
+            .replacen(
+                "      \"previous_session\": [\n        \"Alt+,\"\n      ],\n",
+                "",
+                1,
+            )
+    }
+
     /// The default state of version 15 as a version-14 file: no key of version 15, numbered 14.
     fn v14_default_text() -> String {
-        DEFAULT_TEXT
+        v16_default_text()
             .replacen("\"version\": 16", "\"version\": 14", 1)
             .replacen("  \"main_session\": null,\n", "", 1)
             .replacen("    \"main_session\": true,\n", "", 1)
@@ -4328,7 +4391,7 @@ mod tests {
 
     #[test]
     fn contract_state_format_3_the_default_text_is_version_16_with_every_key_in_order() {
-        assert_eq!(CURRENT_VERSION, 16);
+        assert_eq!(CURRENT_VERSION, 17);
         let text = serde_json::to_string_pretty(&SavedState::default()).unwrap() + "\n";
         assert_eq!(text, DEFAULT_TEXT);
         let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle}"));
@@ -4463,7 +4526,7 @@ mod tests {
             );
             match load_text(&text).0 {
                 LoadOutcome::Valid(state) => {
-                    assert_eq!(state.version, 16);
+                    assert_eq!(state.version, 17);
                     assert_eq!(state.settings.main_session, value);
                     assert_eq!(Settings::from(&state.settings).main_session, value);
                 }
@@ -4546,11 +4609,66 @@ mod tests {
         }
     }
 
+    // ---- version 17 (026): `next_session` and `previous_session` ----
+
+    /// The `key_bindings` of a version-16 file with Detach on `detach`.
+    fn v16_bindings(detach: &str) -> serde_json::Map<String, serde_json::Value> {
+        let mut value: serde_json::Value = serde_json::from_str(&v16_default_text()).unwrap();
+        let bindings = value["settings"]["key_bindings"].as_object_mut().unwrap();
+        bindings.insert("detach".to_string(), serde_json::json!([detach]));
+        bindings.clone()
+    }
+
+    fn switch_keys(bindings: &serde_json::Map<String, serde_json::Value>) -> (String, String) {
+        let text = |id: &str| bindings[id][0].as_str().unwrap().to_string();
+        (text("next_session"), text("previous_session"))
+    }
+
+    #[test]
+    fn the_switch_keys_take_their_defaults_when_detach_does_not_hold_them() {
+        let mut bindings = v16_bindings("Ctrl+]");
+        insert_switch_keys(&mut bindings);
+        assert_eq!(switch_keys(&bindings), ("Alt+.".into(), "Alt+,".into()));
+    }
+
+    #[test]
+    fn the_switch_keys_step_over_the_saved_detach_key() {
+        let mut bindings = v16_bindings("Alt+.");
+        insert_switch_keys(&mut bindings);
+        assert_eq!(switch_keys(&bindings), ("Alt+>".into(), "Alt+,".into()));
+
+        let mut bindings = v16_bindings("Alt+,");
+        insert_switch_keys(&mut bindings);
+        assert_eq!(switch_keys(&bindings), ("Alt+.".into(), "Alt+<".into()));
+
+        // Detach on `F12`: Next keeps `Alt+.`; Detach on `Alt+>`: still `Alt+.`.
+        let mut bindings = v16_bindings("F12");
+        insert_switch_keys(&mut bindings);
+        assert_eq!(switch_keys(&bindings), ("Alt+.".into(), "Alt+,".into()));
+    }
+
+    #[test]
+    fn a_main_list_key_does_not_block_a_switch_key() {
+        // C-22: a host key may share a key with a main-list action.
+        let mut bindings = v16_bindings("Ctrl+]");
+        bindings.insert("fold".to_string(), serde_json::json!(["Alt+."]));
+        insert_switch_keys(&mut bindings);
+        assert_eq!(switch_keys(&bindings), ("Alt+.".into(), "Alt+,".into()));
+    }
+
+    #[test]
+    fn an_id_the_file_already_holds_is_left_as_it_is() {
+        let mut bindings = v16_bindings("Ctrl+]");
+        bindings.insert("next_session".to_string(), serde_json::json!(["F5"]));
+        insert_switch_keys(&mut bindings);
+        assert_eq!(switch_keys(&bindings), ("F5".into(), "Alt+,".into()));
+    }
+
     // ---- version 16 (024): `settings.main_events` and `settings.heartbeat_minutes` ----
 
     /// The default state of version 16 as a version-15 file: neither key of version 16, numbered 15.
     fn v15_default_text() -> String {
-        DEFAULT_TEXT
+        v16_default_text()
             .replacen("\"version\": 16", "\"version\": 15", 1)
             .replacen("    \"main_events\": true,\n", "", 1)
             .replacen("    \"heartbeat_minutes\": 15,\n", "", 1)
@@ -4651,7 +4769,7 @@ mod tests {
                 );
             match load_text(&text).0 {
                 LoadOutcome::Valid(state) => {
-                    assert_eq!(state.version, 16);
+                    assert_eq!(state.version, 17);
                     assert_eq!(state.settings.main_events, main_events);
                     assert_eq!(state.settings.heartbeat_minutes, minutes);
                     let settings = Settings::from(&state.settings);
@@ -4666,7 +4784,7 @@ mod tests {
 
     #[test]
     fn an_invalid_heartbeat_minutes_loads_15_keeps_the_rest_and_gives_no_notice() {
-        let v16 = || {
+        let v17 = || {
             serde_json::to_value(SavedState {
                 next_project_id: 3,
                 projects: two_projects(),
@@ -4685,7 +4803,15 @@ mod tests {
                 .insert("heartbeat_minutes".to_string(), serde_json::Value::Null);
             value
         };
-        for (version, base) in [(16, v16()), (15, v15_value()), (14, v14())] {
+        let v16 = || {
+            let mut value = v17();
+            value["version"] = serde_json::json!(16);
+            let bindings = value["settings"]["key_bindings"].as_object_mut().unwrap();
+            bindings.remove("next_session");
+            bindings.remove("previous_session");
+            value
+        };
+        for (version, base) in [(17, v17()), (16, v16()), (15, v15_value()), (14, v14())] {
             for bad in [
                 serde_json::json!(2000),
                 serde_json::json!(1441),
@@ -4766,23 +4892,23 @@ mod tests {
     }
 
     #[test]
-    fn a_version_17_file_is_newer_and_stays_byte_identical() {
+    fn a_version_18_file_is_newer_and_stays_byte_identical() {
         let tmp = tempfile::tempdir().unwrap();
         let location = location(&tmp);
-        let text = DEFAULT_TEXT.replacen("\"version\": 16", "\"version\": 17", 1);
+        let text = DEFAULT_TEXT.replacen("\"version\": 17", "\"version\": 18", 1);
         fs::write(&location.state_file, &text).unwrap();
 
         assert_eq!(
             load(&location.state_file, &location.worktrees),
-            LoadOutcome::Newer { found: 17 }
+            LoadOutcome::Newer { found: 18 }
         );
         let result = load_or_create(&location, &clock());
         assert!(
             matches!(
                 result,
                 Err(LaunchError::StateFromNewerVersion {
-                    found: 17,
-                    supported: 16,
+                    found: 18,
+                    supported: 17,
                     ..
                 })
             ),

@@ -155,6 +155,7 @@ shows the current ones.
 | `p` | Quick prompt: start a session with a prompt, or send a prompt to the selected session |
 | `Enter` | Attach to the selected session |
 | `Ctrl+]` | Detach: leave the attached session and return to the list |
+| `Alt+.` / `Alt+,` | Next or previous session: switch while attached, without detaching |
 | `w` | Jump to the next session that is waiting for you |
 | `f` / `r` | Fold or rename the selected project |
 | `S` | Stop the selected session (asks first) |
@@ -163,6 +164,11 @@ shows the current ones.
 | `s` | Open Settings |
 | `?` | Show or hide the help |
 | `q` | Quit the manager; sessions keep running |
+
+While you are attached, a status bar at the bottom lists every session with its status and highlights
+the current one, next to the Detach, Prev and Next key hints. Detach, Next session and Previous
+session are remappable in Settings. On macOS, some modifier keys (for example Option as Alt) need
+terminal configuration before they reach oxherd.
 
 ## Settings
 

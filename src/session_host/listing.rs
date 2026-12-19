@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::{FailureCause, HostFailure, Liveness, PaneInfo};
+use super::{ClientView, FailureCause, Handle, HostFailure, Liveness, PaneInfo};
 use crate::error::probe_detail;
 use crate::process::{ProcessOutput, RunError};
 
@@ -14,6 +14,9 @@ pub(super) const LIST_WHAT: &str = "list the running agents";
 /// separated.
 pub(super) const LIST_FORMAT: &str =
     "#{session_name}\t#{pane_pid}\t#{pane_dead}\t#{window_activity}";
+
+/// The format of `list-clients`: client pid, session name and width in columns, space separated.
+pub(super) const CLIENT_FORMAT: &str = "#{client_pid} #{client_session} #{client_width}";
 
 /// The two answers of tmux 3.3a when no server is running.
 const NO_SERVER_PREFIXES: [&str; 2] = ["no server running on ", "error connecting to "];
@@ -111,6 +114,26 @@ fn parse_panes(stdout: &str) -> Option<BTreeMap<String, PaneInfo>> {
         );
     }
     Some(panes)
+}
+
+/// The client whose pid is `pid` in the answer of `list-clients`, one `<pid> <session> <width>`
+/// per line. The session is what is between the first and the last space, so a name may hold
+/// spaces. `None` when no line names `pid`, and when the line of `pid` does not have that shape.
+pub(super) fn parse_clients(stdout: &str, pid: u32) -> Option<ClientView> {
+    stdout.lines().find_map(|line| {
+        let (listed, rest) = line.split_once(' ')?;
+        if listed.parse::<u32>().ok()? != pid {
+            return None;
+        }
+        let (session, width) = rest.rsplit_once(' ')?;
+        if session.is_empty() {
+            return None;
+        }
+        Some(ClientView {
+            session: Handle::listed(session),
+            width: width.parse().ok()?,
+        })
+    })
 }
 
 #[cfg(test)]
@@ -422,5 +445,46 @@ mod tests {
         assert_eq!(failure.what, "list the running agents");
         assert_eq!(failure.detail, "timed out after 2s");
         assert_eq!(state(&liveness, 1), AgentState::Unknown);
+    }
+
+    #[test]
+    fn the_client_of_the_pid_gives_its_session_and_width() {
+        let stdout = "4021 oxherd-3 120\n4022 oxherd-main 80\n";
+        assert_eq!(
+            parse_clients(stdout, 4022),
+            Some(ClientView {
+                session: Handle::main(),
+                width: 80
+            })
+        );
+        assert_eq!(
+            parse_clients(stdout, 4021).map(|view| view.width),
+            Some(120)
+        );
+    }
+
+    #[test]
+    fn a_session_name_with_spaces_is_kept_whole() {
+        assert_eq!(
+            parse_clients("7 my old run 99 100\n", 7),
+            Some(ClientView {
+                session: Handle::listed("my old run 99"),
+                width: 100
+            })
+        );
+    }
+
+    #[test]
+    fn no_line_for_the_pid_is_none() {
+        assert_eq!(parse_clients("", 7), None);
+        assert_eq!(parse_clients("8 oxherd-1 80\n", 7), None);
+    }
+
+    #[test]
+    fn a_line_that_does_not_parse_is_none() {
+        assert_eq!(parse_clients("7 oxherd-1 wide\n", 7), None);
+        assert_eq!(parse_clients("7 oxherd-1\n", 7), None);
+        assert_eq!(parse_clients("7  80\n", 7), None);
+        assert_eq!(parse_clients("7\n", 7), None);
     }
 }

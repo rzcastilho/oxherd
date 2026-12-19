@@ -152,7 +152,10 @@ mod tests {
         assert_eq!(requests[0].handle, Handle::main());
         assert_eq!(requests[0].dir, rig.folder());
         assert_eq!(requests[0].program, rig.bin.path().join("claude"));
-        assert_eq!(requests[0].hint, "Ctrl+] Detach  Main · oxherd");
+        assert_eq!(
+            crate::session_host::bar::render(&requests[0].bar, Theme::Dark, ColorDepth::Mono),
+            "Ctrl+] Detach  Alt+, Prev  Alt+. Next  [◌ Main Starting]"
+        );
         let main = rig.app.main.expect("a Starting row");
         assert_eq!(main.status, SessionStatus::Starting);
         assert_eq!(main.tool, ToolId::ClaudeCode);

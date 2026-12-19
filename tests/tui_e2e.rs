@@ -270,7 +270,7 @@ fn the_state_file_exists_with_version_16_before_quitting() {
     assert_eq!(
         value,
         serde_json::json!({
-            "version": 16,
+            "version": 17,
             "next_project_id": 1,
             "projects": [],
             "next_session_id": 1,
@@ -299,7 +299,9 @@ fn the_state_file_exists_with_version_16_before_quitting() {
                     "move_down": ["Down", "j"],
                     "move_up": ["Up", "k"],
                     "new_session": ["n"],
+                    "next_session": ["Alt+."],
                     "next_waiting": ["w"],
+                    "previous_session": ["Alt+,"],
                     "quick_prompt": ["p"],
                     "quit": ["q"],
                     "rename": ["r"],
@@ -505,6 +507,10 @@ const LOCALE: &str = "C.UTF-8";
 /// The key summary while a Working session is selected, as a 120-column screen shows it: the full
 /// line is 123 cells wide.
 const SUMMARY_WORKING: &str = " BROWSE  ? Help  n New session  p Quick prompt  Enter Attach  S Stop  X Delete  ↑↓ Select  f Fold  i Diagnosti";
+
+/// What the status line says first while attached, with the default host keys (contracts/
+/// status-bar.md §1); the entries follow.
+const HINTS: &str = "Ctrl+] Detach  Alt+, Prev  Alt+. Next  ";
 
 /// A binary run for attach tests: its own private session host (per-test `TMUX_TMPDIR`), a
 /// directory of fake agents plus the real `tmux` on `PATH`, and projects seeded into saved state.
@@ -721,7 +727,7 @@ fn attach_sends_every_key_but_detach_and_returns() {
     let selected = run.screen();
     assert!(selected.contains("▌ ◌ Starting  session-1"), "{selected}");
 
-    let attach = run.attach("Ctrl+] Detach  session-1 · api");
+    let attach = run.attach(HINTS);
     assert_attach_budget(attach, "attach");
 
     run.server.send_keys(SESSION, &["-l", "hello"]);
@@ -878,7 +884,7 @@ fn double_click_attaches_and_detach_returns_selected() {
     wait_until_observed(
         "the attached agent with the detach hint",
         || run.screen(),
-        |screen| screen.contains("Ctrl+] Detach  session-1 · api"),
+        |screen| screen.contains(HINTS),
     );
     let attach = started.elapsed();
     assert_attach_budget(attach, "double-click attach");
@@ -931,7 +937,7 @@ fn double_click_on_the_main_row_attaches() {
     wait_until_observed(
         "the attached Main with the detach hint",
         || run.screen(),
-        |screen| screen.contains("Ctrl+] Detach  Main · oxherd"),
+        |screen| screen.contains(HINTS) && screen.contains("Main "),
     );
     let attach = started.elapsed();
     assert_attach_budget(attach, "double-click attach");
@@ -1076,7 +1082,7 @@ fn outer_pane_mouse_flags_follow_the_setting() {
     assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
     let state = fs::read(state_dir(&run.env).join("state.json")).unwrap();
     let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
-    assert_eq!(state["version"], 16);
+    assert_eq!(state["version"], 17);
     assert_eq!(state["settings"]["mouse_enabled"], false);
     run.server.tmux(&["kill-session", "-t", SESSION]);
     fs::remove_file(exit_file(&run.env)).unwrap();
@@ -1122,7 +1128,7 @@ fn attached_mouse_run(setting_on: bool, agent_asks: bool) {
         "the new session is selected"
     );
 
-    run.attach("Ctrl+] Detach  session-2 · api");
+    run.attach(HINTS);
     // The manager released its reports before the attach; only the agent can ask for them now.
     let expected = if agent_asks { &on } else { &off };
     wait_until("the flags follow the agent while attached", || {
@@ -1220,7 +1226,7 @@ fn attached_idle_cpu_under_two_percent() {
     run.start(120, 12, &[]);
     run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
-    run.attach("Ctrl+] Detach  session-1 · api");
+    run.attach(HINTS);
     let pane_pid: u32 = run.server.display(SESSION, "#{pane_pid}").parse().unwrap();
     let manager = oxherd_pid(pane_pid).expect("the manager process");
 
@@ -1256,7 +1262,7 @@ fn resize_while_attached_reaches_the_agent() {
     run.start(80, 24, &[]);
     run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
-    run.attach("Ctrl+] Detach  session-1 · api");
+    run.attach(HINTS);
 
     // The status line takes one row; the agent gets the rest. Each resize reaches it within the
     // attach budget (SC-005), measured around the wait with no fixed sleep.
@@ -1303,7 +1309,7 @@ fn detach_below_the_minimum_shows_the_enlarge_message() {
     run.start(80, 24, &[]);
     run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
-    run.attach("Ctrl+] Detach  session-1 · api");
+    run.attach(HINTS);
 
     run.server
         .tmux(&["resize-window", "-t", SESSION, "-x", "25", "-y", "10"]);
@@ -1338,7 +1344,7 @@ fn agent_ending_while_attached_returns_with_notice() {
     run.start(120, 12, &[]);
     run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
-    run.attach("Ctrl+] Detach  session-1 · api");
+    run.attach(HINTS);
 
     fs::write(&flag, "").unwrap();
 
@@ -1367,7 +1373,9 @@ fn agent_ending_while_attached_returns_with_notice() {
 fn the_hint_shows_names_with_a_hash_or_a_trailing_semicolon_literally() {
     let run = AttachRun::new(&[("api", "api"), ("a#b", "hash"), ("c;", "semi")]);
     run.agents.fake_agent_sleep();
-    run.start(120, 12, &[]);
+    // Wide enough for the three entries: a bar that is too long for the client is cut by the
+    // host until the crowded bar is windowed.
+    run.start(160, 12, &[]);
     run.wait_for_text("the project list", "▾ ");
 
     for (index, project) in ["api", "a#b", "c;"].into_iter().enumerate() {
@@ -1376,10 +1384,20 @@ fn the_hint_shows_names_with_a_hash_or_a_trailing_semicolon_literally() {
             run.server.send_keys(SESSION, &["j"]);
         }
         run.create_session("session-1");
-        run.attach(&format!("Ctrl+] Detach  session-1 · {project}"));
+        run.attach(HINTS);
         let attached = run.screen();
         let last = attached.lines().last().unwrap().trim_end();
-        assert_eq!(last, format!("Ctrl+] Detach  session-1 · {project}"));
+        // The attached entry is bracketed (the e2e run has no colour); a name shared with another
+        // project's session carries its project, drawn literally.
+        assert!(last.starts_with(HINTS), "{last}");
+        if index == 0 {
+            assert!(
+                last.ends_with(']') && last.contains(" session-1 "),
+                "{last}"
+            );
+        } else {
+            assert!(last.contains(&format!(" · {project}]")), "{last}");
+        }
         run.detach();
     }
 }
@@ -1393,7 +1411,7 @@ fn attach_works_with_TMUX_set() {
     run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
 
-    run.attach("Ctrl+] Detach  session-1 · api");
+    run.attach(HINTS);
     run.detach();
 
     assert!(run.agent_runs(1));
@@ -1512,7 +1530,7 @@ fn remapping_stop_to_x_is_in_force_saved_and_kept_after_a_restart() {
     assert_eq!(wait_for_exit_file(&run.env).trim(), "exit=0");
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(state_dir(&run.env).join("state.json")).unwrap()).unwrap();
-    assert_eq!(state["version"], 16);
+    assert_eq!(state["version"], 17);
     assert_eq!(
         state["settings"]["key_bindings"]["stop"],
         serde_json::json!(["x"])
@@ -1530,7 +1548,7 @@ fn remapping_stop_to_x_is_in_force_saved_and_kept_after_a_restart() {
 /// `(stored action id, key text)` of `edits`, before the binary starts.
 fn rebind_in_state(run: &AttachRun, edits: &[(&str, &str)]) {
     let project = canonical(&run.env.home().join("api"));
-    let text = common::state_json_v16(
+    let text = common::state_json_v17(
         2,
         &[(1, "api", &project.to_string_lossy(), false, false)],
         1,
@@ -1577,7 +1595,7 @@ fn remapped_detach_detaches_and_the_old_key_reaches_the_agent() {
     run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
 
-    let attach = run.attach("Ctrl+\\ Detach  session-1 · api");
+    let attach = run.attach("Ctrl+\\ Detach  Alt+, Prev  Alt+. Next  ");
     assert_attach_budget(attach, "attach");
     assert!(!run.screen().contains("Ctrl+] Detach"), "{}", run.screen());
 
@@ -1586,7 +1604,10 @@ fn remapped_detach_detaches_and_the_old_key_reaches_the_agent() {
         read_bytes(&out) == [0x1d]
     });
     // Still attached: the status line shows, not the list.
-    assert!(run.screen().contains("Ctrl+\\ Detach  session-1 · api"));
+    assert!(
+        run.screen()
+            .contains("Ctrl+\\ Detach  Alt+, Prev  Alt+. Next  ")
+    );
 
     let detach = detach_with(&run, "C-\\");
     assert_attach_budget(detach, "detach");
@@ -1605,7 +1626,7 @@ fn remapped_detach_detaches_and_the_old_key_reaches_the_agent() {
         run.wait_for_text("the project list", "▾ ");
         run.create_session("session-1");
 
-        run.attach(&format!("{hint} Detach  session-1 · api"));
+        run.attach(&format!("{hint} Detach  Alt+, Prev  Alt+. Next  "));
         let detach = detach_with(&run, key);
         assert_attach_budget(detach, format_args!("{stored}: detach"));
         assert!(read_bytes(&out).is_empty(), "{stored}");
@@ -1621,7 +1642,7 @@ fn remapped_detach_detaches_and_the_old_key_reaches_the_agent() {
     run.wait_for_text("the project list", "▾ ");
     run.create_session("session-1");
 
-    run.attach("F5 Detach  session-1 · api");
+    run.attach("F5 Detach  Alt+, Prev  Alt+. Next  ");
     let detach = detach_with(&run, "F5");
     assert_attach_budget(detach, "detach");
     let list = run.screen();
@@ -1771,4 +1792,180 @@ fn i_opens_diagnostics_and_esc_returns() {
 
     server.send_keys(SESSION, &["q"]);
     assert_eq!(wait_for_exit_file(&env).trim(), "exit=0");
+}
+
+impl AttachRun {
+    /// The session the host's client is on, read from the private host; empty with no client.
+    fn client_session(&self) -> String {
+        self.guard
+            .tmux(&["list-clients", "-F", "#{client_session}"])
+            .trim()
+            .to_string()
+    }
+
+    /// Sends `key` to the outer pane, which reaches the inner client, and returns how long the
+    /// client took to be on `expected`.
+    fn switch_to(&self, key: &str, expected: &str) -> Duration {
+        let started = Instant::now();
+        self.server.send_keys(SESSION, &[key]);
+        wait_until_observed(
+            &format!("the client on {expected} after {key}"),
+            || self.client_session(),
+            |session| session == expected,
+        );
+        started.elapsed()
+    }
+
+    /// The text between the brackets of the bar's last row: the attached entry (the e2e run has no
+    /// colour).
+    fn attached_entry(&self) -> String {
+        let screen = self.screen();
+        let last = screen.lines().last().unwrap_or_default().to_string();
+        // The hints hold `Ctrl+]`: the entry is between the first `[` and the `]` after it.
+        let open = last.find('[').unwrap_or_default();
+        let close = last[open..].find(']').map_or(last.len(), |at| open + at);
+        last[open..close].to_string()
+    }
+
+    /// Three sessions `session-1` to `session-3` in one project, the host client attached to the
+    /// selected one. The window is wide enough for the whole bar.
+    fn attached_to_three(&self) -> String {
+        self.agents.fake_agent_sleep();
+        self.start(160, 12, &[]);
+        self.wait_for_text("the project list", "▾ ");
+        for name in ["session-1", "session-2", "session-3"] {
+            self.create_session(name);
+        }
+        self.attach(HINTS);
+        wait_until("the client to be attached", || {
+            !self.client_session().is_empty()
+        });
+        self.client_session()
+    }
+}
+
+/// US2, SC-003: Next and Previous move the client along the bar and wrap at both ends, the list is
+/// never drawn on the way, and each switch takes under 500 ms. After Detach, the list has the last
+/// session the developer was on selected (FR-012).
+#[test]
+fn next_and_previous_move_along_the_cycle_and_wrap() {
+    let run = AttachRun::new(&[("api", "api")]);
+    let first = run.attached_to_three();
+    let handles = ["oxherd-1", "oxherd-2", "oxherd-3"];
+    let mut at = handles.iter().position(|handle| *handle == first).unwrap();
+
+    // One lap and one step more in each direction: both ends wrap.
+    for (key, step) in [("M-.", 1), ("M-,", handles.len() - 1)]
+        .into_iter()
+        .flat_map(|(key, step)| std::iter::repeat_n((key, step), handles.len() + 1))
+    {
+        at = (at + step) % handles.len();
+        let elapsed = run.switch_to(key, handles[at]);
+        assert_attach_budget(elapsed, format!("switch with {key}"));
+        // The bar of the new session marks that session, and no list frame was drawn.
+        let screen = run.screen();
+        assert!(!screen.contains("▾ "), "{screen}");
+        let entry = run.attached_entry();
+        assert!(entry.contains(&format!("session-{} ", at + 1)), "{entry}");
+    }
+
+    // The manager follows the client at its next poll, then Detach leaves the list on that row.
+    std::thread::sleep(Duration::from_millis(1200));
+    run.detach_to(&format!("session-{}", at + 1));
+    let list = run.screen();
+    assert!(
+        selected_line(&list).is_some_and(|line| line.contains(&format!("session-{}", at + 1))),
+        "{list}"
+    );
+    assert!(handles.iter().all(|handle| {
+        let id: u64 = handle.trim_start_matches("oxherd-").parse().unwrap();
+        run.agent_runs(id)
+    }));
+}
+
+/// US2-5, FR-011, FR-017: with no other session to go to, the switch keys do nothing and do not
+/// reach the agent, while an ordinary key still does.
+#[test]
+fn the_switch_keys_with_no_other_session_send_nothing_to_the_agent() {
+    let run = AttachRun::new(&[("api", "api")]);
+    let out = run.env.root().join("agent-input");
+    run.agents.fake_agent_record(&out);
+    run.start(120, 12, &[]);
+    run.wait_for_text("the project list", "▾ ");
+    run.create_session("session-1");
+    run.attach(HINTS);
+
+    run.server.send_keys(SESSION, &["-l", "ab"]);
+    run.server.send_keys(SESSION, &["M-.", "M-,"]);
+    run.server.send_keys(SESSION, &["-l", "cd"]);
+
+    wait_until("the agent to receive the ordinary keys", || {
+        read_bytes(&out) == b"abcd"
+    });
+    assert_eq!(run.client_session(), "oxherd-1");
+    run.detach();
+    // Not one byte of the two switch keys, and not the detach key either.
+    assert_eq!(read_bytes(&out), b"abcd");
+}
+
+/// FR-020, C-13: with the manager process killed while a client is attached, the switch keys and
+/// Detach still work, because only the host takes part, and every session stays alive.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_switch_and_detach_work_without_the_manager() {
+    let run = AttachRun::new(&[("api", "api")]);
+    let first = run.attached_to_three();
+    let pane_pid: u32 = run.server.display(SESSION, "#{pane_pid}").parse().unwrap();
+    let manager = oxherd_pid(pane_pid).expect("the manager process");
+    let killed = std::process::Command::new("kill")
+        .args(["-9", &manager.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    wait_until("the manager to be gone", || oxherd_pid(pane_pid).is_none());
+
+    let handles = ["oxherd-1", "oxherd-2", "oxherd-3"];
+    let at = handles.iter().position(|handle| *handle == first).unwrap();
+    let next = handles[(at + 1) % handles.len()];
+    let after = handles[(at + 2) % handles.len()];
+    run.switch_to("M-.", next);
+    run.switch_to("M-.", after);
+    run.switch_to("M-,", next);
+
+    run.server.send_keys(SESSION, &["C-]"]);
+    wait_until("the client to detach", || run.client_session().is_empty());
+    assert!((1..=3).all(|id| run.agent_runs(id)));
+}
+
+/// FR-023: an agent that ends while attached detaches the client and the list comes back with the
+/// "now Exited" notice, as before. The client does not move to another session by itself.
+#[test]
+fn an_agent_ending_while_attached_does_not_switch() {
+    let run = AttachRun::new(&[("api", "api")]);
+    let attached = run.attached_to_three();
+    let id: u64 = attached.trim_start_matches("oxherd-").parse().unwrap();
+    let killed = std::process::Command::new("kill")
+        .args(["-9", &run.agent_pid(id).to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+
+    run.wait_for_text(
+        "the list with the ended notice",
+        &format!(
+            "The agent in \"session-{id}\" ended. The session is now Exited; press X to delete it."
+        ),
+    );
+    // No client is left on any session, and the other agents run.
+    assert_eq!(run.client_session(), "");
+    let screen = run.screen();
+    assert!(
+        screen.contains(&format!("○ Exited  session-{id}")),
+        "{screen}"
+    );
+    assert!(
+        (1..=3)
+            .filter(|other| *other != id)
+            .all(|other| run.agent_runs(other))
+    );
 }

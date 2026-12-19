@@ -12,7 +12,7 @@ use crate::settings::Settings;
 /// How long a capture waits for the new key (FR-006).
 pub const CAPTURE_LIMIT: Duration = Duration::from_secs(5);
 
-/// A row of the section: one of the sixteen actions, then Reset to defaults.
+/// A row of the section: one of the eighteen actions, then Reset to defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingsRow {
     Action(Action),
@@ -21,7 +21,7 @@ pub enum BindingsRow {
 
 impl BindingsRow {
     /// Every row, top to bottom.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::Action(Action::SelectUp),
         Self::Action(Action::SelectDown),
         Self::Action(Action::Fold),
@@ -38,6 +38,8 @@ impl BindingsRow {
         Self::Action(Action::Help),
         Self::Action(Action::Quit),
         Self::Action(Action::Detach),
+        Self::Action(Action::NextSession),
+        Self::Action(Action::PreviousSession),
         Self::Reset,
     ];
 
@@ -180,16 +182,30 @@ impl BindingsView {
             ));
             return SettingsKey::Nothing;
         }
-        // Detach is checked against the keys the agent needs, never against the main list.
-        if action == Action::Detach && !key.is_detach_capable() {
+        // A host action is checked against the keys the agent needs and against the other host
+        // actions, never against the main list (C-22).
+        if action.is_host() && !key.is_host_capable() {
             self.message = Some(format!(
-                "{} is a key the agent needs, so it cannot be Detach. Choose a Ctrl or Alt \
-                 combination or a function key F1\u{2013}F12. Detach keeps {old}.",
-                key.describe()
+                "{} is a key the agent needs, so it cannot be {}. Choose a Ctrl or Alt \
+                 combination or a function key F1\u{2013}F12. Nothing changed; {} keeps {old}.",
+                key.describe(),
+                action.row_name(),
+                action.row_name()
             ));
             return SettingsKey::Nothing;
         }
         if bindings.keys_of(action).contains(key) {
+            return SettingsKey::Nothing;
+        }
+        if let Some(holder) = host_holder_of(bindings, key, action) {
+            self.message = Some(format!(
+                "{} is used by {}. Nothing changed; {} keeps {old}. Choose another key, or give \
+                 {} a different key first.",
+                key.describe(),
+                holder.row_name(),
+                action.row_name(),
+                holder.row_name()
+            ));
             return SettingsKey::Nothing;
         }
         let holder = bindings.holder_of(key).filter(|_| action.is_main_list());
@@ -209,6 +225,18 @@ impl BindingsView {
             ..*settings
         })
     }
+}
+
+/// The other host action that holds `key`, when `action` is a host action itself. A main-list
+/// action never conflicts with a host key, and `holder_of` never returns one (C-22).
+fn host_holder_of(bindings: &KeyBindings, key: Key, action: Action) -> Option<Action> {
+    if !action.is_host() {
+        return None;
+    }
+    Action::ALL
+        .into_iter()
+        .filter(|other| other.is_host() && *other != action)
+        .find(|other| bindings.keys_of(*other).contains(key))
 }
 
 /// Reset to defaults: no confirmation and no message. Nothing changes, and so nothing is
@@ -284,12 +312,22 @@ mod tests {
     }
 
     #[test]
-    fn rows_are_the_sixteen_actions_then_reset() {
-        assert_eq!(BindingsRow::ALL.len(), 17);
+    fn rows_are_the_eighteen_actions_then_reset() {
+        assert_eq!(BindingsRow::ALL.len(), 19);
         for (row, action) in BindingsRow::ALL.iter().zip(Action::ALL) {
             assert_eq!(*row, BindingsRow::Action(action));
         }
-        assert_eq!(BindingsRow::ALL[16], BindingsRow::Reset);
+        // Detach, Next session, Previous session, Reset (contracts/key-bindings.md §1).
+        assert_eq!(BindingsRow::ALL[15], BindingsRow::Action(Action::Detach));
+        assert_eq!(
+            BindingsRow::ALL[16],
+            BindingsRow::Action(Action::NextSession)
+        );
+        assert_eq!(
+            BindingsRow::ALL[17],
+            BindingsRow::Action(Action::PreviousSession)
+        );
+        assert_eq!(BindingsRow::ALL[18], BindingsRow::Reset);
         for (index, row) in BindingsRow::ALL.iter().enumerate() {
             assert_eq!(row.index(), index);
         }
@@ -318,7 +356,7 @@ mod tests {
         view.key(&press(KeyCode::Down), START, &settings);
         assert_eq!(view.selected, BindingsRow::Reset);
         view.key(&press(KeyCode::Up), START, &settings);
-        assert_eq!(view.selected, BindingsRow::Action(Action::Detach));
+        assert_eq!(view.selected, BindingsRow::Action(Action::PreviousSession));
     }
 
     #[test]
@@ -746,7 +784,7 @@ mod tests {
             assert_eq!(
                 view.message,
                 Some(format!(
-                    "{text} is a key the agent needs, so it cannot be Detach. Choose a Ctrl or Alt combination or a function key F1–F12. Detach keeps Ctrl+]."
+                    "{text} is a key the agent needs, so it cannot be Detach. Choose a Ctrl or Alt combination or a function key F1–F12. Nothing changed; Detach keeps Ctrl+]."
                 )),
                 "{event:?}"
             );
@@ -803,6 +841,147 @@ mod tests {
                 next.key_bindings.detach(),
                 Key::from_event(&event).expect("a named key")
             );
+            assert_eq!(view.message, None);
+        }
+    }
+
+    const HOST_ACTIONS: [Action; 3] =
+        [Action::Detach, Action::NextSession, Action::PreviousSession];
+
+    #[test]
+    fn switch_keys_refuse_agent_keys_with_message() {
+        let settings = Settings::default();
+        let named = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let refused: Vec<(KeyEvent, &str)> = vec![
+            (ch('x'), "x"),
+            (ch(' '), "Space"),
+            (named(KeyCode::Enter), "Enter"),
+            (named(KeyCode::Up), "Up"),
+            (ctrl('1'), "Ctrl+1"),
+            (alt('['), "Alt+["),
+            (alt('O'), "Alt+O"),
+            (alt('é'), "Alt+é"),
+        ];
+        for action in [Action::NextSession, Action::PreviousSession] {
+            for (event, text) in &refused {
+                let view = refused_by(action, *event, &settings);
+                assert_eq!(
+                    view.message,
+                    Some(format!(
+                        "{text} is a key the agent needs, so it cannot be {row}. Choose a Ctrl or Alt combination or a function key F1–F12. Nothing changed; {row} keeps {old}.",
+                        row = action.row_name(),
+                        old = settings.key_bindings.keys_of(action).describe()
+                    )),
+                    "{action:?} {event:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_host_key_held_by_another_host_action_is_refused_and_nothing_changes() {
+        let settings = Settings::default();
+        let bindings = settings.key_bindings;
+        let mut pairs = 0;
+        for action in HOST_ACTIONS {
+            for holder in HOST_ACTIONS.into_iter().filter(|holder| *holder != action) {
+                let key = bindings.first_key(holder);
+                let event = KeyEvent::new(key.code, key.modifiers);
+                let view = refused_by(action, event, &settings);
+                assert_eq!(
+                    view.message,
+                    Some(format!(
+                        "{key} is used by {holder_row}. Nothing changed; {row} keeps {old}. Choose another key, or give {holder_row} a different key first.",
+                        key = key.describe(),
+                        holder_row = holder.row_name(),
+                        row = action.row_name(),
+                        old = bindings.keys_of(action).describe()
+                    )),
+                    "{action:?} on {holder:?}"
+                );
+                pairs += 1;
+            }
+        }
+        // `refused_by` asserts `SettingsKey::Nothing` for each: no change is saved (FR-016).
+        assert_eq!(pairs, 6);
+    }
+
+    #[test]
+    fn a_switch_key_may_share_a_main_list_key() {
+        // C-22: `n` is host-capable only with a modifier, so share `Alt+n`: New session takes it
+        // and Next session takes it too, and each keeps it.
+        let settings = remapped(Action::NewSession, Key::parse("Alt+n").unwrap());
+        let mut view = capturing(Action::NextSession, &settings);
+        let SettingsKey::Change(next) = view.key(&alt('n'), START, &settings) else {
+            panic!("Next session is checked only against the host actions");
+        };
+        assert_eq!(
+            next.key_bindings.first_key(Action::NextSession),
+            Key::parse("Alt+n").unwrap()
+        );
+        assert_eq!(
+            next.key_bindings.first_key(Action::NewSession),
+            Key::parse("Alt+n").unwrap()
+        );
+        assert_eq!(next.key_bindings.validate(), Ok(()));
+        // The main list keeps acting on it, and `holder_of` never names a host action.
+        assert_eq!(
+            next.key_bindings.holder_of(Key::parse("Alt+n").unwrap()),
+            Some(Action::NewSession)
+        );
+        // The other way round: a main-list action may take a switch key.
+        let defaults = Settings::default();
+        let mut view = capturing(Action::Stop, &defaults);
+        let SettingsKey::Change(next) = view.key(&alt('.'), START, &defaults) else {
+            panic!("a main-list action is not checked against the host actions");
+        };
+        assert_eq!(
+            next.key_bindings.first_key(Action::Stop),
+            next.key_bindings.first_key(Action::NextSession)
+        );
+        assert_eq!(next.key_bindings.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_plain_n_is_refused_for_next_session_and_the_main_list_keeps_it() {
+        // Plain `n` is a key the agent needs, so Next session refuses it while New session keeps `n`.
+        let settings = Settings::default();
+        let view = refused_by(Action::NextSession, ch('n'), &settings);
+        assert!(
+            view.message
+                .as_deref()
+                .is_some_and(|text| text.starts_with("n is a key the agent needs"))
+        );
+        assert_eq!(
+            settings.key_bindings.holder_of(plain('n')),
+            Some(Action::NewSession)
+        );
+    }
+
+    #[test]
+    fn switch_keys_accept_a_free_host_key() {
+        let settings = Settings::default();
+        for (action, event) in [
+            (
+                Action::NextSession,
+                KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE),
+            ),
+            (Action::NextSession, ctrl('\\')),
+            (Action::PreviousSession, alt('d')),
+            (
+                Action::PreviousSession,
+                KeyEvent::new(KeyCode::F(11), KeyModifiers::NONE),
+            ),
+        ] {
+            let mut view = capturing(action, &settings);
+            let SettingsKey::Change(next) = view.key(&event, START, &settings) else {
+                panic!("{event:?} can be {action:?}");
+            };
+            assert_eq!(
+                next.key_bindings.first_key(action),
+                Key::from_event(&event).expect("a named key")
+            );
+            assert_eq!(next.key_bindings.validate(), Ok(()));
             assert_eq!(view.message, None);
         }
     }
@@ -1010,7 +1189,12 @@ mod tests {
                 }
                 let bindings = settings.key_bindings;
                 assert_eq!(bindings.validate(), Ok(()), "seed {seed} step {step}");
-                for action in [Action::Quit, Action::Detach] {
+                for action in [
+                    Action::Quit,
+                    Action::Detach,
+                    Action::NextSession,
+                    Action::PreviousSession,
+                ] {
                     assert!(
                         !bindings.keys_of(action).describe().is_empty(),
                         "seed {seed} step {step}"
@@ -1111,6 +1295,8 @@ mod tests {
             (Action::Help, "?"),
             (Action::Quit, "q"),
             (Action::Detach, "Ctrl+]"),
+            (Action::NextSession, "Alt+."),
+            (Action::PreviousSession, "Alt+,"),
         ];
         let settings = Settings::default();
         assert_eq!(table.len(), Action::ALL.len());

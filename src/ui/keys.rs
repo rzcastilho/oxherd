@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-/// What a key press asks the manager to do: the sixteen actions the user can bind (data-model.md
+/// What a key press asks the manager to do: the eighteen actions the user can bind (data-model.md
 /// `Action`), in the row order of the Key bindings section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -24,11 +24,13 @@ pub enum Action {
     Help,
     Quit,
     Detach,
+    NextSession,
+    PreviousSession,
 }
 
 impl Action {
     /// Every action, in row order.
-    pub const ALL: [Action; 16] = [
+    pub const ALL: [Action; 18] = [
         Self::SelectUp,
         Self::SelectDown,
         Self::Fold,
@@ -45,6 +47,8 @@ impl Action {
         Self::Help,
         Self::Quit,
         Self::Detach,
+        Self::NextSession,
+        Self::PreviousSession,
     ];
 
     /// The position in [`Action::ALL`].
@@ -66,6 +70,8 @@ impl Action {
             Self::Help => 13,
             Self::Quit => 14,
             Self::Detach => 15,
+            Self::NextSession => 16,
+            Self::PreviousSession => 17,
         }
     }
 
@@ -88,6 +94,8 @@ impl Action {
             Self::Help => "Help",
             Self::Quit => "Quit",
             Self::Detach => "Detach",
+            Self::NextSession => "Next session",
+            Self::PreviousSession => "Previous session",
         }
     }
 
@@ -110,13 +118,24 @@ impl Action {
             Self::Help => "help",
             Self::Quit => "quit",
             Self::Detach => "detach",
+            Self::NextSession => "next_session",
+            Self::PreviousSession => "previous_session",
         }
     }
 
-    /// Whether the main list dispatches the action; Detach acts in the session host and in the
-    /// final-output views.
+    /// Whether the session host binds the action while a session is attached: Detach, Next
+    /// session and Previous session.
+    pub fn is_host(self) -> bool {
+        matches!(
+            self,
+            Self::Detach | Self::NextSession | Self::PreviousSession
+        )
+    }
+
+    /// Whether the main list dispatches the action; the host actions act in the session host
+    /// (Detach also in the final-output views).
     pub fn is_main_list(self) -> bool {
-        self != Self::Detach
+        !self.is_host()
     }
 
     /// Word shown next to the key in the key summary.
@@ -137,6 +156,8 @@ impl Action {
             Self::Settings => "Settings",
             Self::Help => "Help",
             Self::Detach => "Detach",
+            Self::NextSession => "Next session",
+            Self::PreviousSession => "Previous session",
         }
     }
 }
@@ -353,8 +374,9 @@ impl Key {
         }
     }
 
-    /// Whether the session host can bind this key as Detach (contracts/key-identity.md §4).
-    pub fn is_detach_capable(&self) -> bool {
+    /// Whether the session host can bind this key as a host key: Detach, Next session or Previous
+    /// session (contracts/key-identity.md §4, contracts/key-bindings.md §2).
+    pub fn is_host_capable(&self) -> bool {
         let ctrl = self.modifiers.contains(KeyModifiers::CONTROL);
         let alt = self.modifiers.contains(KeyModifiers::ALT);
         let shift = self.modifiers.contains(KeyModifiers::SHIFT);
@@ -472,11 +494,20 @@ impl Keys {
     }
 }
 
-/// The binding set: the keys of the sixteen actions, indexed by [`Action::index`]. Identical on
+/// The three keys the session host takes from the agent while a session is attached
+/// (data-model.md `HostKeys`). Pairwise different; each may equal a main-list key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostKeys {
+    pub detach: Key,
+    pub next: Key,
+    pub previous: Key,
+}
+
+/// The binding set: the keys of the eighteen actions, indexed by [`Action::index`]. Identical on
 /// Linux and macOS by default; held in `Settings` and saved with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyBindings {
-    pub keys: [Keys; 16],
+    pub keys: [Keys; 18],
 }
 
 impl Default for KeyBindings {
@@ -486,7 +517,7 @@ impl Default for KeyBindings {
             modifiers: KeyModifiers::NONE,
         };
         let ch = |c| plain(KeyCode::Char(c));
-        let mut keys = [Keys::one(ch('?')); 16];
+        let mut keys = [Keys::one(ch('?')); 18];
         let mut set = |action: Action, held: Keys| keys[action.index()] = held;
         set(Action::SelectUp, Keys::two(plain(KeyCode::Up), ch('k')));
         set(Action::SelectDown, Keys::two(plain(KeyCode::Down), ch('j')));
@@ -504,6 +535,12 @@ impl Default for KeyBindings {
         set(Action::Help, Keys::one(ch('?')));
         set(Action::Quit, Keys::one(ch('q')));
         set(Action::Detach, Keys::one(Key::default_detach()));
+        let alt = |c| Key {
+            code: KeyCode::Char(c),
+            modifiers: KeyModifiers::ALT,
+        };
+        set(Action::NextSession, Keys::one(alt('.')));
+        set(Action::PreviousSession, Keys::one(alt(',')));
         Self { keys }
     }
 }
@@ -524,7 +561,16 @@ impl KeyBindings {
         self.first_key(Action::Detach)
     }
 
-    /// The main-list action that holds `key`; Detach is never returned.
+    /// The three keys the session host binds.
+    pub fn host_keys(&self) -> HostKeys {
+        HostKeys {
+            detach: self.first_key(Action::Detach),
+            next: self.first_key(Action::NextSession),
+            previous: self.first_key(Action::PreviousSession),
+        }
+    }
+
+    /// The main-list action that holds `key`; a host action is never returned.
     pub fn holder_of(&self, key: Key) -> Option<Action> {
         Action::ALL
             .into_iter()
@@ -589,12 +635,32 @@ impl KeyBindings {
                 }
             }
         }
-        let detach = self.keys_of(Action::Detach);
-        if detach.second.is_some() || !detach.first.is_detach_capable() {
-            return Err(format!(
-                "settings.key_bindings.detach \"{}\" cannot be Detach",
-                detach.describe()
-            ));
+        let host = Action::ALL.into_iter().filter(|action| action.is_host());
+        for action in host.clone() {
+            let held = self.keys_of(action);
+            if held.second.is_some() || !held.first.is_host_capable() {
+                return Err(format!(
+                    "settings.key_bindings.{} \"{}\" cannot be {}",
+                    action.stored_id(),
+                    held.describe(),
+                    action.row_name()
+                ));
+            }
+        }
+        for (at, action) in host.clone().enumerate() {
+            let key = self.first_key(action);
+            if let Some(other) = host
+                .clone()
+                .skip(at + 1)
+                .find(|other| self.first_key(*other) == key)
+            {
+                return Err(format!(
+                    "settings.key_bindings: \"{}\" is on both \"{}\" and \"{}\"",
+                    key.describe(),
+                    action.row_name(),
+                    other.row_name()
+                ));
+            }
         }
         for action in Action::ALL {
             if let Some(key) = self
@@ -1816,12 +1882,12 @@ mod tests {
             }
         }
         for k in &accepted {
-            assert!(k.is_detach_capable(), "{} must be accepted", k.describe());
+            assert!(k.is_host_capable(), "{} must be accepted", k.describe());
         }
-        assert!(Key::parse("Ctrl+]").unwrap().is_detach_capable());
-        assert!(Key::parse("Ctrl+\\").unwrap().is_detach_capable());
-        assert!(Key::parse("Alt+d").unwrap().is_detach_capable());
-        assert!(Key::parse("F5").unwrap().is_detach_capable());
+        assert!(Key::parse("Ctrl+]").unwrap().is_host_capable());
+        assert!(Key::parse("Ctrl+\\").unwrap().is_host_capable());
+        assert!(Key::parse("Alt+d").unwrap().is_host_capable());
+        assert!(Key::parse("F5").unwrap().is_host_capable());
 
         let mut refused: Vec<Key> = vec![
             // Reserved: refused earlier by the capture, never in the set.
@@ -1871,11 +1937,11 @@ mod tests {
             }
         }
         for k in &refused {
-            assert!(!k.is_detach_capable(), "{} must be refused", k.describe());
+            assert!(!k.is_host_capable(), "{} must be refused", k.describe());
         }
     }
 
-    const ROWS: [(Action, &str, &str, &[&str]); 16] = [
+    const ROWS: [(Action, &str, &str, &[&str]); 18] = [
         (Action::SelectUp, "Move up", "move_up", &["Up", "k"]),
         (Action::SelectDown, "Move down", "move_down", &["Down", "j"]),
         (Action::Fold, "Fold", "fold", &["f"]),
@@ -1897,18 +1963,134 @@ mod tests {
         (Action::Help, "Help", "help", &["?"]),
         (Action::Quit, "Quit", "quit", &["q"]),
         (Action::Detach, "Detach", "detach", &["Ctrl+]"]),
+        (
+            Action::NextSession,
+            "Next session",
+            "next_session",
+            &["Alt+."],
+        ),
+        (
+            Action::PreviousSession,
+            "Previous session",
+            "previous_session",
+            &["Alt+,"],
+        ),
     ];
 
     #[test]
-    fn the_sixteen_actions_are_in_row_order() {
-        assert_eq!(Action::ALL.len(), 16);
+    fn the_eighteen_actions_are_in_row_order() {
+        assert_eq!(Action::ALL.len(), 18);
         for (at, (action, row_name, stored_id, _)) in ROWS.iter().enumerate() {
             assert_eq!(Action::ALL[at], *action, "{at}");
             assert_eq!(action.index(), at);
             assert_eq!(action.row_name(), *row_name);
             assert_eq!(action.stored_id(), *stored_id);
-            assert_eq!(action.is_main_list(), *action != Action::Detach, "{at}");
+            let host = matches!(
+                action,
+                Action::Detach | Action::NextSession | Action::PreviousSession
+            );
+            assert_eq!(action.is_host(), host, "{at}");
+            assert_eq!(action.is_main_list(), !host, "{at}");
         }
+    }
+
+    #[test]
+    fn no_action_jumps_to_the_nth_session() {
+        // FR-021: the only session moves are Next and Previous.
+        let ids: Vec<&str> = Action::ALL
+            .iter()
+            .map(|action| action.stored_id())
+            .collect();
+        assert!(
+            ids.iter()
+                .all(|id| !id.contains("jump") && !id.contains("nth"))
+        );
+        assert_eq!(
+            ids.iter().filter(|id| id.ends_with("_session")).count(),
+            3, // new_session, next_session, previous_session
+            "{ids:?}"
+        );
+    }
+
+    #[test]
+    fn host_keys_hold_the_three_host_actions() {
+        let key = |text: &str| Key::parse(text).unwrap();
+        let defaults = KeyBindings::default().host_keys();
+        assert_eq!(defaults.detach, key("Ctrl+]"));
+        assert_eq!(defaults.next, key("Alt+."));
+        assert_eq!(defaults.previous, key("Alt+,"));
+        let moved = KeyBindings::default()
+            .with(Action::NextSession, key("F12"))
+            .with(Action::PreviousSession, key("F11"))
+            .with(Action::Detach, key("Ctrl+\\"))
+            .host_keys();
+        assert_eq!(moved.detach, key("Ctrl+\\"));
+        assert_eq!(moved.next, key("F12"));
+        assert_eq!(moved.previous, key("F11"));
+    }
+
+    #[test]
+    fn holder_of_never_returns_a_host_action() {
+        // C-22: a host key may equal a main-list key, and the main list keeps acting on it.
+        let key = |text: &str| Key::parse(text).unwrap();
+        let bindings = KeyBindings::default();
+        for text in ["Ctrl+]", "Alt+.", "Alt+,"] {
+            assert_eq!(bindings.holder_of(key(text)), None, "{text}");
+        }
+        let shared = bindings
+            .with(Action::NextSession, key("Alt+n"))
+            .with(Action::NewSession, key("Alt+n"));
+        assert_eq!(shared.validate(), Ok(()));
+        assert_eq!(shared.holder_of(key("Alt+n")), Some(Action::NewSession));
+        assert_eq!(
+            shared.action_for(&press(KeyCode::Char('n'), ALT)),
+            Some(Action::NewSession)
+        );
+    }
+
+    #[test]
+    fn validate_refuses_a_bad_or_shared_switch_key() {
+        let key = |text: &str| Key::parse(text).unwrap();
+        let bindings = KeyBindings::default();
+        for (action, id, row) in [
+            (Action::NextSession, "next_session", "Next session"),
+            (
+                Action::PreviousSession,
+                "previous_session",
+                "Previous session",
+            ),
+        ] {
+            for bad in ["a", "Enter", "Up", "Ctrl+1", "Alt+["] {
+                let set = bindings.with(action, key(bad));
+                assert_eq!(
+                    set.validate().unwrap_err(),
+                    format!("settings.key_bindings.{id} \"{bad}\" cannot be {row}"),
+                    "{bad}"
+                );
+            }
+            let mut two = bindings;
+            two.keys[action.index()] = Keys {
+                first: key("F12"),
+                second: Some(key("F11")),
+            };
+            assert!(two.validate().unwrap_err().contains("cannot be"));
+        }
+        // Two host actions on one key, in every pairing.
+        let clash = bindings.with(Action::NextSession, key("Ctrl+]"));
+        assert_eq!(
+            clash.validate().unwrap_err(),
+            "settings.key_bindings: \"Ctrl+]\" is on both \"Detach\" and \"Next session\""
+        );
+        let clash = bindings.with(Action::PreviousSession, key("Alt+."));
+        assert_eq!(
+            clash.validate().unwrap_err(),
+            "settings.key_bindings: \"Alt+.\" is on both \"Next session\" and \"Previous session\""
+        );
+        let clash = bindings.with(Action::PreviousSession, key("Ctrl+]"));
+        assert_eq!(
+            clash.validate().unwrap_err(),
+            "settings.key_bindings: \"Ctrl+]\" is on both \"Detach\" and \"Previous session\""
+        );
     }
 
     #[test]
@@ -1981,6 +2163,41 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn action_for_never_returns_a_host_action() {
+        let bindings = KeyBindings::default();
+        for action in Action::ALL.into_iter().filter(|action| action.is_host()) {
+            let key = bindings.first_key(action);
+            assert_eq!(
+                bindings.action_for(&press(key.code, key.modifiers)),
+                None,
+                "{action:?} {}",
+                key.describe()
+            );
+        }
+        // The switch keys by their defaults: Alt+. and Alt+, (FR-011).
+        for c in ['.', ','] {
+            assert_eq!(
+                bindings.action_for(&press(KeyCode::Char(c), KeyModifiers::ALT)),
+                None,
+                "{c}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_main_list_action_on_a_switch_key_acts_and_the_switch_does_not() {
+        // A host key may equal a main-list key (C-22); in the manager's screens only the
+        // main-list action acts.
+        let bindings = KeyBindings::default();
+        let next = bindings.first_key(Action::NextSession);
+        let moved = bindings.with(Action::Quit, next);
+        assert_eq!(
+            moved.action_for(&press(next.code, next.modifiers)),
+            Some(Action::Quit)
+        );
     }
 
     #[test]
@@ -2167,7 +2384,7 @@ mod tests {
         let key = |text: &str| Key::parse(text).unwrap();
         let defaults = KeyBindings::default();
         let stored = defaults.to_stored();
-        assert_eq!(stored.len(), 16);
+        assert_eq!(stored.len(), 18);
         assert_eq!(stored["move_up"], ["Up", "k"]);
         assert_eq!(stored["detach"], ["Ctrl+]"]);
         assert_eq!(stored["delete"], ["X"]);
