@@ -92,11 +92,46 @@ no network service.
 - Linux or macOS
 - [tmux](https://github.com/tmux/tmux) on your `PATH` (developed and tested with tmux 3.4)
 - git, for isolated workspaces
-- Rust 1.100 or newer, to build (the exact version is pinned in [`mise.toml`](mise.toml))
+- Rust 1.100 or newer, to build from source only (the exact version is pinned in
+  [`mise.toml`](mise.toml))
 - At least one agent tool, installed and signed in: `claude` or `agy`
 - A UTF-8 locale
 
 ## Install
+
+### Download a release (no Rust needed)
+
+Get the archive for your platform from the
+[releases page](https://github.com/rzcastilho/oxherd/releases). It is named
+`oxherd-<version>-<triple>.tar.gz`:
+
+| Platform | `<triple>` |
+|---|---|
+| Linux x86_64 | `x86_64-unknown-linux-gnu` |
+| Linux arm64 | `aarch64-unknown-linux-gnu` |
+| macOS Apple Silicon | `aarch64-apple-darwin` |
+| macOS Intel | `x86_64-apple-darwin` |
+
+Each archive has a `.sha256` file next to it. Download both, then verify the archive:
+
+```bash
+# Linux
+sha256sum --check oxherd-<version>-<triple>.tar.gz.sha256
+# macOS
+shasum -a 256 --check oxherd-<version>-<triple>.tar.gz.sha256
+```
+
+Unpack it and put `oxherd` on your `PATH`:
+
+```bash
+tar -xzf oxherd-<version>-<triple>.tar.gz
+install -m 0755 oxherd ~/.local/bin/
+```
+
+The Linux archives are glibc builds made on the Ubuntu runners of GitHub Actions. On an older
+distribution, build from source instead. Windows is not supported.
+
+### Build from source
 
 ```bash
 git clone https://github.com/rzcastilho/oxherd

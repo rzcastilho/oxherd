@@ -74,7 +74,8 @@ fn every_invalid_form_prints_usage_and_touches_nothing() {
         &["list"],
         &["--help"],
         &["-h"],
-        &["--version"],
+        &["--version", "x"],
+        &["-V"],
         &["foo"],
     ];
     for form in forms {

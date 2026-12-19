@@ -1,15 +1,20 @@
 //! Process arguments: which of the manager, a control command or the usage text a run is.
 //!
-//! The valid shapes are: no arguments, `ctl list`, `ctl output <session>`, `ctl send <session>
-//! <prompt>`, `ctl spawn <project> <name> [options]`, and `ctl stop <session>`. Every other form,
-//! `--help` and `--version` included, is usage (data-model.md §1, research CR-01, CA-01).
+//! The valid shapes are: no arguments, `--version` alone, `ctl list`, `ctl output <session>`,
+//! `ctl send <session> <prompt>`, `ctl spawn <project> <name> [options]`, and `ctl stop <session>`.
+//! Every other form, `--help` and `-V` included, is usage (data-model.md §1, research CR-01, CA-01;
+//! the `--version` shape is 025 contracts/cli-version.md).
 
 use std::ffi::OsString;
 use std::fmt;
 
+/// The line `oxherd --version` prints (025 contracts/cli-version.md §1).
+pub const VERSION_LINE: &str = concat!("oxherd ", env!("CARGO_PKG_VERSION"), "\n");
+
 /// The usage text of contracts/cli.md §3.
 pub const USAGE: &str = "\
 usage: oxherd                                  open the manager
+       oxherd --version                        print the version
        oxherd ctl list                         print every project and session as JSON
        oxherd ctl output <session>             print the screen or final output of a session as JSON
        oxherd ctl send <session> <prompt>      type a prompt into a session and submit it
@@ -27,6 +32,8 @@ confirm with oxherd ctl output <session>.
 pub enum Invocation {
     /// No arguments: launch and open the main screen (FR-001).
     Manager,
+    /// `--version` alone: print [`VERSION_LINE`] and exit 0, touching no file.
+    Version,
     /// A `ctl` verb: ask the running manager.
     Ctl(CtlVerb),
     /// Anything else: print [`USAGE`] to standard error and exit 1, touching no file.
@@ -113,6 +120,7 @@ pub fn parse(args: &[OsString]) -> Invocation {
     };
     match words.as_slice() {
         [] => Invocation::Manager,
+        ["--version"] => Invocation::Version,
         ["ctl", rest @ ..] => parse_ctl(rest).map_or(Invocation::Usage, Invocation::Ctl),
         _ => Invocation::Usage,
     }
@@ -185,6 +193,11 @@ mod tests {
     }
 
     #[test]
+    fn only_the_version_flag_alone_is_version() {
+        assert_eq!(parse_of(&["--version"]), Invocation::Version);
+    }
+
+    #[test]
     fn ctl_list_is_the_list_verb() {
         assert_eq!(parse_of(&["ctl", "list"]), Invocation::Ctl(CtlVerb::List));
     }
@@ -222,7 +235,12 @@ mod tests {
             &["output", "x"],
             &["--help"],
             &["-h"],
-            &["--version"],
+            &["-V"],
+            &["version"],
+            &["--version", "x"],
+            &["--version", "--version"],
+            &["x", "--version"],
+            &["ctl", "--version"],
             &["help"],
             &["foo"],
             &[""],
@@ -477,6 +495,7 @@ mod tests {
         // contracts/cli.md §3, US6-4, FR-008.
         let contract = "\
 usage: oxherd                                  open the manager
+       oxherd --version                        print the version
        oxherd ctl list                         print every project and session as JSON
        oxherd ctl output <session>             print the screen or final output of a session as JSON
        oxherd ctl send <session> <prompt>      type a prompt into a session and submit it
