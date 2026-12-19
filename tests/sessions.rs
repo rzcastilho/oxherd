@@ -653,7 +653,7 @@ fn an_agent_that_exits_at_once_becomes_exited(tool: ToolCase) {
     let started = std::time::Instant::now();
     loop {
         let now = timer + started.elapsed();
-        rig.launched.app.tick(now, &mut rig.launched.services);
+        serialized(|| rig.launched.app.tick(now, &mut rig.launched.services));
         if rig.launched.app.sessions.sessions[0].status == SessionStatus::Exited {
             break;
         }
@@ -672,7 +672,7 @@ fn tick_until_exited(rig: &mut Rig, within: Duration) -> Duration {
     let origin = rig.launched.services.timer.now();
     loop {
         let now = origin + started.elapsed();
-        rig.launched.app.tick(now, &mut rig.launched.services);
+        serialized(|| rig.launched.app.tick(now, &mut rig.launched.services));
         if rig
             .launched
             .app
@@ -697,7 +697,7 @@ fn ended_agent_shows_exited_within_two_seconds(tool: ToolCase) {
     rig.create_default();
     // The first tick only schedules the first poll.
     let origin = rig.launched.services.timer.now();
-    rig.launched.app.tick(origin, &mut rig.launched.services);
+    serialized(|| rig.launched.app.tick(origin, &mut rig.launched.services));
     wait_until("the agent runs", || !rig.guard.pane_pids().is_empty());
 
     // The agent ends by hand: its host entry goes with it.
@@ -798,10 +798,12 @@ fn unrecorded_running_agent_is_not_listed_or_touched(tool: ToolCase) {
 
     // A poll sees both agents and still touches nothing.
     let origin = rig.launched.services.timer.now();
-    rig.launched.app.tick(origin, &mut rig.launched.services);
-    rig.launched
-        .app
-        .tick(origin + Duration::from_secs(2), &mut rig.launched.services);
+    serialized(|| rig.launched.app.tick(origin, &mut rig.launched.services));
+    serialized(|| {
+        rig.launched
+            .app
+            .tick(origin + Duration::from_secs(2), &mut rig.launched.services)
+    });
     assert_eq!(read_state(&rig.env), before);
     assert_eq!(rig.launched.app.sessions.sessions.len(), 1);
     assert!(rig.session_notices().is_empty());
@@ -816,7 +818,7 @@ fn tick_until_stopped(rig: &mut Rig, within: Duration) -> (Duration, bool) {
     let mut forced = false;
     loop {
         let now = rig.launched.services.timer.now();
-        rig.launched.app.tick(now, &mut rig.launched.services);
+        serialized(|| rig.launched.app.tick(now, &mut rig.launched.services));
         forced |= rig
             .launched
             .app
@@ -951,7 +953,7 @@ fn tick_until(rig: &mut Rig, within: Duration, done: impl Fn(&Rig) -> bool) {
     let started = std::time::Instant::now();
     loop {
         let now = rig.launched.services.timer.now();
-        rig.launched.app.tick(now, &mut rig.launched.services);
+        serialized(|| rig.launched.app.tick(now, &mut rig.launched.services));
         if done(rig) {
             return;
         }

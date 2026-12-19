@@ -105,9 +105,11 @@ impl Rig {
 
     /// The tick that runs the create of the main session, after the first frame.
     fn tick(launched: &mut Launched) {
-        launched
-            .app
-            .tick(launched.services.timer.now(), &mut launched.services);
+        serialized(|| {
+            launched
+                .app
+                .tick(launched.services.timer.now(), &mut launched.services)
+        });
     }
 
     /// `(session name, pane pid, dead)` of every pane of the host; empty when there is no server.
@@ -324,10 +326,12 @@ fn e3_main_is_created_at_the_session_limit_and_takes_no_place_in_it() {
     let started = Instant::now();
     while !client.is_finished() {
         assert!(started.elapsed().as_secs() < 30, "no answer to ctl spawn");
-        launched.app.tick(
-            launched.services.timer.now() + std::time::Duration::from_secs(1),
-            &mut launched.services,
-        );
+        serialized(|| {
+            launched.app.tick(
+                launched.services.timer.now() + std::time::Duration::from_secs(1),
+                &mut launched.services,
+            )
+        });
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let run = client.join().unwrap();
@@ -469,10 +473,12 @@ fn end_main(rig: &Rig, launched: &mut Launched) {
     let mut poll = 0;
     wait_until("the row of Main to show Exited", || {
         poll += 1;
-        launched.app.tick(
-            base + Duration::from_secs(10 * poll),
-            &mut launched.services,
-        );
+        serialized(|| {
+            launched.app.tick(
+                base + Duration::from_secs(10 * poll),
+                &mut launched.services,
+            )
+        });
         launched
             .app
             .main
@@ -659,10 +665,12 @@ fn ctl_while_ticking(rig: &Rig, launched: &mut Launched, args: &[&str]) -> Binar
     let mut poll = 0;
     while !run.is_finished() {
         poll += 1;
-        launched.app.tick(
-            base + Duration::from_secs(10 * poll),
-            &mut launched.services,
-        );
+        serialized(|| {
+            launched.app.tick(
+                base + Duration::from_secs(10 * poll),
+                &mut launched.services,
+            )
+        });
         std::thread::sleep(Duration::from_millis(20));
     }
     run.join().unwrap()
