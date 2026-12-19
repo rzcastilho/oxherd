@@ -618,13 +618,15 @@ fn private_host_has_only_the_three_host_bindings(tool: ToolCase) {
 
     let keys = rig.guard.tmux(&["list-keys"]);
     // Whitespace is normalized: tmux 3.8 pads the columns of `list-keys` where 3.4 does not.
-    let bindings: Vec<String> = keys
+    let mut bindings: Vec<String> = keys
         .lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect();
+    // The order of `list-keys` differs between tmux versions, so the bindings compare as a sorted
+    // set.
+    bindings.sort();
     // Detach leaves; Next session and Previous session do nothing until a per-session table takes
     // over, and none of the three reaches the agent.
-    // `list-keys` sorts by key name, not by the order of binding.
     assert_eq!(
         bindings,
         [
