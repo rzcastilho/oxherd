@@ -113,6 +113,36 @@ impl PathError {
     }
 }
 
+/// Expands `~` and a relative `text` to an absolute path, with no file system access. Leading
+/// and trailing spaces are ignored. An empty text is the launch directory. Shared by Enter
+/// (`interpret_path`) and Tab completion, so the two never resolve a path differently.
+pub fn expand_path(text: &str, ctx: &PathContext) -> Result<PathBuf, PathError> {
+    let trimmed = text.trim();
+    let expanded = match trimmed.strip_prefix('~') {
+        Some("") => ctx.home.clone().ok_or(PathError::HomeUnavailable)?,
+        Some(rest) if rest.starts_with('/') => {
+            let home = ctx.home.as_ref().ok_or(PathError::HomeUnavailable)?;
+            // `join` of an absolute path would replace the home directory.
+            match rest.trim_start_matches('/') {
+                "" => home.clone(),
+                below => home.join(below),
+            }
+        }
+        _ => PathBuf::from(trimmed),
+    };
+    if expanded.is_relative() {
+        let launch_dir =
+            ctx.launch_dir
+                .as_ref()
+                .ok_or_else(|| PathError::LaunchDirUnavailable {
+                    entered: trimmed.to_string(),
+                })?;
+        Ok(launch_dir.join(expanded))
+    } else {
+        Ok(expanded)
+    }
+}
+
 /// Runs steps 1 to 9 of the contract on `text`. Reads the file system only through `dirs` and
 /// never panics, whatever the text.
 pub fn interpret_path(
@@ -127,30 +157,7 @@ pub fn interpret_path(
     if trimmed.chars().any(char::is_control) {
         return Err(PathError::ControlCharacters);
     }
-
-    let expanded = match trimmed.strip_prefix('~') {
-        Some("") => ctx.home.clone().ok_or(PathError::HomeUnavailable)?,
-        Some(rest) if rest.starts_with('/') => {
-            let home = ctx.home.as_ref().ok_or(PathError::HomeUnavailable)?;
-            // `join` of an absolute path would replace the home directory.
-            match rest.trim_start_matches('/') {
-                "" => home.clone(),
-                below => home.join(below),
-            }
-        }
-        _ => PathBuf::from(trimmed),
-    };
-    let attempted = if expanded.is_relative() {
-        let launch_dir =
-            ctx.launch_dir
-                .as_ref()
-                .ok_or_else(|| PathError::LaunchDirUnavailable {
-                    entered: trimmed.to_string(),
-                })?;
-        launch_dir.join(expanded)
-    } else {
-        expanded
-    };
+    let attempted = expand_path(trimmed, ctx)?;
 
     let canonical = dirs
         .canonicalize(&attempted)
@@ -587,5 +594,29 @@ mod tests {
                 "The path cannot be stored: /data/caf\u{fffd} is not valid UTF-8. No project was added. Rename the directory or choose another, or press Esc to cancel."
             ]
         );
+    }
+
+    #[test]
+    fn expand_path_resolves_home_relative_and_empty_text() {
+        let ctx = ctx();
+        assert_eq!(expand_path("~", &ctx), Ok(PathBuf::from("/home/dev")));
+        assert_eq!(
+            expand_path(" ~/code", &ctx),
+            Ok(PathBuf::from("/home/dev/code"))
+        );
+        assert_eq!(expand_path("/abs", &ctx), Ok(PathBuf::from("/abs")));
+        assert_eq!(
+            expand_path("src", &ctx),
+            Ok(PathBuf::from("/work/here/src"))
+        );
+        assert_eq!(expand_path("", &ctx), Ok(PathBuf::from("/work/here")));
+        assert_eq!(
+            expand_path("~", &PathContext::default()),
+            Err(PathError::HomeUnavailable)
+        );
+        assert!(matches!(
+            expand_path("src", &PathContext::default()),
+            Err(PathError::LaunchDirUnavailable { .. })
+        ));
     }
 }

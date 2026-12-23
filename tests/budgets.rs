@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use oxherd::launch::{FixedTerminalProbe, LaunchDeps, Launched, run_launch};
 use oxherd::process::{StdForegroundRunner, StdPollTimer, StdProcessRunner, SystemSignals};
 use oxherd::projects::ProjectId;
 use oxherd::projects::probe::StdDirProbe;
+use oxherd::projects::reader::{READ_POLL, ThreadDirReader};
 use oxherd::session_host::{PROBE_TIMEOUT, PathProbe, TmuxGateway};
 use oxherd::sessions::prompt::PROMPT_LIMIT;
 use oxherd::sessions::stop::SessionTiming;
@@ -29,7 +31,8 @@ use oxherd::ui::mouse::DrawnLine;
 use oxherd::ui::terminal::RecordingBell;
 use oxherd::ui::theme::ColorFgBg;
 use oxherd::ui::{
-    App, Effect, ListRow, Mode, NoticeKind, OutputContent, PathContext, Selected, Services, run,
+    App, Completion, Effect, ListRow, Mode, NoticeKind, OutputContent, PathContext, Selected,
+    Services, run,
 };
 use oxherd::workspace::GitWorkspaces;
 use ratatui::Terminal;
@@ -78,6 +81,7 @@ fn q_sets_quit_within_100_milliseconds() {
             state_dir.path().join(".oxherd"),
         ))),
         dirs: Box::new(StdDirProbe),
+        reader: Box::new(ThreadDirReader::new(Arc::new(StdDirProbe))),
         paths: PathContext::default(),
         location: StateLocation::new(state_dir.path().join(".oxherd")),
         host: Box::new(TmuxGateway::new(
@@ -359,6 +363,52 @@ fn rename_with_50_projects_stays_within_100_milliseconds_per_event() {
     let slowest = slowest_event(&env, &events);
 
     assert_key_budget(slowest, "the slowest event");
+}
+
+/// SC-006, FR-012: Tab in a directory of 5,000 subdirectories answers within 100 ms per event.
+/// The production reader lists the directory off the key path, so the Tab press only starts the
+/// read; each pass of the run loop after it polls the reader and draws until the list is shown.
+#[test]
+fn tab_over_5000_directories_stays_within_100_milliseconds_per_event() {
+    let env = TempEnv::new();
+    let big = env.home().join("big");
+    fs::create_dir_all(&big).unwrap();
+    for n in 0..5_000 {
+        fs::create_dir(big.join(format!("d{n:04}"))).unwrap();
+    }
+    let mut launched = launch_in_process(&env, &env.home());
+    let typed: Vec<Event> = ['a', 'b', 'i', 'g', '/'].into_iter().map(key).collect();
+    for event in &typed {
+        launched.app.handle_event(event, &mut launched.services);
+        render_lines(&mut launched.app, &launched.services, 110, 8);
+    }
+
+    let started = Instant::now();
+    launched.app.handle_event(
+        &press(KeyCode::Tab, KeyModifiers::NONE),
+        &mut launched.services,
+    );
+    render_lines(&mut launched.app, &launched.services, 110, 8);
+    let tab = started.elapsed();
+
+    let ceiling = Instant::now();
+    let mut slowest = Duration::ZERO;
+    while !matches!(&launched.app.mode, Mode::Input(prompt) if matches!(prompt.completion, Completion::Listing(_)))
+    {
+        assert!(
+            ceiling.elapsed() < Duration::from_secs(10),
+            "the 5,000 directories were not listed within 10 s"
+        );
+        thread::sleep(READ_POLL);
+        let started = Instant::now();
+        let now = launched.services.timer.now();
+        launched.app.tick(now, &mut launched.services);
+        render_lines(&mut launched.app, &launched.services, 110, 8);
+        slowest = slowest.max(started.elapsed());
+    }
+
+    assert_key_budget(tab, "the Tab press");
+    assert_key_budget(slowest, "the slowest pass while the list arrives");
 }
 
 /// The budget of one key: handled and drawn in under 100 ms.

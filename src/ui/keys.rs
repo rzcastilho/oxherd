@@ -177,8 +177,12 @@ pub enum SummaryState {
     BrowseUnassigned,
     /// Browsing with an Exited Unassigned session selected.
     BrowseUnassignedExited,
-    /// A text input is open (add or rename).
+    /// The rename input is open.
     Input,
+    /// The add project input is open and no candidate list is in use.
+    AddInput,
+    /// The add project input is open with a candidate list in use.
+    AddInputListing,
     /// The Quick prompt input is open.
     QuickPrompt,
     /// The new-session form is open and isolation is unavailable.
@@ -841,6 +845,10 @@ impl KeyBindings {
                 self.pair(Action::Quit),
             ),
             SummaryState::Input => "Enter Confirm  Esc Cancel".to_string(),
+            SummaryState::AddInput => "Enter Confirm  Tab Complete  Esc Cancel".to_string(),
+            SummaryState::AddInputListing => {
+                "Enter Confirm  Tab Next  Shift+Tab Previous  Esc Cancel".to_string()
+            }
             SummaryState::QuickPrompt => "Enter Send  Ctrl+J New line  Esc Cancel".to_string(),
             SummaryState::NewSession => "Enter Create  Tab Next field  Esc Cancel".to_string(),
             SummaryState::NewSessionIsolated => {
@@ -1288,6 +1296,14 @@ mod tests {
             "Enter Confirm  Esc Cancel"
         );
         assert_eq!(
+            bindings.summary_for(SummaryState::AddInput, false),
+            "Enter Confirm  Tab Complete  Esc Cancel"
+        );
+        assert_eq!(
+            bindings.summary_for(SummaryState::AddInputListing, false),
+            "Enter Confirm  Tab Next  Shift+Tab Previous  Esc Cancel"
+        );
+        assert_eq!(
             bindings.summary_for(SummaryState::QuickPrompt, false),
             "Enter Send  Ctrl+J New line  Esc Cancel"
         );
@@ -1420,6 +1436,8 @@ mod tests {
         for state in [
             SummaryState::BrowseEmpty,
             SummaryState::Input,
+            SummaryState::AddInput,
+            SummaryState::AddInputListing,
             SummaryState::QuickPrompt,
             SummaryState::NewSession,
             SummaryState::NewSessionPrompt,
@@ -1491,6 +1509,8 @@ mod tests {
             SummaryState::BrowseUnassigned,
             SummaryState::BrowseUnassignedExited,
             SummaryState::Input,
+            SummaryState::AddInput,
+            SummaryState::AddInputListing,
             SummaryState::QuickPrompt,
             SummaryState::NewSession,
             SummaryState::NewSessionIsolated,
@@ -2546,7 +2566,7 @@ mod tests {
         );
     }
 
-    const ALL_STATES: [SummaryState; 25] = [
+    const ALL_STATES: [SummaryState; 27] = [
         SummaryState::BrowseEmpty,
         SummaryState::Browse,
         SummaryState::BrowseRunning,
@@ -2554,6 +2574,8 @@ mod tests {
         SummaryState::BrowseUnassigned,
         SummaryState::BrowseUnassignedExited,
         SummaryState::Input,
+        SummaryState::AddInput,
+        SummaryState::AddInputListing,
         SummaryState::QuickPrompt,
         SummaryState::NewSession,
         SummaryState::NewSessionIsolated,

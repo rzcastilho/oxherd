@@ -1,9 +1,11 @@
 //! Registered projects: names, paths, directory probing, and the project list.
 
 pub mod availability;
+pub mod complete;
 pub mod name;
 pub mod path;
 pub mod probe;
+pub mod reader;
 
 use std::collections::BTreeSet;
 
@@ -67,6 +69,14 @@ impl ProjectList {
         self.projects
             .iter()
             .position(|project| PathKey::of(&project.path) == *key)
+    }
+
+    /// The path keys of every registered project.
+    pub fn keys(&self) -> std::collections::HashSet<PathKey> {
+        self.projects
+            .iter()
+            .map(|project| PathKey::of(&project.path))
+            .collect()
     }
 
     /// Index of the project with `id`.

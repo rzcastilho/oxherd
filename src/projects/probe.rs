@@ -1,12 +1,30 @@
 //! Read-only directory inspection behind a trait (research P-06, P-08).
 
+use std::ffi::OsString;
 use std::fmt::Debug;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// The four questions asked about a directory. Nothing here writes, renames, or deletes.
+/// One raw entry of a directory listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawEntry {
+    /// The entry name as the OS returned it, not necessarily valid UTF-8.
+    pub name: OsString,
+    /// A directory, or a link that points at one. A file, a link to a file and a broken link are not.
+    pub is_dir: bool,
+}
+
+/// The entries `read_entries` returned and whether the directory held more.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirListing {
+    pub entries: Vec<RawEntry>,
+    /// The directory has items beyond the limit.
+    pub more: bool,
+}
+
+/// The questions asked about a directory. Nothing here writes, renames, or deletes.
 pub trait DirProbe: Debug {
     /// `realpath`: absolute, symlinks resolved, no `.` or `..`.
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
@@ -17,6 +35,9 @@ pub trait DirProbe: Debug {
     /// Whether `dir/.git` is a directory or a regular file (a symlink counts as what it points at).
     /// An absent entry is `Ok(false)`; any other error is returned.
     fn git_entry(&self, dir: &Path) -> io::Result<bool>;
+    /// Up to `limit` raw entries of `dir`, and whether more exist. The limit counts raw items,
+    /// including ones that cannot be read.
+    fn read_entries(&self, dir: &Path, limit: usize) -> io::Result<DirListing>;
 }
 
 /// A shared probe answers like the probe it points at, so one probe can serve both the launch
@@ -36,6 +57,10 @@ impl<T: DirProbe + ?Sized> DirProbe for Arc<T> {
 
     fn git_entry(&self, dir: &Path) -> io::Result<bool> {
         (**self).git_entry(dir)
+    }
+
+    fn read_entries(&self, dir: &Path, limit: usize) -> io::Result<DirListing> {
+        (**self).read_entries(dir, limit)
     }
 }
 
@@ -77,6 +102,36 @@ impl DirProbe for StdDirProbe {
             meta
         };
         Ok(meta.is_dir() || meta.is_file())
+    }
+
+    fn read_entries(&self, dir: &Path, limit: usize) -> io::Result<DirListing> {
+        let mut items = fs::read_dir(dir)?;
+        let mut entries = Vec::new();
+        for _ in 0..limit {
+            let Some(item) = items.next() else {
+                return Ok(DirListing {
+                    entries,
+                    more: false,
+                });
+            };
+            // An item that vanished or cannot be read is dropped; it still used up one read.
+            let Ok(item) = item else { continue };
+            let Ok(file_type) = item.file_type() else {
+                continue;
+            };
+            let is_dir = if file_type.is_symlink() {
+                // A broken link, or one that cannot be followed, is not a directory.
+                fs::metadata(item.path()).is_ok_and(|meta| meta.is_dir())
+            } else {
+                file_type.is_dir()
+            };
+            entries.push(RawEntry {
+                name: item.file_name(),
+                is_dir,
+            });
+        }
+        let more = items.next().is_some();
+        Ok(DirListing { entries, more })
     }
 }
 
@@ -123,6 +178,9 @@ pub(crate) mod fake {
         pub list: Result<(), Fault>,
         pub git_entry: Result<bool, Fault>,
         pub canonicalized: RefCell<Vec<PathBuf>>,
+        pub read_entries: Result<DirListing, Fault>,
+        /// The directories `read_entries` was asked about, in call order.
+        pub listed: RefCell<Vec<PathBuf>>,
     }
 
     impl ScriptedProbe {
@@ -135,6 +193,8 @@ pub(crate) mod fake {
                 list: Ok(()),
                 git_entry: Ok(true),
                 canonicalized: RefCell::new(Vec::new()),
+                read_entries: Ok(DirListing::default()),
+                listed: RefCell::new(Vec::new()),
             }
         }
     }
@@ -155,6 +215,11 @@ pub(crate) mod fake {
 
         fn git_entry(&self, _dir: &Path) -> io::Result<bool> {
             self.git_entry.clone().map_err(|fault| fault.error())
+        }
+
+        fn read_entries(&self, dir: &Path, _limit: usize) -> io::Result<DirListing> {
+            self.listed.borrow_mut().push(dir.to_path_buf());
+            self.read_entries.clone().map_err(|fault| fault.error())
         }
     }
 
@@ -250,6 +315,10 @@ pub(crate) mod fake {
         fn git_entry(&self, dir: &Path) -> io::Result<bool> {
             (**self).git_entry(dir)
         }
+
+        fn read_entries(&self, dir: &Path, limit: usize) -> io::Result<DirListing> {
+            (**self).read_entries(dir, limit)
+        }
     }
 
     impl DirProbe for PathProbe {
@@ -272,6 +341,10 @@ pub(crate) mod fake {
         fn git_entry(&self, dir: &Path) -> io::Result<bool> {
             self.git_calls.set(self.git_calls.get() + 1);
             self.answer(dir).git_entry.map_err(|fault| fault.error())
+        }
+
+        fn read_entries(&self, _dir: &Path, _limit: usize) -> io::Result<DirListing> {
+            Err(io::ErrorKind::Unsupported.into())
         }
     }
 }
@@ -436,5 +509,79 @@ mod tests {
         assert_eq!(err.to_string(), "Permission denied (os error 13)");
         assert!(!probe.git_entry(Path::new("/x")).unwrap());
         assert_eq!(*probe.canonicalized.borrow(), [PathBuf::from("/in")]);
+    }
+
+    #[test]
+    fn read_entries_reports_directories_and_follows_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("f"), "x").unwrap();
+        fs::create_dir(tmp.path().join("d")).unwrap();
+        symlink("d", tmp.path().join("l")).unwrap();
+        symlink("nowhere", tmp.path().join("b")).unwrap();
+
+        let listing = StdDirProbe.read_entries(tmp.path(), 100).unwrap();
+        assert!(!listing.more);
+        let mut seen: Vec<(String, bool)> = listing
+            .entries
+            .iter()
+            .map(|entry| (entry.name.to_string_lossy().into_owned(), entry.is_dir))
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                ("b".to_string(), false),
+                ("d".to_string(), true),
+                ("f".to_string(), false),
+                ("l".to_string(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_entries_stops_at_the_limit_and_says_there_is_more() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c", "d"] {
+            fs::create_dir(tmp.path().join(name)).unwrap();
+        }
+        let listing = StdDirProbe.read_entries(tmp.path(), 2).unwrap();
+        assert_eq!(listing.entries.len(), 2);
+        assert!(listing.more);
+
+        let listing = StdDirProbe.read_entries(tmp.path(), 4).unwrap();
+        assert_eq!(listing.entries.len(), 4);
+        assert!(!listing.more);
+    }
+
+    #[test]
+    fn read_entries_of_a_missing_directory_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = StdDirProbe
+            .read_entries(&tmp.path().join("gone"), 10)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn the_scripted_probe_lists_what_it_was_given_and_records_the_directory() {
+        let mut probe = ScriptedProbe::ok("/canonical");
+        assert_eq!(
+            probe.read_entries(Path::new("/a"), 5).unwrap(),
+            DirListing::default()
+        );
+        probe.read_entries = Err(Fault::denied());
+        let err = probe.read_entries(Path::new("/b"), 5).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            *probe.listed.borrow(),
+            [PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+        assert_eq!(
+            PathProbe::new()
+                .read_entries(Path::new("/x"), 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
     }
 }

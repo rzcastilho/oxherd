@@ -98,9 +98,15 @@ pub const MAIN_NOTE: &str = "Main is the main session, pinned above all projects
                              exited. Stop and Delete do nothing on it. Main shows Waiting when \
                              the main session ends a reply with a NEED: line to ask for you.";
 
-/// The note that ends the help content, the same on every platform.
+/// The note about modifier keys on macOS, the same on every platform.
 pub const MACOS_NOTE: &str = "On macOS, some modifier keys (for example Option as Alt) need \
                               terminal configuration before they reach oxherd.";
+
+/// The note about Tab completion in the Add project input, after the macOS note. It names fixed
+/// keys, so it does not depend on the key bindings.
+pub const COMPLETION_NOTE: &str = "In the Add project path input, Tab completes a directory name. \
+                                   With candidates shown, Tab or Down selects the next one, and \
+                                   Shift+Tab or Up the previous one.";
 
 /// The cells between the columns of an entry.
 const GAP: usize = 2;
@@ -119,7 +125,7 @@ fn pad(text: &str, width: usize) -> String {
 }
 
 /// The whole scrollable content for an inner width of `width` cells: each group with its heading
-/// and entries, then the Main note and the macOS note. The keys are the ones in `bindings`, so a remap shows at the
+/// and entries, then the Main note, the macOS note and the completion note. The keys are the ones in `bindings`, so a remap shows at the
 /// next draw. No line is wider than `width` and no word is dropped.
 pub fn help_lines(bindings: &KeyBindings, width: usize) -> Vec<String> {
     if width == 0 {
@@ -187,6 +193,8 @@ pub fn help_lines(bindings: &KeyBindings, width: usize) -> Vec<String> {
     lines.extend(wrap(MAIN_NOTE, width));
     lines.push(String::new());
     lines.extend(wrap(MACOS_NOTE, width));
+    lines.push(String::new());
+    lines.extend(wrap(COMPLETION_NOTE, width));
     lines
 }
 
@@ -267,7 +275,7 @@ mod tests {
     use crate::ui::keys::{Key, KeyBindings};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    const CONTRACT_LINES: [&str; 41] = [
+    const CONTRACT_LINES: [&str; 44] = [
         "List",
         "Up / k    Move up               Select the row above",
         "Down / j  Move down             Select the row below",
@@ -309,6 +317,9 @@ mod tests {
         "",
         "On macOS, some modifier keys (for example Option as Alt) need terminal",
         "configuration before they reach oxherd.",
+        "",
+        "In the Add project path input, Tab completes a directory name. With candidates",
+        "shown, Tab or Down selects the next one, and Shift+Tab or Up the previous one.",
     ];
 
     fn press(code: KeyCode) -> KeyEvent {
@@ -347,11 +358,38 @@ mod tests {
     }
 
     #[test]
-    fn the_macos_note_ends_the_content() {
-        let lines = help_lines(&KeyBindings::default(), 78);
-        let note = crate::ui::render::wrap(MACOS_NOTE, 78);
-        assert_eq!(&lines[lines.len() - note.len()..], note.as_slice());
-        assert_eq!(lines[lines.len() - note.len() - 1], "");
+    fn the_completion_note_ends_the_content_after_the_macos_note() {
+        for width in [20, 40, 78, 120] {
+            let lines = help_lines(&KeyBindings::default(), width);
+            let completion = crate::ui::render::wrap(COMPLETION_NOTE, width);
+            let macos = crate::ui::render::wrap(MACOS_NOTE, width);
+            let end = lines.len() - completion.len();
+            assert_eq!(&lines[end..], completion.as_slice(), "width {width}");
+            assert_eq!(lines[end - 1], "", "width {width}");
+            assert_eq!(
+                &lines[end - 1 - macos.len()..end - 1],
+                macos.as_slice(),
+                "width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_completion_note_text_is_fixed() {
+        assert_eq!(
+            COMPLETION_NOTE,
+            "In the Add project path input, Tab completes a directory name. With candidates \
+             shown, Tab or Down selects the next one, and Shift+Tab or Up the previous one."
+        );
+    }
+
+    #[test]
+    fn the_completion_note_does_not_depend_on_the_bindings() {
+        let default = help_lines(&KeyBindings::default(), 78);
+        let custom = help_lines(&custom_bindings(), 78);
+        let note = crate::ui::render::wrap(COMPLETION_NOTE, 78);
+        assert_eq!(&default[default.len() - note.len()..], note.as_slice());
+        assert_eq!(&custom[custom.len() - note.len()..], note.as_slice());
     }
 
     #[test]
@@ -374,7 +412,8 @@ mod tests {
             let lines = help_lines(&KeyBindings::default(), width);
             let main = crate::ui::render::wrap(MAIN_NOTE, width);
             let macos = crate::ui::render::wrap(MACOS_NOTE, width);
-            let end = lines.len() - macos.len() - 1;
+            let completion = crate::ui::render::wrap(COMPLETION_NOTE, width);
+            let end = lines.len() - completion.len() - 1 - macos.len() - 1;
             assert_eq!(lines[end], "", "width {width}");
             assert_eq!(
                 &lines[end - main.len()..end],
@@ -706,6 +745,7 @@ mod tests {
         }
         text.push_str(MAIN_NOTE);
         text.push_str(MACOS_NOTE);
+        text.push_str(COMPLETION_NOTE);
         text.split_whitespace().collect()
     }
 

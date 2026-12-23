@@ -24,6 +24,7 @@ use crate::projects::ProjectList;
 use crate::projects::availability::ProjectCheck;
 use crate::projects::path::PathContext;
 use crate::projects::probe::{DirProbe, StdDirProbe};
+use crate::projects::reader::{DirReader, ThreadDirReader};
 use crate::session_host::{
     self, AgentState, HostProbe, Liveness, PathProbe, SessionGateway, SessionHost,
     SessionHostStatus, TmuxGateway,
@@ -154,6 +155,8 @@ pub struct LaunchDeps {
     pub clock: Box<dyn Clock>,
     /// Read-only directory checks, shared by the main screen's add input.
     pub dirs: Arc<dyn DirProbe>,
+    /// Builds the reader the add input lists directories with.
+    pub reader: fn() -> Box<dyn DirReader>,
     /// Builds the sink the main screen writes the project list through.
     pub sink: fn(&StateLocation) -> Box<dyn StateSink>,
     /// Builds the activity log the main screen records what it did to.
@@ -187,6 +190,10 @@ pub struct HostSetup {
 
 fn system_signals() -> Box<dyn GroupSignals> {
     Box::new(SystemSignals)
+}
+
+fn thread_reader() -> Box<dyn DirReader> {
+    Box::new(ThreadDirReader::new(Arc::new(StdDirProbe)))
 }
 
 fn std_timer() -> Box<dyn PollTimer> {
@@ -242,6 +249,7 @@ impl Default for LaunchDeps {
             tools: SUPPORTED_TOOLS,
             clock: Box::new(SystemClock),
             dirs: Arc::new(StdDirProbe),
+            reader: thread_reader,
             sink: file_sink,
             activity: file_activity_log,
             control: file_control_inbox,
@@ -441,6 +449,7 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
     let services = Services {
         sink,
         dirs: Box::new(Arc::clone(&deps.dirs)),
+        reader: (deps.reader)(),
         paths: env.path_context(),
         location: location.clone(),
         host,
@@ -1376,6 +1385,14 @@ mod tests {
         }
 
         fn git_entry(&self, _dir: &Path) -> io::Result<bool> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+
+        fn read_entries(
+            &self,
+            _dir: &Path,
+            _limit: usize,
+        ) -> io::Result<crate::projects::probe::DirListing> {
             Err(io::ErrorKind::PermissionDenied.into())
         }
     }
