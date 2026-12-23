@@ -151,6 +151,15 @@ pub struct ClientView {
     pub width: u16,
 }
 
+/// Whether the host takes the mouse for the bottom bar: the effective value of one create, attach
+/// or `set_bars`, `On` only when the Mouse setting is on and the host reports status clicks
+/// (data-model.md `HostMouse`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostMouse {
+    Off,
+    On,
+}
+
 /// Everything the host needs to start an agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateRequest {
@@ -168,6 +177,8 @@ pub struct CreateRequest {
     pub keys: HostKeys,
     /// The theme in force at this create: the status line takes its key summary colors.
     pub theme: Theme,
+    /// Whether the host takes the mouse for the bottom bar.
+    pub mouse: HostMouse,
     /// Names of the environment variables the agent receives from the host's client.
     pub env_names: Vec<OsString>,
 }
@@ -179,11 +190,45 @@ pub struct Created {
     pub pid: u32,
 }
 
+/// The version of tmux as `tmux -V` reports it (data-model.md `HostVersion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostVersion {
+    pub major: u16,
+    pub minor: u16,
+}
+
+impl HostVersion {
+    /// Reads `tmux <major>.<minor>[<letters>]` and `tmux next-<major>.<minor>`; any other output
+    /// (`tmux master`, `tmux openbsd-7.5`, nothing) has no number to compare and gives `None`.
+    pub fn parse(stdout: &str) -> Option<Self> {
+        let rest = stdout.trim().strip_prefix("tmux ")?.trim_start();
+        let rest = rest.strip_prefix("next-").unwrap_or(rest);
+        let (major, minor) = rest.split_once('.')?;
+        let digits = minor
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(minor, |end| &minor[..end]);
+        Some(Self {
+            major: major.parse().ok()?,
+            minor: digits.parse().ok()?,
+        })
+    }
+
+    /// Whether the host reports `#{mouse_status_range}` for a click on the status line: tmux 3.4
+    /// or newer.
+    pub fn has_status_clicks(self) -> bool {
+        (self.major, self.minor) >= (3, 4)
+    }
+}
+
 /// Whether the session host can be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionHostStatus {
-    /// `program` ran `-V` and exited 0.
-    Available { program: PathBuf },
+    /// `program` ran `-V` and exited 0; `version` is read from its output, `None` when the output
+    /// has no number (`tmux master`).
+    Available {
+        program: PathBuf,
+        version: Option<HostVersion>,
+    },
     /// Anything else; `detail` is the verbatim probe output or OS error, empty when there is none.
     Unavailable {
         reason: HostUnavailableReason,
@@ -215,7 +260,10 @@ impl<'a> SessionHost<'a> {
             .runner
             .run(&program, &version, &ChildEnv::Inherit, self.timeout)
         {
-            Ok(output) if output.status.success() => SessionHostStatus::Available { program },
+            Ok(output) if output.status.success() => SessionHostStatus::Available {
+                version: HostVersion::parse(&output.stdout),
+                program,
+            },
             Ok(output) => unavailable(
                 HostUnavailableReason::NonZeroExit(output.status.code()),
                 probe_detail(&output.stderr, &output.stdout),
@@ -296,6 +344,7 @@ pub trait SessionGateway: Debug {
     fn remove(&self, handle: &Handle) -> Result<(), HostFailure>;
     /// The configuration chain (with `keys` as the host keys and the status line in the colors of
     /// `theme`), the `bars` of the sessions, and `attach-session`, started with inherited stdio.
+    /// `mouse` is the effective mouse of this attach.
     /// Returns as soon as the client runs; the caller waits for it through the handle.
     fn attach(
         &self,
@@ -303,6 +352,7 @@ pub trait SessionGateway: Debug {
         bars: &[SessionBar],
         keys: HostKeys,
         theme: Theme,
+        mouse: HostMouse,
     ) -> Result<Box<dyn AttachClient>, HostFailure>;
     /// One host call that sets the bar of every session of `bars` (contracts/host-chain.md §5).
     /// `Ok` also when no server runs, and with no bars nothing runs.
@@ -430,7 +480,7 @@ impl TmuxGateway {
             ]));
         }
         args.extend(
-            config::host_config(request.keys, request.theme, self.depth)
+            config::host_config(request.keys, request.theme, self.depth, request.mouse)
                 .iter()
                 .map(OsString::from),
         );
@@ -583,10 +633,11 @@ impl SessionGateway for TmuxGateway {
         bars: &[SessionBar],
         keys: HostKeys,
         theme: Theme,
+        mouse: HostMouse,
     ) -> Result<Box<dyn AttachClient>, HostFailure> {
         let mut args = words(&["-f", "/dev/null"]);
         args.extend(
-            config::host_config(keys, theme, self.depth)
+            config::host_config(keys, theme, self.depth, mouse)
                 .iter()
                 .map(OsString::from),
         );
@@ -725,6 +776,42 @@ mod tests {
         }
     }
 
+    fn version(major: u16, minor: u16) -> HostVersion {
+        HostVersion { major, minor }
+    }
+
+    #[test]
+    fn host_version_parses_the_numbered_forms() {
+        assert_eq!(HostVersion::parse("tmux 3.3a\n"), Some(version(3, 3)));
+        assert_eq!(HostVersion::parse("tmux 3.4"), Some(version(3, 4)));
+        assert_eq!(HostVersion::parse("tmux next-3.6\n"), Some(version(3, 6)));
+        assert_eq!(HostVersion::parse("  tmux 10.12  "), Some(version(10, 12)));
+    }
+
+    #[test]
+    fn host_version_refuses_every_other_form() {
+        for text in [
+            "tmux master",
+            "tmux openbsd-7.5",
+            "",
+            "\n",
+            "tmux",
+            "tmux 3",
+            "3.4",
+        ] {
+            assert_eq!(HostVersion::parse(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn status_clicks_need_tmux_3_4_or_newer() {
+        assert!(!version(3, 3).has_status_clicks());
+        assert!(!version(2, 9).has_status_clicks());
+        assert!(version(3, 4).has_status_clicks());
+        assert!(version(3, 6).has_status_clicks());
+        assert!(version(4, 0).has_status_clicks());
+    }
+
     /// A directory holding an executable `tmux`, and its `PATH` value.
     fn with_tmux() -> (tempfile::TempDir, OsString) {
         let tmp = tempfile::tempdir().unwrap();
@@ -776,10 +863,28 @@ mod tests {
         assert_eq!(
             status,
             SessionHostStatus::Available {
-                program: program.clone()
+                program: program.clone(),
+                version: Some(version(3, 4)),
             }
         );
         assert_eq!(runner.calls(), [(program, vec![OsString::from("-V")])]);
+    }
+
+    #[test]
+    fn the_probe_keeps_the_version_of_the_output() {
+        let (_tmp, path) = with_tmux();
+        for (stdout, expected) in [
+            ("tmux 3.3a\n", Some(version(3, 3))),
+            ("tmux next-3.6\n", Some(version(3, 6))),
+            ("tmux master\n", None),
+            ("", None),
+        ] {
+            let runner = ScriptedRunner::exits(0, stdout, "");
+            let SessionHostStatus::Available { version, .. } = probe(&runner, &path) else {
+                panic!("{stdout:?} should be available");
+            };
+            assert_eq!(version, expected, "{stdout:?}");
+        }
     }
 
     #[test]
@@ -969,6 +1074,7 @@ mod tests {
             bar: bar::sample(&Handle::of(SessionId(id))),
             keys: keys(),
             theme: Theme::Dark,
+            mouse: HostMouse::Off,
             env_names: ["TMUX_PANE", "SENTINEL", "TERM", "PATH", "TMUX", "HOME"]
                 .iter()
                 .map(OsString::from)
@@ -984,7 +1090,7 @@ mod tests {
     fn chain_with(prefix: &[&str], suffix: &[&str]) -> Vec<OsString> {
         let mut args = os(prefix);
         args.extend(
-            config::host_config(keys(), Theme::Dark, ColorDepth::Mono)
+            config::host_config(keys(), Theme::Dark, ColorDepth::Mono, HostMouse::Off)
                 .iter()
                 .map(OsString::from),
         );
@@ -1124,7 +1230,13 @@ mod tests {
         rig.gateway.remove(&Handle::of(SessionId(1))).unwrap();
         rig.gateway.liveness();
         rig.gateway
-            .attach(&Handle::of(SessionId(1)), &[], keys(), Theme::Dark)
+            .attach(
+                &Handle::of(SessionId(1)),
+                &[],
+                keys(),
+                Theme::Dark,
+                HostMouse::Off,
+            )
             .unwrap();
         let everything: Vec<OsString> = rig
             .runner
@@ -1170,7 +1282,13 @@ mod tests {
         rig.gateway.create(&request(1)).unwrap();
         rig.gateway.remove(&Handle::of(SessionId(1))).unwrap();
         rig.gateway
-            .attach(&Handle::of(SessionId(1)), &[bar_of(1)], keys(), Theme::Dark)
+            .attach(
+                &Handle::of(SessionId(1)),
+                &[bar_of(1)],
+                keys(),
+                Theme::Dark,
+                HostMouse::Off,
+            )
             .unwrap();
 
         let create = call(&rig, 1).1;
@@ -1315,6 +1433,7 @@ mod tests {
                 &[bar::sample(&Handle::of(SessionId(7)))],
                 keys(),
                 Theme::Dark,
+                HostMouse::Off,
             )
             .unwrap();
         // The client is returned as it runs; the scripted one has already exited.
@@ -1342,7 +1461,13 @@ mod tests {
             );
             assert!(
                 rig.gateway
-                    .attach(&Handle::of(SessionId(1)), &[], keys(), Theme::Dark)
+                    .attach(
+                        &Handle::of(SessionId(1)),
+                        &[],
+                        keys(),
+                        Theme::Dark,
+                        HostMouse::Off
+                    )
                     .is_ok()
             );
         }
@@ -1356,7 +1481,13 @@ mod tests {
         );
         let failure = rig
             .gateway
-            .attach(&Handle::of(SessionId(1)), &[], keys(), Theme::Dark)
+            .attach(
+                &Handle::of(SessionId(1)),
+                &[],
+                keys(),
+                Theme::Dark,
+                HostMouse::Off,
+            )
             .unwrap_err();
         assert_eq!(failure.what, "attach to the session");
         assert_eq!(failure.detail, io::Error::from_raw_os_error(2).to_string());
@@ -1398,11 +1529,15 @@ mod tests {
 
             rig.gateway.create(&request).unwrap();
 
-            let expected: Vec<OsString> =
-                config::host_config(keys_with(key(text)), Theme::Dark, ColorDepth::Mono)
-                    .iter()
-                    .map(OsString::from)
-                    .collect();
+            let expected: Vec<OsString> = config::host_config(
+                keys_with(key(text)),
+                Theme::Dark,
+                ColorDepth::Mono,
+                HostMouse::Off,
+            )
+            .iter()
+            .map(OsString::from)
+            .collect();
             assert_eq!(chain_in(&call(&rig, 1).1), expected, "{text}");
         }
         // And not the default one.
@@ -1424,15 +1559,20 @@ mod tests {
                     &[],
                     keys_with(key(text)),
                     Theme::Dark,
+                    HostMouse::Off,
                 )
                 .unwrap();
 
             let args = rig.foreground.calls()[0].1.clone();
-            let expected: Vec<OsString> =
-                config::host_config(keys_with(key(text)), Theme::Dark, ColorDepth::Mono)
-                    .iter()
-                    .map(OsString::from)
-                    .collect();
+            let expected: Vec<OsString> = config::host_config(
+                keys_with(key(text)),
+                Theme::Dark,
+                ColorDepth::Mono,
+                HostMouse::Off,
+            )
+            .iter()
+            .map(OsString::from)
+            .collect();
             assert_eq!(chain_in(&args), expected, "{text}");
             assert_eq!(args[args.len() - 1], OsString::from("=oxherd-7"));
         }
@@ -1443,6 +1583,7 @@ mod tests {
                 &[],
                 keys_with(key("Ctrl+\\")),
                 Theme::Dark,
+                HostMouse::Off,
             )
             .unwrap();
         assert!(!rig.foreground.calls()[0].1.contains(&OsString::from("C-]")));
@@ -1465,7 +1606,14 @@ mod tests {
             .map(String::from)
             .collect();
         words.extend(["@oxherd_bar".to_string(), rendered(id), ";".to_string()]);
-        words.extend(config::session_key_table(&handle, keys(), None, None));
+        words.extend(config::session_key_table(
+            &handle,
+            keys(),
+            None,
+            None,
+            HostMouse::Off,
+            &[],
+        ));
         words
     }
 
@@ -1501,6 +1649,7 @@ mod tests {
                 &[bar_of(1), bar_of(2)],
                 keys(),
                 Theme::Dark,
+                HostMouse::Off,
             )
             .unwrap();
         let mut suffix = vec![";".to_string()];

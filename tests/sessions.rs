@@ -16,7 +16,7 @@ use oxherd::launch::{FixedTerminalProbe, LaunchDeps, Launched, run_launch};
 use oxherd::process::{
     ChildEnv, ProcessOutput, ProcessRunner, RunError, StdForegroundRunner, StdProcessRunner,
 };
-use oxherd::session_host::{AgentState, Handle, TmuxGateway};
+use oxherd::session_host::{AgentState, Handle, HostMouse, TmuxGateway};
 use oxherd::sessions::stop::{SessionTiming, StopPhase};
 use oxherd::sessions::{SessionId, SessionStatus, ToolId};
 use oxherd::ui::theme::ColorDepth;
@@ -1286,7 +1286,7 @@ fn every_detach_key_binds_on_a_private_host() {
             next,
             previous: free(["Alt+,", "Alt+<", "F11"], &[key, next]),
         };
-        let chain = host_config(keys, Theme::Dark, ColorDepth::Mono);
+        let chain = host_config(keys, Theme::Dark, ColorDepth::Mono, HostMouse::Off);
         let mut args = vec!["-f", "/dev/null"];
         args.extend(chain.iter().map(String::as_str));
         if first {
@@ -1337,6 +1337,7 @@ fn the_status_style_push_restyles_a_running_host() {
         KeyBindings::default().host_keys(),
         Theme::Dark,
         ColorDepth::Mono,
+        HostMouse::Off,
     );
     let mut args = vec!["-f", "/dev/null"];
     args.extend(chain.iter().map(String::as_str));
@@ -1380,6 +1381,8 @@ fn set_bars_writes_the_bar_option_that_status_left_draws() {
         text: text.to_string(),
         status,
         attached,
+        token: None,
+        target: None,
     };
     let bar_for = |name: &str, attached_second: bool| SessionBar {
         handle: Handle::listed(name),
@@ -1392,12 +1395,13 @@ fn set_bars_writes_the_bar_option_that_status_left_draws() {
         right: None,
         next: None,
         previous: None,
+        clickable: false,
     };
     gateway
         .set_bars(&[bar_for("one", false)], Theme::Dark)
         .unwrap();
 
-    let chain = host_config(keys, Theme::Dark, ColorDepth::Mono);
+    let chain = host_config(keys, Theme::Dark, ColorDepth::Mono, HostMouse::Off);
     let mut args = vec!["-f", "/dev/null"];
     args.extend(chain.iter().map(String::as_str));
     args.extend([";", "new-session", "-d", "-s", "one", "sleep 300"]);
@@ -1480,7 +1484,7 @@ fn names_that_look_like_code_are_drawn_in_the_status_row_as_typed() {
         Duration::from_secs(2),
     );
     let keys = KeyBindings::default().host_keys();
-    let chain = host_config(keys, Theme::Dark, ColorDepth::Mono);
+    let chain = host_config(keys, Theme::Dark, ColorDepth::Mono, HostMouse::Off);
     let mut args = vec!["-f", "/dev/null"];
     args.extend(chain.iter().map(String::as_str));
     args.extend([";", "new-session", "-d", "-s", "one", "sleep 300"]);
@@ -1491,6 +1495,8 @@ fn names_that_look_like_code_are_drawn_in_the_status_row_as_typed() {
         text: text.to_string(),
         status,
         attached,
+        token: None,
+        target: None,
     };
     let bar = SessionBar {
         handle: Handle::listed("one"),
@@ -1506,6 +1512,7 @@ fn names_that_look_like_code_are_drawn_in_the_status_row_as_typed() {
         right: None,
         next: None,
         previous: None,
+        clickable: false,
     };
     gateway.set_bars(&[bar], Theme::Dark).unwrap();
 
@@ -1561,13 +1568,16 @@ fn each_session_table_switches_to_its_neighbours() {
             text: format!("● {name} Working"),
             status: SessionStatus::Working,
             attached: true,
+            token: None,
+            target: None,
         }],
         right: None,
         next: next.map(Handle::listed),
         previous: previous.map(Handle::listed),
+        clickable: false,
     };
 
-    let chain = host_config(keys, Theme::Dark, ColorDepth::Mono);
+    let chain = host_config(keys, Theme::Dark, ColorDepth::Mono, HostMouse::Off);
     let mut args = vec!["-f", "/dev/null"];
     args.extend(chain.iter().map(String::as_str));
     for name in ["one", "two", "three", "solo"] {
@@ -1660,4 +1670,417 @@ fn each_session_table_switches_to_its_neighbours() {
             "bind-key -T oxherd-one F12 switch-client -t =two",
         ]
     );
+}
+
+/// A handle that looks like code reaches `has-session` through the quoted target of the click
+/// binding as typed: quotes, `$`, backslashes, `#{…}` and a trailing `;` all stay literal
+/// (feature 028, contracts/host-chain.md §3). Runs on any tmux version.
+///
+/// tmux stores a session name vis-encoded (`x$HOME` is held as `x\$HOME`, `back\slash` as
+/// `back\\slash`), and the host lists the stored form, so the handles the manager sees are the
+/// stored names, read back here.
+#[test]
+fn a_quoted_target_reaches_a_session_named_like_code() {
+    use oxherd::session_host::config::{escape_arg, quote_word};
+
+    let guard = HostGuard::new();
+    let names = [
+        "a'b#|], c\"d",
+        "x$HOME",
+        "back\\slash",
+        "ends;",
+        "n#{session_name}",
+    ];
+    for name in names {
+        // `new-session -s` expands formats, so a literal `#` is written `##`.
+        let arg = escape_arg(&name.replace('#', "##"));
+        guard.tmux(&["new-session", "-d", "-s", &arg, "sleep", "300"]);
+    }
+    let held = guard.tmux(&["list-sessions", "-F", "#{session_name}"]);
+    let handles: Vec<&str> = held.lines().collect();
+    assert_eq!(handles.len(), names.len(), "{held}");
+    // A name without a `#{…}` of its own was not expanded, so `#{session_name}` stayed text.
+    assert!(handles.contains(&"n#{session_name}"), "{held}");
+
+    for handle in handles {
+        let target = quote_word(&format!("={handle}"));
+        // `-F 1` takes the command branch; a failed `has-session` makes the whole call fail.
+        guard.tmux(&["if-shell", "-F", "1", &format!("has-session -t {target}")]);
+    }
+}
+
+/// The `MouseDown1Status` binding of the table `oxherd-<session>`: the text after the key name, as
+/// `list-keys` prints it, or `None` when the table has no such key.
+fn click_binding(guard: &HostGuard, session: &str) -> Option<String> {
+    use oxherd::session_host::config::CLICK_KEY;
+
+    let table = format!("oxherd-{session}");
+    guard
+        .tmux(&["list-keys", "-T", &table])
+        .lines()
+        .find_map(|line| {
+            let (_, rest) = line.split_once(&format!("{CLICK_KEY} "))?;
+            Some(rest.trim().to_string())
+        })
+}
+
+/// Runs the click binding of `session` as a click on the range `token` would, with the switch
+/// replaced by a probe that records its target: the value of the global option `@clicked` is the
+/// target of the `switch-client` that the click would run (empty when none ran).
+fn click_probe(guard: &HostGuard, session: &str, token: &str) -> String {
+    let binding = click_binding(guard, session).expect("the click binding");
+    let command = binding
+        .replace("#{mouse_status_range}", token)
+        .replace("switch-client -t", "set-option -g @clicked")
+        // `list-keys` prints the separator of the bound commands as `\;`; a command string takes
+        // a bare `;`.
+        .replace(" \\; ", " ; ");
+    guard.tmux(&["set-option", "-g", "@clicked", ""]);
+    guard.tmux(&["if-shell", "-F", "1", &command]);
+    guard
+        .tmux(&["show-options", "-gv", "@clicked"])
+        .trim_end()
+        .to_string()
+}
+
+/// The bars of the sessions `one`, `two` and `three`, one per session. With `clickable`, each
+/// carries a click for every other session, as an attach with Mouse on writes them; without, none
+/// does, as an attach with Mouse off writes them.
+fn three_bars(clickable: bool) -> Vec<oxherd::session_host::bar::SessionBar> {
+    use oxherd::session_host::bar::{BarEntry, SessionBar};
+    use oxherd::ui::keys::KeyBindings;
+    use oxherd::ui::session_bar::RegionToken;
+
+    let keys = KeyBindings::default().host_keys();
+    let bar = |attached: &str| SessionBar {
+        handle: Handle::listed(attached),
+        keys,
+        left: None,
+        entries: [("one", "s1"), ("two", "s2"), ("three", "s3")]
+            .into_iter()
+            .map(|(name, token)| BarEntry {
+                text: format!("● {name} Working"),
+                status: SessionStatus::Working,
+                attached: name == attached,
+                token: (clickable && name != attached).then(|| RegionToken::new(token).unwrap()),
+                target: (clickable && name != attached).then(|| Handle::listed(name)),
+            })
+            .collect(),
+        right: None,
+        next: None,
+        previous: None,
+        clickable,
+    };
+    vec![bar("one"), bar("two"), bar("three")]
+}
+
+/// Three sessions on a private host whose bars carry a click for each of the others, written with
+/// the library the way an attach with Mouse on writes them.
+fn host_with_click_bars() -> (HostGuard, TmuxGateway) {
+    use oxherd::session_host::SessionGateway;
+    use oxherd::session_host::config::host_config;
+    use oxherd::ui::keys::KeyBindings;
+    use oxherd::ui::theme::Theme;
+
+    let guard = HostGuard::new();
+    let gateway = TmuxGateway::new(
+        Box::new(StdProcessRunner::new()),
+        Box::new(StdForegroundRunner),
+        real_tmux(),
+        guard.socket().to_string(),
+        Vec::new(),
+        Duration::from_secs(2),
+    );
+    let keys = KeyBindings::default().host_keys();
+    let chain = host_config(keys, Theme::Dark, ColorDepth::Mono, HostMouse::On);
+    let mut args = vec!["-f", "/dev/null"];
+    args.extend(chain.iter().map(String::as_str));
+    for name in ["one", "two", "three"] {
+        args.extend([";", "new-session", "-d", "-s", name, "sleep 300"]);
+    }
+    guard.tmux(&args);
+    gateway.set_bars(&three_bars(true), Theme::Dark).unwrap();
+    (guard, gateway)
+}
+
+/// An attach with Mouse on binds `MouseDown1Status` in the table of each session, and running the
+/// bound commands for each token reaches the session that the token names, and only that one
+/// (feature 028, contracts/host-chain.md §2, research R11). Runs on any tmux version, the binding
+/// being plain text.
+#[test]
+fn the_click_binding_reaches_the_session_each_token_names() {
+    let (guard, _gateway) = host_with_click_bars();
+    let binding = click_binding(&guard, "one").expect("the click binding of `one`");
+    assert!(binding.contains("mouse_status_range"), "{binding}");
+    assert_eq!(click_probe(&guard, "one", "s2"), "=two");
+    assert_eq!(click_probe(&guard, "one", "s3"), "=three");
+    assert_eq!(click_probe(&guard, "three", "s1"), "=one");
+    // The attached entry has no token, so its own table never switches to itself.
+    assert_eq!(click_probe(&guard, "one", "s1"), "");
+    assert_eq!(click_probe(&guard, "two", "s2"), "");
+}
+
+/// An attach with Mouse off after one with Mouse on leaves the host with `mouse off` and no click
+/// binding in any table (feature 028, FR-007). The attach is replayed without its last word: the
+/// chain, then the bars, written to the live server as `attach` writes them.
+#[test]
+fn an_attach_with_mouse_off_after_one_with_on_removes_the_binding() {
+    use oxherd::session_host::bar::session_commands;
+    use oxherd::session_host::config::{CLICK_KEY, host_config};
+    use oxherd::ui::keys::KeyBindings;
+    use oxherd::ui::theme::Theme;
+
+    let (guard, _gateway) = host_with_click_bars();
+    assert_eq!(guard.tmux(&["show-options", "-gv", "mouse"]).trim(), "on");
+    for session in ["one", "two", "three"] {
+        assert!(click_binding(&guard, session).is_some(), "{session}");
+    }
+
+    let keys = KeyBindings::default().host_keys();
+    let mut words: Vec<String> = host_config(keys, Theme::Dark, ColorDepth::Mono, HostMouse::Off);
+    words.push(";".to_string());
+    words.extend(
+        session_commands(&three_bars(false), Theme::Dark, ColorDepth::Mono)
+            .iter()
+            .map(|word| word.to_str().unwrap().to_string()),
+    );
+    let args: Vec<&str> = words.iter().map(String::as_str).collect();
+    guard.tmux(&args);
+
+    assert_eq!(guard.tmux(&["show-options", "-gv", "mouse"]).trim(), "off");
+    for session in ["one", "two", "three"] {
+        assert!(click_binding(&guard, session).is_none(), "{session}");
+    }
+    assert!(!guard.tmux(&["list-keys"]).contains(CLICK_KEY));
+}
+
+/// Runs the click binding of `session` for `token` exactly as bound, with the switch left in place.
+/// `guard.tmux` fails the test when the command fails, so a click that errors cannot pass.
+fn run_bound_click(guard: &HostGuard, session: &str, token: &str) {
+    let binding = click_binding(guard, session).expect("the click binding");
+    let command = binding
+        .replace("#{mouse_status_range}", token)
+        .replace(" \\; ", " ; ");
+    guard.tmux(&["if-shell", "-F", "1", &command]);
+}
+
+/// US3, acceptance scenario 6, FR-011: a click whose token is not in the bar, or whose session was
+/// removed after the bar was written, runs no `switch-client` and no command of it fails. Runs on any tmux version, the binding being plain text.
+#[test]
+fn a_click_on_an_unmapped_or_stale_token_runs_no_switch_and_no_error() {
+    let (guard, _gateway) = host_with_click_bars();
+    // The probe records the target of the `switch-client` the binding would run.
+    for token in ["zz", "", "s9", "m", "u0"] {
+        assert_eq!(click_probe(&guard, "one", token), "", "token {token:?}");
+    }
+
+    // `two` goes away after the bars were written: its token is still bound in the tables of the
+    // others, and the guard of its pair expands to 0.
+    guard.tmux(&["kill-session", "-t", "=two"]);
+    assert_eq!(click_probe(&guard, "one", "s2"), "");
+    assert_eq!(click_probe(&guard, "three", "s2"), "");
+    // A token of a session that is still there still switches.
+    assert_eq!(click_probe(&guard, "one", "s3"), "=three");
+
+    // The command as bound, with no probe: a failed command fails `guard.tmux`, so none of these
+    // may error. The host has no client here, so the messages of a real client are read by the
+    // end-to-end test of the bound command.
+    for (session, token) in [
+        ("one", "zz"),
+        ("one", ""),
+        ("one", "s9"),
+        ("one", "s2"),
+        ("three", "s2"),
+        ("one", "s1"),
+    ] {
+        run_bound_click(&guard, session, token);
+    }
+    // The other sessions are untouched.
+    let held = guard.tmux(&["list-sessions", "-F", "#{session_name}"]);
+    assert_eq!(held.lines().collect::<Vec<_>>(), ["one", "three"]);
+}
+
+/// The `(table, key)` of every binding in `list-keys` whose key is a mouse key: a name with
+/// `Mouse`, `Wheel`, `DoubleClick` or `TripleClick` in it, with any `C-`, `M-` or `S-` prefix.
+fn mouse_bindings(listing: &str) -> Vec<(String, String)> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let table = words.get(words.iter().position(|word| *word == "-T")? + 1)?;
+            // The key follows the table; `-r` and other flags come before `-T`.
+            let key = words.get(words.iter().position(|word| word == table)? + 1)?;
+            let mouse = ["Mouse", "Wheel", "DoubleClick", "TripleClick"]
+                .iter()
+                .any(|part| key.contains(part));
+            mouse.then(|| (table.to_string(), key.to_string()))
+        })
+        .collect()
+}
+
+/// US4, SC-004, FR-009: after an attach with Mouse on, the one mouse key bound anywhere is
+/// `MouseDown1Status`, and only in the tables `oxherd-<session>`. The pane, the menus, the wheel
+/// and the modified clicks stay unbound, and the root table holds the three host keys and nothing
+/// else. Runs on any tmux version, the binding being plain text.
+#[test]
+fn the_only_mouse_key_bound_is_the_status_click_in_the_session_tables() {
+    use oxherd::session_host::config::CLICK_KEY;
+
+    let (guard, _gateway) = host_with_click_bars();
+    let listing = guard.tmux(&["list-keys"]);
+    let mut found = mouse_bindings(&listing);
+    found.sort();
+    let expected: Vec<(String, String)> = ["one", "three", "two"]
+        .iter()
+        .map(|session| (format!("oxherd-{session}"), CLICK_KEY.to_string()))
+        .collect();
+    assert_eq!(found, expected, "{listing}");
+
+    for name in [
+        "MouseDown1Pane",
+        "MouseDrag1Pane",
+        "MouseDrag1Border",
+        "MouseDragEnd1Pane",
+        "WheelUpPane",
+        "WheelDownPane",
+        "MouseDown2Pane",
+        "MouseDown3Pane",
+        "MouseDown3Status",
+        "DoubleClick1Pane",
+        "TripleClick1Pane",
+        "C-MouseDown1Status",
+        "M-MouseDown1Status",
+    ] {
+        assert!(!listing.contains(name), "{name} is bound: {listing}");
+    }
+
+    let root = guard.tmux(&["list-keys", "-T", "root"]);
+    assert_eq!(root.lines().count(), 3, "{root}");
+    assert!(mouse_bindings(&root).is_empty(), "{root}");
+}
+
+/// US4, SC-006, FR-011: sessions named like formats or styles, and an unmanaged session whose name
+/// has the separators of a style, reach the bar as text with their own tokens, and the click
+/// binding finds each of them. The guard `#{N/s:<name>}` of each pair expands to `1` while the
+/// session exists and to `0` once it is gone, and the bound command with `has-session` in place
+/// of `switch-client` succeeds both times. Runs on any tmux version.
+#[test]
+fn odd_session_names_stay_text_and_click_to_the_right_session() {
+    use oxherd::session_host::SessionGateway;
+    use oxherd::session_host::bar::{BarEntry, SessionBar};
+    use oxherd::session_host::config::{escape_arg, format_literal, host_config};
+    use oxherd::ui::keys::KeyBindings;
+    use oxherd::ui::session_bar::RegionToken;
+    use oxherd::ui::theme::Theme;
+
+    let guard = HostGuard::new();
+    let gateway = TmuxGateway::new(
+        Box::new(StdProcessRunner::new()),
+        Box::new(StdForegroundRunner),
+        real_tmux(),
+        guard.socket().to_string(),
+        Vec::new(),
+        Duration::from_secs(2),
+    );
+    let keys = KeyBindings::default().host_keys();
+    let chain = host_config(keys, Theme::Dark, ColorDepth::Mono, HostMouse::On);
+    let mut args = vec!["-f", "/dev/null"];
+    args.extend(chain.iter().map(String::as_str));
+    args.extend([";", "new-session", "-d", "-s", "one", "sleep 300"]);
+    guard.tmux(&args);
+
+    let names = ["a#b", "#{x}", "#[bg=red]", "x;", "host|a], b c"];
+    for name in names {
+        // `new-session -s` expands formats, so a literal `#` is written `##`. A `#[` style stays
+        // as typed through the expansion, so it is passed as it is.
+        let arg = if name.contains("#[") {
+            escape_arg(name)
+        } else {
+            escape_arg(&name.replace('#', "##"))
+        };
+        guard.tmux(&["new-session", "-d", "-s", &arg, "sleep", "300"]);
+    }
+    let held = guard.tmux(&["list-sessions", "-F", "#{session_name}"]);
+    let handles: Vec<&str> = held.lines().filter(|handle| *handle != "one").collect();
+    assert_eq!(handles.len(), names.len(), "{held}");
+
+    let mut entries = vec![BarEntry {
+        text: "● one Working".to_string(),
+        status: SessionStatus::Working,
+        attached: true,
+        token: None,
+        target: None,
+    }];
+    for (at, handle) in handles.iter().enumerate() {
+        entries.push(BarEntry {
+            text: format!("◇ {handle} Idle"),
+            status: SessionStatus::Idle,
+            attached: false,
+            token: RegionToken::new(&format!("s{}", at + 2)),
+            target: Some(Handle::listed(handle)),
+        });
+    }
+    let bar = SessionBar {
+        handle: Handle::listed("one"),
+        keys,
+        left: None,
+        entries,
+        right: None,
+        next: None,
+        previous: None,
+        clickable: true,
+    };
+    gateway.set_bars(&[bar], Theme::Dark).unwrap();
+
+    // The bar holds one range per clickable entry and no range of any name's own.
+    let value = guard.tmux(&["show-options", "-qv", "-t", "=one:", "@oxherd_bar"]);
+    assert_eq!(value.matches("#[range").count(), handles.len(), "{value}");
+    assert_eq!(
+        value.matches("#[norange]").count(),
+        handles.len(),
+        "{value}"
+    );
+    // A `#` of a name is written `##`, so no name starts a format or a style.
+    assert!(!value.replace("##", "").contains("#{x}"), "{value}");
+    assert!(!value.replace("##", "").contains("#[bg=red]"), "{value}");
+
+    let guard_of = |handle: &str| {
+        let format = format!("#{{N/s:{}}}", format_literal(handle));
+        guard
+            .tmux(&["display-message", "-p", &format])
+            .trim()
+            .to_string()
+    };
+    let binding = click_binding(&guard, "one").expect("the click binding");
+    for (at, handle) in handles.iter().enumerate() {
+        let token = format!("s{}", at + 2);
+        assert!(
+            binding.contains(&format!(",{token}}}")),
+            "{token}: {binding}"
+        );
+        assert_eq!(guard_of(handle), "1", "{handle}");
+        // `has-session` in place of `switch-client` takes the bound, quoted target; the call
+        // fails the test when the target does not name a session.
+        let command = binding
+            .replace("#{mouse_status_range}", &token)
+            .replace("switch-client -t", "has-session -t")
+            .replace(" \\; ", " ; ");
+        guard.tmux(&["if-shell", "-F", "1", &command]);
+        // With the click's own guard, the pair runs `has-session` for this token only.
+        guard.tmux(&[
+            "if-shell",
+            "-F",
+            &format!("#{{==:{token},{token}}}"),
+            &command,
+        ]);
+    }
+
+    // The sessions go away: each guard expands to 0, and a click on its token runs nothing.
+    for handle in &handles {
+        guard.tmux(&["kill-session", "-t", &escape_arg(&format!("={handle}"))]);
+        assert_eq!(guard_of(handle), "0", "{handle}");
+    }
+    for at in 0..handles.len() {
+        run_bound_click(&guard, "one", &format!("s{}", at + 2));
+    }
 }

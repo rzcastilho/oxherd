@@ -9,7 +9,8 @@ use std::rc::Rc;
 use super::bar::SessionBar;
 use super::{
     AttachClient, ClientView, CreateRequest, Created, FailureCause, FinalOutput, Handle,
-    HostFailure, HostProbe, Liveness, PaneInfo, Screens, SessionGateway, SessionHostStatus,
+    HostFailure, HostMouse, HostProbe, Liveness, PaneInfo, Screens, SessionGateway,
+    SessionHostStatus,
 };
 use crate::error::HostUnavailableReason;
 use crate::sessions::SessionId;
@@ -29,6 +30,7 @@ pub enum HostCall {
         bars: Vec<SessionBar>,
         keys: HostKeys,
         theme: Theme,
+        mouse: HostMouse,
     },
     StatusStyle(Theme),
     SetBars(Vec<SessionBar>),
@@ -330,6 +332,24 @@ impl ScriptedHost {
             .collect()
     }
 
+    /// The mouse of every create and attach, and of every `set_bars` (`On` when a bar it wrote is
+    /// clickable), in order.
+    pub fn host_mouse(&self) -> Vec<HostMouse> {
+        self.calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                HostCall::Create(request) => Some(request.mouse),
+                HostCall::Attach { mouse, .. } => Some(mouse),
+                HostCall::SetBars(bars) => Some(if bars.iter().any(|bar| bar.clickable) {
+                    HostMouse::On
+                } else {
+                    HostMouse::Off
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The theme of every `set_status_style`, in order.
     pub fn status_styles(&self) -> Vec<Theme> {
         self.calls()
@@ -484,6 +504,7 @@ impl SessionGateway for ScriptedHost {
         bars: &[SessionBar],
         keys: HostKeys,
         theme: Theme,
+        mouse: HostMouse,
     ) -> Result<Box<dyn AttachClient>, HostFailure> {
         let mut script = self.script.borrow_mut();
         script.attached = Some(handle.clone());
@@ -492,6 +513,7 @@ impl SessionGateway for ScriptedHost {
             bars: bars.to_vec(),
             keys,
             theme,
+            mouse,
         });
         let client = script
             .attach
@@ -525,6 +547,7 @@ impl FixedProbe {
     pub fn available(program: &str) -> Self {
         Self::answering(SessionHostStatus::Available {
             program: PathBuf::from(program),
+            version: None,
         })
     }
 
@@ -582,12 +605,33 @@ mod tests {
             bar: sample(&Handle::of(SessionId(1))),
             keys: keys(),
             theme: Theme::Dark,
+            mouse: HostMouse::Off,
             env_names: Vec::new(),
         }
     }
 
     fn handle(id: u64) -> Handle {
         Handle::of(SessionId(id))
+    }
+
+    #[test]
+    fn host_mouse_lists_create_attach_and_the_bars_written() {
+        let host = ScriptedHost::default();
+        let mut bar = sample(&handle(1));
+        host.create(&CreateRequest {
+            mouse: HostMouse::On,
+            ..request()
+        })
+        .unwrap();
+        host.attach(&handle(1), &[], keys(), Theme::Dark, HostMouse::Off)
+            .unwrap();
+        host.set_bars(&[bar.clone()], Theme::Dark).unwrap();
+        bar.clickable = true;
+        host.set_bars(&[bar], Theme::Dark).unwrap();
+        assert_eq!(
+            host.host_mouse(),
+            [HostMouse::On, HostMouse::Off, HostMouse::Off, HostMouse::On]
+        );
     }
 
     #[test]
@@ -598,7 +642,8 @@ mod tests {
         assert_eq!(
             probe.probe(),
             SessionHostStatus::Available {
-                program: PathBuf::from("/usr/bin/tmux")
+                program: PathBuf::from("/usr/bin/tmux"),
+                version: None,
             }
         );
         clone.probe();
@@ -717,12 +762,12 @@ mod tests {
         assert_eq!(host.remove(&handle(1)), Err(failure.clone()));
         assert_eq!(host.remove(&handle(1)), Ok(()));
         assert_eq!(
-            host.attach(&handle(1), &[], keys(), Theme::Dark)
+            host.attach(&handle(1), &[], keys(), Theme::Dark, HostMouse::Off)
                 .unwrap_err(),
             failure
         );
         assert!(
-            host.attach(&handle(1), &[], keys(), Theme::Dark)
+            host.attach(&handle(1), &[], keys(), Theme::Dark, HostMouse::Off)
                 .unwrap()
                 .try_wait()
                 .unwrap()
@@ -751,8 +796,14 @@ mod tests {
         host.liveness();
         host.create(&request()).unwrap();
         host.remove(&handle(2)).unwrap();
-        host.attach(&handle(3), &[sample(&handle(3))], keys(), Theme::Light)
-            .unwrap();
+        host.attach(
+            &handle(3),
+            &[sample(&handle(3))],
+            keys(),
+            Theme::Light,
+            HostMouse::Off,
+        )
+        .unwrap();
         host.set_status_style(Theme::Light).unwrap();
 
         assert_eq!(
@@ -766,6 +817,7 @@ mod tests {
                     bars: vec![sample(&handle(3))],
                     keys: keys(),
                     theme: Theme::Light,
+                    mouse: HostMouse::Off,
                 },
                 HostCall::StatusStyle(Theme::Light),
             ]
@@ -909,9 +961,16 @@ mod tests {
         };
 
         host.create(&asked).unwrap();
-        host.attach(&handle(1), &[], moved, Theme::Dark).unwrap();
-        host.attach(&handle(2), &[], keys_with(key("Alt+d")), Theme::Dark)
+        host.attach(&handle(1), &[], moved, Theme::Dark, HostMouse::Off)
             .unwrap();
+        host.attach(
+            &handle(2),
+            &[],
+            keys_with(key("Alt+d")),
+            Theme::Dark,
+            HostMouse::Off,
+        )
+        .unwrap();
 
         assert_eq!(host.create_requests()[0].keys, keys_with(key("Ctrl+\\")));
         assert_eq!(

@@ -69,3 +69,24 @@ fn matcher_fails_when_one_string_is_removed() {
 fn matcher_reports_every_missing_string_of_an_empty_text() {
     assert_eq!(missing("").len(), REQUIRED.len());
 }
+
+/// The Mouse row of the Settings table in `README.md` (spec 027, FR-016, C-21).
+#[test]
+fn readme_mouse_row_describes_the_bar_click_and_the_inert_mouse() {
+    let readme = read("README.md");
+    let row = readme
+        .lines()
+        .find(|line| line.starts_with("| Mouse |"))
+        .expect("README.md has a Mouse row in the Settings table");
+    for needle in [
+        "click a session in the bottom bar",
+        "tmux 3.4",
+        "bypass modifier",
+        "does nothing in a session whose tool does not use it",
+    ] {
+        assert!(
+            row.contains(needle),
+            "the Mouse row lacks `{needle}`: {row}"
+        );
+    }
+}

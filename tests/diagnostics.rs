@@ -193,6 +193,7 @@ fn view_shows_no_env_values_or_agent_output() {
             env_names: services.agent_env_names.clone(),
             keys: KeyBindings::default().host_keys(),
             theme: Theme::Dark,
+            mouse: oxherd::session_host::HostMouse::Off,
         })
         .unwrap();
     assert!(created.pid > 1);
