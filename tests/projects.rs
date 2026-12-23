@@ -28,6 +28,7 @@ const SUMMARY_BROWSE_110: &str = "? Help  a Add project  n New session  p Quick 
 /// The Browse summary on a 120-column screen.
 const SUMMARY_BROWSE_120: &str = "? Help  a Add project  n New session  p Quick prompt  ↑↓ Select  f Fold  r Rename  X Remove  i Diagnostics  s Settings";
 const SUMMARY_INPUT: &str = "Enter Confirm  Esc Cancel";
+const SUMMARY_ADD_INPUT: &str = "Enter Confirm  Tab Complete  Esc Cancel";
 const SUMMARY_EMPTY: &str = "? Help  a Add project  i Diagnostics  s Settings  q Quit";
 const SUMMARY_CONFIRM: &str = "y Remove  any other key Cancel";
 const NO_SESSIONS: &str = "Starting 0  Working 0  Waiting 0  Idle 0  Exited 0";
@@ -335,7 +336,7 @@ fn nonexistent_path_keeps_the_input_open_with_the_os_error() {
     let attempted = rig.env.home().join("code/nope");
     rig.assert_refused("~/code/nope", &unresolvable(&attempted), &before);
     let rows = rig.screen(300, 8);
-    assert!(rows[7].starts_with(SUMMARY_INPUT), "{rows:?}");
+    assert!(rows[7].starts_with(SUMMARY_ADD_INPUT), "{rows:?}");
     assert!(
         rows[6].starts_with("Add project path: ~/code/nope"),
         "{rows:?}"
@@ -747,7 +748,7 @@ fn the_open_input_shows_the_input_key_summary() {
     let rows = rig.screen(60, 8);
 
     assert_eq!(rows[6], screen(60, &["Add project path: ~/co"])[0]);
-    assert_eq!(rows[7], screen(60, &[SUMMARY_INPUT])[0]);
+    assert_eq!(rows[7], screen(60, &[SUMMARY_ADD_INPUT])[0]);
 }
 
 // ---- launch-time repository re-check ----

@@ -23,7 +23,9 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
 use crate::projects::ProjectId;
 use crate::projects::path::PathContext;
+use crate::projects::probe::DirListing;
 use crate::projects::probe::fake::ScriptedProbe;
+use crate::projects::reader::{DirReader, HeldHandle, HeldReader, ReadAnswer};
 use crate::session_host::fake::{FixedProbe, ScriptedHost, listing_named};
 use crate::session_host::{Handle, HostFailure, Screens};
 use crate::sessions::prompt::PromptText;
@@ -477,6 +479,7 @@ pub(crate) fn services_full(
     Services {
         sink: Box::new(sink),
         dirs: Box::new(probe),
+        reader: immediate_reader(),
         paths: PathContext {
             home: Some("/home/dev".into()),
             launch_dir: Some("/work".into()),
@@ -500,6 +503,29 @@ pub(crate) fn services_full(
         terminal_facts: shipped_terminal_facts,
         program: Some(main_program()),
     }
+}
+
+/// A reader that answers every read at once with an empty listing and no canonical directory.
+pub(crate) fn immediate_reader() -> Box<dyn DirReader> {
+    let (reader, handle) = HeldReader::new();
+    handle.set_immediate(Ok(ReadAnswer {
+        canonical: None,
+        listing: DirListing::default(),
+    }));
+    Box::new(reader)
+}
+
+/// [`services`] whose reader holds every read until the test answers it through the returned
+/// handle (`answer`), or sets it to answer at once (`set_immediate`). The Tab completion tests
+/// of the next phases use it.
+#[allow(dead_code)]
+pub(crate) fn services_with_held_reader() -> (Services, HeldHandle) {
+    let (reader, handle) = HeldReader::new();
+    let services = Services {
+        reader: Box::new(reader),
+        ..services()
+    };
+    (services, handle)
 }
 
 /// [`services_full`] over `host`, with the answers of its next sends queued (`push_send`, in

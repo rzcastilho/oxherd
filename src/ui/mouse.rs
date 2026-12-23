@@ -41,6 +41,32 @@ impl DrawnList {
     }
 }
 
+/// The candidate rows the last frame drew under the Add project input, so a mouse press is matched
+/// to what the user saw. Written by `render`, never saved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrawnCandidates {
+    /// Frame row of the first candidate line.
+    pub top: u16,
+    /// Frame column of the first cell of the candidate lines.
+    pub left: u16,
+    /// Columns of the candidate lines.
+    pub width: u16,
+    /// The index of the candidate drawn on each line, top to bottom.
+    pub lines: Vec<usize>,
+}
+
+impl DrawnCandidates {
+    /// The index of the candidate drawn at `column`, `row`; `None` on any other cell, also on the
+    /// `+N more` and `N candidates` lines.
+    pub fn hit(&self, column: u16, row: u16) -> Option<usize> {
+        if !(self.left..self.left.saturating_add(self.width)).contains(&column) {
+            return None;
+        }
+        let line = usize::from(row.checked_sub(self.top)?);
+        self.lines.get(line).copied()
+    }
+}
+
 /// What a two-pane draw put on the screen (data-model.md §8).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DrawnPanes {

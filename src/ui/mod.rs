@@ -50,10 +50,14 @@ use crate::main_feed::{
 use crate::main_session::MainSession;
 use crate::process::{GroupSignals, PollTimer, SignalOutcome};
 use crate::projects::availability::{DirState, dir_state};
+use crate::projects::complete::{self, TabPlan, TabResult};
 use crate::projects::name::{NameError, validate_name};
 pub use crate::projects::path::PathContext;
 use crate::projects::path::interpret_path;
 use crate::projects::probe::DirProbe;
+use crate::projects::reader::{
+    COMPLETION_TIMEOUT, DirReader, READ_LIMIT, READ_POLL, ReadOutcome, ReadRequest,
+};
 use crate::projects::{Duplicate, Project, ProjectId, ProjectList};
 use crate::session_host::bar::SessionBar;
 use crate::session_host::{
@@ -84,7 +88,9 @@ use self::form::{FormFocus, FormIsolation, SessionForm, ToolChoice};
 use self::help_screen::{HelpKey, HelpView};
 use self::input::TextInput;
 use self::keys::{Action, Key, KeyBindings, is_force_quit};
-use self::mouse::{ClickPair, DOUBLE_CLICK, DrawnLine, DrawnList, DrawnPanes, MouseIntent};
+use self::mouse::{
+    ClickPair, DOUBLE_CLICK, DrawnCandidates, DrawnLine, DrawnList, DrawnPanes, MouseIntent,
+};
 use self::settings_screen::{SettingsItem, SettingsKey, SettingsView};
 use self::terminal::{BellOutput, CrosstermControl, NoScreen, Screen, TerminalSession};
 use self::theme::{ColorDepth, ResolvedPalette, Theme, ThemeSignal};
@@ -1129,6 +1135,52 @@ pub struct Prompt {
     pub input: TextInput,
     /// Shown above the input row; empty until a confirm fails.
     pub errors: Vec<String>,
+    /// The Tab completion of the add input; always `Idle` for a rename.
+    pub completion: Completion,
+}
+
+/// The lines a completed Tab leaves: the partial-list line when the read hit its limit, else none.
+fn partial_message(dir: &Path, more: bool) -> Vec<String> {
+    if more {
+        complete::partial_lines(dir)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Where the Tab completion of the add input stands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Completion {
+    /// No list, and no read waited on.
+    #[default]
+    Idle,
+    /// A read was started; the result is dropped unless its `id` is still `id`.
+    Pending {
+        id: u64,
+        /// The resolved directory being listed.
+        dir: PathBuf,
+        /// The directory part of the text, written back unchanged.
+        dir_part: String,
+        /// The last segment, which the candidates must start with.
+        segment: String,
+        /// The timer reading after which the read counts as timed out.
+        deadline: Duration,
+    },
+    /// The candidates are shown under the input.
+    Listing(CompletionList),
+}
+
+/// The candidates shown under the add input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionList {
+    /// The directory part of the text at the first Tab.
+    pub dir_part: String,
+    /// At least two, in code-point order.
+    pub candidates: Vec<crate::projects::complete::Candidate>,
+    /// `None` until a key moves onto a candidate; then the one written in the text.
+    pub selected: Option<usize>,
+    /// The listing stopped at the read limit.
+    pub partial: bool,
 }
 
 impl Prompt {
@@ -1138,7 +1190,42 @@ impl Prompt {
             kind: PromptKind::AddPath,
             input: TextInput::default(),
             errors: Vec::new(),
+            completion: Completion::Idle,
         }
+    }
+
+    /// Moves the selection of the candidate list to the next (`forward`) or previous candidate,
+    /// wrapping, and writes that candidate into the text with the cursor at the end. From a fresh
+    /// list, next selects the first candidate and previous the last. Does nothing without a list.
+    fn move_selection(&mut self, forward: bool) {
+        let Completion::Listing(list) = &mut self.completion else {
+            return;
+        };
+        let count = list.candidates.len();
+        if count == 0 {
+            return;
+        }
+        let next = match (list.selected, forward) {
+            (None, true) => 0,
+            (None, false) => count.saturating_sub(1),
+            (Some(index), true) => (index + 1) % count,
+            (Some(index), false) => (index + count - 1) % count,
+        };
+        self.select_candidate(next);
+    }
+
+    /// Selects candidate `index` and writes it into the text with the cursor at the end. Does
+    /// nothing without a list or for an index past its end.
+    fn select_candidate(&mut self, index: usize) {
+        let Completion::Listing(list) = &mut self.completion else {
+            return;
+        };
+        let Some(candidate) = list.candidates.get(index) else {
+            return;
+        };
+        let text = format!("{}{}/", list.dir_part, candidate.name);
+        list.selected = Some(index);
+        self.input = TextInput::with_text(text);
     }
 
     /// An input for renaming project `id`, holding its current name with the cursor at the end.
@@ -1147,6 +1234,7 @@ impl Prompt {
             kind: PromptKind::Rename(id),
             input: TextInput::with_text(current.to_string()),
             errors: Vec::new(),
+            completion: Completion::Idle,
         }
     }
 }
@@ -1585,6 +1673,14 @@ pub struct App {
     pub drawn: DrawnList,
     /// What the last two-pane draw put on the screen; `None` after any other draw. Never saved.
     pub drawn_panes: Option<DrawnPanes>,
+    /// The id the next directory read of the add input gets; never saved.
+    pub completion_seq: u64,
+    /// The directory of the last read that passed its deadline, kept while that read is still
+    /// blocked so a repeated Tab repeats the timeout message; never saved.
+    pub timed_out_dir: Option<PathBuf>,
+    /// The candidate rows the last draw put under the add input; `None` when none were drawn.
+    /// Never saved.
+    pub drawn_candidates: Option<DrawnCandidates>,
     /// Index of the first drawn row of the Projects pane; never saved.
     pub sidebar_offset: usize,
     /// Index of the first drawn row (two per card) of the Sessions pane; never saved.
@@ -1645,6 +1741,8 @@ pub struct Services {
     pub sink: Box<dyn StateSink>,
     /// Read-only directory checks of the add input.
     pub dirs: Box<dyn DirProbe>,
+    /// Reads a directory off the key path, for the Tab completion of the add input.
+    pub reader: Box<dyn DirReader>,
     pub paths: PathContext,
     /// Names the state file and directory in messages.
     pub location: StateLocation,
@@ -1950,10 +2048,27 @@ impl App {
             (Some(poll), Some(check)) => Some(poll.min(check)),
             (poll, check) => poll.or(check),
         };
-        match (wake, self.next_capture_wake(now)) {
+        let wake = match (wake, self.next_capture_wake(now)) {
             (Some(wake), Some(capture)) => Some(wake.min(capture)),
             (wake, capture) => wake.or(capture),
+        };
+        match (wake, self.next_completion_wake(now)) {
+            (Some(wake), Some(completion)) => Some(wake.min(completion)),
+            (wake, completion) => wake.or(completion),
         }
+    }
+
+    /// While a directory read of the add input is waited on: the time left to its deadline, and
+    /// never more than one read poll, since the answer arrives from another thread (feature 027,
+    /// C-12). `None` with no read pending.
+    fn next_completion_wake(&self, now: Duration) -> Option<Duration> {
+        let Mode::Input(prompt) = &self.mode else {
+            return None;
+        };
+        let Completion::Pending { deadline, .. } = &prompt.completion else {
+            return None;
+        };
+        Some(deadline.saturating_sub(now).min(READ_POLL))
     }
 
     /// The time left to the deadline of an open key capture; `None` with no capture open.
@@ -2253,6 +2368,7 @@ impl App {
         }
         // First, whatever else is live or open: a script waits for the answer (FR-014).
         self.serve_control(now, services);
+        self.tick_completion(now, services);
         // A capture that waited too long ends with its message, whatever else is live (KB-07).
         if let Mode::Settings(view) = &mut self.mode
             && let Some(section) = &mut view.bindings
@@ -2279,6 +2395,25 @@ impl App {
         }
         if poll_due || stop_due {
             self.poll_host(now, services);
+        }
+    }
+
+    /// Moves the directory read of the add input on: past its deadline the read ends with the
+    /// timeout message and its directory is remembered, since the reader stays busy until the
+    /// blocked read returns (C-12); an outcome taken from the reader is applied only while its read
+    /// is still pending, and dropped otherwise.
+    fn tick_completion(&mut self, now: Duration, services: &mut Services) {
+        if let Mode::Input(prompt) = &mut self.mode
+            && let Completion::Pending { dir, deadline, .. } = &prompt.completion
+            && now >= *deadline
+        {
+            prompt.errors = complete::timeout_lines(dir);
+            self.timed_out_dir = Some(dir.clone());
+            prompt.completion = Completion::Idle;
+        }
+        if let Some(outcome) = services.reader.poll() {
+            self.timed_out_dir = None;
+            self.apply_outcome(outcome);
         }
     }
 
@@ -3131,7 +3266,10 @@ impl App {
             Event::Mouse(mouse) => self.handle_mouse(mouse, services),
             Event::Resize(..) => self.click = None,
             Event::Paste(text) => match &mut self.mode {
-                Mode::Input(prompt) => prompt.input.insert_str(text),
+                Mode::Input(prompt) => {
+                    prompt.input.insert_str(text);
+                    prompt.completion = Completion::Idle;
+                }
                 Mode::NewSession(form) => {
                     if form.paste(text).is_err() {
                         form.errors = vec![prompt_limit_line()];
@@ -3149,7 +3287,8 @@ impl App {
     /// pending double-click. A left press and a wheel notch act here; the other kinds change
     /// nothing.
     fn handle_mouse(&mut self, event: &MouseEvent, services: &mut Services) {
-        if self.mode != Mode::Browse {
+        let candidates = self.candidate_list_open();
+        if self.mode != Mode::Browse && !candidates {
             self.click = None;
             return;
         }
@@ -3159,12 +3298,36 @@ impl App {
         if !self.settings.mouse_enabled {
             return;
         }
+        // The one exception: the candidates of the Add project input (C-16). Only a left press on
+        // a drawn candidate row acts; it never confirms and never starts a double-click.
+        if candidates {
+            if let MouseIntent::LeftPress { column, row } = mouse::intent(event)
+                && let Some(index) = self
+                    .drawn_candidates
+                    .as_ref()
+                    .and_then(|drawn| drawn.hit(column, row))
+                && let Mode::Input(prompt) = &mut self.mode
+            {
+                prompt.select_candidate(index);
+            }
+            return;
+        }
         match mouse::intent(event) {
             MouseIntent::LeftPress { column, row } => self.left_press(column, row, services),
             MouseIntent::OtherPress => self.click = None,
             MouseIntent::Wheel { down, column, row } => self.wheel(down, column, row),
             MouseIntent::Inert => {}
         }
+    }
+
+    /// Whether the Add project input shows its list of candidates.
+    fn candidate_list_open(&self) -> bool {
+        matches!(
+            &self.mode,
+            Mode::Input(prompt)
+                if prompt.kind == PromptKind::AddPath
+                    && matches!(prompt.completion, Completion::Listing(_))
+        )
     }
 
     /// One wheel notch with the pointer at `column`, `row`. Compact layout: scrolls the list by
@@ -3848,22 +4011,154 @@ impl App {
             .retain(|notice| notice.dismiss != Dismiss::OnNextNonQuitKey);
     }
 
-    /// A key press while a text input is open.
+    /// A key press while a text input is open. The add input reads Tab, Shift+Tab, Up and Down as
+    /// literal keys: no key binding reaches them (C-15).
     fn handle_input_key(&mut self, key: &KeyEvent, services: &mut Services) {
         let Mode::Input(prompt) = &mut self.mode else {
             return;
         };
+        let add = prompt.kind == PromptKind::AddPath;
         match key.code {
             KeyCode::Esc => self.mode = Mode::Browse,
-            KeyCode::Enter => self.confirm_input(services),
-            KeyCode::Backspace => prompt.input.backspace(),
-            KeyCode::Left => prompt.input.left(),
-            KeyCode::Right => prompt.input.right(),
+            KeyCode::Enter => {
+                prompt.completion = Completion::Idle;
+                self.confirm_input(services);
+            }
+            KeyCode::Tab if add => {
+                if matches!(prompt.completion, Completion::Listing(_)) {
+                    prompt.move_selection(true);
+                } else {
+                    self.complete_tab(services);
+                }
+            }
+            // With no list, or while a read is pending, these keys do nothing (C-5).
+            KeyCode::Down if add => prompt.move_selection(true),
+            KeyCode::BackTab | KeyCode::Up if add => prompt.move_selection(false),
+            KeyCode::Backspace => {
+                prompt.input.backspace();
+                prompt.completion = Completion::Idle;
+            }
+            KeyCode::Left => {
+                prompt.input.left();
+                prompt.completion = Completion::Idle;
+            }
+            KeyCode::Right => {
+                prompt.input.right();
+                prompt.completion = Completion::Idle;
+            }
             // Printable text only: Ctrl and Alt chords do nothing.
             KeyCode::Char(c) if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
                 prompt.input.insert_char(c);
+                prompt.completion = Completion::Idle;
             }
             _ => {}
+        }
+    }
+
+    /// Tab in the add input with no list: completes the last segment of the text, or starts the
+    /// read of the directory it names (contracts/completion.md §1).
+    fn complete_tab(&mut self, services: &mut Services) {
+        // The late answer of a read the input gave up on is taken and dropped.
+        if services.reader.poll().is_some() {
+            self.timed_out_dir = None;
+        }
+        let Mode::Input(prompt) = &mut self.mode else {
+            return;
+        };
+        if prompt.completion != Completion::Idle {
+            return;
+        }
+        match complete::plan_tab(&prompt.input.text, &services.paths) {
+            TabPlan::Append => {
+                prompt.input = TextInput::with_text(format!("{}/", prompt.input.text));
+                prompt.errors.clear();
+            }
+            TabPlan::Refuse(error) => prompt.errors = error.lines(),
+            TabPlan::Read {
+                dir,
+                dir_part,
+                segment,
+            } => {
+                if services.reader.busy() {
+                    // The read that timed out still blocks the reader: say so again (C-12).
+                    if let Some(timed_out) = &self.timed_out_dir {
+                        prompt.errors = complete::timeout_lines(timed_out);
+                    }
+                    return;
+                }
+                prompt.errors = complete::reading_lines(&dir);
+                self.completion_seq += 1;
+                let id = self.completion_seq;
+                prompt.completion = Completion::Pending {
+                    id,
+                    dir: dir.clone(),
+                    dir_part,
+                    segment,
+                    deadline: services.timer.now() + COMPLETION_TIMEOUT,
+                };
+                services.reader.start(ReadRequest {
+                    id,
+                    dir,
+                    limit: READ_LIMIT,
+                });
+                // A read that is already answered completes in the same key press.
+                if let Some(outcome) = services.reader.poll() {
+                    self.timed_out_dir = None;
+                    self.apply_outcome(outcome);
+                }
+            }
+        }
+    }
+
+    /// Shows what a finished read makes of the text. An outcome whose `id` is not the pending
+    /// read's is dropped.
+    fn apply_outcome(&mut self, outcome: ReadOutcome) {
+        let registered = self.projects.keys();
+        let Mode::Input(prompt) = &mut self.mode else {
+            return;
+        };
+        let Completion::Pending {
+            id,
+            dir,
+            dir_part,
+            segment,
+            ..
+        } = &prompt.completion
+        else {
+            return;
+        };
+        if *id != outcome.id {
+            return;
+        }
+        let (dir, dir_part, segment) = (dir.clone(), dir_part.clone(), segment.clone());
+        prompt.completion = Completion::Idle;
+        let answer = match outcome.result {
+            Ok(answer) => answer,
+            Err(os) => {
+                prompt.errors = complete::read_failed_lines(&dir, &os);
+                return;
+            }
+        };
+        match complete::outcome(&answer.listing.entries, &segment) {
+            TabResult::NoMatch => prompt.errors = complete::no_match_lines(&dir, &segment),
+            TabResult::Single(name) => {
+                prompt.input = TextInput::with_text(format!("{dir_part}{name}/"));
+                prompt.errors = partial_message(&dir, answer.listing.more);
+            }
+            TabResult::Several {
+                prefix,
+                mut candidates,
+            } => {
+                complete::mark_added(&mut candidates, answer.canonical.as_deref(), &registered);
+                prompt.input = TextInput::with_text(format!("{dir_part}{prefix}"));
+                prompt.errors = partial_message(&dir, answer.listing.more);
+                prompt.completion = Completion::Listing(CompletionList {
+                    dir_part,
+                    candidates,
+                    selected: None,
+                    partial: answer.listing.more,
+                });
+            }
         }
     }
 
@@ -7281,7 +7576,6 @@ mod tests {
         let before = app.clone();
 
         for code in [
-            KeyCode::Tab,
             KeyCode::Up,
             KeyCode::Down,
             KeyCode::Home,
@@ -7291,6 +7585,913 @@ mod tests {
         ] {
             app.handle_event(&key(code, KeyModifiers::NONE), &mut services);
         }
+
+        assert_eq!(app, before);
+    }
+
+    // ---- Tab completion of the add input (feature 027, US1) ----
+
+    use crate::projects::probe::{DirListing, RawEntry};
+    use crate::projects::reader::{HeldHandle, ReadAnswer};
+    use crate::ui::testing::services_with_held_reader;
+
+    /// A reader answer listing `dirs` as directories and `files` as files, with no canonical path.
+    fn listed(dirs: &[&str], files: &[&str]) -> Result<ReadAnswer, String> {
+        let entry = |name: &&str, is_dir| RawEntry {
+            name: std::ffi::OsString::from(name),
+            is_dir,
+        };
+        let entries = dirs
+            .iter()
+            .map(|name| entry(name, true))
+            .chain(files.iter().map(|name| entry(name, false)))
+            .collect();
+        Ok(ReadAnswer {
+            canonical: None,
+            listing: DirListing {
+                entries,
+                more: false,
+            },
+        })
+    }
+
+    /// Services whose reader holds every read until the test answers it, with a home and a
+    /// launch directory to resolve against.
+    fn held_services() -> (Services, HeldHandle) {
+        let (mut services, handle) = services_with_held_reader();
+        services.paths = PathContext {
+            home: Some(PathBuf::from("/home/dev")),
+            launch_dir: Some(PathBuf::from("/work")),
+        };
+        (services, handle)
+    }
+
+    /// Services whose reader answers every read at once with `dirs` and `files`.
+    fn tab_services(dirs: &[&str], files: &[&str]) -> (Services, HeldHandle) {
+        let (services, handle) = held_services();
+        handle.set_immediate(listed(dirs, files));
+        (services, handle)
+    }
+
+    fn press(app: &mut App, services: &mut Services, code: KeyCode) {
+        app.handle_event(&key(code, KeyModifiers::NONE), services);
+    }
+
+    fn listing_of(app: &App) -> &CompletionList {
+        match &open_prompt(app).completion {
+            Completion::Listing(list) => list,
+            other => panic!("expected a list, found {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tab_completes_the_only_match_and_adds_a_slash() {
+        let (mut services, handle) = tab_services(&["code", "src"], &["codex.txt"]);
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/co");
+
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        let prompt = open_prompt(&app);
+        assert_eq!(prompt.input.text, "~/code/");
+        assert_eq!(prompt.input.cursor, 7);
+        assert!(prompt.errors.is_empty());
+        assert_eq!(prompt.completion, Completion::Idle);
+        assert_eq!(handle.requests()[0].dir, PathBuf::from("/home/dev"));
+    }
+
+    #[test]
+    fn tab_with_several_matches_completes_the_common_prefix_and_lists_them() {
+        let (mut services, _handle) = tab_services(&["code-b", "code-a", "other"], &[]);
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/co");
+
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        assert_eq!(open_prompt(&app).input.text, "~/code-");
+        let list = listing_of(&app);
+        let names: Vec<_> = list.candidates.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["code-a", "code-b"]);
+        assert_eq!(list.selected, None);
+        assert_eq!(list.dir_part, "~/");
+        assert!(open_prompt(&app).errors.is_empty());
+    }
+
+    #[test]
+    fn tab_with_no_match_keeps_the_text_and_says_so() {
+        let (mut services, _handle) = tab_services(&["src"], &["code.txt"]);
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/co");
+
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        let prompt = open_prompt(&app);
+        assert_eq!(prompt.input.text, "~/co");
+        assert_eq!(
+            prompt.errors,
+            crate::projects::complete::no_match_lines(Path::new("/home/dev"), "co")
+        );
+        assert_eq!(prompt.completion, Completion::Idle);
+    }
+
+    #[test]
+    fn tab_after_a_slash_lists_that_directory_and_keeps_the_text() {
+        let (mut services, handle) = tab_services(&[], &[]);
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "src/");
+
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        let prompt = open_prompt(&app);
+        assert_eq!(prompt.input.text, "src/");
+        assert_eq!(handle.requests()[0].dir, PathBuf::from("/work/src"));
+        assert_eq!(
+            prompt.errors,
+            crate::projects::complete::no_match_lines(Path::new("/work/src"), "")
+        );
+    }
+
+    #[test]
+    fn tab_on_a_bare_name_completes_it_in_the_launch_directory() {
+        let (mut services, handle) = tab_services(&["notes", "src"], &[]);
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "notes");
+
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        assert_eq!(open_prompt(&app).input.text, "notes/");
+        assert_eq!(handle.requests()[0].dir, PathBuf::from("/work"));
+    }
+
+    #[test]
+    fn tab_completes_wherever_the_cursor_is_and_puts_it_at_the_end() {
+        let (mut services, _handle) = tab_services(&["code"], &[]);
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/co");
+        for _ in 0..4 {
+            press(&mut app, &mut services, KeyCode::Left);
+        }
+        assert_eq!(open_prompt(&app).input.cursor, 0);
+
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        let prompt = open_prompt(&app);
+        assert_eq!(prompt.input.text, "~/code/");
+        assert_eq!(prompt.input.cursor, 7);
+    }
+
+    #[test]
+    fn tab_on_dot_dot_and_on_a_lone_tilde_appends_a_slash_with_no_read() {
+        for (typed, completed) in [("..", "../"), ("~", "~/")] {
+            let (mut services, handle) = tab_services(&["x"], &[]);
+            let mut app = App::default();
+            with_typed(&mut app, &mut services, typed);
+
+            press(&mut app, &mut services, KeyCode::Tab);
+
+            assert_eq!(open_prompt(&app).input.text, completed);
+            assert!(handle.requests().is_empty(), "{typed}");
+        }
+    }
+
+    #[test]
+    fn tab_refuses_what_enter_would_refuse_to_resolve() {
+        let (mut services, handle) = tab_services(&["x"], &[]);
+        services.paths.home = None;
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/a");
+
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        let prompt = open_prompt(&app);
+        assert_eq!(
+            prompt.errors,
+            crate::projects::path::PathError::HomeUnavailable.lines()
+        );
+        assert_eq!(prompt.input.text, "~/a");
+        assert!(handle.requests().is_empty());
+    }
+
+    #[test]
+    fn tab_with_a_read_error_shows_it_and_keeps_the_text() {
+        let (mut services, handle) = tab_services(&[], &[]);
+        handle.set_immediate(Err("Permission denied (os error 13)".to_string()));
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/co");
+
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        let prompt = open_prompt(&app);
+        assert_eq!(prompt.input.text, "~/co");
+        assert_eq!(
+            prompt.errors,
+            crate::projects::complete::read_failed_lines(
+                Path::new("/home/dev"),
+                "Permission denied (os error 13)"
+            )
+        );
+    }
+
+    #[test]
+    fn a_completed_path_confirms_like_the_same_typed_path() {
+        let mut results = Vec::new();
+        for completed in [true, false] {
+            let sink = MemorySink::default();
+            let (reader, handle) = crate::projects::reader::HeldReader::new();
+            handle.set_immediate(listed(&["code"], &[]));
+            let mut services = Services {
+                reader: Box::new(reader),
+                paths: PathContext {
+                    home: Some(PathBuf::from("/home/dev")),
+                    launch_dir: Some(PathBuf::from("/work")),
+                },
+                ..services_for(&sink, "/canonical/code")
+            };
+            let mut app = app_over(&["/a/one"]);
+            if completed {
+                with_typed(&mut app, &mut services, "~/co");
+                press(&mut app, &mut services, KeyCode::Tab);
+            } else {
+                with_typed(&mut app, &mut services, "~/code/");
+            }
+            enter(&mut app, &mut services);
+            results.push((
+                app.projects.clone(),
+                app.mode.clone(),
+                app.notices.clone(),
+                app.selected.clone(),
+            ));
+        }
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[0].0.projects.len(), 2);
+    }
+
+    #[test]
+    fn shift_tab_up_and_down_with_no_list_change_nothing() {
+        let (mut services, handle) = tab_services(&["code"], &[]);
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "abc");
+        let before = app.clone();
+
+        app.handle_event(&key(KeyCode::BackTab, KeyModifiers::SHIFT), &mut services);
+        press(&mut app, &mut services, KeyCode::Up);
+        press(&mut app, &mut services, KeyCode::Down);
+
+        assert_eq!(app, before);
+        assert!(handle.requests().is_empty());
+    }
+
+    #[test]
+    fn an_action_bound_to_tab_does_not_run_in_the_add_input() {
+        let (mut services, _handle) = tab_services(&["code"], &[]);
+        let mut app = App::default();
+        let tab =
+            crate::ui::keys::Key::from_event(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+                .unwrap();
+        app.settings.key_bindings = app
+            .settings
+            .key_bindings
+            .with(crate::ui::keys::Action::Quit, tab);
+        with_typed(&mut app, &mut services, "co");
+
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        assert_eq!(open_prompt(&app).input.text, "code/");
+    }
+
+    #[test]
+    fn the_rename_input_ignores_tab_up_and_down() {
+        let (mut services, handle) = tab_services(&["code"], &[]);
+        let mut app = app_over(&["/a/one"]);
+        rename_with(&mut app, &mut services, "one");
+        let before = app.clone();
+
+        for code in [KeyCode::Tab, KeyCode::Up, KeyCode::Down] {
+            press(&mut app, &mut services, code);
+        }
+        app.handle_event(&key(KeyCode::BackTab, KeyModifiers::SHIFT), &mut services);
+
+        assert_eq!(app, before);
+        assert!(handle.requests().is_empty());
+    }
+
+    // ---- Taking one candidate from the list (feature 027, US2) ----
+
+    fn back_tab(app: &mut App, services: &mut Services) {
+        app.handle_event(&key(KeyCode::BackTab, KeyModifiers::SHIFT), services);
+    }
+
+    /// The app after `~/co` and a Tab that listed `code-a`, `code-b` and `code-c`.
+    fn listed_three() -> (App, Services, HeldHandle) {
+        let (mut services, handle) = tab_services(&["code-c", "code-a", "code-b", "other"], &[]);
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/co");
+        press(&mut app, &mut services, KeyCode::Tab);
+        assert_eq!(listing_of(&app).selected, None);
+        (app, services, handle)
+    }
+
+    #[test]
+    fn tab_on_a_fresh_list_selects_the_first_candidate_and_writes_it() {
+        let (mut app, mut services, _handle) = listed_three();
+
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        let prompt = open_prompt(&app);
+        assert_eq!(prompt.input.text, "~/code-a/");
+        assert_eq!(prompt.input.cursor, 9);
+        assert_eq!(listing_of(&app).selected, Some(0));
+
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        assert_eq!(open_prompt(&app).input.text, "~/code-b/");
+        assert_eq!(listing_of(&app).selected, Some(1));
+    }
+
+    #[test]
+    fn down_moves_to_the_next_candidate_like_tab() {
+        let (mut app, mut services, _handle) = listed_three();
+
+        press(&mut app, &mut services, KeyCode::Down);
+        press(&mut app, &mut services, KeyCode::Down);
+
+        assert_eq!(open_prompt(&app).input.text, "~/code-b/");
+        assert_eq!(listing_of(&app).selected, Some(1));
+    }
+
+    #[test]
+    fn the_first_shift_tab_or_up_on_a_fresh_list_selects_the_last_candidate() {
+        let (mut app, mut services, _handle) = listed_three();
+        back_tab(&mut app, &mut services);
+        assert_eq!(open_prompt(&app).input.text, "~/code-c/");
+        assert_eq!(listing_of(&app).selected, Some(2));
+
+        let (mut app, mut services, _handle) = listed_three();
+        press(&mut app, &mut services, KeyCode::Up);
+        assert_eq!(open_prompt(&app).input.text, "~/code-c/");
+        assert_eq!(listing_of(&app).selected, Some(2));
+    }
+
+    #[test]
+    fn shift_tab_and_up_move_to_the_previous_candidate() {
+        let (mut app, mut services, _handle) = listed_three();
+        press(&mut app, &mut services, KeyCode::Tab);
+        press(&mut app, &mut services, KeyCode::Tab);
+        press(&mut app, &mut services, KeyCode::Tab);
+        assert_eq!(listing_of(&app).selected, Some(2));
+
+        back_tab(&mut app, &mut services);
+        assert_eq!(open_prompt(&app).input.text, "~/code-b/");
+        press(&mut app, &mut services, KeyCode::Up);
+        assert_eq!(open_prompt(&app).input.text, "~/code-a/");
+        assert_eq!(listing_of(&app).selected, Some(0));
+    }
+
+    #[test]
+    fn the_selection_wraps_both_ways() {
+        let (mut app, mut services, _handle) = listed_three();
+        for _ in 0..3 {
+            press(&mut app, &mut services, KeyCode::Tab);
+        }
+        assert_eq!(listing_of(&app).selected, Some(2));
+
+        press(&mut app, &mut services, KeyCode::Tab);
+        assert_eq!(listing_of(&app).selected, Some(0));
+        assert_eq!(open_prompt(&app).input.text, "~/code-a/");
+
+        back_tab(&mut app, &mut services);
+        assert_eq!(listing_of(&app).selected, Some(2));
+        assert_eq!(open_prompt(&app).input.text, "~/code-c/");
+    }
+
+    #[test]
+    fn moving_the_selection_keeps_the_list_and_clears_no_message() {
+        let (mut app, mut services, _handle) = listed_three();
+        let candidates = listing_of(&app).candidates.clone();
+
+        press(&mut app, &mut services, KeyCode::Tab);
+        press(&mut app, &mut services, KeyCode::Down);
+
+        assert_eq!(listing_of(&app).candidates, candidates);
+        assert!(open_prompt(&app).errors.is_empty());
+    }
+
+    #[test]
+    fn typing_after_a_selection_ends_the_list() {
+        let (mut app, mut services, _handle) = listed_three();
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        type_chars(&mut app, &mut services, "x");
+
+        let prompt = open_prompt(&app);
+        assert_eq!(prompt.input.text, "~/code-a/x");
+        assert_eq!(prompt.completion, Completion::Idle);
+    }
+
+    #[test]
+    fn escape_closes_the_input_with_a_list_and_changes_no_project() {
+        let (mut app, mut services, _handle) = listed_three();
+        let before = app.projects.clone();
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        press(&mut app, &mut services, KeyCode::Esc);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.projects, before);
+    }
+
+    #[test]
+    fn right_after_a_selection_then_tab_lists_the_selected_directory() {
+        let (mut app, mut services, handle) = listed_three();
+        press(&mut app, &mut services, KeyCode::Tab);
+        assert_eq!(open_prompt(&app).input.text, "~/code-a/");
+
+        press(&mut app, &mut services, KeyCode::Right);
+        assert_eq!(open_prompt(&app).completion, Completion::Idle);
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        let requests = handle.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].dir, PathBuf::from("/home/dev/code-a"));
+    }
+
+    #[test]
+    fn enter_after_a_selection_adds_the_selected_path() {
+        let sink = MemorySink::default();
+        let (reader, handle) = crate::projects::reader::HeldReader::new();
+        handle.set_immediate(listed(&["code-a", "code-b"], &[]));
+        let mut services = Services {
+            reader: Box::new(reader),
+            paths: PathContext {
+                home: Some(PathBuf::from("/home/dev")),
+                launch_dir: Some(PathBuf::from("/work")),
+            },
+            ..services_for(&sink, "/canonical/code-a")
+        };
+        let mut app = app_over(&["/a/one"]);
+        with_typed(&mut app, &mut services, "~/co");
+        press(&mut app, &mut services, KeyCode::Tab);
+        press(&mut app, &mut services, KeyCode::Tab);
+        assert_eq!(open_prompt(&app).input.text, "~/code-a/");
+
+        enter(&mut app, &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.projects.projects.len(), 2);
+        assert_eq!(sink.saved().len(), 1);
+    }
+
+    #[test]
+    fn tab_after_a_single_completion_reads_the_new_directory() {
+        let (mut services, handle) = tab_services(&["code"], &[]);
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/co");
+        press(&mut app, &mut services, KeyCode::Tab);
+        assert_eq!(open_prompt(&app).input.text, "~/code/");
+        assert_eq!(open_prompt(&app).completion, Completion::Idle);
+
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        let requests = handle.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].dir, PathBuf::from("/home/dev/code"));
+    }
+
+    #[test]
+    fn the_selection_keys_do_nothing_while_a_read_is_pending() {
+        let (mut services, handle) = held_services();
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "co");
+        press(&mut app, &mut services, KeyCode::Tab);
+        let before = app.clone();
+
+        press(&mut app, &mut services, KeyCode::Tab);
+        press(&mut app, &mut services, KeyCode::Down);
+        press(&mut app, &mut services, KeyCode::Up);
+        back_tab(&mut app, &mut services);
+
+        assert_eq!(app, before);
+        assert_eq!(handle.requests().len(), 1);
+    }
+
+    #[test]
+    fn an_edit_ends_the_list() {
+        let edits: [fn(&mut App, &mut Services); 4] = [
+            |app, services| type_chars(app, services, "x"),
+            |app, services| press(app, services, KeyCode::Backspace),
+            |app, services| press(app, services, KeyCode::Left),
+            |app, services| app.handle_event(&Event::Paste("p".to_string()), services),
+        ];
+        for edit in edits {
+            let (mut services, _handle) = tab_services(&["code-a", "code-b"], &[]);
+            let mut app = App::default();
+            with_typed(&mut app, &mut services, "co");
+            press(&mut app, &mut services, KeyCode::Tab);
+            assert!(matches!(
+                open_prompt(&app).completion,
+                Completion::Listing(_)
+            ));
+
+            edit(&mut app, &mut services);
+
+            assert_eq!(open_prompt(&app).completion, Completion::Idle);
+        }
+        // Right at the end of the text moves nothing but still ends the list.
+        let (mut services, _handle) = tab_services(&["code-a", "code-b"], &[]);
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "co");
+        press(&mut app, &mut services, KeyCode::Tab);
+        press(&mut app, &mut services, KeyCode::Right);
+        assert_eq!(open_prompt(&app).completion, Completion::Idle);
+    }
+
+    #[test]
+    fn an_edit_does_not_clear_the_messages() {
+        let (mut services, _handle) = tab_services(&[], &[]);
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "zz");
+        press(&mut app, &mut services, KeyCode::Tab);
+        let errors = open_prompt(&app).errors.clone();
+        assert!(!errors.is_empty());
+
+        type_chars(&mut app, &mut services, "z");
+
+        assert_eq!(open_prompt(&app).errors, errors);
+    }
+
+    #[test]
+    fn a_read_the_input_gave_up_on_changes_nothing_when_it_answers() {
+        let (mut services, handle) = held_services();
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "co");
+        press(&mut app, &mut services, KeyCode::Tab);
+        assert!(matches!(
+            open_prompt(&app).completion,
+            Completion::Pending { .. }
+        ));
+
+        type_chars(&mut app, &mut services, "d");
+        handle.answer(listed(&["code"], &[]));
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        // The late answer was dropped; the Tab started a read of its own for "cod".
+        assert_eq!(open_prompt(&app).input.text, "cod");
+        assert_eq!(handle.requests().len(), 2);
+    }
+
+    #[test]
+    fn enter_drops_a_pending_read() {
+        let (mut services, handle) = held_services();
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "  ");
+        press(&mut app, &mut services, KeyCode::Tab);
+        assert!(matches!(
+            open_prompt(&app).completion,
+            Completion::Pending { .. }
+        ));
+
+        // Blank text is refused, so the input stays open.
+        enter(&mut app, &mut services);
+
+        assert_eq!(open_prompt(&app).completion, Completion::Idle);
+        handle.answer(listed(&["code"], &[]));
+        press(&mut app, &mut services, KeyCode::Left);
+        assert_eq!(open_prompt(&app).input.text, "  ");
+    }
+
+    // ---- A failing disk, a slow disk, partial lists and marked rows (feature 027, US3) ----
+
+    /// [`held_services`] with a timer the test moves.
+    fn timed_held_services() -> (Services, HeldHandle, FakeTimer) {
+        let (mut services, handle) = held_services();
+        let timer = FakeTimer::default();
+        services.timer = Box::new(timer.clone());
+        (services, handle, timer)
+    }
+
+    /// A reader answer for `dirs`, with `canonical` and `more` as given.
+    fn listed_in(dirs: &[&str], canonical: Option<&str>, more: bool) -> Result<ReadAnswer, String> {
+        let mut answer = listed(dirs, &[])?;
+        answer.canonical = canonical.map(PathBuf::from);
+        answer.listing.more = more;
+        Ok(answer)
+    }
+
+    #[test]
+    fn a_failed_read_says_why_keeps_the_input_open_and_takes_the_next_character() {
+        let (mut services, handle) = held_services();
+        handle.set_immediate(Err("Permission denied (os error 13)".to_string()));
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/co");
+
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        let prompt = open_prompt(&app);
+        assert_eq!(prompt.completion, Completion::Idle);
+        assert_eq!(
+            prompt.errors,
+            crate::projects::complete::read_failed_lines(
+                Path::new("/home/dev"),
+                "Permission denied (os error 13)"
+            )
+        );
+        type_chars(&mut app, &mut services, "d");
+        assert_eq!(open_prompt(&app).input.text, "~/cod");
+    }
+
+    #[test]
+    fn a_read_that_holds_times_out_at_two_seconds_with_no_key_press() {
+        let (mut services, handle, timer) = timed_held_services();
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/co");
+        press(&mut app, &mut services, KeyCode::Tab);
+        let reading = open_prompt(&app).errors.clone();
+
+        timer.advance(ms(1_900));
+        app.tick(timer.now(), &mut services);
+
+        assert!(matches!(
+            open_prompt(&app).completion,
+            Completion::Pending { .. }
+        ));
+        assert_eq!(open_prompt(&app).errors, reading);
+        // Keys that do nothing in a pending read are still answered, and so is Shift+Tab.
+        press(&mut app, &mut services, KeyCode::Down);
+        assert_eq!(open_prompt(&app).input.text, "~/co");
+
+        timer.advance(ms(100));
+        app.tick(timer.now(), &mut services);
+
+        let prompt = open_prompt(&app);
+        assert_eq!(prompt.completion, Completion::Idle);
+        assert_eq!(
+            prompt.errors,
+            crate::projects::complete::timeout_lines(Path::new("/home/dev"))
+        );
+        assert_eq!(app.timed_out_dir, Some(PathBuf::from("/home/dev")));
+
+        // The answer that comes later changes nothing.
+        handle.answer(listed(&["code"], &[]));
+        app.tick(timer.now(), &mut services);
+        let prompt = open_prompt(&app);
+        assert_eq!(prompt.input.text, "~/co");
+        assert_eq!(prompt.completion, Completion::Idle);
+        assert_eq!(
+            prompt.errors,
+            crate::projects::complete::timeout_lines(Path::new("/home/dev"))
+        );
+        assert_eq!(app.timed_out_dir, None);
+    }
+
+    #[test]
+    fn tab_while_the_timed_out_read_still_blocks_repeats_the_message_and_starts_no_read() {
+        let (mut services, handle, timer) = timed_held_services();
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/co");
+        press(&mut app, &mut services, KeyCode::Tab);
+        timer.advance(COMPLETION_TIMEOUT);
+        app.tick(timer.now(), &mut services);
+        let lines = crate::projects::complete::timeout_lines(Path::new("/home/dev"));
+        assert_eq!(open_prompt(&app).errors, lines);
+
+        type_chars(&mut app, &mut services, "d");
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        assert_eq!(handle.requests().len(), 1);
+        assert_eq!(open_prompt(&app).errors, lines);
+        assert_eq!(open_prompt(&app).completion, Completion::Idle);
+
+        // Once the blocked read returns, Tab reads again.
+        handle.answer(listed(&["code"], &[]));
+        press(&mut app, &mut services, KeyCode::Tab);
+        assert_eq!(handle.requests().len(), 2);
+        assert_eq!(app.timed_out_dir, None);
+    }
+
+    #[test]
+    fn next_wake_has_a_completion_term_only_while_a_read_is_pending() {
+        let (mut services, _handle, timer) = timed_held_services();
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/co");
+        assert_eq!(app.next_completion_wake(ms(0)), None);
+
+        press(&mut app, &mut services, KeyCode::Tab);
+        assert_eq!(app.next_completion_wake(ms(0)), Some(READ_POLL));
+        assert_eq!(app.next_completion_wake(ms(1_990)), Some(ms(10)));
+        assert!(app.next_wake(ms(1_990)).is_some_and(|wake| wake <= ms(10)));
+
+        timer.advance(COMPLETION_TIMEOUT);
+        app.tick(timer.now(), &mut services);
+        assert_eq!(app.next_completion_wake(COMPLETION_TIMEOUT), None);
+        app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE), &mut services);
+        assert_eq!(app.next_completion_wake(COMPLETION_TIMEOUT), None);
+    }
+
+    #[test]
+    fn a_late_outcome_after_an_edit_enter_or_escape_is_dropped() {
+        let steps: [fn(&mut App, &mut Services); 3] = [
+            |app, services| type_chars(app, services, "d"),
+            |app, services| enter(app, services),
+            |app, services| app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE), services),
+        ];
+        for step in steps {
+            let (mut services, handle, timer) = timed_held_services();
+            let mut app = App::default();
+            // Blank text is refused by Enter, so the input stays open for it.
+            with_typed(&mut app, &mut services, "  ");
+            press(&mut app, &mut services, KeyCode::Tab);
+            step(&mut app, &mut services);
+            let before = app.clone();
+
+            handle.answer(listed(&["code", "cone"], &[]));
+            timer.advance(ms(25));
+            app.tick(timer.now(), &mut services);
+
+            assert_eq!(app.mode, before.mode);
+            assert_eq!(app.timed_out_dir, None);
+        }
+    }
+
+    #[test]
+    fn a_partial_listing_shows_the_partial_line_with_one_candidate_or_several() {
+        let partial = crate::projects::complete::partial_lines(Path::new("/home/dev"));
+        let (mut services, handle) = held_services();
+        handle.set_immediate(listed_in(&["code"], None, true));
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/co");
+        press(&mut app, &mut services, KeyCode::Tab);
+        assert_eq!(open_prompt(&app).input.text, "~/code/");
+        assert_eq!(open_prompt(&app).errors, partial);
+
+        handle.set_immediate(listed_in(&["code-a", "code-b"], None, true));
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/co");
+        press(&mut app, &mut services, KeyCode::Tab);
+        assert_eq!(open_prompt(&app).errors, partial);
+        assert!(listing_of(&app).partial);
+
+        // The line stays through the keys that move the selection.
+        press(&mut app, &mut services, KeyCode::Down);
+        assert_eq!(open_prompt(&app).errors, partial);
+
+        handle.set_immediate(listed_in(&["code-a", "code-b"], None, false));
+        let mut app = App::default();
+        with_typed(&mut app, &mut services, "~/co");
+        press(&mut app, &mut services, KeyCode::Tab);
+        assert!(open_prompt(&app).errors.is_empty());
+    }
+
+    #[test]
+    fn a_candidate_that_is_a_registered_project_is_marked_added_and_still_selectable() {
+        let sink = MemorySink::default();
+        let (reader, handle) = crate::projects::reader::HeldReader::new();
+        handle.set_immediate(listed_in(&["code", "code-x"], Some("/home/dev"), false));
+        let mut services = Services {
+            reader: Box::new(reader),
+            paths: PathContext {
+                home: Some(PathBuf::from("/home/dev")),
+                launch_dir: Some(PathBuf::from("/work")),
+            },
+            ..services_for(&sink, "/home/dev/Code")
+        };
+        let mut app = app_over(&["/home/dev/Code"]);
+        with_typed(&mut app, &mut services, "~/co");
+
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        let added: Vec<_> = listing_of(&app)
+            .candidates
+            .iter()
+            .map(|candidate| (candidate.name.as_str(), candidate.added))
+            .collect();
+        assert_eq!(added, [("code", true), ("code-x", false)]);
+        press(&mut app, &mut services, KeyCode::Down);
+        assert_eq!(open_prompt(&app).input.text, "~/code/");
+
+        enter(&mut app, &mut services);
+
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.projects.projects.len(), 1);
+        assert!(sink.saved().is_empty());
+        assert_eq!(app.notices.len(), 1);
+        assert!(app.notices[0].lines[0].contains("is already registered as"));
+    }
+
+    #[test]
+    fn with_no_canonical_path_nothing_is_marked_added() {
+        let (mut services, handle) = held_services();
+        handle.set_immediate(listed_in(&["code", "code-x"], None, false));
+        let mut app = app_over(&["/home/dev/Code"]);
+        with_typed(&mut app, &mut services, "~/co");
+
+        press(&mut app, &mut services, KeyCode::Tab);
+
+        assert!(listing_of(&app).candidates.iter().all(|c| !c.added));
+    }
+
+    // ---- Selecting a candidate with the mouse (feature 027, US3, C-16) ----
+
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    /// An app with the add input over a list of `names`, drawn once at 80×24 so the mouse has
+    /// rows to hit.
+    fn listed_and_drawn(names: &[&str], mouse: bool) -> (App, Services) {
+        let (mut services, _handle) = tab_services(names, &[]);
+        let mut app = App::default();
+        app.settings.mouse_enabled = mouse;
+        with_typed(&mut app, &mut services, "co");
+        press(&mut app, &mut services, KeyCode::Tab);
+        draw_once(&mut app, &services);
+        (app, services)
+    }
+
+    fn draw_once(app: &mut App, services: &Services) {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                let _ = render::render(frame, app, services);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_left_press_on_a_candidate_row_selects_it_and_the_input_stays_open() {
+        let (mut app, mut services) = listed_and_drawn(&["code-a", "code-b", "code-c"], true);
+        let drawn = app.drawn_candidates.clone().unwrap();
+        assert_eq!(drawn.lines, [0, 1, 2]);
+
+        let press_at = mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            drawn.left + 2,
+            drawn.top + 1,
+        );
+        app.handle_event(&press_at, &mut services);
+
+        assert_eq!(listing_of(&app).selected, Some(1));
+        assert_eq!(open_prompt(&app).input.text, "code-b/");
+        assert_eq!(app.click, None);
+
+        // A second press on the same row is not a double click: it selects and never confirms.
+        app.handle_event(&press_at, &mut services);
+        assert_eq!(listing_of(&app).selected, Some(1));
+        assert!(matches!(app.mode, Mode::Input(_)));
+        assert!(app.projects.projects.is_empty());
+    }
+
+    #[test]
+    fn presses_elsewhere_and_other_mouse_events_do_nothing_with_the_list_open() {
+        let names: Vec<String> = (0..12).map(|n| format!("code-{n:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (mut app, mut services) = listed_and_drawn(&names, true);
+        let drawn = app.drawn_candidates.clone().unwrap();
+        // Twelve candidates do not fit: the last row is `+N more`, which is no candidate.
+        assert!(drawn.lines.len() < 12);
+        let more_row = drawn.top + u16::try_from(drawn.lines.len()).unwrap();
+        let before = app.clone();
+
+        for event in [
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                drawn.left,
+                more_row,
+            ),
+            mouse_event(MouseEventKind::Down(MouseButton::Left), drawn.left, 0),
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Right),
+                drawn.left,
+                drawn.top,
+            ),
+            mouse_event(MouseEventKind::ScrollDown, drawn.left, drawn.top),
+            mouse_event(MouseEventKind::ScrollUp, drawn.left, drawn.top),
+        ] {
+            app.handle_event(&event, &mut services);
+            assert_eq!(app, before);
+        }
+    }
+
+    #[test]
+    fn with_the_mouse_off_a_press_on_a_candidate_row_does_nothing() {
+        let (mut app, mut services) = listed_and_drawn(&["code-a", "code-b", "code-c"], false);
+        let drawn = app.drawn_candidates.clone().unwrap();
+        let before = app.clone();
+
+        app.handle_event(
+            &mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                drawn.left,
+                drawn.top + 1,
+            ),
+            &mut services,
+        );
 
         assert_eq!(app, before);
     }
