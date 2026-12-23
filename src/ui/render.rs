@@ -16,15 +16,15 @@ use super::form::{FormFocus, FormIsolation, SessionForm};
 use super::help_screen::{HelpView, help_lines};
 use super::keys::SummarySegment;
 use super::keys::{Action, KeyBindings, SummaryState};
-use super::mouse::{CardRow, DrawnCards, DrawnLine, DrawnList, DrawnPanes};
+use super::mouse::{CardRow, DrawnCandidates, DrawnCards, DrawnLine, DrawnList, DrawnPanes};
 use super::settings_screen::{SettingsItem, SettingsView};
 use super::theme::{Attrs, ColorDepth, PaintPlan, Role, StyledSpan};
 use super::{
-    App, DeleteDecision, DiagnosticsView, ListRow, Mode, Notice, NoticeKind, NoticeLevel,
-    OutputContent, OutputView, Prompt, QuickPrompt, QuickTarget, Selected, Services,
-    confirm_clean_line, confirm_delete_line, confirm_delete_unassigned_line, confirm_remove_line,
-    confirm_stop_line, dirty_line, missing_delete_lines, missing_plain_line, prompt_selection_line,
-    unverified_lines, wall_seconds,
+    App, Completion, DeleteDecision, DiagnosticsView, ListRow, Mode, Notice, NoticeKind,
+    NoticeLevel, OutputContent, OutputView, Prompt, PromptKind, QuickPrompt, QuickTarget, Selected,
+    Services, confirm_clean_line, confirm_delete_line, confirm_delete_unassigned_line,
+    confirm_remove_line, confirm_stop_line, dirty_line, missing_delete_lines, missing_plain_line,
+    prompt_selection_line, unverified_lines, wall_seconds,
 };
 use crate::main_session::MainSession;
 use crate::projects::{Project, ProjectId};
@@ -219,10 +219,30 @@ fn render_screen(
         | Mode::Diagnostics(_) => 0,
     };
 
-    let [list, notices, input, summary] = Layout::vertical([
+    // The candidates of the add input sit between the input row and the key summary, and take
+    // their rows from the list (contracts/add-input-ui.md §2).
+    let candidate_lines = match &app.mode {
+        Mode::Input(prompt) => {
+            let taken = usize::from(notice_height) + input_lines.len() + 2;
+            candidate_view(
+                prompt,
+                usize::from(area.width),
+                usize::from(area.height).saturating_sub(taken),
+            )
+        }
+        _ => CandidateView {
+            lines: Vec::new(),
+            indices: Vec::new(),
+            label: String::new(),
+        },
+    };
+    let candidate_height = u16::try_from(candidate_lines.lines.len()).unwrap_or(u16::MAX);
+
+    let [list, notices, input, candidates, summary] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(notice_height),
         Constraint::Length(input_height),
+        Constraint::Length(candidate_height),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -231,6 +251,7 @@ fn render_screen(
     let mut spans = Vec::new();
     // Only the list shown in this draw is hit by a press (data-model.md `DrawnList`).
     app.drawn = DrawnList::default();
+    app.drawn_candidates = None;
     if let Mode::FinalOutput(view) = &app.mode {
         render_final_output(frame, list, view, &app.settings.key_bindings);
     } else if let Mode::Settings(view) = &app.mode {
@@ -276,7 +297,11 @@ fn render_screen(
         notices,
     );
     match &app.mode {
-        Mode::Input(prompt) => render_input(frame, input, prompt, input_lines),
+        Mode::Input(prompt) => {
+            render_input(frame, input, prompt, &candidate_lines.label, input_lines);
+            app.drawn_candidates =
+                render_candidates(frame, candidates, prompt, candidate_lines, &mut spans);
+        }
         Mode::ConfirmRemove(_)
         | Mode::ConfirmStop(_)
         | Mode::ConfirmDelete(_)
@@ -779,9 +804,147 @@ fn wrapped_delete_lines(app: &App, decision: &DeleteDecision, width: u16) -> Vec
     }
 }
 
+/// The most candidate rows the add input draws.
+const MAX_CANDIDATE_ROWS: usize = 8;
+
+/// Which candidate rows fit `R` rows (contracts/add-input-ui.md §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateWindow {
+    /// No row at all (`R == 0`): the count goes into the input label.
+    Hidden,
+    /// One row, `N candidates`.
+    Count(usize),
+    /// `len` candidate rows from `start`, then `+more more` when some are left out.
+    Rows {
+        start: usize,
+        len: usize,
+        more: Option<usize>,
+    },
+}
+
+/// The rows `n` candidates get with `r` rows free and `selected` the candidate in the text.
+/// When some do not fit, the window is the page of `r - 1` candidates that holds `selected`, so
+/// it stays put while the selection stays inside it.
+fn candidate_window(n: usize, selected: Option<usize>, r: usize) -> CandidateWindow {
+    if r == 0 {
+        return CandidateWindow::Hidden;
+    }
+    if n <= r {
+        return CandidateWindow::Rows {
+            start: 0,
+            len: n,
+            more: None,
+        };
+    }
+    if r == 1 {
+        return CandidateWindow::Count(n);
+    }
+    let rows = r - 1;
+    let start = (selected.unwrap_or(0) / rows * rows).min(n - rows);
+    CandidateWindow::Rows {
+        start,
+        len: rows,
+        more: Some(n - rows),
+    }
+}
+
+/// What the add input draws for its candidates.
+struct CandidateView {
+    /// The text of each row, cut to the width so none wraps.
+    lines: Vec<String>,
+    /// The candidate each leading line shows; a trailing `+N more` line has none.
+    indices: Vec<usize>,
+    /// The text before the input on its row.
+    label: String,
+}
+
+/// The rows of the candidate list under the add input: `> name/` for the selected one and
+/// `  name/` for the others, then ` · added` for a registered directory, each cut to `width` so it
+/// never wraps. `free` is the number of rows the screen has left for them. No rows without a
+/// list.
+fn candidate_view(prompt: &Prompt, width: usize, free: usize) -> CandidateView {
+    let mut view = CandidateView {
+        lines: Vec::new(),
+        indices: Vec::new(),
+        label: prompt.kind.label().to_string(),
+    };
+    let Completion::Listing(list) = &prompt.completion else {
+        return view;
+    };
+    let count = list.candidates.len();
+    let window = candidate_window(count, list.selected, free.min(MAX_CANDIDATE_ROWS));
+    let (start, len, more) = match window {
+        CandidateWindow::Hidden => {
+            view.label = format!("Add project path ({count}): ");
+            return view;
+        }
+        CandidateWindow::Count(n) => {
+            view.lines
+                .push(truncate_name(&format!("{n} candidates"), width));
+            return view;
+        }
+        CandidateWindow::Rows { start, len, more } => (start, len, more),
+    };
+    for (index, candidate) in list.candidates.iter().enumerate().skip(start).take(len) {
+        let marker = if list.selected == Some(index) {
+            "> "
+        } else {
+            "  "
+        };
+        let suffix = if candidate.added { ADDED_SUFFIX } else { "" };
+        let room = width.saturating_sub(marker.len() + cells(suffix));
+        let name = truncate_name(&format!("{}/", candidate.name), room);
+        view.lines.push(format!("{marker}{name}{suffix}"));
+        view.indices.push(index);
+    }
+    if let Some(more) = more {
+        view.lines
+            .push(truncate_name(&format!("+{more} more"), width));
+    }
+    view
+}
+
+/// What follows the name of a candidate that is already a project.
+const ADDED_SUFFIX: &str = " \u{b7} added";
+
+/// Draws the candidate rows in `area`, gives the selected candidate the selection background, and
+/// returns where each was drawn, for the mouse.
+fn render_candidates(
+    frame: &mut Frame,
+    area: Rect,
+    prompt: &Prompt,
+    view: CandidateView,
+    spans: &mut Vec<StyledSpan>,
+) -> Option<DrawnCandidates> {
+    if let Completion::Listing(list) = &prompt.completion
+        && let Some(selected) = list.selected
+        && let Some(position) = view.indices.iter().position(|index| *index == selected)
+        && let Ok(offset) = u16::try_from(position)
+    {
+        spans.push(StyledSpan {
+            row: area.y + offset,
+            cols: area.x..area.x + area.width,
+            fg: None,
+            bg: Some(Role::Surface),
+            attrs: Attrs::NONE,
+        });
+    }
+    let drawn = (!view.indices.is_empty()).then_some(DrawnCandidates {
+        top: area.y,
+        left: area.x,
+        width: area.width,
+        lines: view.indices,
+    });
+    frame.render_widget(
+        Paragraph::new(view.lines.into_iter().map(Line::from).collect::<Vec<_>>()),
+        area,
+    );
+    drawn
+}
+
 /// The error lines, then one row `<prompt><text>` that never wraps: a long text scrolls so the
 /// cursor stays visible and the prompt stays put. The terminal cursor goes on the input cursor.
-fn render_input(frame: &mut Frame, area: Rect, prompt: &Prompt, errors: Vec<String>) {
+fn render_input(frame: &mut Frame, area: Rect, prompt: &Prompt, label: &str, errors: Vec<String>) {
     let Some(row) = area.height.checked_sub(1) else {
         return;
     };
@@ -791,7 +954,6 @@ fn render_input(frame: &mut Frame, area: Rect, prompt: &Prompt, errors: Vec<Stri
         error_area,
     );
 
-    let label = prompt.kind.label();
     let label_width = Span::raw(label).width();
     let room = usize::from(area.width).saturating_sub(label_width);
     let (visible, column) = prompt.input.window(room);
@@ -1209,8 +1371,8 @@ fn modal_title(mode: &Mode) -> &'static str {
 enum ShortBody {
     /// Lines of text.
     Lines(Vec<String>),
-    /// The inline errors above the input row.
-    Input(Vec<String>),
+    /// The inline errors above the input row, and the candidate rows below it.
+    Input(Vec<String>, CandidateView),
     /// The new-session form lines and where the cursor goes.
     Form(Vec<String>, Option<(usize, usize)>),
     /// The Quick prompt panel, which brings its own border.
@@ -1287,7 +1449,13 @@ fn render_modal(
     };
     let inner_width = modal_width.saturating_sub(2);
     let short = match &app.mode {
-        Mode::Input(prompt) => ShortBody::Input(wrapped_error_lines(prompt, inner_width)),
+        Mode::Input(prompt) => {
+            let errors = wrapped_error_lines(prompt, inner_width);
+            // The border, the error lines and the input row come first.
+            let free = usize::from(body.height).saturating_sub(errors.len() + 3);
+            let rows = candidate_view(prompt, usize::from(inner_width), free);
+            ShortBody::Input(errors, rows)
+        }
         Mode::ConfirmRemove(id) => ShortBody::Lines(wrapped_confirm_lines(app, *id, inner_width)),
         Mode::ConfirmStop(id) => ShortBody::Lines(wrapped_stop_lines(app, *id, inner_width)),
         Mode::ConfirmDelete(decision) => {
@@ -1329,7 +1497,7 @@ fn render_modal(
     };
     let content_height = match &short {
         ShortBody::Lines(lines) | ShortBody::Form(lines, _) => lines.len(),
-        ShortBody::Input(errors) => errors.len() + 1,
+        ShortBody::Input(errors, rows) => errors.len() + 1 + rows.lines.len(),
         ShortBody::Quick(panel) => usize::from(panel.height.saturating_sub(2)),
     };
     let height = u16::try_from(content_height + 2)
@@ -1355,15 +1523,24 @@ fn render_modal(
     if inner.is_empty() {
         return None;
     }
+    let mut drawn = None;
     match short {
         ShortBody::Lines(lines) => frame.render_widget(
             Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>()),
             inner,
         ),
-        ShortBody::Input(errors) => {
+        ShortBody::Input(errors, rows) => {
             if let Mode::Input(prompt) = &app.mode {
-                render_input(frame, inner, prompt, errors);
+                let input_height = u16::try_from(errors.len() + 1).unwrap_or(u16::MAX);
+                let [input, candidates] = Layout::vertical([
+                    Constraint::Length(input_height),
+                    Constraint::Length(u16::try_from(rows.lines.len()).unwrap_or(u16::MAX)),
+                ])
+                .areas(inner);
+                render_input(frame, input, prompt, &rows.label, errors);
+                drawn = render_candidates(frame, candidates, prompt, rows, spans);
             }
+            app.drawn_candidates = drawn;
         }
         ShortBody::Form(lines, cursor) => render_form(frame, inner, lines, cursor),
         ShortBody::Quick(_) => {}
@@ -2034,7 +2211,11 @@ pub(super) fn summary_state(app: &App) -> SummaryState {
             },
             _ => SummaryState::Browse,
         },
-        Mode::Input(_) => SummaryState::Input,
+        Mode::Input(prompt) => match (&prompt.kind, &prompt.completion) {
+            (PromptKind::AddPath, Completion::Listing(_)) => SummaryState::AddInputListing,
+            (PromptKind::AddPath, _) => SummaryState::AddInput,
+            (PromptKind::Rename(_), _) => SummaryState::Input,
+        },
         Mode::QuickPrompt(_) => SummaryState::QuickPrompt,
         Mode::NewSession(form) if form.focus == FormFocus::Prompt => SummaryState::NewSessionPrompt,
         Mode::NewSession(form) if form.isolation_enabled() => SummaryState::NewSessionIsolated,
@@ -3542,7 +3723,7 @@ mod tests {
                 "Cannot open /home/dev/code/nope. No project was added. Check the path and press Enter, or press Esc to cancel.",
                 "No such file or directory (os error 2)",
                 "Add project path: ~/code/nope",
-                "Enter Confirm  Esc Cancel",
+                "Enter Confirm  Tab Complete  Esc Cancel",
             ],
         ));
         assert!(terminal.backend().cursor_visible());
@@ -3567,12 +3748,287 @@ mod tests {
                 "",
                 "",
                 "Add project path: ~/co",
-                "Enter Confirm  Esc Cancel",
+                "Enter Confirm  Tab Complete  Esc Cancel",
             ],
         ));
         terminal
             .backend_mut()
             .assert_cursor_position(Position::new(22, 5));
+    }
+
+    fn listing_prompt(text: &str, names: &[&str], selected: Option<usize>) -> Prompt {
+        use crate::projects::complete::Candidate;
+        use crate::ui::{Completion, CompletionList};
+        Prompt {
+            completion: Completion::Listing(CompletionList {
+                dir_part: String::new(),
+                candidates: names
+                    .iter()
+                    .map(|name| Candidate {
+                        name: (*name).to_string(),
+                        added: false,
+                    })
+                    .collect(),
+                selected,
+                partial: false,
+            }),
+            ..add_prompt(text, Vec::new())
+        }
+    }
+
+    fn drawn_rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buffer = terminal.backend().buffer();
+        let area = buffer.area;
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    // ---- overflow of the candidate list (feature 027, US3) ----
+
+    #[test]
+    fn candidate_window_follows_the_rows_that_are_free() {
+        use super::CandidateWindow::{Count, Hidden, Rows};
+        let rows = |start, len, more| Rows { start, len, more };
+        // Everything fits.
+        assert_eq!(candidate_window(3, None, 8), rows(0, 3, None));
+        assert_eq!(candidate_window(8, Some(7), 8), rows(0, 8, None));
+        // Too many for R >= 2: R - 1 candidates and the `+N more` row.
+        assert_eq!(candidate_window(12, None, 8), rows(0, 7, Some(5)));
+        assert_eq!(candidate_window(12, Some(9), 8), rows(5, 7, Some(5)));
+        assert_eq!(candidate_window(12, Some(11), 8), rows(5, 7, Some(5)));
+        assert_eq!(candidate_window(12, Some(4), 2), rows(4, 1, Some(11)));
+        // One row left: only the count. None left: nothing.
+        assert_eq!(candidate_window(12, Some(4), 1), Count(12));
+        assert_eq!(candidate_window(1, None, 1), rows(0, 1, None));
+        assert_eq!(candidate_window(12, Some(4), 0), Hidden);
+    }
+
+    #[test]
+    fn the_candidate_window_stays_put_while_the_selection_stays_inside_it() {
+        let starts: Vec<usize> = (0..12)
+            .map(|selected| match candidate_window(12, Some(selected), 5) {
+                super::CandidateWindow::Rows { start, .. } => start,
+                other => panic!("expected rows, found {other:?}"),
+            })
+            .collect();
+        assert_eq!(starts, [0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8]);
+        // Every selection is inside its own window.
+        for (selected, start) in starts.iter().enumerate() {
+            assert!((*start..start + 4).contains(&selected));
+        }
+    }
+
+    fn twelve_names() -> Vec<String> {
+        (0..12).map(|n| format!("code-{n:02}")).collect()
+    }
+
+    fn overflow_rows(width: u16, height: u16) -> Vec<String> {
+        let names = twelve_names();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut prompt = listing_prompt("code-", &names, Some(4));
+        prompt.errors = vec!["Only the first 5,000 entries of /x were read.".to_string()];
+        drawn_rows(&draw(&with_input(App::default(), prompt), width, height))
+    }
+
+    #[test]
+    fn twelve_candidates_at_80x24_show_seven_rows_and_the_more_row() {
+        let rows = overflow_rows(80, 24);
+        assert_eq!(
+            rows[13..],
+            [
+                "Only the first 5,000 entries of /x were read.",
+                "Add project path: code-",
+                "  code-00/",
+                "  code-01/",
+                "  code-02/",
+                "  code-03/",
+                "> code-04/",
+                "  code-05/",
+                "  code-06/",
+                "+5 more",
+                "Enter Confirm  Tab Next  Shift+Tab Previous  Esc Cancel",
+            ]
+        );
+    }
+
+    #[test]
+    fn twelve_candidates_at_30x6_keep_the_window_on_the_selection_and_the_messages_first() {
+        assert_eq!(
+            overflow_rows(30, 6),
+            [
+                "Only the first 5,000 entries",
+                "of /x were read.",
+                "Add project path: code-",
+                "> code-04/",
+                "+11 more",
+                "Enter Confirm  Tab Next  Shift",
+            ]
+        );
+    }
+
+    #[test]
+    fn twelve_candidates_at_30x3_and_30x2_put_the_count_in_the_label() {
+        assert_eq!(
+            overflow_rows(30, 3),
+            [
+                "Only the first 5,000 entries",
+                "Add project path (12): code-",
+                "Enter Confirm  Tab Next  Shift",
+            ]
+        );
+        assert_eq!(
+            overflow_rows(30, 2),
+            [
+                "Add project path (12): code-",
+                "Enter Confirm  Tab Next  Shift",
+            ]
+        );
+    }
+
+    #[test]
+    fn one_free_row_says_how_many_candidates_there_are() {
+        let names = twelve_names();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let prompt = listing_prompt("code-", &names, None);
+
+        // 30x4: one message, the input row and the summary leave one row.
+        let mut with_message = prompt.clone();
+        with_message.errors = vec!["Reading /x…".to_string()];
+        let rows = drawn_rows(&draw(&with_input(App::default(), with_message), 30, 4));
+
+        assert_eq!(rows[0], "Reading /x…");
+        assert_eq!(rows[1], "Add project path: code-");
+        assert_eq!(rows[2], "12 candidates");
+    }
+
+    #[test]
+    fn a_registered_candidate_ends_with_added_and_a_long_name_is_cut_before_it() {
+        use crate::projects::complete::Candidate;
+        use crate::ui::{Completion, CompletionList};
+        let long = "x".repeat(60);
+        let prompt = Prompt {
+            completion: Completion::Listing(CompletionList {
+                dir_part: String::new(),
+                candidates: [("code", true), ("other", false), (long.as_str(), true)]
+                    .into_iter()
+                    .map(|(name, added)| Candidate {
+                        name: name.to_string(),
+                        added,
+                    })
+                    .collect(),
+                selected: None,
+                partial: false,
+            }),
+            ..add_prompt("", Vec::new())
+        };
+        let app = with_input(App::default(), prompt);
+
+        let rows = drawn_rows(&draw(&app, 40, 10));
+
+        assert_eq!(rows[6], "  code/ · added");
+        assert_eq!(rows[7], "  other/");
+        assert_eq!(rows[8], format!("  {}… · added", "x".repeat(29)));
+        assert_eq!(cells(&rows[8]), 40);
+    }
+
+    #[test]
+    fn candidate_rows_sit_between_the_input_row_and_the_key_summary() {
+        let prompt = listing_prompt("code-", &["code-a", "code-b", "code-c"], Some(1));
+        let app = with_input(App::default(), prompt);
+
+        let rows = drawn_rows(&draw(&app, 80, 24));
+
+        // The marker alone carries the selection (the Mono depth has no other cue, C-2).
+        assert_eq!(
+            rows[19..],
+            [
+                "Add project path: code-",
+                "  code-a/",
+                "> code-b/",
+                "  code-c/",
+                "Enter Confirm  Tab Next  Shift+Tab Previous  Esc Cancel",
+            ]
+        );
+    }
+
+    #[test]
+    fn candidate_rows_come_after_the_message_lines_and_shrink_the_list() {
+        let mut prompt = listing_prompt("co", &["code-a", "code-b"], None);
+        prompt.errors = vec!["A message".to_string()];
+        let app = with_input(App::default(), prompt);
+
+        let rows = drawn_rows(&draw(&app, 40, 7));
+
+        assert_eq!(
+            rows[2..],
+            [
+                "A message",
+                "Add project path: co",
+                "  code-a/",
+                "  code-b/",
+                "Enter Confirm  Tab Next  Shift+Tab Previ",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_framed_modal_shows_the_candidates_under_the_input_row() {
+        let prompt = listing_prompt("code-", &["code-a", "code-b"], Some(1));
+        let mut app = with_input(App::default(), prompt);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                let _ = render(frame, &mut app, &services());
+            })
+            .unwrap();
+
+        let rows = drawn_rows(&terminal);
+
+        let input = rows
+            .iter()
+            .position(|row| row.contains("Add project path: code-"))
+            .expect("the input row is drawn");
+        assert!(rows[input + 1].contains("  code-a/"), "{rows:?}");
+        assert!(rows[input + 2].contains("> code-b/"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_long_candidate_name_is_cut_and_never_wraps() {
+        let prompt = listing_prompt("a", &["a-very-long-directory-name", "ab"], None);
+        let app = with_input(App::default(), prompt);
+
+        let rows = drawn_rows(&draw(&app, 14, 8));
+
+        assert_eq!(rows[5..], ["  a-very-long…", "  ab/", "Enter Confirm"]);
+    }
+
+    #[test]
+    fn the_selected_candidate_row_takes_the_selection_background() {
+        let app = with_input(
+            App::default(),
+            listing_prompt("code-", &["code-a", "code-b"], Some(0)),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        let mut app = app;
+        let mut plan = None;
+        terminal
+            .draw(|frame| plan = Some(render_content(frame, &mut app, &services())))
+            .unwrap();
+        let spans = plan.unwrap().spans;
+
+        let selected: Vec<_> = spans
+            .iter()
+            .filter(|span| span.bg == Some(Role::Surface))
+            .collect();
+        assert_eq!(selected.len(), 1, "{spans:?}");
+        assert_eq!(selected[0].row, 5);
     }
 
     #[test]
@@ -3593,7 +4049,7 @@ mod tests {
                 "",
                 "",
                 "Add project path: th/to/some/where/deep",
-                "Enter Confirm  Esc Cancel",
+                "Enter Confirm  Tab Complete  Esc Cancel",
             ],
         ));
         // The prompt stays; the cursor is on the last column.
@@ -3641,7 +4097,7 @@ mod tests {
                 "No path entered. No project was added. Type a directory path",
                 "and press Enter, or press Esc to cancel.",
                 "Add project path:",
-                "Enter Confirm  Esc Cancel",
+                "Enter Confirm  Tab Complete  Esc Cancel",
             ],
         ));
     }
@@ -4683,12 +5139,12 @@ mod tests {
             .iter()
             .map(|line| line.trim_end().to_string())
             .collect();
-        assert_eq!(all.len(), 38);
+        assert_eq!(all.len(), 41);
         let mut seen: Vec<String> = Vec::new();
-        for step in 0..=17 {
+        for step in 0..=20 {
             let text = draw_text(&mut app, 80, 24);
             let view = help_view(&app);
-            assert_eq!((view.page, view.last, view.top), (21, 17, step));
+            assert_eq!((view.page, view.last, view.top), (21, 20, step));
             let rows = inner_rows(&text, 1, 22);
             // Each position shows the next window of the content.
             assert_eq!(rows, all[step..step + 21], "top {step}");
@@ -4697,7 +5153,7 @@ mod tests {
         }
         // One more press at the end changes nothing.
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 17);
+        assert_eq!(help_view(&app).top, 20);
         for line in &all {
             assert!(seen.contains(line), "never shown: {line:?}");
         }
@@ -4707,7 +5163,7 @@ mod tests {
         assert_eq!(help_view(&app).top, 0);
         press_in(&mut app, KeyCode::PageDown);
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 17);
+        assert_eq!(help_view(&app).top, 20);
     }
 
     #[test]
@@ -4720,19 +5176,22 @@ mod tests {
         assert_eq!(rows.len(), 24);
         assert_eq!(rows[0], format!("┌Help{}┐", "─".repeat(74)));
         let lines = help_lines(&KeyBindings::default(), 78);
-        for (row, line) in rows[1..22].iter().zip(&lines[17..]) {
+        for (row, line) in rows[1..22].iter().zip(&lines[20..]) {
             assert_eq!(*row, format!("│{line:<78}│"));
         }
         assert_eq!(
             rows[20],
             format!(
                 "│{:<78}│",
-                "On macOS, some modifier keys (for example Option as Alt) need terminal"
+                "In the Add project path input, Tab completes a directory name. With candidates"
             )
         );
         assert_eq!(
             rows[21],
-            format!("│{:<78}│", "configuration before they reach oxherd.")
+            format!(
+                "│{:<78}│",
+                "shown, Tab or Down selects the next one, and Shift+Tab or Up the previous one."
+            )
         );
         assert_eq!(rows[22], format!("└{}┘", "─".repeat(78)));
         assert_eq!(rows[23].trim_end(), "↑↓ Scroll  ?/Esc Close");
@@ -4825,15 +5284,15 @@ mod tests {
         draw_text(&mut app, 80, 24);
         press_in(&mut app, KeyCode::End);
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 17);
+        assert_eq!(help_view(&app).top, 20);
         // Two more rows: the end moves up by two, and the top with it.
         draw_text(&mut app, 80, 26);
-        assert_eq!((help_view(&app).top, help_view(&app).last), (15, 15));
+        assert_eq!((help_view(&app).top, help_view(&app).last), (18, 18));
         // Everything fits: the top returns to 0 and is not restored by shrinking again.
         draw_text(&mut app, 80, 50);
         assert_eq!((help_view(&app).top, help_view(&app).last), (0, 0));
         draw_text(&mut app, 80, 24);
-        assert_eq!((help_view(&app).top, help_view(&app).last), (0, 17));
+        assert_eq!((help_view(&app).top, help_view(&app).last), (0, 20));
         // A narrower terminal wraps more lines; the top stays inside the new range.
         press_in(&mut app, KeyCode::End);
         draw_text(&mut app, 80, 24);
