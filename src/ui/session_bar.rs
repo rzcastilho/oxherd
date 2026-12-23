@@ -6,8 +6,8 @@ use ratatui::text::Span;
 
 use super::render::status_symbol;
 use super::{App, Attachment};
-use crate::session_host::Handle;
 use crate::session_host::bar::{BarEntry, SessionBar};
+use crate::session_host::{Handle, HostMouse};
 use crate::sessions::unassigned::display_host_name;
 use crate::sessions::{SessionId, SessionStatus};
 use crate::ui::keys::{HostKeys, Key};
@@ -86,6 +86,75 @@ pub fn with_suffixes(list: &[BarSubject]) -> Vec<String> {
     list.iter()
         .map(|subject| entry_text(subject, seen[subject.name.as_str()] > 1))
         .collect()
+}
+
+/// The longest token `RegionToken::new` accepts. Produced tokens have at most 14: a prefix and the
+/// 13 base-36 digits of `u64::MAX`.
+const TOKEN_MAX: usize = 15;
+
+/// The name of one bar entry inside tmux, never holding name text (data-model.md `RegionToken`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RegionToken(String);
+
+impl RegionToken {
+    /// `None` unless `text` is 1 to 15 characters of `[0-9a-z]`.
+    pub fn new(text: &str) -> Option<Self> {
+        let fits = !text.is_empty() && text.len() <= TOKEN_MAX;
+        let plain = text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase());
+        (fits && plain).then(|| Self(text.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// `value` in base 36, lowercase.
+fn base36(mut value: u64) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut digits = Vec::new();
+    loop {
+        digits.push(DIGITS[(value % 36) as usize]);
+        value /= 36;
+        if value == 0 {
+            break;
+        }
+    }
+    digits.reverse();
+    digits.into_iter().map(char::from).collect()
+}
+
+/// The tokens of the Unassigned sessions of this run (data-model.md `RegionTokens`). Main and the
+/// created sessions need no state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegionTokens {
+    /// An entry is added at first sight and never removed, so a token is not reused in the run.
+    assigned: BTreeMap<Handle, RegionToken>,
+    /// The next serial; only grows.
+    next: u64,
+}
+
+impl RegionTokens {
+    /// The token of `attachment`: `m` for Main, `s<base36 id>` for a created session, and
+    /// `u<serial>` for an Unassigned one. The kind decides, never the text of a listed name.
+    pub fn token_for(&mut self, attachment: &Attachment) -> RegionToken {
+        match attachment {
+            Attachment::Main => RegionToken("m".to_string()),
+            Attachment::Session(id) => RegionToken(format!("s{}", base36(id.0))),
+            Attachment::Unassigned(handle) => {
+                if let Some(token) = self.assigned.get(handle) {
+                    return token.clone();
+                }
+                let token = RegionToken(format!("u{}", base36(self.next)));
+                // 2^64 handles in one run is out of reach; saturating keeps the call total.
+                self.next = self.next.saturating_add(1);
+                self.assigned.insert(handle.clone(), token.clone());
+                token
+            }
+        }
+    }
 }
 
 /// The sessions a switch may land on (data-model.md `SwitchCycle`, FR-010), in bar order: not
@@ -301,6 +370,24 @@ pub fn session_bar(
     next: Option<Handle>,
     previous: Option<Handle>,
 ) -> SessionBar {
+    session_bar_with(list, attached, keys, width, next, previous, None)
+}
+
+/// The sessions of a clickable bar: the tokens to name them with, and the switch cycle that says
+/// which of them a click may go to.
+type Clicks<'a> = (&'a mut RegionTokens, &'a [Handle]);
+
+/// [`session_bar`], clickable when `clicks` is given: each entry in the switch cycle other than the
+/// attached one gets a token and the handle it maps to (data-model.md `BarEntry.token`).
+fn session_bar_with(
+    list: &[BarSubject],
+    attached: &Handle,
+    keys: HostKeys,
+    width: u16,
+    next: Option<Handle>,
+    previous: Option<Handle>,
+    mut clicks: Option<Clicks>,
+) -> SessionBar {
     let texts = with_suffixes(list);
     let marked = list
         .iter()
@@ -310,10 +397,22 @@ pub fn session_bar(
     let entries = list[shown.start..shown.end]
         .iter()
         .zip(&texts[shown.start..shown.end])
-        .map(|(subject, text)| BarEntry {
-            text: shown.cut.clone().unwrap_or_else(|| text.clone()),
-            status: subject.status,
-            attached: subject.handle() == *attached,
+        .map(|(subject, text)| {
+            let handle = subject.handle();
+            let is_attached = handle == *attached;
+            let token = match clicks.as_mut() {
+                Some((tokens, cycle)) if !is_attached && cycle.contains(&handle) => {
+                    Some(tokens.token_for(&subject.attachment))
+                }
+                _ => None,
+            };
+            BarEntry {
+                text: shown.cut.clone().unwrap_or_else(|| text.clone()),
+                status: subject.status,
+                attached: is_attached,
+                target: token.as_ref().map(|_| handle),
+                token,
+            }
         })
         .collect();
     let hidden = |show: bool, count: usize| (show && count > 0).then_some(count);
@@ -325,6 +424,7 @@ pub fn session_bar(
         right: hidden(shown.show_right, list.len() - shown.end),
         next,
         previous,
+        clickable: clicks.is_some(),
     }
 }
 
@@ -365,12 +465,15 @@ pub fn bars(app: &App, attached: &Handle, width: u16) -> Vec<SessionBar> {
     if !members.contains(attached) {
         members.push(attached.clone());
     }
+    let clickable = app.effective_mouse() == HostMouse::On;
+    let mut tokens = app.region_tokens.borrow_mut();
     members
         .into_iter()
         .map(|handle| {
             let next = next(&list, &cycle, &handle);
             let previous = previous(&list, &cycle, &handle);
-            session_bar(&list, &handle, keys, width, next, previous)
+            let clicks = clickable.then(|| (&mut *tokens, cycle.as_slice()));
+            session_bar_with(&list, &handle, keys, width, next, previous, clicks)
         })
         .collect()
 }
@@ -498,6 +601,190 @@ mod tests {
         let mut app = app_over(&[]);
         app.unassigned = unassigned_rows(&[("a\u{1b}[2Jb", 4, false)]);
         assert_eq!(names(&bar_list(&app)), ["a?[2Jb"]);
+    }
+
+    fn clickable_app(mouse_enabled: bool, host_status_clicks: bool) -> App {
+        let mut app = app_over(&["/a/one"]);
+        app.main = Some(main_session(Idle));
+        app.sessions = sessions(&[
+            (1, 1, "fix", Working),
+            (2, 1, "fix", Waiting),
+            (3, 1, "gone", Exited),
+        ]);
+        app.unassigned = unassigned_rows(&[("old-run", 4, false)]);
+        app.settings.mouse_enabled = mouse_enabled;
+        app.host_status_clicks = host_status_clicks;
+        app
+    }
+
+    #[test]
+    fn a_clickable_bar_names_the_cycle_members_but_the_attached_one() {
+        let app = clickable_app(true, true);
+        let attached = Handle::of(SessionId(1));
+        let bars = bars(&app, &attached, WIDE);
+        let bar = bars.iter().find(|bar| bar.handle == attached).unwrap();
+        assert!(bar.clickable);
+        let shown: Vec<(&str, Option<&str>, Option<&str>)> = bar
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.text.as_str(),
+                    entry.token.as_ref().map(RegionToken::as_str),
+                    entry.target.as_ref().map(Handle::as_str),
+                )
+            })
+            .collect();
+        // Main, the attached session (no token), a second one with the same name, the Exited one
+        // (outside the cycle) and the Unassigned one that works.
+        assert_eq!(
+            shown
+                .iter()
+                .map(|entry| (entry.1, entry.2))
+                .collect::<Vec<_>>(),
+            [
+                (Some("m"), Some("oxherd-main")),
+                (None, None),
+                (Some("s2"), Some("oxherd-2")),
+                (None, None),
+                (Some("u0"), Some("old-run")),
+            ]
+        );
+        assert_eq!(
+            bar.click_pairs()
+                .iter()
+                .map(|(token, handle)| (token.as_str(), handle.as_str()))
+                .collect::<Vec<_>>(),
+            [("m", "oxherd-main"), ("s2", "oxherd-2"), ("u0", "old-run")]
+        );
+    }
+
+    /// Contracts/status-bar.md §1 (FR-003, FR-004): only a cycle member other than the attached
+    /// session gets a token. The attached session, an Exited one, one that is being stopped and an
+    /// Unassigned one that is not Working are named by no range and map to no handle.
+    #[test]
+    fn only_a_switchable_entry_gets_a_token() {
+        let mut app = clickable_app(true, true);
+        app.sessions = sessions(&[
+            (1, 1, "one", Working),
+            (2, 1, "two", Working),
+            (3, 1, "gone", Exited),
+            (4, 1, "free", Waiting),
+        ]);
+        app.unassigned = unassigned_rows(&[("idle-run", 4, false), ("live-run", 5, false)]);
+        let mut list = bar_list(&app);
+        // An Unassigned session that is not Working is outside the cycle.
+        let idle = list
+            .iter_mut()
+            .find(|subject| subject.handle() == Handle::listed("idle-run"))
+            .unwrap();
+        idle.status = Idle;
+        let stopping = BTreeSet::from([id(2)]);
+        let cycle = switch_cycle(&list, &stopping, &BTreeSet::new());
+        let attached = Handle::of(id(1));
+        let mut tokens = RegionTokens::default();
+        let bar = session_bar_with(
+            &list,
+            &attached,
+            app.settings.key_bindings.host_keys(),
+            WIDE,
+            None,
+            None,
+            Some((&mut tokens, cycle.as_slice())),
+        );
+
+        let named: Vec<(&str, Option<&str>)> = bar
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.text.as_str(),
+                    entry.target.as_ref().map(Handle::as_str),
+                )
+            })
+            .collect();
+        let target_of = |needle: &str| {
+            named
+                .iter()
+                .find(|(text, _)| text.contains(needle))
+                .unwrap_or_else(|| panic!("an entry with {needle}: {named:?}"))
+                .1
+        };
+        assert_eq!(target_of("Main"), Some("oxherd-main"));
+        assert_eq!(target_of(" free "), Some("oxherd-4"));
+        assert_eq!(target_of("live-run"), Some("live-run"));
+        assert_eq!(target_of(" one "), None, "the attached session");
+        assert_eq!(target_of(" two "), None, "a session being stopped");
+        assert_eq!(target_of(" gone "), None, "an Exited session");
+        assert_eq!(
+            target_of("idle-run"),
+            None,
+            "an Unassigned session that is not Working"
+        );
+        // A token never exists without its target, and the other way round.
+        assert!(
+            bar.entries
+                .iter()
+                .all(|entry| entry.token.is_some() == entry.target.is_some())
+        );
+        assert_eq!(bar.click_pairs().len(), 3);
+    }
+
+    #[test]
+    fn the_bar_is_clickable_only_with_mouse_on_and_a_host_that_reports_clicks() {
+        let attached = Handle::of(SessionId(1));
+        for (mouse_enabled, host_status_clicks, clickable) in [
+            (true, true, true),
+            (false, true, false),
+            (true, false, false),
+            (false, false, false),
+        ] {
+            let app = clickable_app(mouse_enabled, host_status_clicks);
+            for bar in bars(&app, &attached, WIDE) {
+                assert_eq!(bar.clickable, clickable);
+                assert_eq!(
+                    bar.entries.iter().all(|entry| entry.token.is_none()),
+                    !clickable
+                );
+                assert_eq!(bar.click_pairs().is_empty(), !clickable);
+            }
+        }
+    }
+
+    #[test]
+    fn two_sessions_with_one_name_get_two_tokens_each_for_its_own_handle() {
+        let app = clickable_app(true, true);
+        let bars = bars(&app, &Handle::main(), WIDE);
+        let bar = bars
+            .iter()
+            .find(|bar| bar.handle == Handle::main())
+            .unwrap();
+        let fixes: Vec<_> = bar
+            .entries
+            .iter()
+            .filter(|entry| entry.text.contains(" fix "))
+            .map(|entry| (entry.token.clone().unwrap(), entry.target.clone().unwrap()))
+            .collect();
+        assert_eq!(fixes.len(), 2);
+        assert_ne!(fixes[0].0, fixes[1].0);
+        assert_eq!(fixes[0].1, Handle::of(SessionId(1)));
+        assert_eq!(fixes[1].1, Handle::of(SessionId(2)));
+    }
+
+    #[test]
+    fn an_unassigned_token_is_the_same_in_every_bar_and_every_rebuild() {
+        let app = clickable_app(true, true);
+        let token_of = |bars: &[SessionBar]| {
+            bars.iter()
+                .flat_map(|bar| bar.entries.iter())
+                .filter(|entry| entry.target == Some(Handle::listed("old-run")))
+                .map(|entry| entry.token.clone().unwrap())
+                .collect::<BTreeSet<_>>()
+        };
+        let first = token_of(&bars(&app, &Handle::of(SessionId(1)), WIDE));
+        let second = token_of(&bars(&app, &Handle::main(), WIDE));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first, second);
     }
 
     #[test]
@@ -860,5 +1147,81 @@ mod tests {
         assert_eq!(bars.len(), 2);
         assert_eq!(bars[0].handle, Handle::of(id(1)));
         assert_eq!(bars[0].next, Some(Handle::of(id(2))));
+    }
+
+    #[test]
+    fn a_region_token_refuses_anything_but_short_lowercase_alphanumerics() {
+        assert_eq!(RegionToken::new("m").unwrap().as_str(), "m");
+        assert!(RegionToken::new("s1z").is_some());
+        assert!(RegionToken::new(&"a".repeat(15)).is_some());
+        for text in ["", "A", "a-b", "a b", "a;b", "a#b", "é", &"a".repeat(16)] {
+            assert_eq!(RegionToken::new(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn main_and_created_sessions_get_stateless_tokens() {
+        let mut tokens = RegionTokens::default();
+        assert_eq!(tokens.token_for(&Attachment::Main).as_str(), "m");
+        assert_eq!(tokens.token_for(&Attachment::Session(id(0))).as_str(), "s0");
+        assert_eq!(
+            tokens.token_for(&Attachment::Session(id(35))).as_str(),
+            "sz"
+        );
+        assert_eq!(
+            tokens.token_for(&Attachment::Session(id(36))).as_str(),
+            "s10"
+        );
+        assert_eq!(tokens.next, 0);
+        assert!(tokens.assigned.is_empty());
+    }
+
+    #[test]
+    fn an_unassigned_handle_gets_a_serial_token_that_is_stable_and_never_reused() {
+        let mut tokens = RegionTokens::default();
+        let (a, b) = (Handle::listed("alpha"), Handle::listed("beta"));
+        let first = tokens.token_for(&Attachment::Unassigned(a.clone()));
+        let second = tokens.token_for(&Attachment::Unassigned(b.clone()));
+        assert_eq!((first.as_str(), second.as_str()), ("u0", "u1"));
+        assert_eq!(tokens.token_for(&Attachment::Unassigned(a.clone())), first);
+        // The first handle going away does not free its token.
+        let third = tokens.token_for(&Attachment::Unassigned(Handle::listed("gamma")));
+        assert_eq!(third.as_str(), "u2");
+    }
+
+    #[test]
+    fn an_unassigned_token_never_holds_name_text() {
+        let mut tokens = RegionTokens::default();
+        for name in ["a#b", "#{x}", "x;", "a|b], c d", "oxherd-3", "oxherd-main"] {
+            let token = tokens.token_for(&Attachment::Unassigned(Handle::listed(name)));
+            assert!(token.as_str().starts_with('u'), "{name}");
+            assert!(
+                token.as_str()[1..]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric())
+            );
+        }
+        // A listed name that looks like a created handle is told apart by kind, not by text.
+        let listed = tokens.token_for(&Attachment::Unassigned(Handle::listed("oxherd-3")));
+        let created = tokens.token_for(&Attachment::Session(id(3)));
+        assert_ne!(listed, created);
+    }
+
+    #[test]
+    fn every_token_has_at_most_fourteen_characters() {
+        let mut tokens = RegionTokens {
+            next: u64::MAX,
+            ..RegionTokens::default()
+        };
+        let widest = [
+            tokens.token_for(&Attachment::Session(id(u64::MAX))),
+            tokens.token_for(&Attachment::Unassigned(Handle::listed("last"))),
+        ];
+        for token in widest {
+            assert!(token.as_str().len() <= 14, "{}", token.as_str());
+        }
+        // A later handle still gets a token after the serial space is used up.
+        let after = tokens.token_for(&Attachment::Unassigned(Handle::listed("past")));
+        assert!(after.as_str().len() <= 14);
     }
 }

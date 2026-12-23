@@ -2,10 +2,11 @@
 
 use std::ffi::OsString;
 
-use super::Handle;
 use super::config::{SEPARATOR, escape_arg, session_key_table, tmux_color};
+use super::{Handle, HostMouse};
 use crate::sessions::SessionStatus;
 use crate::ui::keys::{HostKeys, Key};
+use crate::ui::session_bar::RegionToken;
 use crate::ui::theme::{ColorDepth, ResolvedPalette, Role, Theme};
 
 /// One session's entry of the bar (data-model.md `BarEntry`).
@@ -17,6 +18,11 @@ pub struct BarEntry {
     pub status: SessionStatus,
     /// The session the bar is written for: a pill at Rgb and Indexed256, `[text]` at Mono.
     pub attached: bool,
+    /// The name of the entry inside tmux. `Some` only when the entry's session is in the switch
+    /// cycle and is not the attached session (data-model.md `BarEntry.token`).
+    pub token: Option<RegionToken>,
+    /// The session the token maps to; `Some` exactly when `token` is `Some`.
+    pub target: Option<Handle>,
 }
 
 /// What the manager asks the host to hold for one session (data-model.md `SessionBar`).
@@ -33,6 +39,23 @@ pub struct SessionBar {
     pub next: Option<Handle>,
     /// The session the Previous session key goes to; `None` makes the key do nothing.
     pub previous: Option<Handle>,
+    /// Whether the host takes a click on this bar. With `false`, `render` writes no range and no
+    /// click binding is written, whatever the entries hold (data-model.md `SessionBar.clickable`).
+    pub clickable: bool,
+}
+
+impl SessionBar {
+    /// The click pairs of the bar in bar order: each token with the session it switches to. Empty
+    /// when the bar is not clickable.
+    pub fn click_pairs(&self) -> Vec<(RegionToken, Handle)> {
+        if !self.clickable {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .filter_map(|entry| Some((entry.token.clone()?, entry.target.clone()?)))
+            .collect()
+    }
 }
 
 /// The `@oxherd_bar` value of `bar`: the hints, then the entries (contracts/status-bar.md §1, §3).
@@ -70,6 +93,12 @@ pub fn render(bar: &SessionBar, theme: Theme, depth: ColorDepth) -> String {
             text.push_str("  ");
         }
         let name = entry.text.replace('#', "##");
+        // The range opens before the style and closes after `#[default]`, so it covers the whole
+        // drawn entry (contracts/status-bar.md §2).
+        let token = entry.token.as_ref().filter(|_| bar.clickable);
+        if let Some(token) = token {
+            text.push_str(&format!("#[range=user|{}]", token.as_str()));
+        }
         text.push_str(&match (styled, entry.attached) {
             (false, true) => format!("[{name}]"),
             (false, false) => name,
@@ -85,6 +114,9 @@ pub fn render(bar: &SessionBar, theme: Theme, depth: ColorDepth) -> String {
                 format!("#[{style}]{name}#[default]")
             }
         });
+        if token.is_some() {
+            text.push_str("#[norange]");
+        }
     }
     if let Some(hidden) = bar.right {
         text.push_str(&format!(" {hidden}>"));
@@ -122,6 +154,12 @@ pub fn session_commands(bars: &[SessionBar], theme: Theme, depth: ColorDepth) ->
                 bar.keys,
                 bar.next.as_ref(),
                 bar.previous.as_ref(),
+                if bar.clickable {
+                    HostMouse::On
+                } else {
+                    HostMouse::Off
+                },
+                &bar.click_pairs(),
             )
             .into_iter()
             .map(OsString::from),
@@ -141,16 +179,20 @@ pub fn sample(handle: &Handle) -> SessionBar {
             text: "● s Working".to_string(),
             status: SessionStatus::Working,
             attached: true,
+            token: None,
+            target: None,
         }],
         right: None,
         next: None,
         previous: None,
+        clickable: false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_host::config;
     use crate::ui::keys::KeyBindings;
 
     fn entry(text: &str, status: SessionStatus, attached: bool) -> BarEntry {
@@ -158,6 +200,8 @@ mod tests {
             text: text.to_string(),
             status,
             attached,
+            token: None,
+            target: None,
         }
     }
 
@@ -170,6 +214,7 @@ mod tests {
             right: None,
             next: None,
             previous: None,
+            clickable: false,
         }
     }
 
@@ -181,6 +226,223 @@ mod tests {
             entry("◇ d Idle", SessionStatus::Idle, false),
             entry("○ e Exited", SessionStatus::Exited, false),
         ])
+    }
+
+    /// `three()` with tokens on the entries 0, 2 and 3 (not on the attached entry or the Exited
+    /// one), the way `bars()` marks a bar of the second entry.
+    fn clickable_three() -> SessionBar {
+        let mut bar = three();
+        for (at, token, target) in [
+            (0, "s1", "oxherd-1"),
+            (2, "s3", "oxherd-3"),
+            (3, "u0", "old"),
+        ] {
+            bar.entries[at].token = RegionToken::new(token);
+            bar.entries[at].target = Some(Handle::listed(target));
+        }
+        bar.clickable = true;
+        bar
+    }
+
+    /// Every range markup removed.
+    fn without_ranges(text: &str) -> String {
+        let mut plain = text.to_string();
+        for token in ["s1", "s3", "u0"] {
+            plain = plain.replace(&format!("#[range=user|{token}]"), "");
+        }
+        plain.replace("#[norange]", "")
+    }
+
+    #[test]
+    fn a_clickable_bar_wraps_each_tokened_entry_in_a_range() {
+        let palette = crate::ui::theme::ResolvedPalette::new(Theme::Dark, ColorDepth::Rgb);
+        let colour = |role| super::super::config::tmux_color(palette.color(role));
+        let rgb = render(&clickable_three(), Theme::Dark, ColorDepth::Rgb);
+        // The range opens before the style and closes after `#[default]`.
+        assert!(rgb.contains(&format!(
+            "#[range=user|s1]#[fg={}]◌ a Starting#[default]#[norange]",
+            colour(crate::ui::theme::Role::Info)
+        )));
+        assert!(rgb.contains(&format!(
+            "#[range=user|s3]#[fg={},bold]◆ c Waiting#[default]#[norange]",
+            colour(crate::ui::theme::Role::Danger)
+        )));
+        let mono = render(&clickable_three(), Theme::Dark, ColorDepth::Mono);
+        assert!(mono.contains("#[range=user|s1]◌ a Starting#[norange]"));
+        assert!(
+            mono.contains(
+                "#[range=user|s3]◆ c Waiting#[norange]  #[range=user|u0]◇ d Idle#[norange]"
+            )
+        );
+        let indexed = render(&clickable_three(), Theme::Light, ColorDepth::Indexed256);
+        assert!(indexed.contains("#[range=user|s1]#[fg=colour"));
+        for text in [&rgb, &mono, &indexed] {
+            assert_eq!(text.matches("#[range=user|").count(), 3, "{text}");
+            assert_eq!(text.matches("#[norange]").count(), 3, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_range_never_covers_the_hints_the_attached_entry_or_an_untokened_entry() {
+        for depth in [ColorDepth::Rgb, ColorDepth::Indexed256, ColorDepth::Mono] {
+            let text = render(&clickable_three(), Theme::Dark, depth);
+            let hints = text.find("Detach").unwrap();
+            assert!(!text[..hints].contains("range"), "{text}");
+            // The gap between two entries and the attached entry lie outside every range.
+            assert!(text.contains("#[norange]  "), "{text}");
+            let attached = text.find("● b Working").unwrap();
+            let before = &text[..attached];
+            assert!(before.rfind("#[norange]").unwrap() > before.rfind("#[range=user|").unwrap());
+            assert!(!text.contains("range=user|s2"));
+            let exited = text.find("○ e Exited").unwrap();
+            let before = &text[..exited];
+            assert!(before.rfind("#[norange]").unwrap() > before.rfind("#[range=user|").unwrap());
+        }
+    }
+
+    /// SC-006, FR-011: names that look like tmux formats or styles, and a host name with the
+    /// separators of a style (`|`, `]`, `,` and a space), render as text. The only ranges are the
+    /// ones the bar opens itself, and each has an alphanumeric token.
+    #[test]
+    fn odd_names_render_as_text_and_add_no_range_of_their_own() {
+        let names = ["a#b", "#{x}", "#[bg=red]", "x;", "host|a]b, c"];
+        let mut bar = bar(Vec::new());
+        for (at, name) in names.iter().enumerate() {
+            let mut item = entry(&format!("◇ {name} Idle"), SessionStatus::Idle, false);
+            item.token = RegionToken::new(&format!("s{}", at + 1));
+            item.target = Some(Handle::listed(name));
+            bar.entries.push(item);
+        }
+        bar.clickable = true;
+        for depth in [ColorDepth::Rgb, ColorDepth::Indexed256, ColorDepth::Mono] {
+            let text = render(&bar, Theme::Dark, depth);
+            // One `#[range` per entry: no name opened another.
+            assert_eq!(text.matches("#[range").count(), names.len(), "{text}");
+            assert_eq!(text.matches("#[norange]").count(), names.len(), "{text}");
+            // Every `#` of a name is doubled, so the format and the style stay text.
+            for escaped in ["a##b", "##{x}", "##[bg=red]", "x;", "host|a]b, c"] {
+                assert!(text.contains(escaped), "{escaped} in {text}");
+            }
+            let single = text.replace("##", "");
+            assert!(
+                !single.contains("#{x}") && !single.contains("#[bg=red]"),
+                "{text}"
+            );
+        }
+        for (token, _) in bar.click_pairs() {
+            assert!(
+                token.as_str().bytes().all(|b| b.is_ascii_alphanumeric()),
+                "{}",
+                token.as_str()
+            );
+        }
+    }
+
+    /// Contracts/status-bar.md §1, §4 (FR-003): with counters on both sides, every range holds one
+    /// tokened entry and nothing else. The hints, `<N`, `N>`, the gaps, the attached entry and an
+    /// entry with no token lie outside every range.
+    #[test]
+    fn a_range_holds_one_tokened_entry_and_never_a_counter_a_hint_or_a_gap() {
+        let mut bar = clickable_three();
+        bar.left = Some(2);
+        bar.right = Some(11);
+        for depth in [ColorDepth::Rgb, ColorDepth::Indexed256, ColorDepth::Mono] {
+            let text = render(&bar, Theme::Dark, depth);
+            let mut outside = String::new();
+            let mut inside = Vec::new();
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find("#[range=user|") {
+                outside.push_str(&rest[..start]);
+                let close = rest[start..].find("#[norange]").unwrap() + start;
+                inside.push(&rest[start..close]);
+                rest = &rest[close + "#[norange]".len()..];
+            }
+            outside.push_str(rest);
+
+            assert_eq!(inside.len(), bar.click_pairs().len(), "{text}");
+            for range in &inside {
+                // One entry: no second range opens inside, and no gap, hint or counter is in it.
+                assert_eq!(range.matches("range").count(), 1, "{text}");
+                assert!(!range.contains("  "), "{text}");
+                assert!(!range.contains("Detach"), "{text}");
+                assert!(!range.contains("<2 ") && !range.contains(" 11>"), "{text}");
+            }
+            for kept in [
+                "Detach",
+                "Prev",
+                "Next",
+                "<2 ",
+                " 11>",
+                "b Working",
+                "e Exited",
+            ] {
+                assert!(
+                    outside.contains(kept),
+                    "{kept} is outside every range: {text}"
+                );
+            }
+            // The two-space gaps stay outside: none is cut by a range on either side.
+            assert!(outside.contains("  "), "{text}");
+        }
+    }
+
+    #[test]
+    fn removing_every_range_gives_the_render_that_is_not_clickable() {
+        for depth in [ColorDepth::Rgb, ColorDepth::Indexed256, ColorDepth::Mono] {
+            let clickable = render(&clickable_three(), Theme::Dark, depth);
+            let mut plain = clickable_three();
+            plain.clickable = false;
+            assert_eq!(
+                without_ranges(&clickable),
+                render(&plain, Theme::Dark, depth)
+            );
+            // With `clickable = false` the entries' tokens change nothing: the 026 output.
+            assert_eq!(
+                render(&plain, Theme::Dark, depth),
+                render(&three(), Theme::Dark, depth)
+            );
+        }
+    }
+
+    #[test]
+    fn a_clickable_bar_writes_the_click_binding_and_a_plain_one_does_not() {
+        let words = |bar: SessionBar| -> Vec<String> {
+            session_commands(&[bar], Theme::Dark, ColorDepth::Mono)
+                .iter()
+                .filter_map(|word| word.to_str().map(str::to_string))
+                .collect()
+        };
+        let clickable = words(clickable_three());
+        let at = clickable
+            .iter()
+            .position(|word| word == config::CLICK_KEY)
+            .unwrap();
+        assert_eq!(clickable[at + 1], "if-shell");
+        assert_eq!(
+            clickable.iter().filter(|word| *word == "if-shell").count(),
+            3
+        );
+        let mut plain = clickable_three();
+        plain.clickable = false;
+        assert!(!words(plain).iter().any(|word| word == config::CLICK_KEY));
+    }
+
+    #[test]
+    fn click_pairs_follow_bar_order_and_are_empty_unless_clickable() {
+        let token = |text: &str| RegionToken::new(text);
+        let mut bar = three();
+        bar.entries[0].token = token("s1");
+        bar.entries[0].target = Some(Handle::listed("oxherd-1"));
+        bar.entries[2].token = token("u0");
+        bar.entries[2].target = Some(Handle::listed("other"));
+        assert!(bar.click_pairs().is_empty());
+        bar.clickable = true;
+        let pairs = bar.click_pairs();
+        let shown: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(token, handle)| (token.as_str(), handle.as_str()))
+            .collect();
+        assert_eq!(shown, [("s1", "oxherd-1"), ("u0", "other")]);
     }
 
     #[test]

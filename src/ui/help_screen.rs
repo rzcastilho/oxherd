@@ -13,7 +13,16 @@ pub struct HelpGroup {
     pub heading: &'static str,
     /// The actions of the group, in the order they are listed.
     pub actions: &'static [Action],
+    /// A note under the entries, for what has no key of its own (the mouse), or `None`.
+    pub note: Option<&'static str>,
 }
+
+/// The line of the "Attached session" group about the mouse, which has no key of its own
+/// (research R10, FR-016).
+pub const ATTACHED_MOUSE_NOTE: &str = "Click a session in the bottom bar to switch to it (Mouse \
+                                       on). With Mouse on, hold your terminal's bypass modifier \
+                                       (usually Shift) to select text, and the mouse does nothing \
+                                       in a session whose tool does not use it.";
 
 /// The four groups of the help content, in the order they are drawn; together they hold every
 /// action once.
@@ -30,6 +39,7 @@ pub const HELP_GROUPS: [HelpGroup; 4] = [
             Action::Help,
             Action::Quit,
         ],
+        note: None,
     },
     HelpGroup {
         heading: "Project header",
@@ -39,14 +49,17 @@ pub const HELP_GROUPS: [HelpGroup; 4] = [
             Action::NewSession,
             Action::QuickPrompt,
         ],
+        note: None,
     },
     HelpGroup {
         heading: "Session",
         actions: &[Action::Attach, Action::Stop, Action::Remove],
+        note: None,
     },
     HelpGroup {
         heading: "Attached session",
         actions: &[Action::Detach, Action::NextSession, Action::PreviousSession],
+        note: Some(ATTACHED_MOUSE_NOTE),
     },
 ];
 
@@ -172,6 +185,9 @@ pub fn help_lines(bindings: &KeyBindings, width: usize) -> Vec<String> {
                 }
             }
         }
+        if let Some(note) = group.note {
+            lines.extend(wrap(note, width));
+        }
     }
     lines.push(String::new());
     lines.extend(wrap(MAIN_NOTE, width));
@@ -259,7 +275,7 @@ mod tests {
     use crate::ui::keys::{Key, KeyBindings};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    const CONTRACT_LINES: [&str; 41] = [
+    const CONTRACT_LINES: [&str; 44] = [
         "List",
         "Up / k    Move up               Select the row above",
         "Down / j  Move down             Select the row below",
@@ -290,6 +306,9 @@ mod tests {
         "                                list",
         "Alt+.     Next session          Go to the next session without detaching",
         "Alt+,     Previous session      Go to the previous session without detaching",
+        "Click a session in the bottom bar to switch to it (Mouse on). With Mouse on,",
+        "hold your terminal's bypass modifier (usually Shift) to select text, and the",
+        "mouse does nothing in a session whose tool does not use it.",
         "",
         "Main is the main session, pinned above all projects. Enter or a double-click",
         "attaches to it, and starts it again when it has exited. Stop and Delete do",
@@ -318,6 +337,24 @@ mod tests {
         let lines = help_lines(&KeyBindings::default(), 78);
         assert!(lines[1].starts_with("Up / k    Move up"), "{}", lines[1]);
         assert!(lines[2].starts_with("Down / j  Move down"), "{}", lines[2]);
+    }
+
+    #[test]
+    fn the_attached_group_ends_with_the_mouse_line() {
+        // FR-016, C-21: the bar click, the Mouse setting, the bypass modifier and the inert mouse.
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = words(&help_lines(&KeyBindings::default(), 78).join(" "));
+        for needle in [
+            "Click a session in the bottom bar to switch to it (Mouse on)",
+            "hold your terminal's bypass modifier (usually Shift) to select text",
+            "the mouse does nothing in a session whose tool does not use it",
+        ] {
+            assert!(text.contains(needle), "{needle}");
+        }
+        let attached = HELP_GROUPS.last().unwrap();
+        assert_eq!(attached.heading, "Attached session");
+        assert_eq!(attached.note, Some(ATTACHED_MOUSE_NOTE));
+        assert!(HELP_GROUPS[..3].iter().all(|group| group.note.is_none()));
     }
 
     #[test]
@@ -704,6 +741,7 @@ mod tests {
                 text.push_str(action.row_name());
                 text.push_str(description(*action));
             }
+            text.push_str(group.note.unwrap_or_default());
         }
         text.push_str(MAIN_NOTE);
         text.push_str(MACOS_NOTE);

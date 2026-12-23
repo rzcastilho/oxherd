@@ -62,7 +62,7 @@ use crate::projects::{Duplicate, Project, ProjectId, ProjectList};
 use crate::session_host::bar::SessionBar;
 use crate::session_host::{
     AgentState, AttachClient, ClientView, CreateRequest, FinalOutput, Handle, HostFailure,
-    HostProbe, Liveness, Screens, SessionGateway,
+    HostMouse, HostProbe, Liveness, Screens, SessionGateway,
 };
 use crate::sessions::name::{propose_name, validate_session_name};
 use crate::sessions::prompt::PromptText;
@@ -1635,6 +1635,13 @@ pub struct App {
     pub last_tick_wall: Option<u64>,
     /// The saved settings, carried unchanged by every write of saved state.
     pub settings: Settings,
+    /// The names of the bar entries inside the host, kept for the whole run so that a token is
+    /// never reused (data-model.md `App.region_tokens`). Behind a `RefCell` because building the
+    /// bars only reads the model and assigns tokens on the way.
+    pub region_tokens: std::cell::RefCell<session_bar::RegionTokens>,
+    /// Whether the host reports a click on the status line, read at launch from the version of
+    /// tmux (data-model.md `App.host_status_clicks`); never saved.
+    pub host_status_clicks: bool,
     /// The theme the manager draws with, resolved from `settings.theme`; never saved (W3).
     pub theme: Theme,
     /// The color depth chosen once at launch; never changes during a run (FR-002).
@@ -1878,6 +1885,17 @@ struct DuePrompt {
 }
 
 impl App {
+    /// The mouse the host gets now: on only when the Mouse setting is on and the host reports a
+    /// click on the status line (data-model.md `HostMouse`). Decided again at every create, attach
+    /// and bar write, so a changed setting applies at the next attach.
+    pub fn effective_mouse(&self) -> HostMouse {
+        if self.settings.mouse_enabled && self.host_status_clicks {
+            HostMouse::On
+        } else {
+            HostMouse::Off
+        }
+    }
+
     /// Records `entry` at the time of `services.clock`.
     pub fn record(services: &mut Services, entry: &Entry) {
         let at = services.clock.now();
@@ -2975,6 +2993,7 @@ impl App {
             bar: session_bar::first_bar(handle.clone(), "Main", keys),
             keys,
             theme: self.theme,
+            mouse: self.effective_mouse(),
             env_names: services.agent_env_names.clone(),
         };
         let created = services
@@ -4935,6 +4954,7 @@ impl App {
             bar: session_bar::first_bar(handle.clone(), name, keys),
             keys,
             theme: self.theme,
+            mouse: self.effective_mouse(),
             env_names: services.agent_env_names.clone(),
         };
         let created = services
@@ -6624,6 +6644,7 @@ fn attach_and_wait(app: &mut App, services: &mut Services, handle: &Handle) {
         &bars,
         app.settings.key_bindings.host_keys(),
         app.theme,
+        app.effective_mouse(),
     ) {
         wait_for_client(client.as_mut(), app, services, handle);
     }
@@ -13325,6 +13346,7 @@ mod tests {
                         bars,
                         keys: KeyBindings::default().host_keys(),
                         theme: Theme::Dark,
+                        mouse: HostMouse::Off,
                     },
                     HostCall::Liveness,
                 ]
@@ -14672,8 +14694,8 @@ mod tests {
 
         use crate::session_host::fake::{HostCall, ScriptedHost, listing, unknown};
         use crate::session_host::{
-            AttachClient, ClientView, CreateRequest, Created, FinalOutput, HostFailure, Screens,
-            SessionGateway,
+            AttachClient, ClientView, CreateRequest, Created, FinalOutput, HostFailure, HostMouse,
+            Screens, SessionGateway,
         };
         use crate::sessions::prompt::PromptText;
         use crate::sessions::stop::{StopThen, Stopping};
@@ -14716,8 +14738,9 @@ mod tests {
                 bars: &[SessionBar],
                 keys: HostKeys,
                 theme: Theme,
+                mouse: HostMouse,
             ) -> Result<Box<dyn AttachClient>, HostFailure> {
-                self.inner.attach(handle, bars, keys, theme)
+                self.inner.attach(handle, bars, keys, theme, mouse)
             }
 
             fn set_bars(&self, bars: &[SessionBar], theme: Theme) -> Result<(), HostFailure> {
@@ -19463,6 +19486,211 @@ mod tests {
             );
         }
 
+        /// Three live sessions, the client attached to the first, with Mouse on and a host that
+        /// reports status clicks.
+        fn clickable_rig() -> Rig {
+            let mut rig = Rig::new();
+            rig.app.host_status_clicks = true;
+            rig.app.sessions = sessions(&[
+                (1, 1, "one", SessionStatus::Working),
+                (2, 1, "two", SessionStatus::Working),
+                (3, 1, "three", SessionStatus::Working),
+            ]);
+            rig.host
+                .script_liveness([listing(&[(1, 7, false), (2, 8, false), (3, 9, false)])]);
+            rig.host.script_screens([Screens::Captured(
+                [
+                    (Handle::of(SessionId(1)), ScreenText::from_rows(&["idle"])),
+                    (
+                        Handle::of(SessionId(2)),
+                        ScreenText::from_rows(&["working"]),
+                    ),
+                    (
+                        Handle::of(SessionId(3)),
+                        ScreenText::from_rows(&["working"]),
+                    ),
+                ]
+                .into(),
+            )]);
+            rig
+        }
+
+        #[test]
+        fn a_click_that_switches_to_the_third_session_keeps_the_bars_clickable() {
+            use crate::session_host::HostMouse;
+            use crate::session_host::bar::render;
+            let three = Handle::of(SessionId(3));
+            let mut rig = clickable_rig();
+            // The effect of the bound command: the client moves to the third session.
+            rig.host
+                .push_attach(Ok(ScriptedClient::after(40).switching_to(0, three.clone())));
+
+            rig.run(&[]);
+
+            // The host moved the client: no list frame, Detach selects the third session.
+            assert_eq!(rig.app.selected, Some(Selected::Session(SessionId(3))));
+            assert_eq!(rig.app.attached, None);
+            assert!(!rig.app.main_attached);
+            assert_eq!(
+                rig.app.bell.attached,
+                Attached::Until(Ringer::Session(SessionId(3)), ms(2000) + ms(1000))
+            );
+            // The attach and the bars it wrote take the mouse; the first bars are clickable.
+            assert_eq!(rig.host.host_mouse()[0], HostMouse::On);
+            let HostCall::Attach { bars, mouse, .. } = &rig.host.calls()[0] else {
+                panic!("the first call is the attach");
+            };
+            assert_eq!(*mouse, HostMouse::On);
+            assert!(bars.iter().all(|bar| bar.clickable));
+            // The follow-up write is for the third session and keeps the clicks. The client's
+            // width may window the bar, so the checks hold for whatever entries it shows.
+            let written = rig.host.set_bars_calls();
+            assert!(!written.is_empty());
+            let bar = written
+                .last()
+                .unwrap()
+                .iter()
+                .find(|bar| bar.handle == three)
+                .expect("a bar for the third session");
+            assert!(bar.clickable);
+            // The attached entry has no token; each other one has its own session's token.
+            let pairs = bar.click_pairs();
+            assert!(!pairs.is_empty());
+            for entry in &bar.entries {
+                assert_eq!(entry.token.is_none(), entry.attached, "{entry:?}");
+            }
+            for (token, handle) in &pairs {
+                let id = handle.as_str().strip_prefix("oxherd-").unwrap();
+                assert_eq!(token.as_str(), format!("s{id}"));
+                assert_ne!(*handle, three);
+            }
+            assert!(
+                pairs
+                    .iter()
+                    .any(|(_, handle)| *handle == Handle::of(SessionId(2)))
+            );
+            for depth in [ColorDepth::Rgb, ColorDepth::Indexed256, ColorDepth::Mono] {
+                let text = render(bar, Theme::Dark, depth);
+                assert!(text.contains("#[range=user|s2]"), "{text}");
+                assert!(!text.contains("range=user|s3"), "{text}");
+            }
+        }
+
+        #[test]
+        fn mouse_off_in_the_settings_writes_bars_that_take_no_click() {
+            use crate::session_host::HostMouse;
+            let mut rig = clickable_rig();
+            rig.app.settings.mouse_enabled = false;
+            rig.host.push_attach(Ok(
+                ScriptedClient::after(40).switching_to(0, Handle::of(SessionId(3)))
+            ));
+
+            rig.run(&[]);
+
+            assert!(
+                rig.host
+                    .host_mouse()
+                    .iter()
+                    .all(|mouse| *mouse == HostMouse::Off)
+            );
+            assert!(
+                rig.host
+                    .set_bars_calls()
+                    .iter()
+                    .flatten()
+                    .all(|bar| !bar.clickable
+                        && bar.entries.iter().all(|entry| entry.token.is_none()))
+            );
+        }
+
+        #[test]
+        fn a_changed_mouse_setting_applies_at_the_next_attach_and_drops_the_binding() {
+            use crate::session_host::HostMouse;
+            use crate::session_host::bar::session_commands;
+            use crate::session_host::config;
+            let mut rig = clickable_rig();
+            rig.host.push_attach(Ok(ScriptedClient::after(5)));
+            rig.host.push_attach(Ok(ScriptedClient::after(5)));
+
+            // Mouse on: the first attach carries the click binding.
+            rig.run(&[]);
+            let table_words = |call: &HostCall| {
+                let HostCall::Attach { bars, theme, .. } = call else {
+                    panic!("an attach call");
+                };
+                session_commands(bars, *theme, ColorDepth::Mono)
+                    .iter()
+                    .filter_map(|word| word.to_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            };
+            let attaches = |rig: &Rig| {
+                rig.host
+                    .calls()
+                    .into_iter()
+                    .filter(|call| matches!(call, HostCall::Attach { .. }))
+                    .collect::<Vec<_>>()
+            };
+            let first = attaches(&rig);
+            assert_eq!(first.len(), 1);
+            assert!(
+                table_words(&first[0])
+                    .iter()
+                    .any(|word| word == config::CLICK_KEY)
+            );
+
+            // Mouse off in the settings: the next attach takes no click.
+            rig.app.settings.mouse_enabled = false;
+            rig.app.should_quit = false;
+            rig.run(&[]);
+            let all = attaches(&rig);
+            assert_eq!(all.len(), 2);
+            assert_eq!(rig.host.host_mouse(), [HostMouse::On, HostMouse::Off]);
+            let last = table_words(&all[1]);
+            assert!(
+                !last.iter().any(|word| word == config::CLICK_KEY),
+                "{last:?}"
+            );
+            let HostCall::Attach { bars, .. } = &all[1] else {
+                unreachable!();
+            };
+            assert!(
+                bars.iter()
+                    .all(|bar| !bar.clickable && bar.click_pairs().is_empty())
+            );
+        }
+
+        #[test]
+        fn a_host_without_status_clicks_gives_off_bars_and_no_error() {
+            use crate::session_host::{HostMouse, HostVersion};
+            // tmux 3.3a is too old; the others have no number to compare (C-22).
+            for output in ["tmux 3.3a\n", "tmux master\n", "tmux openbsd-7.5\n", ""] {
+                let mut rig = clickable_rig();
+                rig.app.settings.mouse_enabled = true;
+                rig.app.host_status_clicks =
+                    HostVersion::parse(output).is_some_and(HostVersion::has_status_clicks);
+                assert_eq!(rig.app.effective_mouse(), HostMouse::Off, "{output:?}");
+                rig.host.push_attach(Ok(
+                    ScriptedClient::after(40).switching_to(0, Handle::of(SessionId(3)))
+                ));
+
+                rig.run(&[]);
+
+                let calls = rig.host.calls();
+                let HostCall::Attach { bars, mouse, .. } = &calls[0] else {
+                    panic!("the first call is the attach");
+                };
+                assert_eq!(*mouse, HostMouse::Off, "{output:?}");
+                assert!(bars.iter().all(|bar| !bar.clickable), "{output:?}");
+                assert!(
+                    rig.host
+                        .host_mouse()
+                        .iter()
+                        .all(|mouse| *mouse == HostMouse::Off)
+                );
+                assert!(rig.app.notices.is_empty(), "{output:?}");
+            }
+        }
+
         #[test]
         fn a_switch_alone_writes_no_bar() {
             let mut rig = Rig::new();
@@ -19726,6 +19954,33 @@ mod tests {
                 .filter(|call| **call == HostCall::AttachedClient)
                 .count();
             assert!(asked >= 9, "{asked} polls asked for the client");
+            assert!(rig.host.set_bars_calls().is_empty(), "{calls:?}");
+        }
+
+        #[test]
+        fn ten_idle_polls_with_clickable_bars_write_no_bar() {
+            use crate::session_host::HostMouse;
+            let mut rig = Rig::new();
+            rig.app.host_status_clicks = true;
+            rig.script(&[("working", "working")]);
+            // 5 s: ten polls of 500 ms.
+            rig.host.push_attach(Ok(ScriptedClient::after(100)));
+
+            rig.run(&[]);
+
+            let calls = rig.host.calls();
+            let asked = calls
+                .iter()
+                .filter(|call| **call == HostCall::AttachedClient)
+                .count();
+            assert!(asked >= 9, "{asked} polls asked for the client");
+            // The bars of the attach took the clicks, and the ranges changed nothing after.
+            assert!(
+                rig.host
+                    .host_mouse()
+                    .iter()
+                    .all(|mouse| *mouse == HostMouse::On)
+            );
             assert!(rig.host.set_bars_calls().is_empty(), "{calls:?}");
         }
 
@@ -25328,6 +25583,7 @@ mod tests {
                         bars,
                         keys: KeyBindings::default().host_keys(),
                         theme: Theme::Dark,
+                        mouse: HostMouse::Off,
                     },
                     HostCall::Liveness,
                 ]

@@ -5139,12 +5139,12 @@ mod tests {
             .iter()
             .map(|line| line.trim_end().to_string())
             .collect();
-        assert_eq!(all.len(), 41);
+        assert_eq!(all.len(), 44);
         let mut seen: Vec<String> = Vec::new();
-        for step in 0..=20 {
+        for step in 0..=23 {
             let text = draw_text(&mut app, 80, 24);
             let view = help_view(&app);
-            assert_eq!((view.page, view.last, view.top), (21, 20, step));
+            assert_eq!((view.page, view.last, view.top), (21, 23, step));
             let rows = inner_rows(&text, 1, 22);
             // Each position shows the next window of the content.
             assert_eq!(rows, all[step..step + 21], "top {step}");
@@ -5153,7 +5153,7 @@ mod tests {
         }
         // One more press at the end changes nothing.
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 20);
+        assert_eq!(help_view(&app).top, 23);
         for line in &all {
             assert!(seen.contains(line), "never shown: {line:?}");
         }
@@ -5161,9 +5161,13 @@ mod tests {
         press_in(&mut app, KeyCode::Home);
         draw_text(&mut app, 80, 24);
         assert_eq!(help_view(&app).top, 0);
+        // One page is 21 rows, so the end is two presses away.
         press_in(&mut app, KeyCode::PageDown);
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 20);
+        assert_eq!(help_view(&app).top, 21);
+        press_in(&mut app, KeyCode::PageDown);
+        draw_text(&mut app, 80, 24);
+        assert_eq!(help_view(&app).top, 23);
     }
 
     #[test]
@@ -5176,7 +5180,7 @@ mod tests {
         assert_eq!(rows.len(), 24);
         assert_eq!(rows[0], format!("┌Help{}┐", "─".repeat(74)));
         let lines = help_lines(&KeyBindings::default(), 78);
-        for (row, line) in rows[1..22].iter().zip(&lines[20..]) {
+        for (row, line) in rows[1..22].iter().zip(&lines[23..]) {
             assert_eq!(*row, format!("│{line:<78}│"));
         }
         assert_eq!(
@@ -5284,15 +5288,15 @@ mod tests {
         draw_text(&mut app, 80, 24);
         press_in(&mut app, KeyCode::End);
         draw_text(&mut app, 80, 24);
-        assert_eq!(help_view(&app).top, 20);
+        assert_eq!(help_view(&app).top, 23);
         // Two more rows: the end moves up by two, and the top with it.
         draw_text(&mut app, 80, 26);
-        assert_eq!((help_view(&app).top, help_view(&app).last), (18, 18));
+        assert_eq!((help_view(&app).top, help_view(&app).last), (21, 21));
         // Everything fits: the top returns to 0 and is not restored by shrinking again.
         draw_text(&mut app, 80, 50);
         assert_eq!((help_view(&app).top, help_view(&app).last), (0, 0));
         draw_text(&mut app, 80, 24);
-        assert_eq!((help_view(&app).top, help_view(&app).last), (0, 20));
+        assert_eq!((help_view(&app).top, help_view(&app).last), (0, 23));
         // A narrower terminal wraps more lines; the top stays inside the new range.
         press_in(&mut app, KeyCode::End);
         draw_text(&mut app, 80, 24);

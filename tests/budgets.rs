@@ -1286,6 +1286,7 @@ impl oxherd::session_host::SessionGateway for StayingHost {
         _bars: &[oxherd::session_host::bar::SessionBar],
         _keys: oxherd::ui::keys::HostKeys,
         _theme: oxherd::ui::theme::Theme,
+        _mouse: oxherd::session_host::HostMouse,
     ) -> Result<Box<dyn oxherd::session_host::AttachClient>, oxherd::session_host::HostFailure>
     {
         Ok(Box::new(StayingClient {
@@ -1366,6 +1367,22 @@ impl oxherd::ui::EventSource for EnterThenQuit {
 #[cfg(target_os = "linux")]
 #[test]
 fn ten_sessions_attached_idle_cpu_under_two_percent_with_the_live_bar() {
+    attached_idle_budget(false);
+}
+
+/// 027 SC-007: the same run with Mouse on and a host that takes status clicks, so every bar
+/// carries its click ranges. The ranges change nothing in the cost: still no bar written, still
+/// under 2% of one core.
+#[cfg(target_os = "linux")]
+#[test]
+fn ten_sessions_attached_idle_cpu_under_two_percent_with_mouse_on() {
+    attached_idle_budget(true);
+}
+
+/// The attached idle run of SC-009 and 027 SC-007; `clickable` turns Mouse on over a host that
+/// reports status clicks (a real host older than tmux 3.4 does not, so the flag is set here).
+#[cfg(target_os = "linux")]
+fn attached_idle_budget(clickable: bool) {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1394,6 +1411,14 @@ fn ten_sessions_attached_idle_cpu_under_two_percent_with_the_live_bar() {
         client_asks: client_asks.clone(),
     });
     launched.app.selected = Some(Selected::Session(SessionId(1)));
+    if clickable {
+        launched.app.settings.mouse_enabled = true;
+        launched.app.host_status_clicks = true;
+        assert_eq!(
+            launched.app.effective_mouse(),
+            oxherd::session_host::HostMouse::On
+        );
+    }
     let mut terminal = Terminal::new(TestBackend::new(110, 14)).unwrap();
     let mut events = EnterThenQuit { entered: false };
 
@@ -1427,6 +1452,13 @@ fn ten_sessions_attached_idle_cpu_under_two_percent_with_the_live_bar() {
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn ten_sessions_attached_idle_cpu_under_two_percent_with_the_live_bar() {
+    eprintln!("skipped: process CPU time is read from /proc, which exists on Linux only");
+}
+
+/// The idle CPU reading needs `/proc`.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn ten_sessions_attached_idle_cpu_under_two_percent_with_mouse_on() {
     eprintln!("skipped: process CPU time is read from /proc, which exists on Linux only");
 }
 

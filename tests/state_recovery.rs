@@ -60,6 +60,7 @@ fn start(gateway: &TmuxGateway, env: &TempEnv, id: u64, program: PathBuf) -> u32
             ),
             keys: KeyBindings::default().host_keys(),
             theme: Theme::Dark,
+            mouse: oxherd::session_host::HostMouse::Off,
             env_names: Vec::new(),
         })
         .unwrap()
@@ -330,6 +331,7 @@ fn start_named(gateway: &TmuxGateway, env: &TempEnv, name: &str, program: PathBu
             ),
             keys: KeyBindings::default().host_keys(),
             theme: Theme::Dark,
+            mouse: oxherd::session_host::HostMouse::Off,
             env_names: Vec::new(),
         })
         .unwrap();

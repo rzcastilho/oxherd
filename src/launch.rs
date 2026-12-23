@@ -304,7 +304,7 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
     let session_host =
         SessionHost::new(deps.runner.as_ref(), deps.probe_timeout).probe(env.path.as_deref());
     let tmux = match &session_host {
-        SessionHostStatus::Available { program } => program.clone(),
+        SessionHostStatus::Available { program, .. } => program.clone(),
         SessionHostStatus::Unavailable { reason, detail } => {
             return Err(LaunchError::SessionHostUnavailable {
                 reason: reason.clone(),
@@ -423,6 +423,14 @@ pub fn run_launch(env: &LaunchEnv, deps: &LaunchDeps) -> Result<Launched, Launch
     app.main = reconciled.main;
     app.main_start = reconciled.main_start;
     app.launched_at = launched_at;
+    // A click on the bar needs tmux 3.4 or newer; an unknown version counts as older (C-22).
+    app.host_status_clicks = matches!(
+        &session_host,
+        SessionHostStatus::Available {
+            version: Some(version),
+            ..
+        } if version.has_status_clicks()
+    );
     app.found_at_launch = reconciled.found_at_launch;
     // The terminal's signal is the `COLORFGBG` of the captured environment: no new read of the
     // process environment (ST-03). The resolved theme is held in `App`, never saved (W3).
@@ -754,8 +762,29 @@ mod tests {
         assert_eq!(launched.app.depth, theme::ColorDepth::Indexed256);
         launched.app.depth = theme::ColorDepth::Mono;
         launched.app.set_theme(launched.app.theme);
+        // The probe of the machine reports tmux 3.4, so the host takes a click on the bar.
+        assert!(launched.app.host_status_clicks);
+        launched.app.host_status_clicks = false;
         assert_eq!(launched.app, App::default());
         assert!(launched.app.notices.is_empty());
+    }
+
+    #[test]
+    fn a_tmux_without_status_clicks_or_without_a_version_gives_mouse_off_and_no_notice() {
+        use crate::session_host::HostMouse;
+        // 3.3a is older than 3.4; the others have no number to compare (C-22, FR-014).
+        for output in ["tmux 3.3a\n", "tmux master\n", "tmux openbsd-7.5\n", "\n"] {
+            let machine = both_tools();
+            let deps = deps_with(
+                FixedTerminalProbe::INTERACTIVE,
+                ScriptedRunner::exits(0, output, ""),
+            );
+            let launched = run_launch(&machine.env, &deps).unwrap();
+            assert!(!launched.app.host_status_clicks, "{output:?}");
+            assert!(launched.app.settings.mouse_enabled, "{output:?}");
+            assert_eq!(launched.app.effective_mouse(), HostMouse::Off, "{output:?}");
+            assert!(launched.app.notices.is_empty(), "{output:?}");
+        }
     }
 
     // ---- the color depth at launch (feature 020, FR-002, theme-roles D1) ----
@@ -1110,7 +1139,8 @@ mod tests {
         assert_eq!(
             launched.environment.session_host,
             SessionHostStatus::Available {
-                program: bin.join(session_host::PROGRAM)
+                program: bin.join(session_host::PROGRAM),
+                version: Some(session_host::HostVersion { major: 3, minor: 4 }),
             }
         );
         let found: Vec<_> = launched

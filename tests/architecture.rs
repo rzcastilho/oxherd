@@ -621,3 +621,23 @@ fn capabilities_read_only_by_observe_and_delivery() {
         );
     }
 }
+
+/// Spec 027 (contracts/architecture-rules.md): the `mouse` option and the one click binding are
+/// written only in `session_host/config.rs`; no other file chooses what the mouse does in a pane.
+/// `assert_only_in` scans `#[cfg(test)]` modules too, so tests elsewhere use `config::CLICK_KEY`.
+#[test]
+fn mouse_option_and_click_binding_written_only_in_session_host_config() {
+    for needle in [
+        "MouseDown1Status",
+        "mouse_status_range",
+        "\"-g\", \"mouse\"",
+    ] {
+        assert_only_in(needle, "session_host/config.rs");
+        // The file itself must write them, so the guard cannot pass on an empty match.
+        assert_eq!(
+            files_containing(needle),
+            ["session_host/config.rs"],
+            "`{needle}` must be written in src/session_host/config.rs"
+        );
+    }
+}

@@ -177,7 +177,7 @@ Press `s` in the list.
 | Setting | Default | What it does |
 |---|---|---|
 | Theme | system | `system`, `light` or `dark`; `system` follows the terminal |
-| Mouse | on | Click to select, double-click to attach, wheel to scroll |
+| Mouse | on | Click to select, double-click to attach, wheel to scroll; while attached, click a session in the bottom bar to switch to it (tmux 3.4 or newer). With Mouse on, hold your terminal's bypass modifier (usually Shift) to select text in a session, and the mouse does nothing in a session whose tool does not use it |
 | Bell | on | Ring the terminal bell when a session needs input |
 | Animation | on | Show a spinner on Starting sessions |
 | Default tool | automatic | The tool the New session form preselects |

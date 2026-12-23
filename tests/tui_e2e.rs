@@ -54,8 +54,8 @@ fn ctrl_c_quits_with_status_zero_and_restores_the_terminal() {
 }
 
 /// The mouse modes the outer pane was last asked for: `(#{mouse_standard_flag}, #{mouse_sgr_flag})`,
-/// that is `?1000` and `?1006`. Button-event (`?1002`) and any-motion (`?1003`) tracking must never
-/// be set: `#{mouse_button_flag}` and `#{mouse_all_flag}`. (`#{mouse_any_flag}` is on for every
+/// that is `?1000` and `?1006`. The manager never asks for button-event (`?1002`) or any-motion
+/// (`?1003`) tracking: `#{mouse_button_flag}` and `#{mouse_all_flag}`. (`#{mouse_any_flag}` is on for every
 /// mouse tracking mode, `?1000` included, so it cannot tell them apart.)
 fn mouse_flags(server: &TmuxTestServer) -> (String, String) {
     assert_eq!(server.display(SESSION, "#{mouse_button_flag}"), "0");
@@ -64,6 +64,17 @@ fn mouse_flags(server: &TmuxTestServer) -> (String, String) {
         server.display(SESSION, "#{mouse_standard_flag}"),
         server.display(SESSION, "#{mouse_sgr_flag}"),
     )
+}
+
+/// Whether the session host owns the mouse of the outer pane: with its `mouse` option on, tmux asks
+/// for button-event tracking (`?1002`) in SGR form (`?1006`), whatever the agent in the pane asked
+/// for, and never for any-motion tracking here. `#{mouse_standard_flag}` is not read, because
+/// `?1002` replaces `?1000`.
+fn host_owns_the_mouse(server: &TmuxTestServer) -> bool {
+    server.display(
+        SESSION,
+        "#{mouse_button_flag} #{mouse_all_flag} #{mouse_sgr_flag}",
+    ) == "1 0 1"
 }
 
 /// Scenario E of quickstart.md §3 (US5-3, FR-011): the list asks for mouse reports, and quitting
@@ -1129,11 +1140,21 @@ fn attached_mouse_run(setting_on: bool, agent_asks: bool) {
     );
 
     run.attach(HINTS);
-    // The manager released its reports before the attach; only the agent can ask for them now.
-    let expected = if agent_asks { &on } else { &off };
-    wait_until("the flags follow the agent while attached", || {
-        mouse_flags(&run.server) == *expected
-    });
+    // The manager released its reports before the attach. With Mouse on, a host that reports status
+    // clicks owns the mouse (027 C-6); otherwise only the agent can ask for it now.
+    let host_mouse =
+        setting_on && tmux_version().is_some_and(|version| version.has_status_clicks());
+    let flags_while_attached = || {
+        if host_mouse {
+            host_owns_the_mouse(&run.server)
+        } else {
+            mouse_flags(&run.server) == *(if agent_asks { &on } else { &off })
+        }
+    };
+    wait_until(
+        "the flags follow the host or the agent while attached",
+        flags_while_attached,
+    );
 
     // A press on the row of session-1 goes to the agent or nowhere; the manager reads nothing. An
     // agent that never asked gets nothing, which the text typed after the press shows.
@@ -1151,7 +1172,10 @@ fn attached_mouse_run(setting_on: bool, agent_asks: bool) {
             read_bytes(&out) == b"x"
         });
     }
-    assert_eq!(mouse_flags(&run.server), *expected);
+    assert!(
+        flags_while_attached(),
+        "the press changed the mouse flags of the outer pane"
+    );
 
     run.server.send_keys(SESSION, &["C-]"]);
     wait_until_observed(
@@ -1172,8 +1196,8 @@ fn attached_mouse_run(setting_on: bool, agent_asks: bool) {
 }
 
 /// Scenario D of quickstart.md §3 (US5, FR-010, FR-011, SC-003): while attached the manager asks
-/// for no mouse reports and acts on none; an agent that asks for them gets a press, and the flags
-/// follow the setting again on return.
+/// for no mouse reports and acts on none; an agent that asks for them gets a press, also when the
+/// host owns the mouse (027 FR-010), and the flags follow the setting again on return.
 #[test]
 fn attach_gives_the_mouse_to_the_agent_and_returns_it_by_the_setting() {
     attached_mouse_run(true, true);
@@ -1185,10 +1209,10 @@ fn attach_gives_the_mouse_to_the_agent_with_the_setting_off() {
     attached_mouse_run(false, true);
 }
 
-/// Scenario D with an agent that never asks for the mouse: the outer flags are `0` while attached
-/// and a press reaches no one.
+/// Scenario D with an agent that never asks for the mouse: a press reaches no one, whether the host
+/// owns the mouse (027 C-20) or, on a tmux without status clicks, the outer flags are `0`.
 #[test]
-fn attach_with_an_agent_that_never_asks_leaves_the_mouse_off() {
+fn attach_with_an_agent_that_never_asks_gives_it_no_mouse() {
     attached_mouse_run(true, false);
 }
 
@@ -1831,6 +1855,11 @@ impl AttachRun {
     /// selected one. The window is wide enough for the whole bar.
     fn attached_to_three(&self) -> String {
         self.agents.fake_agent_sleep();
+        self.attach_three()
+    }
+
+    /// [`Self::attached_to_three`] with the agent of the caller, already written.
+    fn attach_three(&self) -> String {
         self.start(160, 12, &[]);
         self.wait_for_text("the project list", "▾ ");
         for name in ["session-1", "session-2", "session-3"] {
@@ -1968,4 +1997,344 @@ fn an_agent_ending_while_attached_does_not_switch() {
             .filter(|other| *other != id)
             .all(|other| run.agent_runs(other))
     );
+}
+
+/// The version of the tmux on `PATH`, as the manager reads it.
+fn tmux_version() -> Option<oxherd::session_host::HostVersion> {
+    let output = std::process::Command::new(real_tmux())
+        .arg("-V")
+        .output()
+        .unwrap();
+    oxherd::session_host::HostVersion::parse(&String::from_utf8_lossy(&output.stdout))
+}
+
+impl AttachRun {
+    /// The `MouseDown1Status` binding of the table of the session `handle`, as `list-keys` prints
+    /// it, or `None` when it has none.
+    fn click_binding(&self, handle: &str) -> Option<String> {
+        use oxherd::session_host::config::CLICK_KEY;
+
+        let table = format!("oxherd-{handle}");
+        self.guard
+            .tmux(&["list-keys", "-T", &table])
+            .lines()
+            .find_map(|line| {
+                let (_, rest) = line.split_once(&format!("{CLICK_KEY} "))?;
+                Some(rest.trim().to_string())
+            })
+    }
+
+    /// Runs the click binding of the session the client is on as a press on the range `token`
+    /// would, on the host (the bound command goes to the one attached client).
+    fn run_click(&self, token: &str) {
+        // The manager writes its own bars on a change (at Mouse on, a tmux of 3.4 or newer); the
+        // bars of the test are written right before each press, so no write comes between.
+        self.write_click_bars();
+        let on = self.client_session();
+        let binding = self.click_binding(&on).expect("the click binding");
+        // `list-keys` prints the command separator as `\;`; a command string takes a bare `;`.
+        let command = binding
+            .replace("#{mouse_status_range}", token)
+            .replace(" \\; ", " ; ");
+        self.guard.tmux(&["if-shell", "-F", "1", &command]);
+    }
+
+    /// The messages of the host's client, which hold the error of a command that failed there.
+    fn host_messages(&self) -> String {
+        self.guard.tmux(&["show-messages"])
+    }
+
+    /// Writes clickable bars for the three sessions with the library's commands, as an attach with
+    /// Mouse on would: each bar has a token `s<n>` for the other sessions, one more for a session that
+    /// is not there (`s9`), and the Next and Previous targets of the cycle.
+    fn write_click_bars(&self) {
+        use oxherd::session_host::Handle;
+        use oxherd::session_host::bar::{BarEntry, SessionBar, session_commands};
+        use oxherd::sessions::SessionStatus;
+        use oxherd::ui::keys::KeyBindings;
+        use oxherd::ui::session_bar::RegionToken;
+        use oxherd::ui::theme::Theme;
+
+        let keys = KeyBindings::default().host_keys();
+        let ids = [1u64, 2, 3];
+        let bar = |attached: u64| {
+            let neighbour = |step: usize| {
+                let at = ids.iter().position(|id| *id == attached).unwrap();
+                Handle::listed(&format!("oxherd-{}", ids[(at + step) % ids.len()]))
+            };
+            let entries = ids
+                .iter()
+                .copied()
+                .chain([9])
+                .map(|id| BarEntry {
+                    text: format!("● session-{id} Working"),
+                    status: SessionStatus::Working,
+                    attached: id == attached,
+                    token: (id != attached).then(|| RegionToken::new(&format!("s{id}")).unwrap()),
+                    target: (id != attached).then(|| Handle::listed(&format!("oxherd-{id}"))),
+                })
+                .collect();
+            SessionBar {
+                handle: Handle::listed(&format!("oxherd-{attached}")),
+                keys,
+                left: None,
+                entries,
+                right: None,
+                next: Some(neighbour(1)),
+                previous: Some(neighbour(2)),
+                clickable: true,
+            }
+        };
+        // The words that `set_bars` runs, sent through the guard, which knows the private host of
+        // this run (a gateway of the test process would talk to another socket directory).
+        let words = session_commands(
+            &[bar(1), bar(2), bar(3)],
+            Theme::Dark,
+            oxherd::ui::theme::ColorDepth::Mono,
+        );
+        let args: Vec<&str> = words.iter().map(|word| word.to_str().unwrap()).collect();
+        self.guard.tmux(&args);
+    }
+}
+
+/// US1, acceptance scenarios 1 and 6, SC-002 (research R11), on any tmux version: the command bound
+/// to `MouseDown1Status` moves a real client to the session of the token, and an unmapped token, an
+/// empty one (a press outside every range), the token of a session that is not there and the
+/// attached entry (no token) leave the client where it is with no error in the host's messages.
+/// Next, Previous and Detach still work afterwards. Only tmux's own range hit test is left to
+/// [`a_click_on_an_entry_of_the_bar_switches_to_it`].
+#[test]
+fn the_bound_click_command_switches_a_real_client_and_ignores_other_tokens() {
+    let run = AttachRun::new(&[("api", "api")]);
+    let first = run.attached_to_three();
+    run.write_click_bars();
+    assert!(
+        run.click_binding(&first).is_some(),
+        "{first}: {}",
+        run.guard.tmux(&["list-keys"])
+    );
+
+    let target = if first == "oxherd-3" {
+        "oxherd-1"
+    } else {
+        "oxherd-3"
+    };
+    run.run_click(&format!("s{}", target.trim_start_matches("oxherd-")));
+    wait_until_observed(
+        "the client on the clicked session",
+        || run.client_session(),
+        |session| session == target,
+    );
+    // No list frame was drawn on the way.
+    assert!(!run.screen().contains("▾ "), "{}", run.screen());
+
+    for token in [
+        "zz",
+        "",
+        "s9",
+        &format!("s{}", target.trim_start_matches("oxherd-")),
+    ] {
+        run.run_click(token);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(run.client_session(), target, "token {token:?}");
+        let messages = run.host_messages();
+        assert!(
+            !messages.contains("can't find") && !messages.contains("unknown"),
+            "token {token:?}: {messages}"
+        );
+    }
+
+    // The keys of the table still work.
+    let ids = ["oxherd-1", "oxherd-2", "oxherd-3"];
+    let at = ids.iter().position(|id| *id == target).unwrap();
+    run.switch_to("M-.", ids[(at + 1) % ids.len()]);
+    run.switch_to("M-,", target);
+    run.server.send_keys(SESSION, &["C-]"]);
+    wait_until("the client to detach", || run.client_session().is_empty());
+    assert!((1..=3).all(|id| run.agent_runs(id)));
+}
+
+/// US1, SC-001, SC-004 (research R11): a left click on the third entry of the bar moves the client
+/// there with no list frame in between. Branches on the tmux version, since a click on the status
+/// line needs 3.4 or newer: on an older tmux the manager leaves `mouse` off and binds no click, so
+/// the same click does nothing.
+#[test]
+fn a_click_on_an_entry_of_the_bar_switches_to_it() {
+    let run = AttachRun::new(&[("api", "api")]);
+    let first = run.attached_to_three();
+    let clicks = tmux_version().is_some_and(|version| version.has_status_clicks());
+
+    let screen = run.screen();
+    let rows = screen.lines().count() as u16;
+    let status = screen.lines().last().unwrap_or_default().to_string();
+    let first_number: u64 = first.trim_start_matches("oxherd-").parse().unwrap();
+    let wanted = if first_number == 3 { 1 } else { 3 };
+    let at = status
+        .find(&format!("session-{wanted} "))
+        .unwrap_or_else(|| panic!("an entry for session-{wanted}: {status}"));
+    let column = status[..at].chars().count() as u16 + 2;
+    run.server
+        .send_keys(SESSION, &["-l", &click_bytes(column, rows)]);
+
+    if clicks {
+        wait_until_observed(
+            "the client on the clicked session",
+            || run.client_session(),
+            |session| *session == format!("oxherd-{wanted}"),
+        );
+        assert!(!run.screen().contains("▾ "), "{}", run.screen());
+    } else {
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(run.client_session(), first);
+        assert_eq!(run.guard.tmux(&["show", "-gv", "mouse"]).trim(), "off");
+        assert!(run.click_binding(&first).is_none());
+    }
+}
+
+/// SGR press then release of `button` (0 left, 2 right, plus 8 for Alt and 16 for Ctrl) at 1-based
+/// `(column, row)`.
+fn button_bytes(button: u8, column: u16, row: u16) -> String {
+    format!("\x1b[<{button};{column};{row}M\x1b[<{button};{column};{row}m")
+}
+
+/// The 1-based column of the first cell of `needle` in `row`, plus `offset` cells.
+fn column_of(row: &str, needle: &str, offset: usize) -> u16 {
+    let at = row
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} in the status row: {row}"));
+    (row[..at].chars().count() + 1 + offset) as u16
+}
+
+/// US3, FR-003, FR-004, SC-002, C-5: a click on the hints, on a gap between entries and on the
+/// attached entry, and a right button, a bare release, a Ctrl press and an Alt press on an entry
+/// that is switchable, leave the client where it is and send nothing to the agent. Next, Previous
+/// and Detach still work afterwards. The same outcomes hold on any tmux version: with 3.4 or newer
+/// the binding ignores each of these presses, and on an older one `mouse` is off and nothing is
+/// bound. Only tmux's own range hit test on 3.4 or newer decides the first case there; the
+/// container (3.3a) takes the second.
+#[test]
+fn clicks_that_must_do_nothing_leave_the_session_and_the_agent_alone() {
+    let run = AttachRun::new(&[("api", "api")]);
+    let out = run.env.root().join("agent-input");
+    run.agents.fake_agent_record(&out);
+    let first = run.attach_three();
+    let number = |handle: &str| -> u64 { handle.trim_start_matches("oxherd-").parse().unwrap() };
+    let other = if number(&first) == 3 { 1 } else { 3 };
+
+    let screen = run.screen();
+    let rows = screen.lines().count() as u16;
+    let status = screen.lines().last().unwrap_or_default().to_string();
+    // The hints end with two spaces; the first two spaces after them lie between two entries.
+    let entries = status.find("Next  ").unwrap() + "Next  ".len();
+    let gap = column_of(&status[entries..], "  ", 0) + status[..entries].chars().count() as u16;
+    let hints = column_of(&status, "Detach", 1);
+    let attached = column_of(&status, "[", 1);
+    let switchable = column_of(&status, &format!("session-{other} "), 1);
+    assert!(
+        hints < attached && gap > 0,
+        "hints {hints}, gap {gap}, attached {attached}: {status}"
+    );
+
+    let left = |column| button_bytes(0, column, rows);
+    let presses = [
+        left(hints),
+        left(gap),
+        left(attached),
+        // Right button, press and release.
+        button_bytes(2, switchable, rows),
+        // A release with no press before it.
+        format!("\x1b[<0;{switchable};{rows}m"),
+        // Ctrl and Alt with the left button.
+        button_bytes(16, switchable, rows),
+        button_bytes(8, switchable, rows),
+    ];
+    for press in presses {
+        run.server.send_keys(SESSION, &["-l", &press]);
+    }
+    // An ordinary key after the presses: when it reaches the agent as the only byte, the presses
+    // went nowhere, and it reaches the agent of the session the client is still on.
+    run.server.send_keys(SESSION, &["-l", "x"]);
+    wait_until("the agent to receive the text and no press", || {
+        read_bytes(&out) == b"x"
+    });
+    assert_eq!(run.client_session(), first);
+    let host_messages = run.host_messages();
+    assert!(
+        !host_messages.contains("can't find") && !host_messages.contains("unknown"),
+        "{host_messages}"
+    );
+
+    // The keys of the table still work.
+    let ids = ["oxherd-1", "oxherd-2", "oxherd-3"];
+    let at = ids.iter().position(|id| *id == first).unwrap();
+    run.switch_to("M-.", ids[(at + 1) % ids.len()]);
+    run.switch_to("M-,", &first);
+    run.server.send_keys(SESSION, &["C-]"]);
+    wait_until("the client to detach", || run.client_session().is_empty());
+    assert!((1..=3).all(|id| run.agent_runs(id)));
+}
+
+/// One run of US4 (C-6, C-20, FR-009, research R6): with the host mouse on, a press, a release and
+/// a wheel step inside the pane reach an agent that asked for mouse reports, as the agent's own
+/// bytes, and reach no one when the agent did not ask. The pane is not in a mode afterwards: no
+/// pane binding turns the wheel into copy mode. On tmux older than 3.4 the manager keeps the host
+/// mouse off, so the run sets it on the private host directly; the passthrough is the same there
+/// (the version gate keeps the feature off, not the pane). A version that forwards differently is
+/// to be left out in `HostVersion::has_status_clicks`.
+fn pane_mouse_run(agent_asks: bool) {
+    let run = AttachRun::new(&[("api", "api")]);
+    let out = run.env.root().join("agent-input");
+    if agent_asks {
+        let out = out.to_string_lossy().replace('\'', "'\\''");
+        run.write_agent(&format!(
+            "printf '\\033[?1000h\\033[?1006h'\nOUT='{out}'\nstty raw -echo\nexec cat > \"$OUT\"\n"
+        ));
+    } else {
+        run.agents.fake_agent_record(&out);
+    }
+    let first = run.attach_three();
+    if tmux_version().is_some_and(|version| version.has_status_clicks()) {
+        assert_eq!(run.guard.tmux(&["show", "-gv", "mouse"]).trim(), "on");
+    } else {
+        run.guard.tmux(&["set-option", "-g", "mouse", "on"]);
+    }
+
+    // Inside the pane: row 2 is above the status row of the bar.
+    let (press, release, wheel) = ("\x1b[<0;10;2M", "\x1b[<0;10;2m", "\x1b[<64;10;2M");
+    for bytes in [press, release, wheel] {
+        run.server.send_keys(SESSION, &["-l", bytes]);
+    }
+    run.server.send_keys(SESSION, &["-l", "x"]);
+    if agent_asks {
+        wait_until("the agent to receive the press, release and wheel", || {
+            let log = read_bytes(&out);
+            [press, release, wheel].iter().all(|bytes| {
+                log.windows(bytes.len())
+                    .any(|window| window == bytes.as_bytes())
+            }) && log.ends_with(b"x")
+        });
+    } else {
+        wait_until("the agent to receive the text and nothing else", || {
+            read_bytes(&out) == b"x"
+        });
+    }
+
+    let target = format!("={first}:");
+    let in_mode = run
+        .guard
+        .tmux(&["display-message", "-p", "-t", &target, "#{pane_in_mode}"]);
+    assert_eq!(in_mode.trim(), "0", "the pane is in a mode");
+    assert_eq!(run.client_session(), first);
+    run.server.send_keys(SESSION, &["C-]"]);
+    wait_until("the client to detach", || run.client_session().is_empty());
+}
+
+#[test]
+fn a_pane_that_asked_for_the_mouse_gets_press_release_and_wheel() {
+    pane_mouse_run(true);
+}
+
+#[test]
+fn a_pane_without_mouse_mode_gets_nothing_from_the_mouse() {
+    pane_mouse_run(false);
 }

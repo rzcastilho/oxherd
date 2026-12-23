@@ -236,7 +236,7 @@ pub struct HostEntry {
 /// (FR-004, FR-005). No other host call is made and nothing is written (FR-013).
 pub fn gather_host(probe: &dyn HostProbe, host: &dyn SessionGateway) -> HostEntry {
     match probe.probe() {
-        SessionHostStatus::Available { program } => HostEntry {
+        SessionHostStatus::Available { program, .. } => HostEntry {
             availability: HostAvailability::Available(program),
             count: match host.liveness() {
                 Liveness::Listing(panes) => SessionCount::Sessions(panes.len()),

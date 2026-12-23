@@ -5,8 +5,9 @@ use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
 use ratatui::style::Color;
 
-use super::Handle;
+use super::{Handle, HostMouse};
 use crate::ui::keys::{HostKeys, Key, KeyBindings};
+use crate::ui::session_bar::RegionToken;
 use crate::ui::theme::{ColorDepth, Pair, ResolvedPalette, Role, Theme};
 
 /// The word of [`CHAIN`] that stands for the tmux name of the Detach key.
@@ -18,6 +19,13 @@ const PREVIOUS_SLOT: &str = "<previous>";
 
 /// The word of [`CHAIN`] that stands for the status-line style of the theme.
 const STYLE_SLOT: &str = "<style>";
+
+/// The word of [`CHAIN`] that stands for the host's `mouse` value (`on` or `off`).
+const MOUSE_SLOT: &str = "<mouse>";
+
+/// The tmux name of a left click on the status line: the only mouse key the host binds, and only in
+/// the per-session tables (contracts/host-chain.md §2).
+pub const CLICK_KEY: &str = "MouseDown1Status";
 
 /// The `status-left` value at every depth: the text of the session's own `@oxherd_bar` option,
 /// which carries its own styles (contracts/host-chain.md §1).
@@ -55,7 +63,7 @@ const CHAIN: &[&str] = &[
     "bind-key", "-T", "root", DETACH_SLOT, "detach-client", ";",
     "bind-key", "-T", "root", NEXT_SLOT, "refresh-client", "-S", ";",
     "bind-key", "-T", "root", PREVIOUS_SLOT, "refresh-client", "-S", ";",
-    "set-option", "-g", "mouse", "off", ";",
+    "set-option", "-g", "mouse", MOUSE_SLOT, ";",
     "set-option", "-g", "remain-on-exit", "on", ";",
     "set-option", "-s", "exit-empty", "off", ";",
     "set-option", "-g", "status", "on", ";",
@@ -69,10 +77,15 @@ const CHAIN: &[&str] = &[
     "set-option", "-g", "escape-time", "10",
 ];
 
-/// The chain of every create and attach, with `keys` as the host keys and the status line in the
-/// colors of `theme`. A key outside the host set has no tmux name and never reaches here from a
+/// The chain of every create and attach, with `keys` as the host keys, the status line in the
+/// colors of `theme` and the host's `mouse` on or off. A key outside the host set has no tmux name and never reaches here from a
 /// valid set of bindings; it gets the default key of its action, so the host always has a way out.
-pub fn host_config(keys: HostKeys, theme: Theme, depth: ColorDepth) -> Vec<String> {
+pub fn host_config(
+    keys: HostKeys,
+    theme: Theme,
+    depth: ColorDepth,
+    mouse: HostMouse,
+) -> Vec<String> {
     let (detach, next, previous) = key_names(keys);
     let style = status_style(theme, depth);
     CHAIN
@@ -82,6 +95,10 @@ pub fn host_config(keys: HostKeys, theme: Theme, depth: ColorDepth) -> Vec<Strin
             NEXT_SLOT => next.clone(),
             PREVIOUS_SLOT => previous.clone(),
             STYLE_SLOT => style.clone(),
+            MOUSE_SLOT => match mouse {
+                HostMouse::On => "on".to_string(),
+                HostMouse::Off => "off".to_string(),
+            },
             word => word.to_string(),
         })
         .collect()
@@ -110,6 +127,11 @@ fn key_names(keys: HostKeys) -> (String, String, String) {
 /// host keys and nothing else. Next session and Previous session go to their target, or do nothing
 /// (`refresh-client -S`) when it is `None`; a key that the table does not hold reaches the agent.
 ///
+/// With `HostMouse::On` and a non-empty `clicks`, the last command is the click binding: for each
+/// pair, an `if-shell -F` that switches to the pair's session when the clicked range is its token
+/// and a session of exactly that name still exists, the pairs joined by the word `\;`. With
+/// `Off`, or with no pair, nothing is bound and the table equals the one before mouse support.
+///
 /// The table is given Detach before it is cleared, because `unbind-key -a` on a table that does not
 /// exist is an error, and cleared before the three bindings, so a key that was bound before a key
 /// change does not stay.
@@ -118,6 +140,8 @@ pub fn session_key_table(
     keys: HostKeys,
     next: Option<&Handle>,
     previous: Option<&Handle>,
+    mouse: HostMouse,
+    clicks: &[(RegionToken, Handle)],
 ) -> Vec<String> {
     let (detach, next_key, previous_key) = key_names(keys);
     let table = escape_arg(&format!("oxherd-{}", handle.as_str()));
@@ -159,6 +183,25 @@ pub fn session_key_table(
     };
     bind(&next_key, next);
     bind(&previous_key, previous);
+    if mouse == HostMouse::On && !clicks.is_empty() {
+        let mut parts = owned(&["bind-key", "-T", &table, CLICK_KEY]);
+        for (index, (token, target)) in clicks.iter().enumerate() {
+            if index > 0 {
+                parts.push(CLICK_SEPARATOR.to_string());
+            }
+            parts.extend(owned(&["if-shell", "-F"]));
+            parts.push(format!(
+                "#{{&&:#{{==:#{{mouse_status_range}},{}}},#{{N/s:{}}}}}",
+                token.as_str(),
+                format_literal(target.as_str())
+            ));
+            parts.push(format!(
+                "switch-client -t {}",
+                quote_word(&format!("={}", target.as_str()))
+            ));
+        }
+        command(parts);
+    }
     words
 }
 
@@ -221,6 +264,9 @@ pub fn tmux_key_name(key: Key) -> Option<String> {
 /// The argument separator between two commands of a chain.
 pub const SEPARATOR: &str = ";";
 
+/// The word that joins the commands of one binding: `\;`, so tmux keeps them in the same key.
+const CLICK_SEPARATOR: &str = "\\;";
+
 /// tmux reads an argument that ends in `;` as a command separator and drops it; a trailing `;`
 /// that belongs to the value is written `\;` (S-08).
 pub fn escape_arg(value: &str) -> String {
@@ -228,6 +274,46 @@ pub fn escape_arg(value: &str) -> String {
         Some(head) => format!("{head}\\;"),
         None => value.to_string(),
     }
+}
+
+/// Makes `handle` literal inside a tmux format: `#` becomes `##`, `,` becomes `#,` and `}` becomes
+/// `#}` (contracts/host-chain.md §3). A run of `#` before a `[` is the exception: tmux copies it
+/// as it stands, so `#[bg=red]` and `##[bg=red]` are two different names, each written as typed.
+pub fn format_literal(handle: &str) -> String {
+    let mut text = String::with_capacity(handle.len());
+    let mut chars = handle.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '#' {
+            let mut run = 1;
+            while chars.next_if_eq(&'#').is_some() {
+                run += 1;
+            }
+            let style = chars.peek() == Some(&'[');
+            text.extend(std::iter::repeat_n('#', if style { run } else { run * 2 }));
+            continue;
+        }
+        if matches!(c, ',' | '}') {
+            text.push('#');
+        }
+        text.push(c);
+    }
+    text
+}
+
+/// Wraps `value` in `"` for a command that tmux parses from one argument (the click binding's
+/// `switch-client -t`). Only `\`, `"` and `$` are escaped: `#`, `|`, `]`, `,`, `'`, spaces and `;`
+/// stay literal inside the quotes (contracts/host-chain.md §3).
+pub fn quote_word(value: &str) -> String {
+    let mut word = String::with_capacity(value.len() + 2);
+    word.push('"');
+    for c in value.chars() {
+        if matches!(c, '\\' | '"' | '$') {
+            word.push('\\');
+        }
+        word.push(c);
+    }
+    word.push('"');
+    word
 }
 
 #[cfg(test)]
@@ -281,10 +367,15 @@ mod tests {
 
     /// The commands of the chain for `detach`, each as its words.
     fn commands_for(detach: Key) -> Vec<Vec<String>> {
-        host_config(keys_with(detach), Theme::Dark, ColorDepth::Mono)
-            .split(|word| word == SEPARATOR)
-            .map(<[String]>::to_vec)
-            .collect()
+        host_config(
+            keys_with(detach),
+            Theme::Dark,
+            ColorDepth::Mono,
+            HostMouse::Off,
+        )
+        .split(|word| word == SEPARATOR)
+        .map(<[String]>::to_vec)
+        .collect()
     }
 
     /// The commands of the chain for the default Detach key.
@@ -411,11 +502,15 @@ mod tests {
             (Theme::Light, "fg=colour255,bg=colour238"),
         ] {
             assert_eq!(status_style(theme, ColorDepth::Mono), style);
-            let commands: Vec<Vec<String>> =
-                host_config(KeyBindings::default().host_keys(), theme, ColorDepth::Mono)
-                    .split(|word| word == SEPARATOR)
-                    .map(<[String]>::to_vec)
-                    .collect();
+            let commands: Vec<Vec<String>> = host_config(
+                KeyBindings::default().host_keys(),
+                theme,
+                ColorDepth::Mono,
+                HostMouse::Off,
+            )
+            .split(|word| word == SEPARATOR)
+            .map(<[String]>::to_vec)
+            .collect();
             assert!(commands.contains(&words(&["set-option", "-g", "status-style", style])));
             assert!(!commands.contains(&words(&["set-option", "-g", "status-style", "default"])));
         }
@@ -424,11 +519,13 @@ mod tests {
             KeyBindings::default().host_keys(),
             Theme::Dark,
             ColorDepth::Mono,
+            HostMouse::Off,
         );
         let light = host_config(
             KeyBindings::default().host_keys(),
             Theme::Light,
             ColorDepth::Mono,
+            HostMouse::Off,
         );
         let differ: Vec<usize> = (0..dark.len())
             .filter(|&at| dark[at] != light[at])
@@ -458,7 +555,12 @@ mod tests {
             (Theme::Light, ColorDepth::Rgb, "fg=#1E2130,bg=#E6E8F2"),
         ] {
             assert_eq!(status_style(theme, depth), style, "{theme:?} {depth:?}");
-            let chain = host_config(KeyBindings::default().host_keys(), theme, depth);
+            let chain = host_config(
+                KeyBindings::default().host_keys(),
+                theme,
+                depth,
+                HostMouse::Off,
+            );
             let at = chain
                 .iter()
                 .position(|word| word == "status-style")
@@ -485,11 +587,13 @@ mod tests {
             KeyBindings::default().host_keys(),
             Theme::Dark,
             ColorDepth::Mono,
+            HostMouse::Off,
         );
         let rgb = host_config(
             KeyBindings::default().host_keys(),
             Theme::Dark,
             ColorDepth::Rgb,
+            HostMouse::Off,
         );
         let differ = (0..mono.len()).filter(|&at| mono[at] != rgb[at]).count();
         // Only the style: `status-left` reads the session's bar at every depth.
@@ -501,7 +605,12 @@ mod tests {
         assert_eq!(STATUS_LEFT, "#{@oxherd_bar}");
         for theme in [Theme::Dark, Theme::Light] {
             for depth in [ColorDepth::Mono, ColorDepth::Indexed256, ColorDepth::Rgb] {
-                let chain = host_config(KeyBindings::default().host_keys(), theme, depth);
+                let chain = host_config(
+                    KeyBindings::default().host_keys(),
+                    theme,
+                    depth,
+                    HostMouse::Off,
+                );
                 let at = chain.iter().position(|word| word == "status-left").unwrap();
                 assert_eq!(chain[at + 1], STATUS_LEFT, "{theme:?} {depth:?}");
                 // No format of the old hint and its pill split is left.
@@ -516,7 +625,8 @@ mod tests {
             host_config(
                 KeyBindings::default().host_keys(),
                 Theme::Dark,
-                ColorDepth::Mono
+                ColorDepth::Mono,
+                HostMouse::Off
             )
             .last()
             .map(String::as_str),
@@ -533,6 +643,24 @@ mod tests {
         assert_eq!(escape_arg("/tmp/a"), "/tmp/a");
         assert_eq!(escape_arg("/tmp/a\\;"), "/tmp/a\\\\;");
         assert_eq!(escape_arg(""), "");
+    }
+
+    #[test]
+    fn quote_word_wraps_in_double_quotes_and_escapes_three_characters() {
+        for (input, expected) in [
+            ("=oxherd-3", r#""=oxherd-3""#),
+            (r#"=a'b#|], c"d"#, r#""=a'b#|], c\"d""#),
+            ("=x$HOME", r#""=x\$HOME""#),
+            (r"=back\slash", r#""=back\\slash""#),
+        ] {
+            assert_eq!(quote_word(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn quote_word_leaves_format_and_style_text_literal() {
+        assert_eq!(quote_word("=#{x}#[bg=red]"), r#""=#{x}#[bg=red]""#);
+        assert_eq!(quote_word("=a b;c"), r#""=a b;c""#);
     }
 
     #[test]
@@ -560,17 +688,174 @@ mod tests {
         ("Shift+F1", "S-F1"),
     ];
 
+    fn pair(token: &str, handle: &str) -> (RegionToken, Handle) {
+        (RegionToken::new(token).unwrap(), Handle::listed(handle))
+    }
+
+    /// The words of the click binding of a table, or `None` when it has none.
+    fn click_binding(words: &[String]) -> Option<Vec<String>> {
+        let at = words.iter().position(|word| word == CLICK_KEY)?;
+        // The binding is the last command of the table.
+        Some(words[at - 4..].to_vec())
+    }
+
+    #[test]
+    fn the_click_binding_has_one_guarded_switch_per_pair_after_previous() {
+        let handle = Handle::listed("oxherd-2");
+        let keys = KeyBindings::default().host_keys();
+        let clicks = [pair("s1", "oxherd-1"), pair("u0", "a#b"), pair("u1", "x;")];
+        let words = session_key_table(&handle, keys, None, None, HostMouse::On, &clicks);
+        let binding = click_binding(&words).unwrap();
+        assert_eq!(
+            binding,
+            [
+                ";",
+                "bind-key",
+                "-T",
+                "oxherd-oxherd-2",
+                CLICK_KEY,
+                "if-shell",
+                "-F",
+                "#{&&:#{==:#{mouse_status_range},s1},#{N/s:oxherd-1}}",
+                "switch-client -t \"=oxherd-1\"",
+                "\\;",
+                "if-shell",
+                "-F",
+                "#{&&:#{==:#{mouse_status_range},u0},#{N/s:a##b}}",
+                "switch-client -t \"=a#b\"",
+                "\\;",
+                "if-shell",
+                "-F",
+                "#{&&:#{==:#{mouse_status_range},u1},#{N/s:x;}}",
+                // Inside the quotes a `;` is text: no `\;` of the argument rule (S-08) belongs here.
+                "switch-client -t \"=x;\"",
+            ]
+        );
+        // The Next and Previous bindings come first, the table before them is unchanged.
+        let plain = session_key_table(&handle, keys, None, None, HostMouse::Off, &clicks);
+        assert_eq!(words[..plain.len()], plain[..]);
+        assert_eq!(words[plain.len()], ";");
+    }
+
+    #[test]
+    fn three_pairs_make_three_guards_in_bar_order() {
+        let handle = Handle::listed("oxherd-9");
+        let clicks = [
+            pair("m", "main"),
+            pair("s2", "oxherd-2"),
+            pair("s3", "oxherd-3"),
+        ];
+        let words = session_key_table(
+            &handle,
+            KeyBindings::default().host_keys(),
+            None,
+            None,
+            HostMouse::On,
+            &clicks,
+        );
+        let guards: Vec<&String> = words
+            .iter()
+            .filter(|word| word.starts_with("#{&&:"))
+            .collect();
+        assert_eq!(guards.len(), 3);
+        assert!(guards[0].contains(",m}"));
+        assert!(guards[1].contains(",s2}"));
+        assert!(guards[2].contains(",s3}"));
+        assert_eq!(words.iter().filter(|word| *word == "\\;").count(), 2);
+    }
+
+    #[test]
+    fn no_click_binding_without_mouse_or_without_pairs() {
+        let handle = Handle::listed("oxherd-2");
+        let keys = KeyBindings::default().host_keys();
+        let clicks = [pair("s1", "oxherd-1")];
+        let former = session_key_table(&handle, keys, None, None, HostMouse::Off, &[]);
+        assert_eq!(
+            session_key_table(&handle, keys, None, None, HostMouse::Off, &clicks),
+            former
+        );
+        assert_eq!(
+            session_key_table(&handle, keys, None, None, HostMouse::On, &[]),
+            former
+        );
+        assert!(click_binding(&former).is_none());
+    }
+
+    #[test]
+    fn format_literal_escapes_hash_comma_and_closing_brace_but_not_a_style_opener() {
+        for (handle, literal) in [
+            ("oxherd-3", "oxherd-3"),
+            ("a#b", "a##b"),
+            ("x,y", "x#,y"),
+            ("a}b", "a#}b"),
+            ("a'b#|], c\"d", "a'b##|]#, c\"d"),
+            // A run of `#` before `[` stands as it is: tmux copies it, and halves no other.
+            ("#[bg=red]", "#[bg=red]"),
+            ("##[bg=red]", "##[bg=red]"),
+            ("q#[a]#b", "q#[a]##b"),
+            ("#[fg=a,b}]", "#[fg=a#,b#}]"),
+        ] {
+            assert_eq!(format_literal(handle), literal);
+        }
+    }
+
+    #[test]
+    fn the_chain_sets_the_host_mouse_from_the_slot_only() {
+        let keys = KeyBindings::default().host_keys();
+        let chain = |mouse| host_config(keys, Theme::Dark, ColorDepth::Mono, mouse);
+        let value = |chain: &[String]| {
+            let at = chain
+                .windows(3)
+                .position(|w| w[0] == "set-option" && w[1] == "-g" && w[2] == "mouse")
+                .unwrap();
+            chain[at + 3].clone()
+        };
+        assert_eq!(value(&chain(HostMouse::Off)), "off");
+        assert_eq!(value(&chain(HostMouse::On)), "on");
+        // Nothing else of the chain depends on the mouse, and no mouse key is bound in it.
+        let mut on = chain(HostMouse::On);
+        let at = on.iter().position(|word| word == "on").unwrap();
+        on[at] = "off".to_string();
+        assert_eq!(on, chain(HostMouse::Off));
+        assert!(
+            !chain(HostMouse::On)
+                .iter()
+                .any(|word| word.contains("Mouse"))
+        );
+    }
+
     #[test]
     fn host_config_default_equals_the_former_chain() {
         assert_eq!(
             host_config(
                 KeyBindings::default().host_keys(),
                 Theme::Dark,
-                ColorDepth::Mono
+                ColorDepth::Mono,
+                HostMouse::Off
             ),
             FORMER_CHAIN
         );
         assert_eq!(Key::default_detach(), key("Ctrl+]"));
+    }
+
+    #[test]
+    fn mouse_off_gives_the_feature_026_chain_and_table_even_with_clicks() {
+        let handle = Handle::listed("oxherd-2");
+        let keys = KeyBindings::default().host_keys();
+        // The chain: the former one word for word, with `mouse off` as the only mouse word.
+        let chain = host_config(keys, Theme::Dark, ColorDepth::Mono, HostMouse::Off);
+        assert_eq!(chain, FORMER_CHAIN);
+        assert!(!chain.iter().any(|word| word.contains("Mouse")));
+        // The table: pairs given to an Off host change nothing, for one pair and for several.
+        let former = session_key_table(&handle, keys, None, None, HostMouse::Off, &[]);
+        for clicks in [
+            vec![pair("s1", "oxherd-1")],
+            vec![pair("m", "main"), pair("s1", "oxherd-1"), pair("u0", "a#b")],
+        ] {
+            let words = session_key_table(&handle, keys, None, None, HostMouse::Off, &clicks);
+            assert_eq!(words, former);
+            assert!(!words.iter().any(|word| word == CLICK_KEY));
+        }
     }
 
     #[test]
@@ -606,6 +891,7 @@ mod tests {
                 },
                 Theme::Dark,
                 ColorDepth::Mono,
+                HostMouse::Off,
             )
             .iter()
             .any(|word| word == "C-]");
@@ -626,11 +912,13 @@ mod tests {
                     },
                     Theme::Dark,
                     ColorDepth::Mono,
+                    HostMouse::Off,
                 )),
                 rest(&host_config(
                     KeyBindings::default().host_keys(),
                     Theme::Dark,
-                    ColorDepth::Mono
+                    ColorDepth::Mono,
+                    HostMouse::Off
                 )),
                 "{text}"
             );
@@ -759,7 +1047,12 @@ mod tests {
     fn tmux_key_name_escapes_a_trailing_semicolon() {
         // The name itself is `M-;`; the argument that reaches tmux is `M-\;`.
         assert_eq!(tmux_key_name(key("Alt+;")).as_deref(), Some("M-;"));
-        let chain = host_config(keys_with(key("Alt+;")), Theme::Dark, ColorDepth::Mono);
+        let chain = host_config(
+            keys_with(key("Alt+;")),
+            Theme::Dark,
+            ColorDepth::Mono,
+            HostMouse::Off,
+        );
         assert!(chain.iter().any(|word| word == "M-\\;"));
         assert!(!chain.iter().any(|word| word == "M-;"));
         // No word of the chain but the separators is a bare `;`.
@@ -776,10 +1069,11 @@ mod tests {
             next: key("F12"),
             previous: key("Alt+<"),
         };
-        let commands: Vec<Vec<String>> = host_config(keys, Theme::Dark, ColorDepth::Mono)
-            .split(|word| word == SEPARATOR)
-            .map(<[String]>::to_vec)
-            .collect();
+        let commands: Vec<Vec<String>> =
+            host_config(keys, Theme::Dark, ColorDepth::Mono, HostMouse::Off)
+                .split(|word| word == SEPARATOR)
+                .map(<[String]>::to_vec)
+                .collect();
         for key in ["F12", "M-<"] {
             assert!(commands.contains(&words(&[
                 "bind-key",
@@ -806,7 +1100,7 @@ mod tests {
             ..KeyBindings::default().host_keys()
         };
         assert_eq!(
-            host_config(keys, Theme::Dark, ColorDepth::Mono),
+            host_config(keys, Theme::Dark, ColorDepth::Mono, HostMouse::Off),
             FORMER_CHAIN
         );
     }
@@ -814,7 +1108,12 @@ mod tests {
     #[test]
     fn a_key_outside_the_set_falls_back_to_the_default_binding() {
         assert_eq!(
-            host_config(keys_with(key("x")), Theme::Dark, ColorDepth::Mono),
+            host_config(
+                keys_with(key("x")),
+                Theme::Dark,
+                ColorDepth::Mono,
+                HostMouse::Off
+            ),
             FORMER_CHAIN
         );
     }
@@ -832,6 +1131,8 @@ mod tests {
             KeyBindings::default().host_keys(),
             Some(&next),
             Some(&previous),
+            HostMouse::Off,
+            &[],
         );
         assert_eq!(
             argv(&words),
@@ -881,7 +1182,14 @@ mod tests {
     #[test]
     fn a_missing_target_is_the_no_op() {
         let handle = Handle::of(crate::sessions::SessionId(2));
-        let words = session_key_table(&handle, KeyBindings::default().host_keys(), None, None);
+        let words = session_key_table(
+            &handle,
+            KeyBindings::default().host_keys(),
+            None,
+            None,
+            HostMouse::Off,
+            &[],
+        );
         let words = argv(&words);
         assert!(words.ends_with(&[
             "bind-key",
@@ -909,7 +1217,7 @@ mod tests {
             previous: key("F11"),
         };
         let handle = Handle::listed("work");
-        let words = session_key_table(&handle, keys, Some(&handle), None);
+        let words = session_key_table(&handle, keys, Some(&handle), None, HostMouse::Off, &[]);
         let words = argv(&words);
         assert!(
             words
@@ -937,6 +1245,8 @@ mod tests {
             KeyBindings::default().host_keys(),
             Some(&handle),
             None,
+            HostMouse::Off,
+            &[],
         );
         let words = argv(&words);
         assert!(words.contains(&"oxherd-a\\;"));
