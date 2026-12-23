@@ -54,8 +54,8 @@ fn ctrl_c_quits_with_status_zero_and_restores_the_terminal() {
 }
 
 /// The mouse modes the outer pane was last asked for: `(#{mouse_standard_flag}, #{mouse_sgr_flag})`,
-/// that is `?1000` and `?1006`. Button-event (`?1002`) and any-motion (`?1003`) tracking must never
-/// be set: `#{mouse_button_flag}` and `#{mouse_all_flag}`. (`#{mouse_any_flag}` is on for every
+/// that is `?1000` and `?1006`. The manager never asks for button-event (`?1002`) or any-motion
+/// (`?1003`) tracking: `#{mouse_button_flag}` and `#{mouse_all_flag}`. (`#{mouse_any_flag}` is on for every
 /// mouse tracking mode, `?1000` included, so it cannot tell them apart.)
 fn mouse_flags(server: &TmuxTestServer) -> (String, String) {
     assert_eq!(server.display(SESSION, "#{mouse_button_flag}"), "0");
@@ -64,6 +64,17 @@ fn mouse_flags(server: &TmuxTestServer) -> (String, String) {
         server.display(SESSION, "#{mouse_standard_flag}"),
         server.display(SESSION, "#{mouse_sgr_flag}"),
     )
+}
+
+/// Whether the session host owns the mouse of the outer pane: with its `mouse` option on, tmux asks
+/// for button-event tracking (`?1002`) in SGR form (`?1006`), whatever the agent in the pane asked
+/// for, and never for any-motion tracking here. `#{mouse_standard_flag}` is not read, because
+/// `?1002` replaces `?1000`.
+fn host_owns_the_mouse(server: &TmuxTestServer) -> bool {
+    server.display(
+        SESSION,
+        "#{mouse_button_flag} #{mouse_all_flag} #{mouse_sgr_flag}",
+    ) == "1 0 1"
 }
 
 /// Scenario E of quickstart.md §3 (US5-3, FR-011): the list asks for mouse reports, and quitting
@@ -1129,11 +1140,21 @@ fn attached_mouse_run(setting_on: bool, agent_asks: bool) {
     );
 
     run.attach(HINTS);
-    // The manager released its reports before the attach; only the agent can ask for them now.
-    let expected = if agent_asks { &on } else { &off };
-    wait_until("the flags follow the agent while attached", || {
-        mouse_flags(&run.server) == *expected
-    });
+    // The manager released its reports before the attach. With Mouse on, a host that reports status
+    // clicks owns the mouse (027 C-6); otherwise only the agent can ask for it now.
+    let host_mouse =
+        setting_on && tmux_version().is_some_and(|version| version.has_status_clicks());
+    let flags_while_attached = || {
+        if host_mouse {
+            host_owns_the_mouse(&run.server)
+        } else {
+            mouse_flags(&run.server) == *(if agent_asks { &on } else { &off })
+        }
+    };
+    wait_until(
+        "the flags follow the host or the agent while attached",
+        flags_while_attached,
+    );
 
     // A press on the row of session-1 goes to the agent or nowhere; the manager reads nothing. An
     // agent that never asked gets nothing, which the text typed after the press shows.
@@ -1151,7 +1172,10 @@ fn attached_mouse_run(setting_on: bool, agent_asks: bool) {
             read_bytes(&out) == b"x"
         });
     }
-    assert_eq!(mouse_flags(&run.server), *expected);
+    assert!(
+        flags_while_attached(),
+        "the press changed the mouse flags of the outer pane"
+    );
 
     run.server.send_keys(SESSION, &["C-]"]);
     wait_until_observed(
@@ -1172,8 +1196,8 @@ fn attached_mouse_run(setting_on: bool, agent_asks: bool) {
 }
 
 /// Scenario D of quickstart.md §3 (US5, FR-010, FR-011, SC-003): while attached the manager asks
-/// for no mouse reports and acts on none; an agent that asks for them gets a press, and the flags
-/// follow the setting again on return.
+/// for no mouse reports and acts on none; an agent that asks for them gets a press, also when the
+/// host owns the mouse (027 FR-010), and the flags follow the setting again on return.
 #[test]
 fn attach_gives_the_mouse_to_the_agent_and_returns_it_by_the_setting() {
     attached_mouse_run(true, true);
@@ -1185,10 +1209,10 @@ fn attach_gives_the_mouse_to_the_agent_with_the_setting_off() {
     attached_mouse_run(false, true);
 }
 
-/// Scenario D with an agent that never asks for the mouse: the outer flags are `0` while attached
-/// and a press reaches no one.
+/// Scenario D with an agent that never asks for the mouse: a press reaches no one, whether the host
+/// owns the mouse (027 C-20) or, on a tmux without status clicks, the outer flags are `0`.
 #[test]
-fn attach_with_an_agent_that_never_asks_leaves_the_mouse_off() {
+fn attach_with_an_agent_that_never_asks_gives_it_no_mouse() {
     attached_mouse_run(true, false);
 }
 
